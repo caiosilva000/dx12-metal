@@ -1,0 +1,88 @@
+# d3d12mtl for x86-64 Windows programs (M3): the way real games run.
+#
+# x86-64 code runs through FEX inside Wine; the process is ARM64EC, so our DLLs are ARM64X
+# (native ARM64 + ARM64EC halves, llvm-mingw `-marm64x`): an x86-64 game calls into the EC half,
+# which runs natively. The unix side is the same arm64 d3d12.so as for wine.mk.
+#
+# FEX needs the Wine loader signed with Apple's restricted cross-architecture entitlement (paid
+# developer account). Instead of building and signing our own, we use Protium's released,
+# notarized runtime: its loader has that entitlement and disable-library-validation, so it
+# loads our ad hoc-signed d3d12.so. macOS security stays fully on.
+#
+#   make -f x64.mk            ARM64X DLLs + x86-64 tests
+#   make -f x64.mk install    copy Protium's runtime once, put our d3d12/dxgi into the copy
+#   make -f x64.mk test       run the x86-64 tests in that runtime
+#
+# Inputs: Protium.app (release) unpacked at PROTIUM_APP, a Wine build with ARM64EC
+# (refs/protium/macos/build-wine.sh with PE_MODE=msvc WINE_ARCHS=arm64ec,aarch64) for winecrt0.
+
+PROTIUM_APP ?= $(HOME)/projects/protium-release/Protium.app
+RUNTIME ?= $(HOME)/projects/protium-release/runtime-d3d12mtl
+WINE_BUILD ?= $(HOME)/projects/proton-macos-build/wine-arm64ec
+TOOLCHAIN ?= $(HOME)/projects/proton-macos-toolchain/llvm-mingw-20261020-ucrt-macos-universal
+DXH := third_party/DirectX-Headers
+B := build/x64
+
+EC_CXX := $(TOOLCHAIN)/bin/arm64ec-w64-mingw32-clang++ -marm64x
+X64_CXX := $(TOOLCHAIN)/bin/x86_64-w64-mingw32-clang++
+PE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+               -Iinclude -Isrc/frontend -I$(DXH)/include -I$(DXH)/include/directx -DWIN32_LEAN_AND_MEAN
+WINEBUILD := $(WINE_BUILD)/tools/winebuild/winebuild
+# winecrt0 (unix-call setup, __wine_unix_call_arm64ec) and ntdll, both halves of ARM64X
+WINELIBS := -L$(WINE_BUILD)/dlls/winecrt0/arm64ec-windows -L$(WINE_BUILD)/dlls/ntdll/arm64ec-windows \
+            -L$(WINE_BUILD)/dlls/winecrt0/aarch64-windows -L$(WINE_BUILD)/dlls/ntdll/aarch64-windows -lwinecrt0 -lntdll
+
+FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
+                src/frontend/descriptors.cpp src/frontend/swapchain.cpp src/wine/pe_main.cpp
+HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/dxgi/*.hpp tests/*.hpp)
+
+DLL := $(B)/d3d12.dll
+DXGI := $(B)/dxgi.dll
+SO := build/wine/aarch64-unix/d3d12.so
+TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
+         $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe
+SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
+                  build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h
+
+all: $(DLL) $(DXGI) $(TESTS)
+
+$(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
+	@mkdir -p $(dir $@)
+	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(FRONTEND_SRC) src/wine/d3d12.def $(WINELIBS)
+	$(WINEBUILD) --builtin $@
+
+$(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
+	@mkdir -p $(dir $@)
+	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/dxgi/dxgi.cpp src/dxgi/dxgi.def
+	$(WINEBUILD) --builtin $@
+
+$(SO):
+	$(MAKE) -f wine.mk $@
+
+# x86-64 test programs: they link mingw's own d3d12/dxgi import libraries, like a game would.
+$(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
+	@mkdir -p $(dir $@)
+	$(X64_CXX) $(PE_CXXFLAGS) -Ibuild/shaders -static -o $@ $< -ld3d12 -ldxgi
+
+build/shaders/%.h:
+	$(MAKE) $@
+
+install: $(DLL) $(DXGI) $(SO)
+	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
+	@lib=$(RUNTIME)/lib/wine; \
+	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
+	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"
+
+PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
+test: install $(TESTS)
+	@for t in $(TESTS); do \
+	  echo "== $$t (x86-64)"; \
+	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_PRESENT_PROBE=1 \
+	    MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $$t || exit 1; \
+	  WINEPREFIX=$(PREFIX) $(RUNTIME)/bin/wineserver -w; \
+	done
+
+clean:
+	rm -rf $(B)
+
+.PHONY: all install test clean

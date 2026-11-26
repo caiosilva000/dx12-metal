@@ -24,7 +24,7 @@
 #include <cstdio>
 #include <cstring>
 
-extern "C" uint64_t d3d12mtl_debug_backend_calls(void);
+#include "debug_calls.hpp"
 
 // MSVC returns structs from COM methods through a hidden pointer; mingw's headers spell that
 // out as a RetVal parameter (and d3d12.dll is built to match). Same call on both builds:

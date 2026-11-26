@@ -4,6 +4,34 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-26 — x86-64 programs run through FEX on our D3D12 (no paid signing)
+
+User asked to get past the signing requirement. **Not done by weakening macOS security** (no
+SIP/AMFI changes). Instead: Protium's *released* runtime is notarized and its Wine loader is
+signed by Protium's developer (team 922Z3D8FB9) with — verified with `codesign -d
+--entitlements` — `com.apple.developer.cross-architecture-support`, `allow-jit`,
+`disable-executable-page-protection`, **`disable-library-validation`**, `custom-x18-abi-toggle`.
+The last-but-one lets it load our ad hoc-signed `d3d12.so`.
+
+- Downloaded `Protium-0.4.1.dmg` (213 MB, sha256 `25e0d57c…07ac` = GitHub digest) into
+  `~/projects/protium-release/`, copied `Protium.app` out (not installed in /Applications,
+  user's system untouched). An x86-64 hello program ran in it at once (4K pages, FEX).
+- `x64.mk`: `d3d12.dll` and `dxgi.dll` built **ARM64X** (`arm64ec-w64-mingw32-clang++ -marm64x`,
+  machine 0xA64E with an ARM64EC hybrid half), linked against winecrt0/ntdll of a second Wine
+  build with ARM64EC (`PE_MODE=msvc WINE_ARCHS=arm64ec,aarch64`, `wine-arm64ec`). Under
+  ARM64EC, unix calls go through winecrt0's `__wine_unix_call_arm64ec` (`src/wine/pe_main.cpp`).
+- Installed into a **copy** of the runtime (`runtime-d3d12mtl`), Protium's d3d12/dxgi kept as
+  `*.dll.protium`; same arm64 `d3d12.so` as the Wine build.
+- x86-64 tests are built with `x86_64-w64-mingw32-clang++` against mingw's own d3d12/dxgi
+  import libraries (like a game); our private counter is found with GetProcAddress.
+
+**Result: all 6 tests pass as x86-64 programs through FEX** (clear/copy, triangle, window at
+~90–110 fps with vsync and the present probe exact, compute, textures, 3D mesh), same backend
+call counts as native. Test loops now wait for `wineserver -w` between programs (back-to-back
+starts were killed while the previous process tree shut down).
+
+Test status: native 5/5, ARM64 Wine 6/6, x86-64 via FEX 6/6.
+
 ## 2026-11-26 — M2 done: vertex/index buffers, depth/stencil, blending
 
 - **Vertex input** = MSC's default "Metal vertex fetch" (manual §"Metal vertex fetch"): shader

@@ -16,9 +16,20 @@ extern NTSTATUS(WINAPI *__wine_unix_call_dispatcher)(unixlib_handle_t, unsigned 
 NTSTATUS WINAPI __wine_init_unix_call(void);                                            // winecrt0
 }
 
+#ifdef __arm64ec__
+// ARM64EC code (the DLL half that x86-64 processes load) must not call the native dispatcher
+// directly; winecrt0's helper switches to the native calling convention first
+// (include/wine/unixlib.h).
+extern "C" NTSTATUS __wine_unix_call_arm64ec(unixlib_handle_t handle, unsigned int code, void *args);
+#endif
+
 namespace d3d12mtl {
 uint32_t wine_unix_call(uint32_t code, void *params) {
+#ifdef __arm64ec__
+  return (uint32_t)__wine_unix_call_arm64ec(__wine_unixlib_handle, code, params);
+#else
   return (uint32_t)__wine_unix_call_dispatcher(__wine_unixlib_handle, code, params);
+#endif
 }
 } // namespace d3d12mtl
 

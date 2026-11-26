@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstring>
 
-extern "C" uint64_t d3d12mtl_debug_backend_calls(void);
+#include "debug_calls.hpp"
 
 static int failures = 0;
 #define CHECK(cond, ...)                                                                           \

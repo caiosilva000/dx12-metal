@@ -82,6 +82,7 @@ test: install $(TESTS)
 	  echo "== $$t"; \
 	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_PRESENT_PROBE=1 \
 	    MTL_DEBUG_LAYER=1 $(WINE_INSTALL)/bin/wine $$t || exit 1; \
+	  WINEPREFIX=$(PREFIX) $(WINE_INSTALL)/bin/wineserver -w; \
 	done
 
 clean:
