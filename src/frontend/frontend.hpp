@@ -15,6 +15,7 @@
 __CRT_UUID_DECL(ID3D10Blob, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02)
 
 #include <atomic>
+#include <initializer_list>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -146,8 +147,8 @@ private:
 // ---- objects ----
 
 class Resource final
-    : public ComObject<DeviceChildBase<Stub_ID3D12Resource<ID3D12Resource>>, ID3D12Resource, ID3D12Pageable,
-                       ID3D12DeviceChild, ID3D12Object> {
+    : public ComObject<DeviceChildBase<Stub_ID3D12Resource2<ID3D12Resource2>>, ID3D12Resource2, ID3D12Resource1,
+                       ID3D12Resource, ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
 public:
   Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC &desc);
   ~Resource();
@@ -161,6 +162,17 @@ public:
   D3D12_RESOURCE_DESC *STDMETHODCALLTYPE GetDesc(D3D12_RESOURCE_DESC *RetVal) override { *RetVal = desc_; return RetVal; }
 #endif
   D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return gpu_va_; }
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_RESOURCE_DESC1 STDMETHODCALLTYPE GetDesc1() override { D3D12_RESOURCE_DESC1 r; desc1(&r); return r; }
+#else
+  D3D12_RESOURCE_DESC1 *STDMETHODCALLTYPE GetDesc1(D3D12_RESOURCE_DESC1 *r) override { desc1(r); return r; }
+#endif
+  void desc1(D3D12_RESOURCE_DESC1 *r) const {
+    memset(r, 0, sizeof(*r));
+    r->Dimension = desc_.Dimension; r->Alignment = desc_.Alignment; r->Width = desc_.Width; r->Height = desc_.Height;
+    r->DepthOrArraySize = desc_.DepthOrArraySize; r->MipLevels = desc_.MipLevels; r->Format = desc_.Format;
+    r->SampleDesc = desc_.SampleDesc; r->Layout = desc_.Layout; r->Flags = desc_.Flags;
+  }
   HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS *pHeapFlags) override;
 
   bool is_buffer() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER; }
@@ -245,7 +257,9 @@ private:
 };
 
 class CommandList final
-    : public ComObject<DeviceChildBase<Stub_ID3D12GraphicsCommandList<ID3D12GraphicsCommandList>>,
+    : public ComObject<DeviceChildBase<Stub_ID3D12GraphicsCommandList6<ID3D12GraphicsCommandList6>>,
+                       ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList4,
+                       ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList1,
                        ID3D12GraphicsCommandList, ID3D12CommandList, ID3D12DeviceChild, ID3D12Object> {
 public:
   CommandList(Device *device, D3D12_COMMAND_LIST_TYPE type) : ComObject(device), type_(type) {}
@@ -309,6 +323,11 @@ public:
   void STDMETHODCALLTYPE OMSetStencilRef(UINT StencilRef) override;
   void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags,
                                                FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT *pRects) override;
+  void STDMETHODCALLTYPE BeginRenderPass(UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
+                                         const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil,
+                                         D3D12_RENDER_PASS_FLAGS Flags) override;
+  void STDMETHODCALLTYPE EndRenderPass() override {}
+  void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *) override {}
 
   bool closed() const { return closed_; }
   d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
@@ -387,6 +406,7 @@ public:
 
 private:
   HRESULT init_compute();
+  RootSignature *embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders);
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_ = {};
   D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc_ = {};
   bool compute_ = false;
@@ -408,8 +428,8 @@ private:
 };
 
 class Fence final
-    : public ComObject<DeviceChildBase<Stub_ID3D12Fence<ID3D12Fence>>, ID3D12Fence, ID3D12Pageable, ID3D12DeviceChild,
-                       ID3D12Object> {
+    : public ComObject<DeviceChildBase<Stub_ID3D12Fence1<ID3D12Fence1>>, ID3D12Fence1, ID3D12Fence, ID3D12Pageable,
+                       ID3D12DeviceChild, ID3D12Object> {
 public:
   Fence(Device *device, UINT64 initial) : ComObject(device), initial_(initial) {}
   ~Fence();
@@ -418,10 +438,29 @@ public:
   HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 Value, HANDLE hEvent) override;
   HRESULT STDMETHODCALLTYPE Signal(UINT64 Value) override;
   d3dmtl_handle handle() const { return event_; }
+  D3D12_FENCE_FLAGS STDMETHODCALLTYPE GetCreationFlags() override { return D3D12_FENCE_FLAG_NONE; }
+  // Block until the fence reaches `value` or `timeout_ms` passes (UINT64_MAX = forever).
+  bool wait(UINT64 value, UINT64 timeout_ms);
 
 private:
   UINT64 initial_;
   d3dmtl_handle event_ = 0;
+};
+
+class Heap final
+    : public ComObject<DeviceChildBase<Stub_ID3D12Heap1<ID3D12Heap1>>, ID3D12Heap1, ID3D12Heap, ID3D12Pageable,
+                       ID3D12DeviceChild, ID3D12Object> {
+public:
+  Heap(Device *device, const D3D12_HEAP_DESC &desc);
+  const D3D12_HEAP_DESC &desc() const { return desc_; }
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_HEAP_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
+#else
+  D3D12_HEAP_DESC *STDMETHODCALLTYPE GetDesc(D3D12_HEAP_DESC *r) override { *r = desc_; return r; }
+#endif
+
+private:
+  D3D12_HEAP_DESC desc_;
 };
 
 class CommandQueue final
@@ -458,7 +497,10 @@ private:
   d3dmtl_handle queue_ = 0;
 };
 
-class Device final : public ComObject<ObjectBase<Stub_ID3D12Device<ID3D12Device>>, ID3D12Device, ID3D12Object> {
+class Device final
+    : public ComObject<ObjectBase<Stub_ID3D12Device9<ID3D12Device9>>, ID3D12Device9, ID3D12Device8, ID3D12Device7,
+                       ID3D12Device6, ID3D12Device5, ID3D12Device4, ID3D12Device3, ID3D12Device2, ID3D12Device1,
+                       ID3D12Device, ID3D12Object> {
 public:
   Device() = default;
   ~Device();
@@ -526,6 +568,62 @@ public:
 #else
   LUID *STDMETHODCALLTYPE GetAdapterLuid(LUID *r) override { *r = luid_; return r; }
 #endif
+
+  // device_ext.cpp: Device1..9, heaps, placed resources, pipeline state streams
+  HRESULT STDMETHODCALLTYPE CreateHeap(const D3D12_HEAP_DESC *pDesc, REFIID riid, void **ppvHeap) override;
+  HRESULT STDMETHODCALLTYPE CreateHeap1(const D3D12_HEAP_DESC *pDesc, ID3D12ProtectedResourceSession *pProtectedSession,
+                                        REFIID riid, void **ppvHeap) override;
+  HRESULT STDMETHODCALLTYPE CreatePlacedResource(ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC *pDesc,
+                                                 D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                 REFIID riid, void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreatePlacedResource1(ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc,
+                                                  D3D12_RESOURCE_STATES InitialState,
+                                                  const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid,
+                                                  void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource1(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags,
+                                                     const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialResourceState,
+                                                     const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                     ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource,
+                                                     void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource2(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags,
+                                                     const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialResourceState,
+                                                     const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                     ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource,
+                                                     void **ppvResource) override;
+  void STDMETHODCALLTYPE GetCopyableFootprints1(const D3D12_RESOURCE_DESC1 *pResourceDesc, UINT FirstSubresource,
+                                                UINT NumSubresources, UINT64 BaseOffset,
+                                                D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows,
+                                                UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes) override;
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo(UINT visibleMask, UINT numResourceDescs,
+                                                                             const D3D12_RESOURCE_DESC *pResourceDescs) override;
+  D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo1(
+      UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC *pResourceDescs,
+      D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override;
+#else
+  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *RetVal,
+                                                                              UINT visibleMask, UINT numResourceDescs,
+                                                                              const D3D12_RESOURCE_DESC *pResourceDescs) override;
+  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo1(
+      D3D12_RESOURCE_ALLOCATION_INFO *RetVal, UINT visibleMask, UINT numResourceDescs,
+      const D3D12_RESOURCE_DESC *pResourceDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override;
+#endif
+  HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS flags,
+                                               REFIID riid, void **ppCommandList) override;
+  HRESULT STDMETHODCALLTYPE MakeResident(UINT NumObjects, ID3D12Pageable *const *ppObjects) override;
+  HRESULT STDMETHODCALLTYPE Evict(UINT NumObjects, ID3D12Pageable *const *ppObjects) override;
+  HRESULT STDMETHODCALLTYPE SetResidencyPriority(UINT NumObjects, ID3D12Pageable *const *ppObjects,
+                                                 const D3D12_RESIDENCY_PRIORITY *pPriorities) override;
+  HRESULT STDMETHODCALLTYPE EnqueueMakeResident(D3D12_RESIDENCY_FLAGS Flags, UINT NumObjects,
+                                                ID3D12Pageable *const *ppObjects, ID3D12Fence *pFenceToSignal,
+                                                UINT64 FenceValueToSignal) override;
+  HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(ID3D12Fence *const *ppFences, const UINT64 *pFenceValues,
+                                                              UINT NumFences, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags,
+                                                              HANDLE hEvent) override;
+  HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid,
+                                                void **ppPipelineState) override;
+  D3D12_RESOURCE_ALLOCATION_INFO allocation_info(UINT n, const D3D12_RESOURCE_DESC *descs,
+                                                 D3D12_RESOURCE_ALLOCATION_INFO1 *each);
 
 private:
   d3dmtl_handle handle_ = 0;

@@ -267,61 +267,6 @@ void STDMETHODCALLTYPE Device::GetCopyableFootprints(const D3D12_RESOURCE_DESC *
   if (total) *total = size;
 }
 
-HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, void *data, UINT size) {
-  // Conservative until M2/M3 prove the features. Each answer here is a promise to games.
-  switch (feature) {
-  case D3D12_FEATURE_D3D12_OPTIONS: {
-    if (size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS)) return E_INVALIDARG;
-    auto *o = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS *>(data);
-    memset(o, 0, sizeof(*o));
-    o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
-    o->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
-    o->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
-    o->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-    o->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
-    o->MaxGPUVirtualAddressBitsPerResource = 40;
-    return S_OK;
-  }
-  case D3D12_FEATURE_ARCHITECTURE: {
-    if (size != sizeof(D3D12_FEATURE_DATA_ARCHITECTURE)) return E_INVALIDARG;
-    auto *a = static_cast<D3D12_FEATURE_DATA_ARCHITECTURE *>(data);
-    if (a->NodeIndex != 0) return E_INVALIDARG;
-    a->TileBasedRenderer = TRUE;
-    a->UMA = TRUE;
-    a->CacheCoherentUMA = TRUE;
-    return S_OK;
-  }
-  case D3D12_FEATURE_FEATURE_LEVELS: {
-    if (size != sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) return E_INVALIDARG;
-    auto *f = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS *>(data);
-    f->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_11_0;
-    for (UINT i = 0; i < f->NumFeatureLevels; i++)
-      if (f->pFeatureLevelsRequested[i] <= D3D_FEATURE_LEVEL_11_1)
-        f->MaxSupportedFeatureLevel = std::max(f->MaxSupportedFeatureLevel, f->pFeatureLevelsRequested[i]);
-    return S_OK;
-  }
-  case D3D12_FEATURE_SHADER_MODEL: {
-    if (size != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL)) return E_INVALIDARG;
-    auto *s = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(data);
-    s->HighestShaderModel = std::min(s->HighestShaderModel, D3D_SHADER_MODEL_6_0);
-    return S_OK;
-  }
-  case D3D12_FEATURE_FORMAT_SUPPORT: {
-    if (size != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT)) return E_INVALIDARG;
-    auto *s = static_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT *>(data);
-    FormatInfo fi = format_info(s->Format);
-    s->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
-    s->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
-    if (!fi.mtl) return E_FAIL;
-    s->Support1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
-    return S_OK;
-  }
-  default:
-    D3D12MTL_LOG("CheckFeatureSupport: feature %u not answered", feature);
-    return E_INVALIDARG;
-  }
-}
-
 } // namespace d3d12mtl
 
 // ---- exports ----

@@ -1,0 +1,195 @@
+// d3d12mtl — ID3D12Device::CheckFeatureSupport. SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Every answer is a promise to the application. What is implemented is reported; everything
+// else is "not supported" (zeroed option structs), which engines handle by taking their
+// fallback paths. Values for Apple GPUs: SIMD width 32, unified memory, tile-based.
+#include "frontend.hpp"
+#include "../common/formats.hpp"
+
+#include <algorithm>
+
+namespace d3d12mtl {
+
+namespace {
+template <class T> T *zeroed(void *data, UINT size) {
+  if (size != sizeof(T)) return nullptr;
+  memset(data, 0, sizeof(T));
+  return static_cast<T *>(data);
+}
+} // namespace
+
+HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, void *data, UINT size) {
+  if (!data) return E_INVALIDARG;
+#define FEATURE(T, name)                                                                           \
+  auto *name = zeroed<T>(data, size);                                                              \
+  if (!name) return E_INVALIDARG;
+  switch (feature) {
+  case D3D12_FEATURE_D3D12_OPTIONS: {
+    // Read the requested fields first? No: D3D12_OPTIONS is all output.
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS, o)
+    o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
+    o->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    o->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+    o->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+    o->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
+    o->MaxGPUVirtualAddressBitsPerResource = 40;
+    o->TypedUAVLoadAdditionalFormats = TRUE;
+    return S_OK;
+  }
+  case D3D12_FEATURE_ARCHITECTURE: {
+    auto *a = static_cast<D3D12_FEATURE_DATA_ARCHITECTURE *>(data);
+    if (size != sizeof(*a) || a->NodeIndex != 0) return E_INVALIDARG;
+    a->TileBasedRenderer = TRUE;
+    a->UMA = TRUE;
+    a->CacheCoherentUMA = TRUE;
+    return S_OK;
+  }
+  case D3D12_FEATURE_ARCHITECTURE1: {
+    auto *a = static_cast<D3D12_FEATURE_DATA_ARCHITECTURE1 *>(data);
+    if (size != sizeof(*a) || a->NodeIndex != 0) return E_INVALIDARG;
+    a->TileBasedRenderer = TRUE;
+    a->UMA = TRUE;
+    a->CacheCoherentUMA = TRUE;
+    a->IsolatedMMU = TRUE;
+    return S_OK;
+  }
+  case D3D12_FEATURE_FEATURE_LEVELS: {
+    auto *f = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS *>(data);
+    if (size != sizeof(*f)) return E_INVALIDARG;
+    f->MaxSupportedFeatureLevel = (D3D_FEATURE_LEVEL)0;
+    for (UINT i = 0; i < f->NumFeatureLevels; i++)
+      if (f->pFeatureLevelsRequested[i] <= D3D_FEATURE_LEVEL_11_1)
+        f->MaxSupportedFeatureLevel = std::max(f->MaxSupportedFeatureLevel, f->pFeatureLevelsRequested[i]);
+    return f->MaxSupportedFeatureLevel ? S_OK : DXGI_ERROR_UNSUPPORTED;
+  }
+  case D3D12_FEATURE_SHADER_MODEL: {
+    auto *s = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(data);
+    if (size != sizeof(*s)) return E_INVALIDARG;
+    s->HighestShaderModel = std::min(s->HighestShaderModel, D3D_SHADER_MODEL_6_0);
+    return S_OK;
+  }
+  case D3D12_FEATURE_ROOT_SIGNATURE: {
+    auto *r = static_cast<D3D12_FEATURE_DATA_ROOT_SIGNATURE *>(data);
+    if (size != sizeof(*r)) return E_INVALIDARG;
+    r->HighestVersion = std::min(r->HighestVersion, D3D_ROOT_SIGNATURE_VERSION_1_1);
+    return S_OK;
+  }
+  case D3D12_FEATURE_FORMAT_SUPPORT: {
+    auto *s = static_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT *>(data);
+    if (size != sizeof(*s)) return E_INVALIDARG;
+    s->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
+    s->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
+    if (s->Format == DXGI_FORMAT_UNKNOWN) return S_OK;
+    FormatInfo fi = format_info(s->Format);
+    UINT vtx = vertex_format(s->Format);
+    if (!fi.mtl && !vtx) return E_FAIL;
+    if (vtx) s->Support1 |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
+    if (s->Format == DXGI_FORMAT_R16_UINT || s->Format == DXGI_FORMAT_R32_UINT) s->Support1 |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
+    if (fi.mtl) {
+      s->Support1 |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+                     D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                     D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_MIP;
+      if (is_depth_format(fi.mtl)) {
+        s->Support1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON;
+      } else {
+        s->Support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
+                       D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD |
+                       D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+        s->Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+      }
+    }
+    return S_OK;
+  }
+  case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: {
+    auto *m = static_cast<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS *>(data);
+    if (size != sizeof(*m)) return E_INVALIDARG;
+    // Apple7 GPUs render with 1, 2 and 4 samples.
+    bool ok = format_info(m->Format).mtl && (m->SampleCount == 1 || m->SampleCount == 2 || m->SampleCount == 4);
+    m->NumQualityLevels = ok ? 1 : 0;
+    return S_OK;
+  }
+  case D3D12_FEATURE_FORMAT_INFO: {
+    auto *f = static_cast<D3D12_FEATURE_DATA_FORMAT_INFO *>(data);
+    if (size != sizeof(*f)) return E_INVALIDARG;
+    FormatInfo fi = format_info(f->Format);
+    if (!fi.mtl) return E_INVALIDARG;
+    f->PlaneCount = has_stencil(fi.mtl) ? 2 : 1;
+    return S_OK;
+  }
+  case D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: {
+    FEATURE(D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT, g)
+    g->MaxGPUVirtualAddressBitsPerResource = 40;
+    g->MaxGPUVirtualAddressBitsPerProcess = 40;
+    return S_OK;
+  }
+  case D3D12_FEATURE_D3D12_OPTIONS1: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS1, o)
+    o->WaveOps = TRUE; // MSC supports SM 6.0 wave intrinsics
+    o->WaveLaneCountMin = 32;
+    o->WaveLaneCountMax = 32;
+    o->TotalLaneCount = 32 * 16 * 32; // order of magnitude for a 16-core GPU; engines use it to size work
+    o->ExpandedComputeResourceStates = TRUE;
+    o->Int64ShaderOps = FALSE;
+    return S_OK;
+  }
+  case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
+    auto *q = static_cast<D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY *>(data);
+    if (size != sizeof(*q)) return E_INVALIDARG;
+    q->PriorityForTypeIsSupported = q->Priority != D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME;
+    return S_OK;
+  }
+  case D3D12_FEATURE_SHADER_CACHE: {
+    FEATURE(D3D12_FEATURE_DATA_SHADER_CACHE, c)
+    c->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_NONE;
+    return S_OK;
+  }
+  case D3D12_FEATURE_D3D12_OPTIONS5: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS5, o)
+    o->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
+    o->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+    return S_OK;
+  }
+  case D3D12_FEATURE_D3D12_OPTIONS7: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS7, o)
+    o->MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    o->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+    return S_OK;
+  }
+  // Option blocks whose every capability is "not supported" here.
+#define NOT_SUPPORTED(F, T)                                                                        \
+  case F: {                                                                                        \
+    FEATURE(T, o)                                                                                  \
+    (void)o;                                                                                       \
+    return S_OK;                                                                                   \
+  }
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS2)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS4)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS8, D3D12_FEATURE_DATA_D3D12_OPTIONS8)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS9, D3D12_FEATURE_DATA_D3D12_OPTIONS9)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS10, D3D12_FEATURE_DATA_D3D12_OPTIONS10)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS11, D3D12_FEATURE_DATA_D3D12_OPTIONS11)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS13, D3D12_FEATURE_DATA_D3D12_OPTIONS13)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS14, D3D12_FEATURE_DATA_D3D12_OPTIONS14)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS15, D3D12_FEATURE_DATA_D3D12_OPTIONS15)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS17, D3D12_FEATURE_DATA_D3D12_OPTIONS17)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS18, D3D12_FEATURE_DATA_D3D12_OPTIONS18)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS19)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS20, D3D12_FEATURE_DATA_D3D12_OPTIONS20)
+    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS21, D3D12_FEATURE_DATA_D3D12_OPTIONS21)
+    NOT_SUPPORTED(D3D12_FEATURE_EXISTING_HEAPS, D3D12_FEATURE_DATA_EXISTING_HEAPS)
+    NOT_SUPPORTED(D3D12_FEATURE_SERIALIZATION, D3D12_FEATURE_DATA_SERIALIZATION)
+    NOT_SUPPORTED(D3D12_FEATURE_CROSS_NODE, D3D12_FEATURE_DATA_CROSS_NODE)
+    NOT_SUPPORTED(D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT, D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT)
+#undef NOT_SUPPORTED
+  default:
+    D3D12MTL_LOG("CheckFeatureSupport: feature %u not answered", feature);
+    return E_INVALIDARG;
+  }
+#undef FEATURE
+}
+
+} // namespace d3d12mtl

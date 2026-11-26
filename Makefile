@@ -14,14 +14,14 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-f
 OBJCXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Iinclude -fvisibility=hidden -I/usr/local/include
 LDFLAGS  := -framework Metal -framework Foundation -framework QuartzCore
 
-STUB_IFACES := ID3D12Device ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList \
-               ID3D12Resource ID3D12Fence ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap
+STUB_IFACES := ID3D12Device9 ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList6 \
+               ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1
 
-FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/dxguids.o
+FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/dxguids.o
 BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -43,15 +43,19 @@ $(B)/shaders/%_ps.h: tests/shaders/%.hlsl | $(B)/shaders
 $(B)/shaders/%_cs.h: tests/shaders/%.hlsl | $(B)/shaders
 	$(DXC) -T cs_6_0 -E cs_main $< -Fo $(B)/shaders/$*_cs.dxil
 	cd $(B)/shaders && xxd -i -n $*_cs $*_cs.dxil > $*_cs.h
+$(B)/shaders/%_rs.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T rootsig_1_1 -E RS $< -Fo $(B)/shaders/$*_rs.dxbc
+	cd $(B)/shaders && xxd -i -n $*_rs $*_rs.dxbc > $*_rs.h
 $(B)/shaders:
 	mkdir -p $@
 
 SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/shaders/compute_cs.h \
                   $(B)/shaders/texture_vs.h $(B)/shaders/texture_ps.h \
-                  $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h
+                  $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h \
+                  $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
-$(B)/m2_%: tests/m2_%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
+$(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
 	$(CXX) $(CXXFLAGS) -I$(B)/shaders $< $(B)/obj/dxguids.o -L$(B) -ld3d12mtl -Wl,-rpath,@executable_path -o $@
 
 $(B)/m1_triangle: tests/m1_triangle.cpp $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
@@ -78,11 +82,12 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m2_compute
 	MTL_DEBUG_LAYER=1 $(B)/m2_texture
 	MTL_DEBUG_LAYER=1 $(B)/m2_mesh
+	MTL_DEBUG_LAYER=1 $(B)/m3_compat
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp
 
 clean:
-	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh
+	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat
 
 .PHONY: all test stubs clean

@@ -5,6 +5,7 @@
 
 #include <cctype>
 #include <cstddef>
+#include <initializer_list>
 #include <string>
 
 namespace d3d12mtl {
@@ -120,40 +121,144 @@ HRESULT make_blobs(const std::vector<uint8_t> &data, ID3DBlob **ppBlob, ID3DBlob
 RootSignature::RootSignature(Device *device, const void *blob, size_t size)
     : ComObject(device), blob_((const uint8_t *)blob, (const uint8_t *)blob + size) {}
 
-HRESULT RootSignature::init() {
-  if (blob_.size() >= 4 && !memcmp(blob_.data(), "DXBC", 4)) {
-    D3D12MTL_ERR("CreateRootSignature: DXBC/RTS0 root signature blobs are not supported yet");
-    return E_NOTIMPL;
-  }
-  if (blob_.size() < sizeof(BlobHeader) || memcmp(blob_.data(), kMagic, 4)) return E_INVALIDARG;
+namespace {
+
+struct ParsedRootSignature {
+  uint32_t flags = 0;
+  std::vector<d3dmtl_root_param> params;     // table params: `ranges` = index into ranges
+  std::vector<d3dmtl_descriptor_range> ranges;
+  std::vector<d3dmtl_static_sampler> samplers;
+};
+
+bool parse_d3mr(const std::vector<uint8_t> &blob, ParsedRootSignature &out) {
+  if (blob.size() < sizeof(BlobHeader) || memcmp(blob.data(), kMagic, 4)) return false;
   BlobHeader h;
-  memcpy(&h, blob_.data(), sizeof(h));
+  memcpy(&h, blob.data(), sizeof(h));
   size_t need = sizeof(h) + h.num_params * sizeof(d3dmtl_root_param) + h.num_ranges * sizeof(d3dmtl_descriptor_range) +
                 h.num_static_samplers * sizeof(D3D12_STATIC_SAMPLER_DESC);
-  if (h.version != 1 || blob_.size() < need || h.num_params > D3DMTL_MAX_ROOT_PARAMS) return E_INVALIDARG;
+  if (h.version != 1 || blob.size() < need) return false;
+  out.flags = h.flags;
+  out.params.resize(h.num_params);
+  out.ranges.resize(h.num_ranges);
+  out.samplers.resize(h.num_static_samplers);
+  const uint8_t *r = blob.data() + sizeof(h);
+  if (h.num_params) memcpy(out.params.data(), r, h.num_params * sizeof(out.params[0]));
+  r += h.num_params * sizeof(out.params[0]);
+  if (h.num_ranges) memcpy(out.ranges.data(), r, h.num_ranges * sizeof(out.ranges[0]));
+  r += h.num_ranges * sizeof(out.ranges[0]);
+  if (h.num_static_samplers) memcpy(out.samplers.data(), r, h.num_static_samplers * sizeof(out.samplers[0]));
+  return true;
+}
 
-  std::vector<d3dmtl_root_param> params(h.num_params);
-  std::vector<d3dmtl_descriptor_range> ranges(h.num_ranges);
-  const uint8_t *r = blob_.data() + sizeof(h);
-  if (h.num_params) memcpy(params.data(), r, h.num_params * sizeof(params[0]));
-  r += h.num_params * sizeof(params[0]);
-  if (h.num_ranges) memcpy(ranges.data(), r, h.num_ranges * sizeof(ranges[0]));
-  r += h.num_ranges * sizeof(ranges[0]);
-  std::vector<d3dmtl_static_sampler> samplers(h.num_static_samplers);
-  if (h.num_static_samplers) memcpy(samplers.data(), r, h.num_static_samplers * sizeof(samplers[0]));
-  for (auto &p : params) {
+// The "RTS0" chunk of a DXBC/DXIL container (a compiled root signature, or one embedded in a
+// shader). Returns its data, or nullptr.
+const uint8_t *find_rts0(const uint8_t *blob, size_t size, size_t *chunk_size) {
+  if (size < 32 || memcmp(blob, "DXBC", 4)) return nullptr;
+  uint32_t count;
+  memcpy(&count, blob + 28, 4);
+  if (32 + (size_t)count * 4 > size) return nullptr;
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t off;
+    memcpy(&off, blob + 32 + i * 4, 4);
+    if ((size_t)off + 8 > size) return nullptr;
+    uint32_t sz;
+    memcpy(&sz, blob + off + 4, 4);
+    if (!memcmp(blob + off, "RTS0", 4) && (size_t)off + 8 + sz <= size) {
+      *chunk_size = sz;
+      return blob + off + 8;
+    }
+  }
+  return nullptr;
+}
+
+// RTS0 layout (root signature versions 1.0, 1.1, 1.2), all little-endian uint32:
+//   {version, num_params, params_offset, num_samplers, samplers_offset, flags}
+//   param: {type, visibility, payload_offset}
+//   table payload {num_ranges, ranges_offset}; range 1.0 {type, num, base, space, offset},
+//   1.1+ {type, num, base, space, flags, offset}; constants {register, space, count};
+//   descriptor 1.0 {register, space}, 1.1+ {register, space, flags};
+//   static sampler: D3D12_STATIC_SAMPLER_DESC (13 values), 1.2 adds Flags (14).
+bool parse_rts0(const uint8_t *d, size_t n, ParsedRootSignature &out) {
+  auto u32 = [&](size_t off, uint32_t *v) {
+    if (off + 4 > n) return false;
+    memcpy(v, d + off, 4);
+    return true;
+  };
+  uint32_t version, np, poff, ns, soff, flags;
+  if (!u32(0, &version) || !u32(4, &np) || !u32(8, &poff) || !u32(12, &ns) || !u32(16, &soff) || !u32(20, &flags)) return false;
+  if (version < 1 || version > 3) return false;
+  out.flags = flags;
+  for (uint32_t i = 0; i < np; i++) {
+    uint32_t type, vis, payload;
+    if (!u32(poff + i * 12, &type) || !u32(poff + i * 12 + 4, &vis) || !u32(poff + i * 12 + 8, &payload)) return false;
+    d3dmtl_root_param p = {};
+    p.type = type;
+    p.visibility = vis;
+    if (type == D3DMTL_ROOT_PARAM_TABLE) {
+      uint32_t nr, roff;
+      if (!u32(payload, &nr) || !u32(payload + 4, &roff)) return false;
+      p.num_ranges = nr;
+      p.ranges = out.ranges.size();
+      size_t stride = version == 1 ? 20 : 24;
+      for (uint32_t k = 0; k < nr; k++) {
+        size_t o = roff + k * stride;
+        d3dmtl_descriptor_range r = {};
+        if (!u32(o, &r.type) || !u32(o + 4, &r.num_descriptors) || !u32(o + 8, &r.base_register) ||
+            !u32(o + 12, &r.register_space))
+          return false;
+        if (version == 1) {
+          if (!u32(o + 16, &r.offset_from_table_start)) return false;
+        } else if (!u32(o + 16, &r.flags) || !u32(o + 20, &r.offset_from_table_start)) {
+          return false;
+        }
+        out.ranges.push_back(r);
+      }
+    } else if (type == D3DMTL_ROOT_PARAM_CONSTANTS) {
+      if (!u32(payload, &p.shader_register) || !u32(payload + 4, &p.register_space) || !u32(payload + 8, &p.num_32bit_values))
+        return false;
+    } else {
+      if (!u32(payload, &p.shader_register) || !u32(payload + 4, &p.register_space)) return false;
+    }
+    out.params.push_back(p);
+  }
+  size_t sstride = version >= 3 ? 56 : 52;
+  for (uint32_t i = 0; i < ns; i++) {
+    if (soff + (i + 1) * sstride > n) return false;
+    d3dmtl_static_sampler s;
+    memcpy(&s, d + soff + i * sstride, sizeof(s));
+    out.samplers.push_back(s);
+  }
+  return true;
+}
+
+} // namespace
+
+HRESULT RootSignature::init() {
+  ParsedRootSignature rs;
+  size_t rts0_size = 0;
+  if (const uint8_t *rts0 = find_rts0(blob_.data(), blob_.size(), &rts0_size)) {
+    if (!parse_rts0(rts0, rts0_size, rs)) {
+      D3D12MTL_ERR("CreateRootSignature: malformed RTS0 root signature");
+      return E_INVALIDARG;
+    }
+  } else if (!parse_d3mr(blob_, rs)) {
+    D3D12MTL_ERR("CreateRootSignature: not a root signature blob");
+    return E_INVALIDARG;
+  }
+  if (rs.params.size() > D3DMTL_MAX_ROOT_PARAMS) return E_INVALIDARG;
+  for (auto &p : rs.params) {
     if (p.type != D3DMTL_ROOT_PARAM_TABLE) continue;
-    if (p.ranges + p.num_ranges > h.num_ranges) return E_INVALIDARG;
-    p.ranges = (uint64_t)(uintptr_t)(ranges.data() + p.ranges); // index -> pointer for the backend
+    if (p.ranges + p.num_ranges > rs.ranges.size()) return E_INVALIDARG;
+    p.ranges = (uint64_t)(uintptr_t)(rs.ranges.data() + p.ranges); // index -> pointer for the backend
   }
 
   d3dmtl_rootsig_create a = {};
   a.device = device()->handle();
-  a.params = (uint64_t)(uintptr_t)params.data();
-  a.num_params = h.num_params;
-  a.flags = h.flags;
-  a.num_static_samplers = h.num_static_samplers;
-  a.static_samplers = (uint64_t)(uintptr_t)samplers.data();
+  a.params = (uint64_t)(uintptr_t)rs.params.data();
+  a.num_params = (uint32_t)rs.params.size();
+  a.flags = rs.flags;
+  a.num_static_samplers = (uint32_t)rs.samplers.size();
+  a.static_samplers = (uint64_t)(uintptr_t)rs.samplers.data();
   if (backend_call(D3DMTL_CALL_ROOTSIG_CREATE, &a) != D3DMTL_OK) {
     D3D12MTL_ERR("CreateRootSignature failed in the backend");
     return E_INVALIDARG;
@@ -163,8 +268,8 @@ HRESULT RootSignature::init() {
   template_.assign(top_level_size_, 0);
   if (a.static_table_offset != UINT32_MAX && a.static_table_offset + 8 <= top_level_size_)
     memcpy(template_.data() + a.static_table_offset, &a.static_table_va, 8);
-  offsets_.assign(a.param_offset, a.param_offset + h.num_params);
-  for (auto &p : params) types_.push_back(p.type);
+  offsets_.assign(a.param_offset, a.param_offset + rs.params.size());
+  for (auto &p : rs.params) types_.push_back(p.type);
   return S_OK;
 }
 
@@ -183,13 +288,26 @@ PipelineState::PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE
 PipelineState::PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc)
     : ComObject(device), cdesc_(desc), compute_(true) {}
 
+// A root signature compiled into one of the shaders ([RootSignature(...)] in HLSL).
+RootSignature *PipelineState::embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders) {
+  for (const D3D12_SHADER_BYTECODE *b : shaders) {
+    size_t n = 0;
+    if (!b->pShaderBytecode || !find_rts0((const uint8_t *)b->pShaderBytecode, b->BytecodeLength, &n)) continue;
+    auto *rs = new RootSignature(device(), b->pShaderBytecode, b->BytecodeLength);
+    if (SUCCEEDED(rs->init())) return rs; // owned by this PSO (one reference)
+    rs->Release();
+  }
+  return nullptr;
+}
+
 HRESULT PipelineState::init_compute() {
-  if (!cdesc_.pRootSignature) {
-    D3D12MTL_ERR("CreateComputePipelineState: root signatures embedded in shaders are not supported yet");
+  if (cdesc_.pRootSignature) {
+    root_ = static_cast<RootSignature *>(cdesc_.pRootSignature);
+    root_->AddRef();
+  } else if (!(root_ = embedded_root_signature({&cdesc_.CS}))) {
+    D3D12MTL_ERR("CreateComputePipelineState: no root signature (none given, none in the shader)");
     return E_INVALIDARG;
   }
-  root_ = static_cast<RootSignature *>(cdesc_.pRootSignature);
-  root_->AddRef();
   cdesc_.pRootSignature = nullptr;
   d3dmtl_compute_pso_create a = {};
   a.device = device()->handle();
@@ -207,12 +325,13 @@ HRESULT PipelineState::init_compute() {
 HRESULT PipelineState::init() {
   if (compute_) return init_compute();
   const auto &d = desc_;
-  if (!d.pRootSignature) {
-    D3D12MTL_ERR("CreateGraphicsPipelineState: root signatures embedded in shaders are not supported yet");
+  if (d.pRootSignature) {
+    root_ = static_cast<RootSignature *>(d.pRootSignature);
+    root_->AddRef();
+  } else if (!(root_ = embedded_root_signature({&d.VS, &d.PS, &d.GS, &d.HS, &d.DS}))) {
+    D3D12MTL_ERR("CreateGraphicsPipelineState: no root signature (none given, none in the shaders)");
     return E_INVALIDARG;
   }
-  root_ = static_cast<RootSignature *>(d.pRootSignature);
-  root_->AddRef();
   desc_.pRootSignature = nullptr; // do not keep a dangling pointer around
   if (d.HS.BytecodeLength || d.DS.BytecodeLength || d.GS.BytecodeLength)
     D3D12MTL_ERR("PSO: hull/domain/geometry shaders are not implemented yet; ignored");

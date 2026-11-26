@@ -250,6 +250,31 @@ void STDMETHODCALLTYPE CommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_H
   c->has_stencil = has_stencil(d->mtl_format);
 }
 
+// Render passes (ID3D12GraphicsCommandList4) map onto what the list already does: clears for
+// CLEAR beginning accesses, then the targets are bound. Resolve ending accesses are not done yet.
+void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rts,
+                                                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *ds, D3D12_RENDER_PASS_FLAGS) {
+  D3D12_CPU_DESCRIPTOR_HANDLE handles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+  n = std::min<UINT>(n, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+  for (UINT i = 0; i < n; i++) {
+    handles[i] = rts[i].cpuDescriptor;
+    if (rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
+      ClearRenderTargetView(rts[i].cpuDescriptor, rts[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
+    if (rts[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
+      D3D12MTL_ERR("render pass resolves are not implemented yet");
+  }
+  if (ds) {
+    UINT flags = 0;
+    if (ds->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) flags |= D3D12_CLEAR_FLAG_DEPTH;
+    if (ds->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) flags |= D3D12_CLEAR_FLAG_STENCIL;
+    if (flags)
+      ClearDepthStencilView(ds->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags,
+                            ds->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
+                            ds->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);
+  }
+  OMSetRenderTargets(n, handles, FALSE, ds ? &ds->cpuDescriptor : nullptr);
+}
+
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);

@@ -61,6 +61,73 @@ template <class T> struct Stub_ID3D12Device : Stub_ID3D12Object<T> {
 #endif
 };
 
+template <class T> struct Stub_ID3D12Device1 : Stub_ID3D12Device<T> {
+  HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(_In_reads_(BlobLength) const void *pLibraryBlob, SIZE_T BlobLength, REFIID riid, _COM_Outptr_ void **ppPipelineLibrary) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetEventOnMultipleFenceCompletion(_In_reads_(NumFences) ID3D12Fence *const *ppFences, _In_reads_(NumFences) const UINT64 *pFenceValues, UINT NumFences, D3D12_MULTIPLE_FENCE_WAIT_FLAGS Flags, HANDLE hEvent) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetResidencyPriority(UINT NumObjects, _In_reads_(NumObjects) ID3D12Pageable *const *ppObjects, _In_reads_(NumObjects) const D3D12_RESIDENCY_PRIORITY *pPriorities) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Device2 : Stub_ID3D12Device1<T> {
+  HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid, _COM_Outptr_ void **ppPipelineState) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Device3 : Stub_ID3D12Device2<T> {
+  HRESULT STDMETHODCALLTYPE OpenExistingHeapFromAddress(_In_ const void *pAddress, REFIID riid, _COM_Outptr_ void **ppvHeap) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE OpenExistingHeapFromFileMapping(_In_ HANDLE hFileMapping, REFIID riid, _COM_Outptr_ void **ppvHeap) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE EnqueueMakeResident(D3D12_RESIDENCY_FLAGS Flags, UINT NumObjects, _In_reads_(NumObjects) ID3D12Pageable *const *ppObjects, _In_ ID3D12Fence *pFenceToSignal, UINT64 FenceValueToSignal) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Device4 : Stub_ID3D12Device3<T> {
+  HRESULT STDMETHODCALLTYPE CreateCommandList1(_In_ UINT nodeMask, _In_ D3D12_COMMAND_LIST_TYPE type, _In_ D3D12_COMMAND_LIST_FLAGS flags, REFIID riid, _COM_Outptr_ void **ppCommandList) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateProtectedResourceSession(_In_ const D3D12_PROTECTED_RESOURCE_SESSION_DESC *pDesc, _In_ REFIID riid, _COM_Outptr_ void **ppSession) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource1(_In_ const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, _In_ const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialResourceState, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, _In_opt_ ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateHeap1(_In_ const D3D12_HEAP_DESC *pDesc, _In_opt_ ID3D12ProtectedResourceSession *pProtectedSession, REFIID riid, _COM_Outptr_opt_ void **ppvHeap) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateReservedResource1(_In_ const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, _In_opt_ ID3D12ProtectedResourceSession *pProtectedSession, REFIID riid, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo1(UINT visibleMask, UINT numResourceDescs, _In_reads_(numResourceDescs) const D3D12_RESOURCE_DESC *pResourceDescs, _Out_writes_opt_(numResourceDescs) D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override { D3D12MTL_STUB(); return {}; }
+#else
+  D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE GetResourceAllocationInfo1(D3D12_RESOURCE_ALLOCATION_INFO * RetVal, UINT visibleMask, UINT numResourceDescs, _In_reads_(numResourceDescs) const D3D12_RESOURCE_DESC *pResourceDescs, _Out_writes_opt_(numResourceDescs) D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override { D3D12MTL_STUB(); *RetVal = {}; return RetVal; }
+#endif
+};
+
+template <class T> struct Stub_ID3D12Device5 : Stub_ID3D12Device4<T> {
+  HRESULT STDMETHODCALLTYPE CreateLifetimeTracker(_In_ ID3D12LifetimeOwner *pOwner, REFIID riid, _COM_Outptr_ void **ppvTracker) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  void STDMETHODCALLTYPE RemoveDevice(void) override { D3D12MTL_STUB(); }
+  HRESULT STDMETHODCALLTYPE EnumerateMetaCommands(_Inout_ UINT *pNumMetaCommands, _Out_writes_opt_(*pNumMetaCommands) D3D12_META_COMMAND_DESC *pDescs) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE EnumerateMetaCommandParameters(_In_ REFGUID CommandId, _In_ D3D12_META_COMMAND_PARAMETER_STAGE Stage, _Out_opt_ UINT *pTotalStructureSizeInBytes, _Inout_ UINT *pParameterCount, _Out_writes_opt_(*pParameterCount) D3D12_META_COMMAND_PARAMETER_DESC *pParameterDescs) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateMetaCommand(_In_ REFGUID CommandId, _In_ UINT NodeMask, _In_reads_bytes_opt_(CreationParametersDataSizeInBytes) const void *pCreationParametersData, _In_ SIZE_T CreationParametersDataSizeInBytes, REFIID riid, _COM_Outptr_ void **ppMetaCommand) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateStateObject(const D3D12_STATE_OBJECT_DESC *pDesc, REFIID riid, _COM_Outptr_ void **ppStateObject) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  void STDMETHODCALLTYPE GetRaytracingAccelerationStructurePrebuildInfo(_In_ const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc, _Out_ D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo) override { D3D12MTL_STUB(); }
+  D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE CheckDriverMatchingIdentifier(_In_ D3D12_SERIALIZED_DATA_TYPE SerializedDataType, _In_ const D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER *pIdentifierToCheck) override { D3D12MTL_STUB(); return {}; }
+};
+
+template <class T> struct Stub_ID3D12Device6 : Stub_ID3D12Device5<T> {
+  HRESULT STDMETHODCALLTYPE SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE Mode, D3D12_MEASUREMENTS_ACTION MeasurementsAction, _In_opt_ HANDLE hEventToSignalUponCompletion, _Out_opt_ BOOL *pbFurtherMeasurementsDesired) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Device7 : Stub_ID3D12Device6<T> {
+  HRESULT STDMETHODCALLTYPE AddToStateObject(const D3D12_STATE_OBJECT_DESC *pAddition, ID3D12StateObject *pStateObjectToGrowFrom, REFIID riid, _COM_Outptr_ void **ppNewStateObject) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateProtectedResourceSession1(_In_ const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *pDesc, _In_ REFIID riid, _COM_Outptr_ void **ppSession) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Device8 : Stub_ID3D12Device7<T> {
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo2(UINT visibleMask, UINT numResourceDescs, _In_reads_(numResourceDescs) const D3D12_RESOURCE_DESC1 *pResourceDescs, _Out_writes_opt_(numResourceDescs) D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override { D3D12MTL_STUB(); return {}; }
+#else
+  D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE GetResourceAllocationInfo2(D3D12_RESOURCE_ALLOCATION_INFO * RetVal, UINT visibleMask, UINT numResourceDescs, _In_reads_(numResourceDescs) const D3D12_RESOURCE_DESC1 *pResourceDescs, _Out_writes_opt_(numResourceDescs) D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override { D3D12MTL_STUB(); *RetVal = {}; return RetVal; }
+#endif
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource2(_In_ const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, _In_ const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialResourceState, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, _In_opt_ ID3D12ProtectedResourceSession *pProtectedSession, REFIID riidResource, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreatePlacedResource1(_In_ ID3D12Heap *pHeap, UINT64 HeapOffset, _In_ const D3D12_RESOURCE_DESC1 *pDesc, D3D12_RESOURCE_STATES InitialState, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  void STDMETHODCALLTYPE CreateSamplerFeedbackUnorderedAccessView(_In_opt_ ID3D12Resource *pTargetedResource, _In_opt_ ID3D12Resource *pFeedbackResource, _In_ D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE GetCopyableFootprints1(_In_ const D3D12_RESOURCE_DESC1 *pResourceDesc, _In_range_(0,D3D12_REQ_SUBRESOURCES) UINT FirstSubresource, _In_range_(0,D3D12_REQ_SUBRESOURCES-FirstSubresource) UINT NumSubresources, UINT64 BaseOffset, _Out_writes_opt_(NumSubresources) D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, _Out_writes_opt_(NumSubresources) UINT *pNumRows, _Out_writes_opt_(NumSubresources) UINT64 *pRowSizeInBytes, _Out_opt_ UINT64 *pTotalBytes) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12Device9 : Stub_ID3D12Device8<T> {
+  HRESULT STDMETHODCALLTYPE CreateShaderCacheSession(_In_ const D3D12_SHADER_CACHE_SESSION_DESC *pDesc, REFIID riid, _COM_Outptr_opt_ void **ppvSession) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAGS Kinds, D3D12_SHADER_CACHE_CONTROL_FLAGS Control) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateCommandQueue1(_In_ const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID CreatorID, REFIID riid, _COM_Outptr_ void **ppCommandQueue) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
 template <class T> struct Stub_ID3D12DeviceChild : Stub_ID3D12Object<T> {
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, _COM_Outptr_opt_ void **ppvDevice) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
@@ -148,6 +215,44 @@ template <class T> struct Stub_ID3D12GraphicsCommandList : Stub_ID3D12CommandLis
   void STDMETHODCALLTYPE ExecuteIndirect(_In_ ID3D12CommandSignature *pCommandSignature, _In_ UINT MaxCommandCount, _In_ ID3D12Resource *pArgumentBuffer, _In_ UINT64 ArgumentBufferOffset, _In_opt_ ID3D12Resource *pCountBuffer, _In_ UINT64 CountBufferOffset) override { D3D12MTL_STUB(); }
 };
 
+template <class T> struct Stub_ID3D12GraphicsCommandList1 : Stub_ID3D12GraphicsCommandList<T> {
+  void STDMETHODCALLTYPE AtomicCopyBufferUINT(_In_ ID3D12Resource *pDstBuffer, UINT64 DstOffset, _In_ ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies, _In_reads_(Dependencies) ID3D12Resource *const *ppDependentResources, _In_reads_(Dependencies) const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE AtomicCopyBufferUINT64(_In_ ID3D12Resource *pDstBuffer, UINT64 DstOffset, _In_ ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies, _In_reads_(Dependencies) ID3D12Resource *const *ppDependentResources, _In_reads_(Dependencies) const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE OMSetDepthBounds(_In_ FLOAT Min, _In_ FLOAT Max) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE SetSamplePositions(_In_ UINT NumSamplesPerPixel, _In_ UINT NumPixels, _In_reads_(NumSamplesPerPixel*NumPixels) D3D12_SAMPLE_POSITION *pSamplePositions) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE ResolveSubresourceRegion(_In_ ID3D12Resource *pDstResource, _In_ UINT DstSubresource, _In_ UINT DstX, _In_ UINT DstY, _In_ ID3D12Resource *pSrcResource, _In_ UINT SrcSubresource, _In_opt_ D3D12_RECT *pSrcRect, _In_ DXGI_FORMAT Format, _In_ D3D12_RESOLVE_MODE ResolveMode) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE SetViewInstanceMask(_In_ UINT Mask) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12GraphicsCommandList2 : Stub_ID3D12GraphicsCommandList1<T> {
+  void STDMETHODCALLTYPE WriteBufferImmediate(UINT Count, _In_reads_(Count) const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, _In_reads_opt_(Count) const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12GraphicsCommandList3 : Stub_ID3D12GraphicsCommandList2<T> {
+  void STDMETHODCALLTYPE SetProtectedResourceSession(_In_opt_ ID3D12ProtectedResourceSession *pProtectedResourceSession) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12GraphicsCommandList4 : Stub_ID3D12GraphicsCommandList3<T> {
+  void STDMETHODCALLTYPE BeginRenderPass(_In_ UINT NumRenderTargets, _In_reads_opt_(NumRenderTargets) const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets, _In_opt_ const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE EndRenderPass(void) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE InitializeMetaCommand(_In_ ID3D12MetaCommand *pMetaCommand, _In_reads_bytes_opt_(InitializationParametersDataSizeInBytes) const void *pInitializationParametersData, _In_ SIZE_T InitializationParametersDataSizeInBytes) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE ExecuteMetaCommand(_In_ ID3D12MetaCommand *pMetaCommand, _In_reads_bytes_opt_(ExecutionParametersDataSizeInBytes) const void *pExecutionParametersData, _In_ SIZE_T ExecutionParametersDataSizeInBytes) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE BuildRaytracingAccelerationStructure(_In_ const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, _In_ UINT NumPostbuildInfoDescs, _In_reads_opt_(NumPostbuildInfoDescs) const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE EmitRaytracingAccelerationStructurePostbuildInfo(_In_ const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, _In_ UINT NumSourceAccelerationStructures, _In_reads_( NumSourceAccelerationStructures ) const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE CopyRaytracingAccelerationStructure(_In_ D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, _In_ D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData, _In_ D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE SetPipelineState1(_In_ ID3D12StateObject *pStateObject) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE DispatchRays(_In_ const D3D12_DISPATCH_RAYS_DESC *pDesc) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12GraphicsCommandList5 : Stub_ID3D12GraphicsCommandList4<T> {
+  void STDMETHODCALLTYPE RSSetShadingRate(_In_ D3D12_SHADING_RATE baseShadingRate, _In_reads_opt_(D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT) const D3D12_SHADING_RATE_COMBINER *combiners) override { D3D12MTL_STUB(); }
+  void STDMETHODCALLTYPE RSSetShadingRateImage(_In_opt_ ID3D12Resource *shadingRateImage) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12GraphicsCommandList6 : Stub_ID3D12GraphicsCommandList5<T> {
+  void STDMETHODCALLTYPE DispatchMesh(_In_ UINT ThreadGroupCountX, _In_ UINT ThreadGroupCountY, _In_ UINT ThreadGroupCountZ) override { D3D12MTL_STUB(); }
+};
+
 template <class T> struct Stub_ID3D12Resource : Stub_ID3D12Pageable<T> {
   HRESULT STDMETHODCALLTYPE Map(UINT Subresource, _In_opt_ const D3D12_RANGE *pReadRange, _Outptr_opt_result_bytebuffer_(_Inexpressible_("Dependent on resource")) void **ppData) override { D3D12MTL_STUB(); return E_NOTIMPL; }
   void STDMETHODCALLTYPE Unmap(UINT Subresource, _In_opt_ const D3D12_RANGE *pWrittenRange) override { D3D12MTL_STUB(); }
@@ -162,10 +267,26 @@ template <class T> struct Stub_ID3D12Resource : Stub_ID3D12Pageable<T> {
   HRESULT STDMETHODCALLTYPE GetHeapProperties(_Out_opt_ D3D12_HEAP_PROPERTIES *pHeapProperties, _Out_opt_ D3D12_HEAP_FLAGS *pHeapFlags) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
 
+template <class T> struct Stub_ID3D12Resource1 : Stub_ID3D12Resource<T> {
+  HRESULT STDMETHODCALLTYPE GetProtectedResourceSession(REFIID riid, _COM_Outptr_opt_ void **ppProtectedSession) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Resource2 : Stub_ID3D12Resource1<T> {
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_RESOURCE_DESC1 STDMETHODCALLTYPE GetDesc1(void) override { D3D12MTL_STUB(); return {}; }
+#else
+  D3D12_RESOURCE_DESC1 * STDMETHODCALLTYPE GetDesc1(D3D12_RESOURCE_DESC1 * RetVal) override { D3D12MTL_STUB(); *RetVal = {}; return RetVal; }
+#endif
+};
+
 template <class T> struct Stub_ID3D12Fence : Stub_ID3D12Pageable<T> {
   UINT64 STDMETHODCALLTYPE GetCompletedValue(void) override { D3D12MTL_STUB(); return {}; }
   HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 Value, HANDLE hEvent) override { D3D12MTL_STUB(); return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE Signal(UINT64 Value) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_ID3D12Fence1 : Stub_ID3D12Fence<T> {
+  D3D12_FENCE_FLAGS STDMETHODCALLTYPE GetCreationFlags(void) override { D3D12MTL_STUB(); return {}; }
 };
 
 template <class T> struct Stub_ID3D12DescriptorHeap : Stub_ID3D12Pageable<T> {
@@ -199,6 +320,10 @@ template <class T> struct Stub_ID3D12Heap : Stub_ID3D12Pageable<T> {
 #else
   D3D12_HEAP_DESC * STDMETHODCALLTYPE GetDesc(D3D12_HEAP_DESC * RetVal) override { D3D12MTL_STUB(); *RetVal = {}; return RetVal; }
 #endif
+};
+
+template <class T> struct Stub_ID3D12Heap1 : Stub_ID3D12Heap<T> {
+  HRESULT STDMETHODCALLTYPE GetProtectedResourceSession(REFIID riid, _COM_Outptr_opt_ void **ppProtectedSession) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
 
 } // namespace d3d12mtl

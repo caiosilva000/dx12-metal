@@ -4,6 +4,7 @@
 #include "../common/formats.hpp"
 
 #include <algorithm>
+#include <thread>
 
 namespace d3d12mtl {
 
@@ -229,14 +230,35 @@ UINT64 STDMETHODCALLTYPE Fence::GetCompletedValue() {
   return a.value;
 }
 
+bool Fence::wait(UINT64 value, UINT64 timeout_ms) {
+  d3dmtl_event_op a = {event_, value, timeout_ms};
+  return backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &a) == D3DMTL_OK;
+}
+
 HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEvent) {
-  if (hEvent) {
-    // Under Wine this needs a waiter that sets the Win32 event (M1b).
-    D3D12MTL_ERR("SetEventOnCompletion with an event handle is not implemented yet");
-    return E_NOTIMPL;
+  if (!hEvent) return wait(Value, UINT64_MAX) ? S_OK : E_FAIL;
+#ifdef _WIN32
+  // Games wait on a Win32 event. A waiter thread blocks in the backend (MTLSharedEvent) and sets
+  // the event; already-reached values set it at once. TODO: one waiter thread per fence instead
+  // of one per call.
+  if (GetCompletedValue() >= Value) {
+    SetEvent(hEvent);
+    return S_OK;
   }
-  d3dmtl_event_op a = {event_, Value, UINT64_MAX};
-  return backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &a) == D3DMTL_OK ? S_OK : E_FAIL;
+  HANDLE ev = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), hEvent, GetCurrentProcess(), &ev, 0, FALSE, DUPLICATE_SAME_ACCESS)) return E_FAIL;
+  AddRef();
+  std::thread([this, Value, ev]() {
+    wait(Value, UINT64_MAX);
+    SetEvent(ev);
+    CloseHandle(ev);
+    Release();
+  }).detach();
+  return S_OK;
+#else
+  D3D12MTL_ERR("SetEventOnCompletion with an event handle needs the Windows build");
+  return E_NOTIMPL;
+#endif
 }
 
 HRESULT STDMETHODCALLTYPE Fence::Signal(UINT64 Value) {

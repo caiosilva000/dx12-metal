@@ -8,7 +8,10 @@
 // replaces Wine's, so Wine's d3d11 does not work in a Wine install that has it).
 #include "dxgi_common.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cwchar>
+#include <vector>
 
 namespace d3d12mtl {
 // The front-end headers reference these; dxgi.dll never crosses to the unix side itself.
@@ -28,6 +31,163 @@ template <class F> F d3d12_proc(const char *name) {
 }
 
 constexpr LUID kAdapterLuid = {0x4d544c34, 0}; // "MTL4", the same LUID d3d12.dll's device reports
+
+// One monitor, as Wine's user32 sees the Mac's displays.
+class Output final
+    : public ComObject<DxgiObjectBase<Stub_IDXGIOutput6<IDXGIOutput6>>, IDXGIOutput6, IDXGIOutput5, IDXGIOutput4,
+                       IDXGIOutput3, IDXGIOutput2, IDXGIOutput1, IDXGIOutput, IDXGIObject> {
+public:
+  Output(HMONITOR monitor) : monitor_(monitor) {
+    info_.cbSize = sizeof(info_);
+    GetMonitorInfoW(monitor, &info_);
+  }
+
+  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_OUTPUT_DESC *d) override {
+    if (!d) return E_INVALIDARG;
+    memset(d, 0, sizeof(*d));
+    memcpy(d->DeviceName, info_.szDevice, sizeof(d->DeviceName));
+    d->DesktopCoordinates = info_.rcMonitor;
+    d->AttachedToDesktop = TRUE;
+    d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
+    d->Monitor = monitor_;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *d) override {
+    if (!d) return E_INVALIDARG;
+    memset(d, 0, sizeof(*d));
+    DXGI_OUTPUT_DESC d0;
+    GetDesc(&d0);
+    memcpy(d->DeviceName, d0.DeviceName, sizeof(d->DeviceName));
+    d->DesktopCoordinates = d0.DesktopCoordinates;
+    d->AttachedToDesktop = TRUE;
+    d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
+    d->Monitor = monitor_;
+    d->BitsPerColor = 8;
+    d->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    // sRGB primaries, D65
+    d->RedPrimary[0] = 0.64f; d->RedPrimary[1] = 0.33f;
+    d->GreenPrimary[0] = 0.30f; d->GreenPrimary[1] = 0.60f;
+    d->BluePrimary[0] = 0.15f; d->BluePrimary[1] = 0.06f;
+    d->WhitePoint[0] = 0.3127f; d->WhitePoint[1] = 0.3290f;
+    d->MinLuminance = 0.5f;
+    d->MaxLuminance = d->MaxFullFrameLuminance = 500.0f;
+    return S_OK;
+  }
+
+  // The display modes Wine reports for this monitor, for the formats a swap chain can use.
+  HRESULT STDMETHODCALLTYPE GetDisplayModeList1(DXGI_FORMAT format, UINT flags, UINT *count, DXGI_MODE_DESC1 *modes) override {
+    if (!count) return DXGI_ERROR_INVALID_CALL;
+    if (format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+        format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+        format != DXGI_FORMAT_R10G10B10A2_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+      *count = 0;
+      return S_OK;
+    }
+    std::vector<DXGI_MODE_DESC1> list;
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    for (DWORD i = 0; EnumDisplaySettingsExW(info_.szDevice, i, &dm, 0); i++) {
+      if (dm.dmBitsPerPel && dm.dmBitsPerPel < 24) continue;
+      DXGI_MODE_DESC1 m = {};
+      m.Width = dm.dmPelsWidth;
+      m.Height = dm.dmPelsHeight;
+      m.RefreshRate = {dm.dmDisplayFrequency ? dm.dmDisplayFrequency : 60, 1};
+      m.Format = format;
+      m.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+      m.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+      bool dup = false;
+      for (auto &e : list)
+        if (e.Width == m.Width && e.Height == m.Height && e.RefreshRate.Numerator == m.RefreshRate.Numerator) dup = true;
+      if (!dup) list.push_back(m);
+    }
+    if (list.empty()) { // Wine without modes: the desktop size
+      DXGI_MODE_DESC1 m = {};
+      m.Width = info_.rcMonitor.right - info_.rcMonitor.left;
+      m.Height = info_.rcMonitor.bottom - info_.rcMonitor.top;
+      m.RefreshRate = {60, 1};
+      m.Format = format;
+      list.push_back(m);
+    }
+    std::sort(list.begin(), list.end(), [](const DXGI_MODE_DESC1 &a, const DXGI_MODE_DESC1 &b) {
+      return a.Width != b.Width ? a.Width < b.Width : a.Height != b.Height ? a.Height < b.Height
+                                                                           : a.RefreshRate.Numerator < b.RefreshRate.Numerator;
+    });
+    if (!modes) {
+      *count = (UINT)list.size();
+      return S_OK;
+    }
+    UINT n = std::min<UINT>(*count, (UINT)list.size());
+    for (UINT i = 0; i < n; i++) modes[i] = list[i];
+    HRESULT hr = n < list.size() ? DXGI_ERROR_MORE_DATA : S_OK;
+    *count = n;
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE GetDisplayModeList(DXGI_FORMAT format, UINT flags, UINT *count, DXGI_MODE_DESC *modes) override {
+    if (!count) return DXGI_ERROR_INVALID_CALL;
+    if (!modes) return GetDisplayModeList1(format, flags, count, nullptr);
+    std::vector<DXGI_MODE_DESC1> tmp(*count);
+    HRESULT hr = GetDisplayModeList1(format, flags, count, tmp.data());
+    for (UINT i = 0; i < *count; i++) memcpy(&modes[i], &tmp[i], sizeof(DXGI_MODE_DESC)); // DESC is DESC1's prefix
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE FindClosestMatchingMode1(const DXGI_MODE_DESC1 *want, DXGI_MODE_DESC1 *closest, IUnknown *) override {
+    if (!want || !closest) return DXGI_ERROR_INVALID_CALL;
+    DXGI_FORMAT f = want->Format == DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_R8G8B8A8_UNORM : want->Format;
+    UINT n = 0;
+    GetDisplayModeList1(f, 0, &n, nullptr);
+    if (!n) return DXGI_ERROR_NOT_FOUND;
+    std::vector<DXGI_MODE_DESC1> list(n);
+    GetDisplayModeList1(f, 0, &n, list.data());
+    auto score = [&](const DXGI_MODE_DESC1 &m) {
+      double s = 0;
+      if (want->Width) s += std::abs((double)m.Width - want->Width) + std::abs((double)m.Height - want->Height);
+      if (want->RefreshRate.Numerator && want->RefreshRate.Denominator)
+        s += std::abs((double)m.RefreshRate.Numerator - (double)want->RefreshRate.Numerator / want->RefreshRate.Denominator) * 0.01;
+      return s;
+    };
+    *closest = *std::min_element(list.begin(), list.end(), [&](auto &a, auto &b) { return score(a) < score(b); });
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE FindClosestMatchingMode(const DXGI_MODE_DESC *want, DXGI_MODE_DESC *closest, IUnknown *device) override {
+    if (!want || !closest) return DXGI_ERROR_INVALID_CALL;
+    DXGI_MODE_DESC1 w = {}, c = {};
+    memcpy(&w, want, sizeof(*want));
+    HRESULT hr = FindClosestMatchingMode1(&w, &c, device);
+    if (SUCCEEDED(hr)) memcpy(closest, &c, sizeof(*closest));
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE WaitForVBlank() override {
+    Sleep(1000 / 120); // no vblank interrupt is exposed; presents pace themselves with vsync
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *, WINBOOL) override { return S_OK; }
+  void STDMETHODCALLTYPE ReleaseOwnership() override {}
+  HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES *caps) override {
+    if (!caps) return E_INVALIDARG;
+    memset(caps, 0, sizeof(*caps));
+    return S_OK;
+  }
+  WINBOOL STDMETHODCALLTYPE SupportsOverlays() override { return FALSE; }
+  HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override {
+    if (!flags) return E_INVALIDARG;
+    *flags = 0;
+    return S_OK;
+  }
+
+private:
+  HMONITOR monitor_;
+  MONITORINFOEXW info_ = {};
+};
+
+BOOL CALLBACK collect_monitor(HMONITOR m, HDC, LPRECT, LPARAM out) {
+  auto *list = reinterpret_cast<std::vector<HMONITOR> *>(out);
+  MONITORINFO mi = {sizeof(mi)};
+  GetMonitorInfoW(m, &mi);
+  // Primary monitor first, as Windows orders outputs
+  if (mi.dwFlags & MONITORINFOF_PRIMARY) list->insert(list->begin(), m);
+  else list->push_back(m);
+  return TRUE;
+}
 
 class Adapter final
     : public ComObject<DxgiObjectBase<Stub_IDXGIAdapter4<IDXGIAdapter4>>, IDXGIAdapter4, IDXGIAdapter3, IDXGIAdapter2,
@@ -85,9 +245,15 @@ public:
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE EnumOutputs(UINT idx, IDXGIOutput **output) override {
-    if (output) *output = nullptr;
-    D3D12MTL_LOG("dxgi: EnumOutputs is not implemented yet");
-    return DXGI_ERROR_NOT_FOUND;
+    if (!output) return E_INVALIDARG;
+    *output = nullptr;
+    std::vector<HMONITOR> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, collect_monitor, (LPARAM)&monitors);
+    if (idx >= monitors.size()) return DXGI_ERROR_NOT_FOUND;
+    auto *o = new Output(monitors[idx]);
+    o->set_parent(static_cast<IDXGIAdapter *>(this));
+    *output = o;
+    return S_OK;
   }
   HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID guid, LARGE_INTEGER *umd_version) override {
     return DXGI_ERROR_UNSUPPORTED; // D3D10/11 devices are not offered by this dxgi

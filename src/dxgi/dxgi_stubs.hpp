@@ -132,4 +132,47 @@ template <class T> struct Stub_IDXGISwapChain4 : Stub_IDXGISwapChain3<T> {
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
 
+template <class T> struct Stub_IDXGIOutput : Stub_IDXGIObject<T> {
+  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_OUTPUT_DESC *desc) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetDisplayModeList(DXGI_FORMAT format, UINT flags, UINT *mode_count, DXGI_MODE_DESC *desc) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE FindClosestMatchingMode(const DXGI_MODE_DESC *mode, DXGI_MODE_DESC *closest_match, IUnknown *device) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE WaitForVBlank() override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *device, WINBOOL exclusive) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  void STDMETHODCALLTYPE ReleaseOwnership() override { D3D12MTL_STUB(); }
+  HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES *gamma_caps) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetGammaControl(const DXGI_GAMMA_CONTROL *gamma_control) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetGammaControl(DXGI_GAMMA_CONTROL *gamma_control) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetDisplaySurface(IDXGISurface *surface) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetDisplaySurfaceData(IDXGISurface *surface) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *stats) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_IDXGIOutput1 : Stub_IDXGIOutput<T> {
+  HRESULT STDMETHODCALLTYPE GetDisplayModeList1(DXGI_FORMAT enum_format, UINT flags, UINT *num_modes, DXGI_MODE_DESC1 *desc) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE FindClosestMatchingMode1(const DXGI_MODE_DESC1 *mode_to_match, DXGI_MODE_DESC1 *closest_match, IUnknown *concerned_device) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetDisplaySurfaceData1(IDXGIResource *destination) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE DuplicateOutput(IUnknown *device, IDXGIOutputDuplication **output_duplication) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_IDXGIOutput2 : Stub_IDXGIOutput1<T> {
+  WINBOOL STDMETHODCALLTYPE SupportsOverlays() override { D3D12MTL_STUB(); return {}; }
+};
+
+template <class T> struct Stub_IDXGIOutput3 : Stub_IDXGIOutput2<T> {
+  HRESULT STDMETHODCALLTYPE CheckOverlaySupport(DXGI_FORMAT enum_format, IUnknown *concerned_device, UINT *flags) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_IDXGIOutput4 : Stub_IDXGIOutput3<T> {
+  HRESULT STDMETHODCALLTYPE CheckOverlayColorSpaceSupport(DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE colour_space, IUnknown *device, UINT *flags) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_IDXGIOutput5 : Stub_IDXGIOutput4<T> {
+  HRESULT STDMETHODCALLTYPE DuplicateOutput1(IUnknown *device, UINT flags, UINT format_count, const DXGI_FORMAT *formats, IDXGIOutputDuplication **duplication) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
+template <class T> struct Stub_IDXGIOutput6 : Stub_IDXGIOutput5<T> {
+  HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *desc) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
 } // namespace d3d12mtl

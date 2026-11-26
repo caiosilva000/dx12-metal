@@ -4,6 +4,41 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-26 — M3 compatibility pass: what engines call on start-up and every frame
+
+- **Interfaces**: Device up to `ID3D12Device9`, `ID3D12GraphicsCommandList6`, `ID3D12Resource2`,
+  `ID3D12Fence1`, `ID3D12Heap1` (the newest without the Agility SDK); stubs regenerated, QI
+  answers every level. Implemented: `CreatePipelineState` (pipeline state streams, d3dx12
+  layout incl. DEPTH_STENCIL1/2, RASTERIZER1/2), `CreateCommandList1`, `CreateCommittedResource1/2`,
+  `CreatePlacedResource(1)`, `CreateHeap(1)`, `GetResourceAllocationInfo(1)` (footprint estimate,
+  64 KB aligned), `GetCopyableFootprints1`, residency calls (no-ops: one residency set),
+  `SetEventOnMultipleFenceCompletion`, `BeginRenderPass`/`EndRenderPass` (clears + bind; no
+  resolves yet), `GetDesc1`.
+- **Placed resources get their own memory** (no aliasing yet; TODO MTLHeap placement).
+- **`SetEventOnCompletion` with a Win32 event** (what every game does): a waiter thread blocks
+  in the backend on the MTLSharedEvent, then `SetEvent`. One thread per call for now (TODO: one
+  waiter per fence).
+- **CheckFeatureSupport** (`src/frontend/features.cpp`): root signature 1.1, wave ops (32 lanes),
+  architecture/architecture1 (UMA, tile-based), format support/info, MSAA 1/2/4, GPU VA bits,
+  queue priorities; OPTIONS2–21 and other unsupported blocks answered "zeroed = not supported".
+  Shader model still capped at 6.0.
+- **RTS0 root signatures**: parser for versions 1.0/1.1/1.2 from a DXBC/DXIL container (DXC
+  `-T rootsig_1_1` output, or `[RootSignature]` compiled into a shader); PSOs without
+  `pRootSignature` take the one embedded in their shaders.
+- **IDXGIOutput6** in our dxgi.dll from Wine's user32 (`EnumDisplayMonitors`,
+  `EnumDisplaySettingsExW`): real monitor name/rect and display modes, closest-mode search.
+
+Test `m3_compat` (native, ARM64 Wine, x86-64 FEX — all pass): Device9/CommandList6/Resource2/
+Fence1, feature queries, RTS0 blob in a pipeline state stream, embedded root signature PSO,
+placed RT + readback, render pass clear, Win32 event wait, DXGI output
+(`\\.\DISPLAY1`, 3456×2234, 80 modes on this MacBook Pro). **All suites: native 6/6, ARM64
+Wine 7/7, x86-64 FEX 7/7.**
+
+Still missing for many games: **DXBC (SM 5.x) shaders** (MSC takes only DXIL — needs DXMT's
+airconv or a DXBC→DXIL step), typed buffer views, UAV counters, ClearUnorderedAccessView*,
+queries/timestamps, ExecuteIndirect, resolves, Agility SDK (`D3D12SDKVersion`/`D3D12GetInterface`),
+mesh/geometry/tessellation, a real Steam game end to end.
+
 ## 2026-11-26 — x86-64 programs run through FEX on our D3D12 (no paid signing)
 
 User asked to get past the signing requirement. **Not done by weakening macOS security** (no
