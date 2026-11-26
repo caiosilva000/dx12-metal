@@ -480,6 +480,13 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
 
   NSError *nserr = nil;
   id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
+  // A vertex shader with no outputs (it only writes UAVs): D3D12 just runs it, Metal wants
+  // rasterization off for that.
+  if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "return type is void")) {
+    rpd.rasterizationEnabled = NO;
+    nserr = nil;
+    pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
+  }
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
     if (unsupported_feature(e)) return placeholder_pso(&a->pso, e, "graphics");
@@ -488,6 +495,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   }
   auto *P = new GraphicsPipeline;
   P->pso = pso;
+  P->samples = rpd.rasterSampleCount;
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
   if (ds.depth_enable || ds.stencil_enable) {
     MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];

@@ -58,6 +58,14 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   Steam, then Properties → Compatibility. Two tools are installed: "D3D12 -> Metal 4
   (dx12-metal, experimental)" (`D3D12METAL_MODE=dx12`) and "Metal via Direct3D 11 (DXMT,
   stable)" (`dx11`: Protium's runtime, `-dx11` appended to the game's arguments).
+- **New Game quit** (user report): after the menu, UE built tessellation PSOs (hull/domain
+  shaders, not implemented: ignored) whose vertex shader then returns void, and Metal refused
+  them ("RasterizationEnabled is true but the vertex shader's return type is void") →
+  `E_INVALIDARG` → UE quits. Now retried with `rasterizationEnabled = NO` (their draws produce
+  nothing until tessellation exists). Also UAV-only draws (no RTV, no DSV) were dropped ("draw
+  without render targets or depth", 142 times right before the exit): now an attachment-less
+  render pass sized by the viewports (`renderTargetWidth/Height`, `defaultRasterSampleCount`).
+  Not yet verified in game (needs someone to press New Game).
 - **"OS Error 260" from Steam**: the game's Launch Options were `MTL_HUD_ENABLED=1 WINEMSYNC=1
   %command%`; Mac Steam then spawns argv[0] = "MTL_HUD_ENABLED=1" ("Failed to spawn process",
   console_log.txt). NotProton's hook rewrites such commands through `/bin/sh -c` only for its own

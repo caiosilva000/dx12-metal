@@ -117,6 +117,7 @@ struct Pipeline {
   // The shader cannot run on this GPU (64-bit atomics on Apple7): the PSO exists so the game
   // keeps going, and its draws and dispatches are skipped.
   bool placeholder = false;
+  uint32_t samples = 1; // graphics: raster sample count
   uint32_t id = 0; // creation order, in the log ("PSO #id")
 };
 using GraphicsPipeline = Pipeline;

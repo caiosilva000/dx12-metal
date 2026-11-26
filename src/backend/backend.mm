@@ -8,6 +8,7 @@
 #include "../common/stages.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 #include <string>
 #include <map>
@@ -151,6 +152,7 @@ public:
       : sum_(sum ? sum : &own_sum_), queue_(q), cb_(cb), up_(up) {}
   SubmitSummary own_sum_;
   SubmitSummary *sum_;
+  uint32_t noattach_w_ = 0, noattach_h_ = 0; // current pass has no attachments: its size
 
   void stream(const uint8_t *p, uint64_t size) {
     // D3D12 makes resource states decay/promote at ExecuteCommandLists boundaries; every
@@ -258,6 +260,11 @@ private:
       break;
     case D3DMTL_CMD_SET_VIEWPORTS:
       gfx_.vps = *reinterpret_cast<const d3dmtl_cmd_set_viewports *>(h);
+      if (noattach_w_) {
+        uint32_t w = 0, hh = 0;
+        noattach_size(&w, &hh);
+        if (w > noattach_w_ || hh > noattach_h_) gfx_.rts_dirty = true;
+      }
       gfx_.vps_dirty = true;
       break;
     case D3DMTL_CMD_SET_SCISSORS:
@@ -419,7 +426,24 @@ private:
   }
 
   // Size of the first bound render target, for default viewports and scissor clamping.
+  // Extent of an attachment-less pass: the union of the viewports.
+  void noattach_size(uint32_t *w, uint32_t *h) {
+    *w = *h = 0;
+    for (uint32_t i = 0; i < std::min<uint32_t>(gfx_.vps.count, D3DMTL_MAX_VIEWPORTS); i++) {
+      const float *v = gfx_.vps.vp[i];
+      *w = std::max<uint32_t>(*w, (uint32_t)std::ceil(std::max(0.0f, v[0] + v[2])));
+      *h = std::max<uint32_t>(*h, (uint32_t)std::ceil(std::max(0.0f, v[1] + v[3])));
+    }
+    *w = std::min<uint32_t>(*w, 16384);
+    *h = std::min<uint32_t>(*h, 16384);
+  }
+
   bool rt_size(uint32_t *w, uint32_t *h) {
+    if (noattach_w_ && !gfx_.rts.num_rts && !gfx_.rts.dsv.texture) {
+      *w = noattach_w_;
+      *h = noattach_h_;
+      return true;
+    }
     if (!gfx_.rts.num_rts && gfx_.rts.dsv.texture) {
       id<MTLTexture> t = borrow<id<MTLTexture>>(gfx_.rts.dsv.texture);
       *w = std::max<uint32_t>(1, (uint32_t)t.width >> gfx_.rts.dsv.level);
@@ -470,8 +494,21 @@ private:
       any = true;
     }
     if (!any) {
-      BERR("draw without render targets or depth");
-      return false;
+      // UAV-only rasterization (no render targets, no depth): an attachment-less pass sized by
+      // the viewports, at the pipeline's sample count.
+      uint32_t w = 0, h = 0;
+      noattach_size(&w, &h);
+      if (!w || !h) {
+        BERR("draw without render targets, depth or viewport");
+        return false;
+      }
+      pass.renderTargetWidth = w;
+      pass.renderTargetHeight = h;
+      pass.defaultRasterSampleCount = gfx_.pso ? std::max<uint32_t>(1, gfx_.pso->samples) : 1;
+      noattach_w_ = w;
+      noattach_h_ = h;
+    } else {
+      noattach_w_ = noattach_h_ = 0;
     }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
     kind_ = Kind::Render;
