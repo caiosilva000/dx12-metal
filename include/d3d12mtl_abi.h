@@ -59,6 +59,7 @@ enum d3dmtl_call_code {
   D3DMTL_CALL_OBJECT_RELEASE,    /* struct d3dmtl_handle_arg: release a retained Metal object (views) */
   D3DMTL_CALL_PSO_CREATE_COMPUTE, /* struct d3dmtl_compute_pso_create */
   D3DMTL_CALL_LOG,               /* struct d3dmtl_log: a log line from the PE side (GUI games have no console) */
+  D3DMTL_CALL_BUFFER_VIEW_CREATE, /* struct d3dmtl_buffer_view_create: typed buffer SRV/UAV */
   D3DMTL_CALL_COUNT
 };
 
@@ -313,6 +314,23 @@ struct d3dmtl_texture_view_create {
   uint64_t resource_id;           /* out */
 };
 
+/* Typed buffer view (Buffer<T>, RWBuffer<T>): a texture-buffer view of an MTLBuffer. Metal wants
+ * the view's start aligned; the rest is an element offset MSC applies in the shader
+ * (descriptor metadata bits 32..39, typed flag bit 63). */
+struct d3dmtl_buffer_view_create {
+  d3dmtl_handle device;
+  d3dmtl_handle buffer;
+  uint64_t offset;                /* bytes from the buffer start to the first element */
+  uint32_t elements;
+  uint32_t pixel_format;          /* MTLPixelFormat of one element */
+  uint32_t element_size;
+  uint32_t writable;
+  d3dmtl_handle view;             /* out: release with D3DMTL_CALL_OBJECT_RELEASE */
+  uint64_t resource_id;           /* out */
+  uint32_t element_offset;        /* out: elements between the view's start and the first element */
+  uint32_t pad;
+};
+
 struct d3dmtl_compute_pso_create {
   d3dmtl_handle device;
   d3dmtl_handle rootsig;
@@ -385,6 +403,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_SET_STENCIL_REF,      /* struct d3dmtl_cmd_set_stencil_ref */
   D3DMTL_CMD_CLEAR_DSV,            /* struct d3dmtl_cmd_clear_dsv */
   D3DMTL_CMD_EXECUTE_INDIRECT,     /* struct d3dmtl_cmd_execute_indirect */
+  D3DMTL_CMD_FILL_U64,             /* struct d3dmtl_cmd_fill_u64 */
 };
 
 struct d3dmtl_cmd_header {
@@ -591,6 +610,16 @@ struct d3dmtl_cmd_execute_indirect {
   uint64_t args_va;                /* first command */
   uint64_t count_va;               /* 0 = always max_count */
   struct d3dmtl_ei_patch patches[D3DMTL_MAX_EI_PATCHES];
+};
+
+/* Write `count` records of `stride` bytes into a buffer, in GPU order: the first 8 bytes of
+ * record i are value + i * step, the rest zero (query results: see ResolveQueryData). */
+struct d3dmtl_cmd_fill_u64 {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle dst;
+  uint64_t dst_offset;
+  uint64_t value, step;
+  uint32_t count, stride;
 };
 
 /* The one entry point of the backend. */

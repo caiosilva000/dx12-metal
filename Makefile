@@ -15,13 +15,13 @@ OBJCXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter 
 LDFLAGS  := -framework Metal -framework Foundation -framework QuartzCore
 
 STUB_IFACES := ID3D12Device9 ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList6 \
-               ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature
+               ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature ID3D12QueryHeap
 
 FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxguids.o
 BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -52,7 +52,8 @@ $(B)/shaders:
 SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/shaders/compute_cs.h \
                   $(B)/shaders/texture_vs.h $(B)/shaders/texture_ps.h \
                   $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h \
-                  $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h
+                  $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h \
+                  $(B)/shaders/formats_cs.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
 $(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
@@ -84,11 +85,12 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m2_mesh
 	MTL_DEBUG_LAYER=1 $(B)/m3_compat
 	MTL_DEBUG_LAYER=1 $(B)/m3_indirect
+	MTL_DEBUG_LAYER=1 $(B)/m3_formats
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp
 
 clean:
-	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect
+	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats
 
 .PHONY: all test stubs clean

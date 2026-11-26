@@ -329,4 +329,7 @@ template <class T> struct Stub_ID3D12Heap1 : Stub_ID3D12Heap<T> {
 template <class T> struct Stub_ID3D12CommandSignature : Stub_ID3D12Pageable<T> {
 };
 
+template <class T> struct Stub_ID3D12QueryHeap : Stub_ID3D12Pageable<T> {
+};
+
 } // namespace d3d12mtl

@@ -56,7 +56,8 @@ inline uint32_t backend_call(uint32_t code, void *params) {
 // ---- formats ----
 struct FormatInfo {
   uint32_t mtl;        // MTLPixelFormat raw value, 0 = unsupported
-  uint32_t bytes;      // bytes per pixel (uncompressed formats only)
+  uint32_t bytes;      // bytes per pixel, or per block for block-compressed formats
+  uint32_t block;      // 1, or 4 for 4x4 block-compressed formats
 };
 FormatInfo format_info(DXGI_FORMAT f);
 uint32_t vertex_format(DXGI_FORMAT f); // MTLVertexFormat, 0 = unsupported
@@ -187,6 +188,9 @@ public:
   uint64_t view_id(uint32_t pixel_format, uint32_t texture_type, uint32_t level_start, uint32_t level_count,
                    uint32_t slice_start, uint32_t slice_count);
   uint32_t texture_type() const { return texture_type_; }
+  // Typed buffer view: MTLResourceID of a texture-buffer view and the element offset MSC adds.
+  bool typed_view(uint32_t pixel_format, uint32_t element_size, uint64_t first, uint32_t count, bool writable,
+                  uint64_t *resource_id, uint32_t *element_offset);
   uint32_t array_size() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc_.DepthOrArraySize; }
   // D3D12 subresource index -> (mip level, array slice). Planes are not supported yet.
   void subresource(UINT index, uint32_t *level, uint32_t *slice) const {
@@ -204,7 +208,7 @@ private:
   uint32_t mtl_format_ = 0;
   uint64_t resource_id_ = 0;
   uint32_t texture_type_ = 0; // MTLTextureType
-  struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; };
+  struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; };
   std::vector<View> views_;
   std::mutex views_lock_;
 };
@@ -331,6 +335,14 @@ public:
                                          D3D12_RENDER_PASS_FLAGS Flags) override;
   void STDMETHODCALLTYPE EndRenderPass() override {}
   void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *) override {}
+  void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
+  void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
+  void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex,
+                                          UINT NumQueries, ID3D12Resource *pDestinationBuffer,
+                                          UINT64 AlignedDestinationBufferOffset) override;
+  void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64, D3D12_PREDICATION_OP) override {
+    if (pBuffer) D3D12MTL_LOG("SetPredication ignored (draws always run)");
+  }
   void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount,
                                          ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset,
                                          ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override;
@@ -469,6 +481,23 @@ private:
   class RootSignature *root_;
 };
 
+// Query heap. Results are written by ResolveQueryData with safe values until GPU counters
+// arrive: occlusion = 1 (visible, so nothing is culled), timestamps advance, statistics 0.
+class QueryHeap final
+    : public ComObject<DeviceChildBase<Stub_ID3D12QueryHeap<ID3D12QueryHeap>>, ID3D12QueryHeap, ID3D12Pageable,
+                       ID3D12DeviceChild, ID3D12Object> {
+public:
+  QueryHeap(Device *device, const D3D12_QUERY_HEAP_DESC &desc) : ComObject(device), desc_(desc) {}
+  HRESULT init() { return S_OK; }
+  const D3D12_QUERY_HEAP_DESC &desc() const { return desc_; }
+
+private:
+  D3D12_QUERY_HEAP_DESC desc_;
+};
+
+// Nanoseconds on the CPU clock that GetClockCalibration and timestamp queries share.
+uint64_t now_ns();
+
 class Heap final
     : public ComObject<DeviceChildBase<Stub_ID3D12Heap1<ID3D12Heap1>>, ID3D12Heap1, ID3D12Heap, ID3D12Pageable,
                        ID3D12DeviceChild, ID3D12Object> {
@@ -508,6 +537,7 @@ public:
   HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *pFence, UINT64 Value) override;
   HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence *pFence, UINT64 Value) override;
   HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *pFrequency) override;
+  HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64 *pGpuTimestamp, UINT64 *pCpuTimestamp) override;
 #if defined(_MSC_VER) || !defined(_WIN32)
   D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
 #else
@@ -645,6 +675,7 @@ public:
   HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid,
                                                 void **ppPipelineState) override;
   HRESULT check_feature(D3D12_FEATURE feature, void *data, UINT size);
+  HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppvHeap) override;
   HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
                                                    ID3D12RootSignature *pRootSignature, REFIID riid,
                                                    void **ppvCommandSignature) override;

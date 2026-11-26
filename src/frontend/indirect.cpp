@@ -66,4 +66,9 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandSignature(const D3D12_COMMAND_SIG
   return create_object<CommandSignature>(riid, ppv, this, *desc, root);
 }
 
+HRESULT STDMETHODCALLTYPE Device::CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **ppv) {
+  if (!desc) return E_INVALIDARG;
+  return create_object<QueryHeap>(riid, ppv, this, *desc);
+}
+
 } // namespace d3d12mtl

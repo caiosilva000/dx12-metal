@@ -275,6 +275,25 @@ void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_P
   OMSetRenderTargets(n, handles, FALSE, ds ? &ds->cpuDescriptor : nullptr);
 }
 
+void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT n,
+                                                     ID3D12Resource *dst, UINT64 offset) {
+  if (!heap || !dst || !n) return;
+  auto *c = emit<d3dmtl_cmd_fill_u64>(D3DMTL_CMD_FILL_U64);
+  c->dst = static_cast<Resource *>(dst)->handle();
+  c->dst_offset = offset;
+  c->count = n;
+  switch (type) {
+  case D3D12_QUERY_TYPE_OCCLUSION:
+  case D3D12_QUERY_TYPE_BINARY_OCCLUSION: c->stride = 8; c->value = 1; break;
+  case D3D12_QUERY_TYPE_TIMESTAMP: c->stride = 8; c->value = now_ns(); c->step = 1000; break;
+  case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: c->stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS); break;
+  case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0: case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1:
+  case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2: case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3:
+    c->stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS); break;
+  default: c->stride = 8; break;
+  }
+}
+
 void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig, UINT max_count, ID3D12Resource *args,
                                                     UINT64 args_offset, ID3D12Resource *count, UINT64 count_offset) {
   if (!sig || !args || !max_count) return;
@@ -412,24 +431,39 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   tex->subresource(tex_loc->SubresourceIndex, &c->level, &c->slice);
   c->buffer_offset = fp.Offset;
   c->bytes_per_row = fp.Footprint.RowPitch;
+  // Offsets in the footprint are in blocks for block-compressed formats; Metal sizes are in
+  // texels (clamped to the mip level, which the backend's copy takes as is).
+  const uint32_t blk = fi.block ? fi.block : 1;
+  const uint64_t rows_per_image = (fp.Footprint.Height + blk - 1) / blk;
+  auto buf_offset = [&](uint32_t x, uint32_t y, uint32_t z) {
+    return (uint64_t)z * fp.Footprint.RowPitch * rows_per_image + (uint64_t)(y / blk) * fp.Footprint.RowPitch +
+           (uint64_t)(x / blk) * fi.bytes;
+  };
   if (dst_is_buf) {
     // texture -> buffer: the box selects texels; (dx,dy,dz) is the texel offset in the footprint
     uint32_t x = 0, y = 0, z = 0, w = fp.Footprint.Width, h = fp.Footprint.Height, d = fp.Footprint.Depth;
     if (box) { x = box->left; y = box->top; z = box->front; w = box->right - box->left; h = box->bottom - box->top; d = box->back - box->front; }
     c->x = x; c->y = y; c->z = z;
     c->width = w; c->height = h; c->depth = d;
-    c->buffer_offset += (uint64_t)dz * fp.Footprint.RowPitch * fp.Footprint.Height + (uint64_t)dy * fp.Footprint.RowPitch + (uint64_t)dx * fi.bytes;
+    c->buffer_offset += buf_offset(dx, dy, dz);
   } else {
     // buffer -> texture: the box selects a region of the footprint; (dx,dy,dz) is the texel destination
     uint32_t w = fp.Footprint.Width, h = fp.Footprint.Height, d = fp.Footprint.Depth;
     if (box) {
-      c->buffer_offset += (uint64_t)box->front * fp.Footprint.RowPitch * fp.Footprint.Height + (uint64_t)box->top * fp.Footprint.RowPitch + (uint64_t)box->left * fi.bytes;
+      c->buffer_offset += buf_offset(box->left, box->top, box->front);
       w = box->right - box->left; h = box->bottom - box->top; d = box->back - box->front;
     }
     c->x = dx; c->y = dy; c->z = dz;
     c->width = w; c->height = h; c->depth = d;
   }
-  c->bytes_per_image = fp.Footprint.RowPitch * fp.Footprint.Height;
+  // Clamp to the texture's mip size (block-compressed footprints are rounded up to blocks).
+  {
+    const auto &td = tex->desc();
+    uint32_t mw = std::max<uint32_t>(1, (uint32_t)(td.Width >> c->level)), mh = std::max<uint32_t>(1, td.Height >> c->level);
+    c->width = std::min(c->width, mw - std::min(mw, c->x));
+    c->height = std::min(c->height, mh - std::min(mh, c->y));
+  }
+  c->bytes_per_image = (uint32_t)(fp.Footprint.RowPitch * rows_per_image);
 }
 
 void STDMETHODCALLTYPE CommandList::CopyResource(ID3D12Resource *pDst, ID3D12Resource *pSrc) {

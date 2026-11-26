@@ -40,10 +40,11 @@ DLL := $(B)/d3d12.dll
 DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
-         $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe
+         $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
-                  build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h
+                  build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
+                  build/shaders/formats_cs.h
 
 all: $(DLL) $(DXGI) $(TESTS)
 

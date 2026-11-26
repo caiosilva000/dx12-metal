@@ -36,16 +36,33 @@ void write_texture(d3dmtl_descriptor *d, uint64_t resource_id, float min_lod) {
   d->metadata = float_bits(min_lod);
 }
 
-// Buffer SRV/UAV: structured (stride) or raw (R32_TYPELESS, 4-byte elements). Typed buffers
-// (Buffer<float4>) need a texture-buffer view in MSC's model: not yet.
-bool buffer_range(Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT num, UINT stride, bool raw, uint64_t *va,
-                  uint64_t *size) {
-  UINT elem = stride ? stride : raw ? 4 : format_info(fmt).bytes;
-  if (!stride && !raw) D3D12MTL_LOG("typed buffer view (format %u) bound as raw memory", fmt);
-  if (!elem) return false;
-  *va = r->GetGPUVirtualAddress() + first * elem;
-  *size = (uint64_t)num * elem;
-  return true;
+// Buffer SRV/UAV: structured (stride), raw (R32_TYPELESS, 4-byte elements) or typed
+// (Buffer<T>: a texture-buffer view, as MSC's IRDescriptorTableSetBufferView encodes it).
+void write_buffer_view(d3dmtl_descriptor *d, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT num, UINT stride, bool raw,
+                       bool writable) {
+  if (stride || raw) {
+    UINT elem = stride ? stride : 4;
+    write_buffer(d, r->GetGPUVirtualAddress() + first * elem, (uint64_t)num * elem);
+    return;
+  }
+  FormatInfo fi = format_info(fmt);
+  if (!fi.mtl || fi.block != 1) {
+    D3D12MTL_ERR("typed buffer view with format %u not supported", fmt);
+    return;
+  }
+  uint64_t id = 0;
+  uint32_t elem_off = 0;
+  if (!r->typed_view(fi.mtl, fi.bytes, first, num, writable, &id, &elem_off)) return;
+  d->gpu_va = r->GetGPUVirtualAddress() + first * fi.bytes;
+  d->texture_view_id = id;
+  // As metal_irconverter_runtime.h's IRDescriptorTableGetBufferMetadata encodes it. MSC 4.0.3
+  // does not seem to apply the element offset (tests/m3_formats saw reads from the aligned
+  // start), so views whose first element is not 16-byte aligned read shifted data: logged.
+  if (elem_off) {
+    static bool once;
+    if (!once) { once = true; D3D12MTL_ERR("typed buffer view not 16-byte aligned (offset %u elements): known issue", elem_off); }
+  }
+  d->metadata = ((uint64_t)num * fi.bytes & 0xffffffffull) | ((uint64_t)(elem_off & 0xff) << 32) | (1ull << 63);
 }
 
 uint32_t view_format(Resource *r, DXGI_FORMAT f) {
@@ -74,11 +91,8 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
 
   if (r->is_buffer()) {
     if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return;
-    uint64_t va, size;
-    bool raw = desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW;
-    if (buffer_range(r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
-                     desc->Buffer.StructureByteStride, raw, &va, &size))
-      write_buffer(d, va, size);
+    write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
+                      desc->Buffer.StructureByteStride, desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW, false);
     return;
   }
 
@@ -152,11 +166,8 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
 
   if (r->is_buffer()) {
     if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return;
-    uint64_t va, size;
-    bool raw = desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW;
-    if (buffer_range(r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
-                     desc->Buffer.StructureByteStride, raw, &va, &size))
-      write_buffer(d, va, size);
+    write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
+                      desc->Buffer.StructureByteStride, desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true);
     return;
   }
 

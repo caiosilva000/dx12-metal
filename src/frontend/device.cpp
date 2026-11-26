@@ -17,41 +17,81 @@ void log_line(const char *text) {
 
 FormatInfo format_info(DXGI_FORMAT f) {
   namespace m = mtlfmt;
+  // {MTLPixelFormat, bytes per pixel (per 4x4 block when block = 4), block size}
   switch (f) {
-  case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-  case DXGI_FORMAT_R8G8B8A8_UNORM: return {m::RGBA8Unorm, 4};
-  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return {m::RGBA8Unorm_sRGB, 4};
-  case DXGI_FORMAT_R8G8B8A8_UINT: return {m::RGBA8Uint, 4};
-  case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-  case DXGI_FORMAT_B8G8R8A8_UNORM: return {m::BGRA8Unorm, 4};
-  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return {m::BGRA8Unorm_sRGB, 4};
-  case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-  case DXGI_FORMAT_R10G10B10A2_UNORM: return {m::RGB10A2Unorm, 4};
-  case DXGI_FORMAT_R11G11B10_FLOAT: return {m::RG11B10Float, 4};
-  case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-  case DXGI_FORMAT_R16G16B16A16_FLOAT: return {m::RGBA16Float, 8};
-  case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-  case DXGI_FORMAT_R32G32B32A32_FLOAT: return {m::RGBA32Float, 16};
-  case DXGI_FORMAT_R32G32_FLOAT: return {m::RG32Float, 8};
-  case DXGI_FORMAT_R16G16_FLOAT: return {m::RG16Float, 4};
-  case DXGI_FORMAT_R32_TYPELESS:
-  case DXGI_FORMAT_R32_FLOAT: return {m::R32Float, 4};
-  case DXGI_FORMAT_R32_UINT: return {m::R32Uint, 4};
-  case DXGI_FORMAT_R16_FLOAT: return {m::R16Float, 2};
-  case DXGI_FORMAT_R8G8_UNORM: return {m::RG8Unorm, 2};
-  case DXGI_FORMAT_R8_UNORM: return {m::R8Unorm, 1};
-  case DXGI_FORMAT_R8_UINT: return {m::R8Uint, 1};
-  case DXGI_FORMAT_D32_FLOAT: return {m::Depth32Float, 4};
-  case DXGI_FORMAT_D16_UNORM: return {m::Depth16Unorm, 2};
-  // Apple GPUs have no 24-bit depth: D24S8 becomes D32S8 (8 bytes in copies: the depth
-  // plane alone is what copies see on Metal; planes are handled in M2).
-  case DXGI_FORMAT_D24_UNORM_S8_UINT:
-  case DXGI_FORMAT_R24G8_TYPELESS:
-  case DXGI_FORMAT_R32G8X24_TYPELESS:
-  case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return {m::Depth32Float_Stencil8, 4};
-  case DXGI_FORMAT_R16_TYPELESS:
-  case DXGI_FORMAT_R16_UNORM: return {m::Depth16Unorm, 2};
-  default: return {0, 0};
+  case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return {m::RGBA32Float, 16, 1};
+  case DXGI_FORMAT_R32G32B32A32_UINT: return {m::RGBA32Uint, 16, 1};
+  case DXGI_FORMAT_R32G32B32A32_SINT: return {m::RGBA32Sint, 16, 1};
+  case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return {m::RGBA16Float, 8, 1};
+  case DXGI_FORMAT_R16G16B16A16_UNORM: return {m::RGBA16Unorm, 8, 1};
+  case DXGI_FORMAT_R16G16B16A16_UINT: return {m::RGBA16Uint, 8, 1};
+  case DXGI_FORMAT_R16G16B16A16_SNORM: return {m::RGBA16Snorm, 8, 1};
+  case DXGI_FORMAT_R16G16B16A16_SINT: return {m::RGBA16Sint, 8, 1};
+  case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: return {m::RG32Float, 8, 1};
+  case DXGI_FORMAT_R32G32_UINT: return {m::RG32Uint, 8, 1};
+  case DXGI_FORMAT_R32G32_SINT: return {m::RG32Sint, 8, 1};
+  case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    return {m::Depth32Float_Stencil8, 4, 1};
+  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: return {m::X32_Stencil8, 4, 1};
+  case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return {m::RGB10A2Unorm, 4, 1};
+  case DXGI_FORMAT_R10G10B10A2_UINT: return {m::RGB10A2Uint, 4, 1};
+  case DXGI_FORMAT_R11G11B10_FLOAT: return {m::RG11B10Float, 4, 1};
+  case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: return {m::RGBA8Unorm, 4, 1};
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return {m::RGBA8Unorm_sRGB, 4, 1};
+  case DXGI_FORMAT_R8G8B8A8_UINT: return {m::RGBA8Uint, 4, 1};
+  case DXGI_FORMAT_R8G8B8A8_SNORM: return {m::RGBA8Snorm, 4, 1};
+  case DXGI_FORMAT_R8G8B8A8_SINT: return {m::RGBA8Sint, 4, 1};
+  case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: return {m::RG16Float, 4, 1};
+  case DXGI_FORMAT_R16G16_UNORM: return {m::RG16Unorm, 4, 1};
+  case DXGI_FORMAT_R16G16_UINT: return {m::RG16Uint, 4, 1};
+  case DXGI_FORMAT_R16G16_SNORM: return {m::RG16Snorm, 4, 1};
+  case DXGI_FORMAT_R16G16_SINT: return {m::RG16Sint, 4, 1};
+  case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_FLOAT: return {m::R32Float, 4, 1};
+  case DXGI_FORMAT_D32_FLOAT: return {m::Depth32Float, 4, 1};
+  case DXGI_FORMAT_R32_UINT: return {m::R32Uint, 4, 1};
+  case DXGI_FORMAT_R32_SINT: return {m::R32Sint, 4, 1};
+  // Apple GPUs have no 24-bit depth: D24S8 becomes D32S8.
+  case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    return {m::Depth32Float_Stencil8, 4, 1};
+  case DXGI_FORMAT_X24_TYPELESS_G8_UINT: return {m::X32_Stencil8, 4, 1};
+  case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: return {m::RG8Unorm, 2, 1};
+  case DXGI_FORMAT_R8G8_UINT: return {m::RG8Uint, 2, 1};
+  case DXGI_FORMAT_R8G8_SNORM: return {m::RG8Snorm, 2, 1};
+  case DXGI_FORMAT_R8G8_SINT: return {m::RG8Sint, 2, 1};
+  case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: return {m::R16Float, 2, 1};
+  case DXGI_FORMAT_D16_UNORM: return {m::Depth16Unorm, 2, 1};
+  case DXGI_FORMAT_R16_UNORM: return {m::R16Unorm, 2, 1};
+  case DXGI_FORMAT_R16_UINT: return {m::R16Uint, 2, 1};
+  case DXGI_FORMAT_R16_SNORM: return {m::R16Snorm, 2, 1};
+  case DXGI_FORMAT_R16_SINT: return {m::R16Sint, 2, 1};
+  case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: return {m::R8Unorm, 1, 1};
+  case DXGI_FORMAT_R8_UINT: return {m::R8Uint, 1, 1};
+  case DXGI_FORMAT_R8_SNORM: return {m::R8Snorm, 1, 1};
+  case DXGI_FORMAT_R8_SINT: return {m::R8Sint, 1, 1};
+  case DXGI_FORMAT_A8_UNORM: return {m::A8Unorm, 1, 1};
+  case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return {m::RGB9E5Float, 4, 1};
+  case DXGI_FORMAT_B5G6R5_UNORM: return {m::B5G6R5Unorm, 2, 1};
+  case DXGI_FORMAT_B5G5R5A1_UNORM: return {m::BGR5A1Unorm, 2, 1};
+  case DXGI_FORMAT_B4G4R4A4_UNORM: return {m::ABGR4Unorm, 2, 1};
+  case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM:
+  case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: return {m::BGRA8Unorm, 4, 1};
+  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return {m::BGRA8Unorm_sRGB, 4, 1};
+  // Block-compressed (4x4 texel blocks)
+  case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: return {m::BC1_RGBA, 8, 4};
+  case DXGI_FORMAT_BC1_UNORM_SRGB: return {m::BC1_RGBA_sRGB, 8, 4};
+  case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: return {m::BC2_RGBA, 16, 4};
+  case DXGI_FORMAT_BC2_UNORM_SRGB: return {m::BC2_RGBA_sRGB, 16, 4};
+  case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: return {m::BC3_RGBA, 16, 4};
+  case DXGI_FORMAT_BC3_UNORM_SRGB: return {m::BC3_RGBA_sRGB, 16, 4};
+  case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: return {m::BC4_RUnorm, 8, 4};
+  case DXGI_FORMAT_BC4_SNORM: return {m::BC4_RSnorm, 8, 4};
+  case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: return {m::BC5_RGUnorm, 16, 4};
+  case DXGI_FORMAT_BC5_SNORM: return {m::BC5_RGSnorm, 16, 4};
+  case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: return {m::BC6H_RGBUfloat, 16, 4};
+  case DXGI_FORMAT_BC6H_SF16: return {m::BC6H_RGBFloat, 16, 4};
+  case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: return {m::BC7_RGBAUnorm, 16, 4};
+  case DXGI_FORMAT_BC7_UNORM_SRGB: return {m::BC7_RGBAUnorm_sRGB, 16, 4};
+  default: return {0, 0, 1};
   }
 }
 
@@ -258,13 +298,16 @@ void STDMETHODCALLTYPE Device::GetCopyableFootprints(const D3D12_RESOURCE_DESC *
     UINT w = std::max<UINT>(1, (UINT)(d.Width >> level));
     UINT h = std::max<UINT>(1, d.Height >> level);
     UINT depth = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max<UINT>(1, d.DepthOrArraySize >> level) : 1;
-    UINT64 row = (UINT64)w * fi.bytes;
+    UINT bw = (w + fi.block - 1) / fi.block, bh = (h + fi.block - 1) / fi.block; // in blocks
+    UINT64 row = (UINT64)bw * fi.bytes;
     UINT pitch = (UINT)((row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1));
     offset = (offset + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
     if (layouts) {
       layouts[i].Offset = offset;
-      layouts[i].Footprint = {d.Format, w, h, depth, pitch};
+      // D3D12 rounds block-compressed footprints up to whole blocks
+      layouts[i].Footprint = {d.Format, fi.block > 1 ? bw * fi.block : w, fi.block > 1 ? bh * fi.block : h, depth, pitch};
     }
+    h = bh; // rows below are block rows
     if (num_rows) num_rows[i] = h;
     if (row_sizes) row_sizes[i] = row;
     UINT64 sub_size = (UINT64)pitch * h * (depth - 1) + (UINT64)pitch * (h - 1) + row;

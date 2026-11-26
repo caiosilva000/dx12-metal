@@ -13,27 +13,9 @@
 using namespace d3d12mtl::backend;
 
 // ---- the PE side's Metal numbers must equal the SDK's ----
-namespace f = d3d12mtl::mtlfmt;
-static_assert(f::R8Unorm == MTLPixelFormatR8Unorm);
-static_assert(f::R8Uint == MTLPixelFormatR8Uint);
-static_assert(f::R16Float == MTLPixelFormatR16Float);
-static_assert(f::RG8Unorm == MTLPixelFormatRG8Unorm);
-static_assert(f::R32Uint == MTLPixelFormatR32Uint);
-static_assert(f::R32Float == MTLPixelFormatR32Float);
-static_assert(f::RG16Float == MTLPixelFormatRG16Float);
-static_assert(f::RGBA8Unorm == MTLPixelFormatRGBA8Unorm);
-static_assert(f::RGBA8Unorm_sRGB == MTLPixelFormatRGBA8Unorm_sRGB);
-static_assert(f::RGBA8Uint == MTLPixelFormatRGBA8Uint);
-static_assert(f::BGRA8Unorm == MTLPixelFormatBGRA8Unorm);
-static_assert(f::BGRA8Unorm_sRGB == MTLPixelFormatBGRA8Unorm_sRGB);
-static_assert(f::RGB10A2Unorm == MTLPixelFormatRGB10A2Unorm);
-static_assert(f::RG11B10Float == MTLPixelFormatRG11B10Float);
-static_assert(f::RG32Float == MTLPixelFormatRG32Float);
-static_assert(f::RGBA16Float == MTLPixelFormatRGBA16Float);
-static_assert(f::RGBA32Float == MTLPixelFormatRGBA32Float);
-static_assert(f::Depth16Unorm == MTLPixelFormatDepth16Unorm);
-static_assert(f::Depth32Float == MTLPixelFormatDepth32Float);
-static_assert(f::Depth32Float_Stencil8 == MTLPixelFormatDepth32Float_Stencil8);
+#define D3DMTL_CHECK_FMT(name, value) static_assert(value == MTLPixelFormat##name, #name);
+D3DMTL_PIXEL_FORMATS(D3DMTL_CHECK_FMT)
+#undef D3DMTL_CHECK_FMT
 
 namespace s = d3d12mtl::mtlstage;
 static_assert(s::Vertex == MTLStageVertex && s::Fragment == MTLStageFragment && s::Tile == MTLStageTile);
@@ -65,7 +47,7 @@ static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0 && sizeof(d3dmtl_cmd_dispatch) % 
 static_assert(sizeof(d3dmtl_cmd_set_index_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_set_vertex_buffers) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_draw_indexed) % 8 == 0 && sizeof(d3dmtl_cmd_set_blend_factor) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_stencil_ref) % 8 == 0 && sizeof(d3dmtl_cmd_clear_dsv) % 8 == 0);
-static_assert(sizeof(d3dmtl_cmd_execute_indirect) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_execute_indirect) % 8 == 0 && sizeof(d3dmtl_cmd_fill_u64) % 8 == 0);
 static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == 16 && sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == 20 &&
               sizeof(MTLDispatchThreadgroupsIndirectArguments) == 12);
 static_assert(sizeof(d3dmtl_cmd_set_descriptor_heaps) % 8 == 0 && sizeof(d3dmtl_cmd_set_compute_pso) % 8 == 0);
@@ -106,6 +88,13 @@ public:
   explicit Uploader(Queue *q) : q_(q) {}
   ~Uploader() {
     for (id<MTLBuffer> b : used_) q_->chunks.push_back({b, q_->submits + 1}); // the submit in progress
+  }
+  // Like alloc, also giving the chunk and the offset in it (for copies out of upload memory).
+  uint64_t alloc_in(uint64_t size, uint64_t align, void **cpu, id<MTLBuffer> *buf, uint64_t *off) {
+    uint64_t gpu = alloc(size, align, cpu);
+    *buf = cur_;
+    *off = gpu - cur_.gpuAddress;
+    return gpu;
   }
   // Returns the GPU address; *cpu receives the CPU pointer.
   uint64_t alloc(uint64_t size, uint64_t align, void **cpu) {
@@ -292,6 +281,22 @@ private:
     case D3DMTL_CMD_CLEAR_DSV: clear_dsv(reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h)); break;
     case D3DMTL_CMD_DRAW_INDEXED: draw(nullptr, reinterpret_cast<const d3dmtl_cmd_draw_indexed *>(h)); break;
     case D3DMTL_CMD_EXECUTE_INDIRECT: execute_indirect(reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)); break;
+    case D3DMTL_CMD_FILL_U64: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h);
+      if (!c->count || c->stride < 8) break;
+      void *cpu = nullptr;
+      id<MTLBuffer> buf = nil;
+      uint64_t off = 0;
+      up_.alloc_in((uint64_t)c->count * c->stride, 16, &cpu, &buf, &off);
+      memset(cpu, 0, (size_t)c->count * c->stride);
+      for (uint32_t i = 0; i < c->count; i++) {
+        uint64_t v = c->value + i * c->step;
+        memcpy(static_cast<uint8_t *>(cpu) + (size_t)i * c->stride, &v, 8);
+      }
+      [compute() copyFromBuffer:buf sourceOffset:off toBuffer:borrow<id<MTLBuffer>>(c->dst) destinationOffset:c->dst_offset
+                           size:(uint64_t)c->count * c->stride];
+      break;
+    }
     default:
       BERR("unknown command op %u", h->op);
       break;
@@ -897,6 +902,33 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
   return [e waitUntilSignaledValue:a->value timeoutMS:timeout] ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
 }
 
+uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
+  Device *d = dev(a->device);
+  id<MTLBuffer> buf = borrow<id<MTLBuffer>>(a->buffer);
+  NSUInteger align = [d->mtl minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)a->pixel_format];
+  uint64_t base = a->offset & ~(uint64_t)(align - 1);
+  uint32_t elem_off = (uint32_t)((a->offset - base) / a->element_size);
+  NSUInteger width = (NSUInteger)a->elements + elem_off;
+  MTLTextureDescriptor *td = [MTLTextureDescriptor
+      textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->pixel_format
+                                       width:width
+                             resourceOptions:buf.resourceOptions
+                                       usage:MTLTextureUsageShaderRead | (a->writable ? MTLTextureUsageShaderWrite : 0)];
+  NSUInteger row = (width * a->element_size + align - 1) & ~(NSUInteger)(align - 1);
+  id<MTLTexture> t = [buf newTextureWithDescriptor:td offset:base bytesPerRow:row];
+  if (!t) {
+    BERR("typed buffer view (format %u, %u elements at %llu) failed", a->pixel_format, a->elements,
+         (unsigned long long)a->offset);
+    return D3DMTL_E_INVALIDARG;
+  }
+  BLOG("typed buffer view: format %u, offset %llu, alignment %lu -> view at %llu + %u elements", a->pixel_format,
+       (unsigned long long)a->offset, (unsigned long)align, (unsigned long long)base, elem_off);
+  a->resource_id = t.gpuResourceID._impl;
+  a->element_offset = elem_off;
+  a->view = retain(t);
+  return D3DMTL_OK;
+}
+
 uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   id<MTLTexture> t = borrow<id<MTLTexture>>(a->texture);
   id<MTLTexture> v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->pixel_format
@@ -996,6 +1028,7 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_SWAPCHAIN_PRESENT: return swapchain_present((d3dmtl_swapchain_present *)params);
     case D3DMTL_CALL_SAMPLER_CREATE: return sampler_create((d3dmtl_sampler_create *)params);
     case D3DMTL_CALL_TEXTURE_VIEW_CREATE: return texture_view_create((d3dmtl_texture_view_create *)params);
+    case D3DMTL_CALL_BUFFER_VIEW_CREATE: return buffer_view_create((d3dmtl_buffer_view_create *)params);
     case D3DMTL_CALL_OBJECT_RELEASE: release(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
     case D3DMTL_CALL_PSO_CREATE_COMPUTE: return pso_create_compute((d3dmtl_compute_pso_create *)params);
     case D3DMTL_CALL_LOG:

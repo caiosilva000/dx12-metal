@@ -36,7 +36,7 @@ DLL := $(B)/aarch64-windows/d3d12.dll
 SO := $(B)/aarch64-unix/d3d12.so
 DXGI := $(B)/aarch64-windows/dxgi.dll
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
-         $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe
+         $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe
 
 all: $(DLL) $(SO) $(DXGI) $(TESTS)
 
@@ -59,7 +59,8 @@ $(SO): $(BACKEND_SRC) $(HEADERS)
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h \
                   build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
-                  build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h
+                  build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
+                  build/shaders/formats_cs.h
 $(B)/tests/%.exe: tests/%.cpp $(DLL) $(SHADER_HEADERS)
 	@mkdir -p $(dir $@)
 	$(PE_CXX) $(PE_CXXFLAGS) -Ibuild/shaders -static -o $@ $< -L$(B) -ld3d12 -ldxgi

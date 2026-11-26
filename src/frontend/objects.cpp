@@ -4,6 +4,7 @@
 #include "../common/formats.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <thread>
 
 namespace d3d12mtl {
@@ -59,8 +60,7 @@ HRESULT Resource::init() {
   // Metal needs the depth format on the texture itself. Its SRVs then read the depth texture.
   if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
     if (mtl_format_ == mtlfmt::R32Float) mtl_format_ = mtlfmt::Depth32Float;
-  } else if (mtl_format_ == mtlfmt::Depth16Unorm && desc_.Format != DXGI_FORMAT_D16_UNORM) {
-    D3D12MTL_ERR("R16 colour textures are not mapped yet");
+    if (mtl_format_ == mtlfmt::R16Float || mtl_format_ == mtlfmt::R16Unorm) mtl_format_ = mtlfmt::Depth16Unorm;
   }
   d3dmtl_texture_create a = {};
   a.device = device()->handle();
@@ -134,6 +134,33 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   v.id = a.resource_id;
   views_.push_back(v);
   return v.id;
+}
+
+bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t count, bool writable, uint64_t *id,
+                          uint32_t *elem_off) {
+  // Cached like texture views; the key marks buffer views with type 0xffffffff.
+  uint32_t key[6] = {fmt, 0xffffffffu, (uint32_t)first, (uint32_t)(first >> 32), count, (uint32_t)writable};
+  std::lock_guard<std::mutex> g(views_lock_);
+  for (auto &v : views_)
+    if (!memcmp(v.key, key, sizeof(key))) { *id = v.id; *elem_off = v.elem_off; return true; }
+  d3dmtl_buffer_view_create a = {};
+  a.device = device()->handle();
+  a.buffer = handle_;
+  a.offset = first * esize;
+  a.elements = count;
+  a.pixel_format = fmt;
+  a.element_size = esize;
+  a.writable = writable;
+  if (backend_call(D3DMTL_CALL_BUFFER_VIEW_CREATE, &a) != D3DMTL_OK) return false;
+  View v;
+  memcpy(v.key, key, sizeof(key));
+  v.handle = a.view;
+  v.id = a.resource_id;
+  v.elem_off = a.element_offset;
+  views_.push_back(v);
+  *id = v.id;
+  *elem_off = v.elem_off;
+  return true;
 }
 
 Resource::~Resource() {
@@ -314,6 +341,33 @@ HRESULT STDMETHODCALLTYPE CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Value) 
   if (!pFence) return E_INVALIDARG;
   d3dmtl_queue_event a = {queue_, static_cast<Fence *>(pFence)->handle(), Value};
   return backend_call(D3DMTL_CALL_QUEUE_WAIT, &a) == D3DMTL_OK ? S_OK : E_FAIL;
+}
+
+uint64_t now_ns() {
+#ifdef _WIN32
+  LARGE_INTEGER t, f;
+  QueryPerformanceCounter(&t);
+  QueryPerformanceFrequency(&f);
+  return (uint64_t)((double)t.QuadPart * 1e9 / (double)f.QuadPart);
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+#endif
+}
+
+// GPU timestamps are in nanoseconds on the CPU's clock (see GetTimestampFrequency).
+HRESULT STDMETHODCALLTYPE CommandQueue::GetClockCalibration(UINT64 *gpu, UINT64 *cpu) {
+  if (!gpu || !cpu) return E_INVALIDARG;
+#ifdef _WIN32
+  LARGE_INTEGER t;
+  QueryPerformanceCounter(&t);
+  *cpu = t.QuadPart;
+#else
+  *cpu = now_ns();
+#endif
+  *gpu = now_ns();
+  return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE CommandQueue::GetTimestampFrequency(UINT64 *pFrequency) {
