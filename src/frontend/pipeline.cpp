@@ -3,6 +3,7 @@
 #include "frontend.hpp"
 #include "../common/formats.hpp"
 
+#include <cstddef>
 #include <string>
 
 namespace d3d12mtl {
@@ -15,6 +16,8 @@ static_assert(D3D12_ROOT_PARAMETER_TYPE_SRV == D3DMTL_ROOT_PARAM_SRV);
 static_assert(D3D12_ROOT_PARAMETER_TYPE_UAV == D3DMTL_ROOT_PARAM_UAV);
 static_assert(D3D12_DESCRIPTOR_RANGE_TYPE_SRV == D3DMTL_RANGE_SRV && D3D12_DESCRIPTOR_RANGE_TYPE_UAV == D3DMTL_RANGE_UAV);
 static_assert(D3D12_DESCRIPTOR_RANGE_TYPE_CBV == D3DMTL_RANGE_CBV && D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER == D3DMTL_RANGE_SAMPLER);
+static_assert(sizeof(D3D12_STATIC_SAMPLER_DESC) == sizeof(d3dmtl_static_sampler));
+static_assert(offsetof(D3D12_STATIC_SAMPLER_DESC, ShaderVisibility) == offsetof(d3dmtl_static_sampler, visibility));
 static_assert(D3D12_SHADER_VISIBILITY_ALL == 0 && D3D12_SHADER_VISIBILITY_VERTEX == 1 && D3D12_SHADER_VISIBILITY_PIXEL == 5 &&
               D3D12_SHADER_VISIBILITY_MESH == 7); // = IRShaderVisibility, asserted in backend/shader.mm
 
@@ -134,6 +137,9 @@ HRESULT RootSignature::init() {
   if (h.num_params) memcpy(params.data(), r, h.num_params * sizeof(params[0]));
   r += h.num_params * sizeof(params[0]);
   if (h.num_ranges) memcpy(ranges.data(), r, h.num_ranges * sizeof(ranges[0]));
+  r += h.num_ranges * sizeof(ranges[0]);
+  std::vector<d3dmtl_static_sampler> samplers(h.num_static_samplers);
+  if (h.num_static_samplers) memcpy(samplers.data(), r, h.num_static_samplers * sizeof(samplers[0]));
   for (auto &p : params) {
     if (p.type != D3DMTL_ROOT_PARAM_TABLE) continue;
     if (p.ranges + p.num_ranges > h.num_ranges) return E_INVALIDARG;
@@ -146,12 +152,16 @@ HRESULT RootSignature::init() {
   a.num_params = h.num_params;
   a.flags = h.flags;
   a.num_static_samplers = h.num_static_samplers;
+  a.static_samplers = (uint64_t)(uintptr_t)samplers.data();
   if (backend_call(D3DMTL_CALL_ROOTSIG_CREATE, &a) != D3DMTL_OK) {
     D3D12MTL_ERR("CreateRootSignature failed in the backend");
     return E_INVALIDARG;
   }
   handle_ = a.rootsig;
   top_level_size_ = a.top_level_size;
+  template_.assign(top_level_size_, 0);
+  if (a.static_table_offset != UINT32_MAX && a.static_table_offset + 8 <= top_level_size_)
+    memcpy(template_.data() + a.static_table_offset, &a.static_table_va, 8);
   offsets_.assign(a.param_offset, a.param_offset + h.num_params);
   for (auto &p : params) types_.push_back(p.type);
   return S_OK;
@@ -169,7 +179,32 @@ RootSignature::~RootSignature() {
 PipelineState::PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
     : ComObject(device), desc_(desc) {}
 
+PipelineState::PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc)
+    : ComObject(device), cdesc_(desc), compute_(true) {}
+
+HRESULT PipelineState::init_compute() {
+  if (!cdesc_.pRootSignature) {
+    D3D12MTL_ERR("CreateComputePipelineState: root signatures embedded in shaders are not supported yet");
+    return E_INVALIDARG;
+  }
+  root_ = static_cast<RootSignature *>(cdesc_.pRootSignature);
+  root_->AddRef();
+  cdesc_.pRootSignature = nullptr;
+  d3dmtl_compute_pso_create a = {};
+  a.device = device()->handle();
+  a.rootsig = root_->handle();
+  a.cs = (uint64_t)(uintptr_t)cdesc_.CS.pShaderBytecode;
+  a.cs_size = cdesc_.CS.BytecodeLength;
+  if (backend_call(D3DMTL_CALL_PSO_CREATE_COMPUTE, &a) != D3DMTL_OK) {
+    D3D12MTL_ERR("CreateComputePipelineState: %s", a.error);
+    return E_INVALIDARG;
+  }
+  handle_ = a.pso;
+  return S_OK;
+}
+
 HRESULT PipelineState::init() {
+  if (compute_) return init_compute();
   const auto &d = desc_;
   if (!d.pRootSignature) {
     D3D12MTL_ERR("CreateGraphicsPipelineState: root signatures embedded in shaders are not supported yet");
@@ -245,6 +280,12 @@ HRESULT STDMETHODCALLTYPE Device::CreateRootSignature(UINT nodeMask, const void 
                                                       void **ppv) {
   if (!blob || !size) return E_INVALIDARG;
   return create_object<RootSignature>(riid, ppv, this, blob, (size_t)size);
+}
+
+HRESULT STDMETHODCALLTYPE Device::CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid,
+                                                             void **ppv) {
+  if (!pDesc) return E_INVALIDARG;
+  return create_object<PipelineState>(riid, ppv, this, *pDesc);
 }
 
 HRESULT STDMETHODCALLTYPE Device::CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc,

@@ -4,6 +4,51 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-26 — M2 core done: bindless descriptors, textures + samplers, compute
+
+**User preference:** fully autonomous from here ("auto làm tất cả"); no confirmations. Git set up
+locally (`main`, no remote); `tools/fetch_deps.sh` re-fetches the pinned third-party sources
+that `.gitignore` leaves out.
+
+Descriptors = Metal Shader Converter's `IRDescriptorTableEntry` (24 bytes, layout read from
+`metal_irconverter_runtime.h` 4.0.3: buffer `{va, 0, size}`, texture `{0, MTLResourceID, minLOD
+bits}`, sampler `{MTLResourceID, 0, LOD bias bits}`), so
+`GetDescriptorHandleIncrementSize(CBV_SRV_UAV|SAMPLER) = 24`:
+- Shader-visible CBV/SRV/UAV and sampler heaps are one shared `MTLBuffer` each (in the device
+  residency set); GPU descriptor handle = its `gpuAddress` + index·24, which is exactly what a
+  root descriptor table entry holds. CPU-only heaps are malloc'd; `CopyDescriptors*` = memcpy.
+- CBVs, buffer SRV/UAVs (structured, raw) and whole-texture SRV/UAVs are written by the PE side
+  with **no backend call** (test checks it). Texture views that differ (format, type, mip/array
+  range, cube) are created once per distinct view (`newTextureViewWithPixelFormat:…`) and kept
+  with the resource. Textures that are typeless or have an sRGB twin get
+  `MTLTextureUsagePixelFormatView` (may cost lossless compression; only for those formats).
+- Samplers: backend `MTLSamplerState` with `supportArgumentBuffers`, cached by description;
+  D3D12 filter bits decoded (min/mag/mip, anisotropic, comparison); Metal has only 3 border
+  colours (nearest chosen); min/max reduction filters unsupported.
+- `SetDescriptorHeaps` binds the heaps at MSC bind points 0/1 (SM 6.6 direct heap indexing).
+- **Static samplers** (MSC manual + a probe program): MSC adds **one** extra descriptor
+  table after the root parameters for all static samplers (1 or 3 samplers → 1 entry, at an
+  offset MSC chooses, e.g. 24 after 12 bytes of constants). The backend builds that table at
+  `CreateRootSignature`; its address is pre-filled into every top-level argument buffer
+  (`RootSignature::root_template`). Assumed order: declaration order.
+- Root signature offsets: MSC aligns entries (12 bytes of constants → next entry at 16), so we
+  always use MSC's reported offsets, never our own sums.
+
+Compute: `CreateComputePipelineState` → MSC (numthreads from `IRShaderReflectionCopyComputeInfo`)
+→ `MTL4ComputePipelineDescriptor` with `requiredThreadsPerThreadgroup`; compute root
+signature/arguments kept separately from graphics; `Dispatch` = `dispatchThreadgroups` on the
+compute encoder that copies also use.
+
+Tests (native and Wine, all pass, Metal validation on): `m2_compute` (root constants + table
+{StructuredBuffer SRV, RWStructuredBuffer UAV} in a shader-visible heap + root UAV; 4096/4096
+values exact), `m2_texture` (4×4 texture uploaded with CopyTextureRegion, SRV created in a CPU
+heap and copied into the shader-visible heap, point sampling; left half via sampler heap,
+right half via static sampler — every pixel exact). Earlier M1 tests unchanged and passing.
+
+Not yet (M2 rest / M3): vertex + index buffers (`IASetVertexBuffers`, `DrawIndexedInstanced`),
+depth/stencil, blending, typed buffer views, UAV counters, `ClearUnorderedAccessView*`,
+RTS0 root-signature blobs from shipped shaders, IDXGIOutput.
+
 ## 2026-11-26 — M1c done: D3D12 renders into a real window (DXGI swap chain → CAMetalLayer)
 
 **User preference from now on:** pick technical options myself, keep going; still ask for

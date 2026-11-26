@@ -164,6 +164,12 @@ public:
   d3dmtl_handle handle() const { return handle_; }
   const D3D12_RESOURCE_DESC &desc() const { return desc_; }
   uint32_t mtl_format() const { return mtl_format_; }
+  uint64_t resource_id() const { return resource_id_; } // MTLResourceID of the whole texture
+  // MTLResourceID of a texture view (created once per distinct view, kept with the resource).
+  uint64_t view_id(uint32_t pixel_format, uint32_t texture_type, uint32_t level_start, uint32_t level_count,
+                   uint32_t slice_start, uint32_t slice_count);
+  uint32_t texture_type() const { return texture_type_; }
+  uint32_t array_size() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc_.DepthOrArraySize; }
   // D3D12 subresource index -> (mip level, array slice). Planes are not supported yet.
   void subresource(UINT index, uint32_t *level, uint32_t *slice) const {
     *level = index % desc_.MipLevels;
@@ -178,6 +184,11 @@ private:
   uint64_t gpu_va_ = 0;
   uint8_t *cpu_ = nullptr;
   uint32_t mtl_format_ = 0;
+  uint64_t resource_id_ = 0;
+  uint32_t texture_type_ = 0; // MTLTextureType
+  struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; };
+  std::vector<View> views_;
+  std::mutex views_lock_;
 };
 
 // What a CPU descriptor handle of an RTV heap points at.
@@ -211,7 +222,8 @@ public:
 private:
   D3D12_DESCRIPTOR_HEAP_DESC desc_;
   uint8_t *cpu_ = nullptr;
-  uint64_t gpu_ = 0; // shader-visible heaps get an MTLBuffer in M2
+  uint64_t gpu_ = 0;            // shader-visible: the MTLBuffer's GPU address
+  d3dmtl_handle buffer_ = 0;    // shader-visible: shared MTLBuffer holding the descriptors
 };
 
 class CommandAllocator final
@@ -271,6 +283,21 @@ public:
                                             const D3D12_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor) override;
   void STDMETHODCALLTYPE DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
                                        UINT StartInstanceLocation) override;
+  void STDMETHODCALLTYPE SetDescriptorHeaps(UINT NumDescriptorHeaps, ID3D12DescriptorHeap *const *ppDescriptorHeaps) override;
+  void STDMETHODCALLTYPE SetComputeRootSignature(ID3D12RootSignature *pRootSignature) override;
+  void STDMETHODCALLTYPE SetComputeRoot32BitConstant(UINT RootParameterIndex, UINT SrcData,
+                                                     UINT DestOffsetIn32BitValues) override;
+  void STDMETHODCALLTYPE SetComputeRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
+                                                      const void *pSrcData, UINT DestOffsetIn32BitValues) override;
+  void STDMETHODCALLTYPE SetComputeRootConstantBufferView(UINT RootParameterIndex,
+                                                          D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override;
+  void STDMETHODCALLTYPE SetComputeRootShaderResourceView(UINT RootParameterIndex,
+                                                          D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override;
+  void STDMETHODCALLTYPE SetComputeRootUnorderedAccessView(UINT RootParameterIndex,
+                                                           D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override;
+  void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT RootParameterIndex,
+                                                       D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) override;
+  void STDMETHODCALLTYPE Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override;
 
   bool closed() const { return closed_; }
   d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
@@ -288,19 +315,23 @@ private:
     last_ = at;
     return cmd;
   }
-  void write_root(UINT index, const void *data, size_t bytes, size_t offset = 0);
-  void flush_root_args();
+  // Root arguments: a CPU copy of a top-level argument buffer (MSC layout), sent as one record
+  // before a draw/dispatch when it changed. Graphics and compute have one each.
+  struct RootState {
+    class RootSignature *sig = nullptr;
+    std::vector<uint8_t> bytes;
+    bool dirty = false;
+  };
+  void set_root_signature(RootState &st, ID3D12RootSignature *sig);
+  void write_root(RootState &st, UINT index, const void *data, size_t bytes, size_t offset = 0);
+  void flush_root_args(RootState &st, uint16_t op);
 
   D3D12_COMMAND_LIST_TYPE type_;
   bool closed_ = false;
   std::vector<uint64_t> words_; // 8-byte aligned command stream
   size_t last_ = SIZE_MAX;      // word index of the last record (to merge barriers)
 
-  // Graphics root arguments: a CPU copy of the top-level argument buffer (MSC layout), sent as
-  // one SET_ROOT_ARGS record before a draw when it changed.
-  class RootSignature *gfx_root_ = nullptr;
-  std::vector<uint8_t> gfx_root_bytes_;
-  bool gfx_root_dirty_ = false;
+  RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
 };
 
@@ -316,6 +347,8 @@ public:
 
   d3dmtl_handle handle() const { return handle_; }
   uint32_t top_level_size() const { return top_level_size_; }
+  // Initial top-level argument buffer contents (the static sampler table pointer, if any).
+  const std::vector<uint8_t> &root_template() const { return template_; }
   uint32_t num_params() const { return (uint32_t)offsets_.size(); }
   uint32_t param_offset(UINT i) const { return offsets_[i]; }
   uint32_t param_type(UINT i) const { return types_[i]; }
@@ -325,6 +358,7 @@ private:
   d3dmtl_handle handle_ = 0;
   uint32_t top_level_size_ = 0;
   std::vector<uint32_t> offsets_, types_;
+  std::vector<uint8_t> template_;
 };
 
 class PipelineState final
@@ -332,13 +366,19 @@ class PipelineState final
                        ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
 public:
   PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc);
+  PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc);
   ~PipelineState();
   HRESULT init();
+  bool is_compute() const { return compute_; }
+  d3dmtl_handle handle() const { return handle_; }
   // The SET_PSO record for this pipeline, including encoder-side raster state.
   void fill(d3dmtl_cmd_set_pso *c) const;
 
 private:
-  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_;
+  HRESULT init_compute();
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_ = {};
+  D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc_ = {};
+  bool compute_ = false;
   RootSignature *root_ = nullptr;
   d3dmtl_handle handle_ = 0;
   uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
@@ -443,6 +483,25 @@ public:
                                                 void **ppvRootSignature) override;
   HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid,
                                                         void **ppPipelineState) override;
+  HRESULT STDMETHODCALLTYPE CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc, REFIID riid,
+                                                       void **ppPipelineState) override;
+  void STDMETHODCALLTYPE CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *pDesc,
+                                                  D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
+  void STDMETHODCALLTYPE CreateShaderResourceView(ID3D12Resource *pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc,
+                                                  D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
+  void STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D12Resource *pResource, ID3D12Resource *pCounterResource,
+                                                   const D3D12_UNORDERED_ACCESS_VIEW_DESC *pDesc,
+                                                   D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
+  void STDMETHODCALLTYPE CreateSampler(const D3D12_SAMPLER_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
+  void STDMETHODCALLTYPE CopyDescriptorsSimple(UINT NumDescriptors, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart,
+                                               D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart,
+                                               D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) override;
+  void STDMETHODCALLTYPE CopyDescriptors(UINT NumDestDescriptorRanges,
+                                         const D3D12_CPU_DESCRIPTOR_HANDLE *pDestDescriptorRangeStarts,
+                                         const UINT *pDestDescriptorRangeSizes, UINT NumSrcDescriptorRanges,
+                                         const D3D12_CPU_DESCRIPTOR_HANDLE *pSrcDescriptorRangeStarts,
+                                         const UINT *pSrcDescriptorRangeSizes,
+                                         D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) override;
   HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return S_OK; }
   void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC *pResourceDesc, UINT FirstSubresource,
                                                UINT NumSubresources, UINT64 BaseOffset,

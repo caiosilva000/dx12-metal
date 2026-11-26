@@ -1,0 +1,235 @@
+// d3d12mtl — CBV/SRV/UAV/sampler descriptors. SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Descriptors are Metal Shader Converter IRDescriptorTableEntry values (24 bytes), written
+// straight into the heap (CPU memory, or the shared MTLBuffer of a shader-visible heap):
+//   buffer view  {gpuVA, 0, size}                    (IRDescriptorTableSetBuffer)
+//   texture      {0, MTLResourceID, minLOD float}    (IRDescriptorTableSetTexture)
+//   sampler      {MTLResourceID, 0, lodBias float}   (IRDescriptorTableSetSampler)
+// Only samplers and texture views that differ from the whole texture cross to the backend
+// (once per distinct sampler/view); buffer and whole-texture descriptors are plain writes.
+#include "frontend.hpp"
+#include "../common/formats.hpp"
+
+#include <algorithm>
+
+namespace d3d12mtl {
+
+namespace {
+
+d3dmtl_descriptor *slot(D3D12_CPU_DESCRIPTOR_HANDLE h) { return reinterpret_cast<d3dmtl_descriptor *>(h.ptr); }
+
+uint32_t float_bits(float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  return u;
+}
+
+void write_buffer(d3dmtl_descriptor *d, uint64_t va, uint64_t size) {
+  d->gpu_va = va;
+  d->texture_view_id = 0;
+  d->metadata = size & 0xffffffffull; // kIRBufSizeMask at kIRBufSizeOffset 0
+}
+
+void write_texture(d3dmtl_descriptor *d, uint64_t resource_id, float min_lod) {
+  d->gpu_va = 0;
+  d->texture_view_id = resource_id;
+  d->metadata = float_bits(min_lod);
+}
+
+// Buffer SRV/UAV: structured (stride) or raw (R32_TYPELESS, 4-byte elements). Typed buffers
+// (Buffer<float4>) need a texture-buffer view in MSC's model: not yet.
+bool buffer_range(Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT num, UINT stride, bool raw, uint64_t *va,
+                  uint64_t *size) {
+  UINT elem = stride ? stride : raw ? 4 : format_info(fmt).bytes;
+  if (!stride && !raw) D3D12MTL_LOG("typed buffer view (format %u) bound as raw memory", fmt);
+  if (!elem) return false;
+  *va = r->GetGPUVirtualAddress() + first * elem;
+  *size = (uint64_t)num * elem;
+  return true;
+}
+
+uint32_t view_format(Resource *r, DXGI_FORMAT f) {
+  if (f == DXGI_FORMAT_UNKNOWN) return r->mtl_format();
+  uint32_t m = format_info(f).mtl;
+  return m ? m : r->mtl_format();
+}
+
+} // namespace
+
+void STDMETHODCALLTYPE Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,
+                                                        D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  d3dmtl_descriptor *d = slot(dest);
+  if (!desc) { memset(d, 0, sizeof(*d)); return; }
+  write_buffer(d, desc->BufferLocation, desc->SizeInBytes);
+}
+
+void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+                                                        D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  d3dmtl_descriptor *d = slot(dest);
+  memset(d, 0, sizeof(*d)); // null descriptor
+  if (!res) return;
+  auto *r = static_cast<Resource *>(res);
+  const D3D12_RESOURCE_DESC &rd = r->desc();
+
+  if (r->is_buffer()) {
+    if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return;
+    uint64_t va, size;
+    bool raw = desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW;
+    if (buffer_range(r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
+                     desc->Buffer.StructureByteStride, raw, &va, &size))
+      write_buffer(d, va, size);
+    return;
+  }
+
+  // Texture: format, type, mip and array range of the view
+  uint32_t fmt = view_format(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
+  uint32_t type = r->texture_type();
+  uint32_t lvl0 = 0, nlvl = rd.MipLevels, sl0 = 0, nsl = r->array_size();
+  float min_lod = 0;
+  if (desc) {
+    auto mips = [&](UINT most, UINT count, float clamp) {
+      lvl0 = most;
+      nlvl = count == UINT(-1) ? rd.MipLevels - most : count;
+      min_lod = clamp;
+    };
+    switch (desc->ViewDimension) {
+    case D3D12_SRV_DIMENSION_TEXTURE1D:
+      type = mtltex::Type1D; nsl = 1;
+      mips(desc->Texture1D.MostDetailedMip, desc->Texture1D.MipLevels, desc->Texture1D.ResourceMinLODClamp);
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+      type = mtltex::Type1DArray;
+      mips(desc->Texture1DArray.MostDetailedMip, desc->Texture1DArray.MipLevels, desc->Texture1DArray.ResourceMinLODClamp);
+      sl0 = desc->Texture1DArray.FirstArraySlice; nsl = desc->Texture1DArray.ArraySize;
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURE2D:
+      type = mtltex::Type2D; nsl = 1;
+      mips(desc->Texture2D.MostDetailedMip, desc->Texture2D.MipLevels, desc->Texture2D.ResourceMinLODClamp);
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+      type = mtltex::Type2DArray;
+      mips(desc->Texture2DArray.MostDetailedMip, desc->Texture2DArray.MipLevels, desc->Texture2DArray.ResourceMinLODClamp);
+      sl0 = desc->Texture2DArray.FirstArraySlice; nsl = desc->Texture2DArray.ArraySize;
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+      type = mtltex::Type2DMultisample; nsl = 1;
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+      type = mtltex::Type2DMultisampleArray;
+      sl0 = desc->Texture2DMSArray.FirstArraySlice; nsl = desc->Texture2DMSArray.ArraySize;
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D:
+      type = mtltex::Type3D;
+      mips(desc->Texture3D.MostDetailedMip, desc->Texture3D.MipLevels, desc->Texture3D.ResourceMinLODClamp);
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:
+      type = mtltex::TypeCube; nsl = 6;
+      mips(desc->TextureCube.MostDetailedMip, desc->TextureCube.MipLevels, desc->TextureCube.ResourceMinLODClamp);
+      break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+      type = mtltex::TypeCubeArray;
+      mips(desc->TextureCubeArray.MostDetailedMip, desc->TextureCubeArray.MipLevels,
+           desc->TextureCubeArray.ResourceMinLODClamp);
+      sl0 = desc->TextureCubeArray.First2DArrayFace; nsl = desc->TextureCubeArray.NumCubes * 6;
+      break;
+    default:
+      D3D12MTL_ERR("SRV dimension %u not supported", desc->ViewDimension);
+      return;
+    }
+  }
+  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl)) write_texture(d, id, min_lod);
+}
+
+void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID3D12Resource *counter,
+                                                         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,
+                                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  d3dmtl_descriptor *d = slot(dest);
+  memset(d, 0, sizeof(*d));
+  if (!res) return;
+  auto *r = static_cast<Resource *>(res);
+  if (counter) D3D12MTL_ERR("UAV counters (append/consume) are not implemented yet");
+
+  if (r->is_buffer()) {
+    if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return;
+    uint64_t va, size;
+    bool raw = desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW;
+    if (buffer_range(r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
+                     desc->Buffer.StructureByteStride, raw, &va, &size))
+      write_buffer(d, va, size);
+    return;
+  }
+
+  // Texture UAV: one mip level
+  uint32_t fmt = view_format(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
+  uint32_t type = r->texture_type(), lvl = 0, sl0 = 0, nsl = r->array_size();
+  if (desc) {
+    switch (desc->ViewDimension) {
+    case D3D12_UAV_DIMENSION_TEXTURE1D: type = mtltex::Type1D; lvl = desc->Texture1D.MipSlice; nsl = 1; break;
+    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+      type = mtltex::Type1DArray; lvl = desc->Texture1DArray.MipSlice;
+      sl0 = desc->Texture1DArray.FirstArraySlice; nsl = desc->Texture1DArray.ArraySize;
+      break;
+    case D3D12_UAV_DIMENSION_TEXTURE2D: type = mtltex::Type2D; lvl = desc->Texture2D.MipSlice; nsl = 1; break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+      type = mtltex::Type2DArray; lvl = desc->Texture2DArray.MipSlice;
+      sl0 = desc->Texture2DArray.FirstArraySlice; nsl = desc->Texture2DArray.ArraySize;
+      break;
+    case D3D12_UAV_DIMENSION_TEXTURE3D:
+      // Metal views cannot select W slices; the whole level is bound (D3D12's WSize subset is a hint).
+      type = mtltex::Type3D; lvl = desc->Texture3D.MipSlice; nsl = 1;
+      break;
+    default:
+      D3D12MTL_ERR("UAV dimension %u not supported", desc->ViewDimension);
+      return;
+    }
+  }
+  if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl)) write_texture(d, id, 0);
+}
+
+void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  d3dmtl_descriptor *d = slot(dest);
+  memset(d, 0, sizeof(*d));
+  if (!desc) return;
+  d3dmtl_sampler_create a = {};
+  a.device = handle();
+  a.filter = desc->Filter;
+  a.address_u = desc->AddressU;
+  a.address_v = desc->AddressV;
+  a.address_w = desc->AddressW;
+  a.mip_lod_bias = desc->MipLODBias;
+  a.max_anisotropy = desc->MaxAnisotropy;
+  a.comparison = desc->ComparisonFunc;
+  memcpy(a.border_color, desc->BorderColor, sizeof(a.border_color));
+  a.min_lod = desc->MinLOD;
+  a.max_lod = desc->MaxLOD;
+  if (backend_call(D3DMTL_CALL_SAMPLER_CREATE, &a) != D3DMTL_OK) return;
+  d->gpu_va = a.resource_id;
+  d->metadata = float_bits(desc->MipLODBias);
+}
+
+void STDMETHODCALLTYPE Device::CopyDescriptorsSimple(UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src,
+                                                     D3D12_DESCRIPTOR_HEAP_TYPE type) {
+  memcpy(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr),
+         (size_t)n * DescriptorHeap::increment(type));
+}
+
+void STDMETHODCALLTYPE Device::CopyDescriptors(UINT ndst, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_starts,
+                                               const UINT *dst_sizes, UINT nsrc,
+                                               const D3D12_CPU_DESCRIPTOR_HANDLE *src_starts, const UINT *src_sizes,
+                                               D3D12_DESCRIPTOR_HEAP_TYPE type) {
+  // Walk both range lists one descriptor at a time (ranges may split differently).
+  UINT inc = DescriptorHeap::increment(type);
+  UINT di = 0, doff = 0, si = 0, soff = 0;
+  while (di < ndst && si < nsrc) {
+    UINT dsize = dst_sizes ? dst_sizes[di] : 1, ssize = src_sizes ? src_sizes[si] : 1;
+    UINT n = std::min(dsize - doff, ssize - soff);
+    memcpy(reinterpret_cast<void *>(dst_starts[di].ptr + (SIZE_T)doff * inc),
+           reinterpret_cast<const void *>(src_starts[si].ptr + (SIZE_T)soff * inc), (size_t)n * inc);
+    doff += n;
+    soff += n;
+    if (doff == dsize) { di++; doff = 0; }
+    if (soff == ssize) { si++; soff = 0; }
+  }
+}
+
+} // namespace d3d12mtl

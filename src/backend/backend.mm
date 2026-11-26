@@ -61,11 +61,21 @@ static_assert(sizeof(d3dmtl_cmd_copy_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_copy_
 static_assert(sizeof(d3dmtl_cmd_copy_tex_tex) % 8 == 0 && sizeof(d3dmtl_cmd_set_pso) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_render_targets) % 8 == 0 && sizeof(d3dmtl_cmd_set_viewports) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_scissors) % 8 == 0 && sizeof(d3dmtl_cmd_set_root_args) % 8 == 0);
-static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0 && sizeof(d3dmtl_cmd_dispatch) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_set_descriptor_heaps) % 8 == 0 && sizeof(d3dmtl_cmd_set_compute_pso) % 8 == 0);
+static_assert(sizeof(d3dmtl_descriptor) == D3DMTL_DESCRIPTOR_SIZE);
+static_assert(MTLCompareFunctionNever == 0 && MTLCompareFunctionAlways == 7);
+namespace tx = d3d12mtl::mtltex;
+static_assert(tx::Type1D == MTLTextureType1D && tx::Type1DArray == MTLTextureType1DArray && tx::Type2D == MTLTextureType2D);
+static_assert(tx::Type2DArray == MTLTextureType2DArray && tx::Type2DMultisample == MTLTextureType2DMultisample);
+static_assert(tx::TypeCube == MTLTextureTypeCube && tx::TypeCubeArray == MTLTextureTypeCubeArray && tx::Type3D == MTLTextureType3D);
+static_assert(tx::Type2DMultisampleArray == MTLTextureType2DMultisampleArray);
 
 namespace {
 
 // Metal Shader Converter's fixed bind points (metal_irconverter_runtime.h, 4.0.3).
+constexpr NSUInteger kIRDescriptorHeapBindPoint = 0;
+constexpr NSUInteger kIRSamplerHeapBindPoint = 1;
 constexpr NSUInteger kIRArgumentBufferBindPoint = 2;
 constexpr NSUInteger kIRArgumentBufferDrawArgumentsBindPoint = 4;
 constexpr NSUInteger kIRArgumentBufferUniformsBindPoint = 5;
@@ -112,6 +122,8 @@ public:
     pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
     gfx_ = {};
+    cmp_ = {};
+    heaps_ = {};
 
     const uint8_t *end = p + size;
     while (p < end) {
@@ -137,6 +149,11 @@ private:
     d3dmtl_cmd_set_scissors scs = {};
     uint64_t root_args = 0;     // GPU address of the current top-level argument buffer copy
     bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
+  };
+  struct ComputeState {
+    Pipeline *pso = nullptr;
+    uint64_t root_args = 0;
+    bool pso_dirty = false;
   };
 
   void dispatch(const d3dmtl_cmd_header *h) {
@@ -211,6 +228,22 @@ private:
       break;
     }
     case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h)); break;
+    case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
+      heaps_ = *reinterpret_cast<const d3dmtl_cmd_set_descriptor_heaps *>(h);
+      break;
+    case D3DMTL_CMD_SET_COMPUTE_PSO:
+      cmp_.pso = reinterpret_cast<Pipeline *>((uintptr_t)reinterpret_cast<const d3dmtl_cmd_set_compute_pso *>(h)->pso);
+      cmp_.pso_dirty = true;
+      break;
+    case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+      void *cpu = nullptr;
+      cmp_.root_args = up_.alloc(std::max<uint32_t>(c->size, 16), 16, &cpu);
+      memset(cpu, 0, std::max<uint32_t>(c->size, 16));
+      memcpy(cpu, c + 1, c->size);
+      break;
+    }
+    case D3DMTL_CMD_DISPATCH: dispatch_compute(reinterpret_cast<const d3dmtl_cmd_dispatch *>(h)); break;
     default:
       BERR("unknown command op %u", h->op);
       break;
@@ -334,6 +367,7 @@ private:
     dp[2] = c->start_vertex;
     dp[3] = c->start_instance;
     *reinterpret_cast<uint16_t *>(dp + 4) = 0; // kIRNonIndexedDraw
+    bind_heaps();
     [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint];
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
     [queue_->args setAddress:params + 16 atIndex:kIRArgumentBufferUniformsBindPoint];
@@ -347,8 +381,32 @@ private:
       compute_ = [cb_ computeCommandEncoder];
       kind_ = Kind::Compute;
       apply_pending_barrier(compute_);
+      [compute_ setArgumentTable:queue_->args];
+      cmp_.pso_dirty = true; // pipeline state does not survive encoders
     }
     return compute_;
+  }
+
+  void bind_heaps() {
+    if (heaps_.resource_heap) [queue_->args setAddress:heaps_.resource_heap atIndex:kIRDescriptorHeapBindPoint];
+    if (heaps_.sampler_heap) [queue_->args setAddress:heaps_.sampler_heap atIndex:kIRSamplerHeapBindPoint];
+  }
+
+  void dispatch_compute(const d3dmtl_cmd_dispatch *c) {
+    if (!cmp_.pso || !cmp_.pso->compute) { BERR("dispatch without a compute pipeline state"); return; }
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    if (cmp_.pso_dirty) {
+      [enc setComputePipelineState:cmp_.pso->compute];
+      cmp_.pso_dirty = false;
+    }
+    if (!cmp_.root_args) {
+      void *cpu = nullptr;
+      cmp_.root_args = up_.alloc(16, 16, &cpu);
+      memset(cpu, 0, 16);
+    }
+    bind_heaps();
+    [queue_->args setAddress:cmp_.root_args atIndex:kIRArgumentBufferBindPoint];
+    [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
   }
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
@@ -375,6 +433,8 @@ private:
   id<MTL4ComputeCommandEncoder> compute_ = nil;
   id<MTL4RenderCommandEncoder> render_ = nil;
   GfxState gfx_;
+  ComputeState cmp_;
+  d3dmtl_cmd_set_descriptor_heaps heaps_ = {};
   MTLStages pending_after_ = 0, pending_before_ = 0;
   MTL4VisibilityOptions pending_vis_ = MTL4VisibilityOptionNone;
 };
@@ -524,6 +584,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_READ) usage |= MTLTextureUsageShaderRead;
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
   if (a->usage & D3DMTL_TEX_USAGE_RENDER_TARGET) usage |= MTLTextureUsageRenderTarget;
+  if (a->usage & D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW) usage |= MTLTextureUsagePixelFormatView;
   td.usage = usage;
   td.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -570,7 +631,75 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
   return [e waitUntilSignaledValue:a->value timeoutMS:timeout] ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
 }
 
+uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
+  id<MTLTexture> t = borrow<id<MTLTexture>>(a->texture);
+  id<MTLTexture> v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->pixel_format
+                                          textureType:(MTLTextureType)a->texture_type
+                                               levels:NSMakeRange(a->level_start, a->level_count)
+                                               slices:NSMakeRange(a->slice_start, a->slice_count)];
+  if (!v) {
+    BERR("texture view (format %u, type %u, levels %u+%u, slices %u+%u) failed", a->pixel_format, a->texture_type,
+         a->level_start, a->level_count, a->slice_start, a->slice_count);
+    return D3DMTL_E_INVALIDARG;
+  }
+  a->resource_id = v.gpuResourceID._impl;
+  a->view = retain(v);
+  return D3DMTL_OK;
+}
+
 } // namespace
+
+namespace d3d12mtl::backend {
+// D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.
+uint32_t sampler_create(d3dmtl_sampler_create *a) {
+  Device *d = dev(a->device);
+  static std::mutex lock;
+  static std::vector<std::pair<std::vector<uint8_t>, id<MTLSamplerState>>> cache;
+  std::vector<uint8_t> key((const uint8_t *)&a->filter, (const uint8_t *)&a->resource_id);
+  std::lock_guard<std::mutex> g(lock);
+  for (auto &e : cache)
+    if (e.first == key) { a->resource_id = e.second.gpuResourceID._impl; return D3DMTL_OK; }
+
+  MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+  uint32_t f = a->filter;
+  sd.mipFilter = (f & 0x1) ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
+  sd.magFilter = (f & 0x4) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+  sd.minFilter = (f & 0x10) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+  if (f & 0x40) { // anisotropic
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.maxAnisotropy = std::clamp<uint32_t>(a->max_anisotropy, 1, 16);
+  }
+  uint32_t reduction = (f >> 7) & 3; // 1 = comparison (2/3 = min/max: not on Metal)
+  if (reduction == 1 && a->comparison >= 1 && a->comparison <= 8)
+    sd.compareFunction = (MTLCompareFunction)(a->comparison - 1);
+  auto mode = [](uint32_t m) {
+    switch (m) {
+    case 2: return MTLSamplerAddressModeMirrorRepeat;
+    case 3: return MTLSamplerAddressModeClampToEdge;
+    case 4: return MTLSamplerAddressModeClampToBorderColor;
+    case 5: return MTLSamplerAddressModeMirrorClampToEdge;
+    default: return MTLSamplerAddressModeRepeat;
+    }
+  };
+  sd.sAddressMode = mode(a->address_u);
+  sd.tAddressMode = mode(a->address_v);
+  sd.rAddressMode = mode(a->address_w);
+  // Metal has three border colours; take the nearest.
+  const float *b = a->border_color;
+  sd.borderColor = b[3] < 0.5f ? MTLSamplerBorderColorTransparentBlack
+                 : (b[0] + b[1] + b[2]) > 1.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
+  sd.lodMinClamp = std::max(0.0f, a->min_lod);
+  sd.lodMaxClamp = a->max_lod;
+  sd.supportArgumentBuffers = YES;
+  id<MTLSamplerState> s = [d->mtl newSamplerStateWithDescriptor:sd];
+  if (!s) return D3DMTL_E_FAIL;
+  cache.emplace_back(key, s);
+  a->resource_id = s.gpuResourceID._impl;
+  return D3DMTL_OK;
+}
+
+} // namespace d3d12mtl::backend
 
 extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
   @autoreleasepool {
@@ -599,6 +728,10 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_SWAPCHAIN_DESTROY: return swapchain_destroy((d3dmtl_handle_arg *)params);
     case D3DMTL_CALL_SWAPCHAIN_RESIZE: return swapchain_resize((d3dmtl_swapchain_resize *)params);
     case D3DMTL_CALL_SWAPCHAIN_PRESENT: return swapchain_present((d3dmtl_swapchain_present *)params);
+    case D3DMTL_CALL_SAMPLER_CREATE: return sampler_create((d3dmtl_sampler_create *)params);
+    case D3DMTL_CALL_TEXTURE_VIEW_CREATE: return texture_view_create((d3dmtl_texture_view_create *)params);
+    case D3DMTL_CALL_OBJECT_RELEASE: release(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
+    case D3DMTL_CALL_PSO_CREATE_COMPUTE: return pso_create_compute((d3dmtl_compute_pso_create *)params);
     default: BERR("unknown call %u", code); return D3DMTL_E_INVALIDARG;
     }
   }

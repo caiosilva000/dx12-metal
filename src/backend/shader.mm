@@ -11,6 +11,7 @@
 #include <metal_irconverter/metal_irconverter.h>
 
 #include <dlfcn.h>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 
@@ -25,6 +26,10 @@ static_assert(D3DMTL_ROOT_PARAM_UAV == IRRootParameterTypeUAV);
 static_assert(D3DMTL_RANGE_SRV == IRDescriptorRangeTypeSRV && D3DMTL_RANGE_UAV == IRDescriptorRangeTypeUAV);
 static_assert(D3DMTL_RANGE_CBV == IRDescriptorRangeTypeCBV && D3DMTL_RANGE_SAMPLER == IRDescriptorRangeTypeSampler);
 static_assert(sizeof(d3dmtl_root_param) == 32 && sizeof(d3dmtl_descriptor_range) == 24);
+static_assert(sizeof(d3dmtl_static_sampler) == sizeof(IRStaticSamplerDescriptor));
+static_assert(offsetof(d3dmtl_static_sampler, shader_register) == offsetof(IRStaticSamplerDescriptor, ShaderRegister));
+static_assert(offsetof(d3dmtl_static_sampler, visibility) == offsetof(IRStaticSamplerDescriptor, ShaderVisibility));
+static_assert(IRFilterMinMagMipLinear == 0x15 && IRTextureAddressModeClamp == 3 && IRComparisonFunctionLessEqual == 4);
 // D3D12_SHADER_VISIBILITY values are passed through (front end asserts the D3D12 side).
 static_assert(IRShaderVisibilityAll == 0 && IRShaderVisibilityVertex == 1 && IRShaderVisibilityPixel == 5 &&
               IRShaderVisibilityMesh == 7);
@@ -50,6 +55,8 @@ struct Msc {
   MSC_FN(IRShaderReflectionCreate)
   MSC_FN(IRShaderReflectionDestroy)
   MSC_FN(IRShaderReflectionGetEntryPointFunctionName)
+  MSC_FN(IRShaderReflectionCopyComputeInfo)
+  MSC_FN(IRShaderReflectionReleaseComputeInfo)
   MSC_FN(IRErrorGetCode)
   MSC_FN(IRErrorDestroy)
   MSC_FN(IRRootSignatureCreateFromDescriptor)
@@ -85,6 +92,7 @@ Msc &msc() {
     MSC_LOAD(IRMetalLibBinaryCreate) MSC_LOAD(IRMetalLibBinaryDestroy) MSC_LOAD(IRMetalLibGetBytecodeData)
     MSC_LOAD(IRShaderReflectionCreate) MSC_LOAD(IRShaderReflectionDestroy)
     MSC_LOAD(IRShaderReflectionGetEntryPointFunctionName) MSC_LOAD(IRErrorGetCode) MSC_LOAD(IRErrorDestroy)
+    MSC_LOAD(IRShaderReflectionCopyComputeInfo) MSC_LOAD(IRShaderReflectionReleaseComputeInfo)
     MSC_LOAD(IRRootSignatureCreateFromDescriptor) MSC_LOAD(IRRootSignatureDestroy)
     MSC_LOAD(IRRootSignatureGetResourceCount) MSC_LOAD(IRRootSignatureGetResourceLocations)
 #undef MSC_LOAD
@@ -107,18 +115,19 @@ void set_error(char *out, size_t n, const std::string &s) {
 } // namespace
 
 struct RootSignature {
+  Device *device = nullptr;
   IRRootSignature *ir = nullptr;
-  ~RootSignature() { if (ir) msc().IRRootSignatureDestroy(ir); }
+  id<MTLBuffer> static_table; // static samplers (IRDescriptorTableEntry each)
+  ~RootSignature() {
+    if (ir) msc().IRRootSignatureDestroy(ir);
+    if (static_table) device->remove(static_table);
+  }
 };
 
 uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   Msc &m = msc();
   if (!m.ok) return D3DMTL_E_FAIL;
   if (a->num_params > D3DMTL_MAX_ROOT_PARAMS) return D3DMTL_E_INVALIDARG;
-  if (a->num_static_samplers) {
-    BERR("static samplers are not implemented yet (M2)");
-    return D3DMTL_E_INVALIDARG;
-  }
   auto *params = reinterpret_cast<const d3dmtl_root_param *>((uintptr_t)a->params);
   std::vector<IRRootParameter1> ir(a->num_params);
   std::vector<std::vector<IRDescriptorRange1>> ranges(a->num_params);
@@ -152,6 +161,9 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   desc.desc_1_1.NumParameters = a->num_params;
   desc.desc_1_1.pParameters = ir.data();
   desc.desc_1_1.Flags = (IRRootSignatureFlags)a->flags;
+  // Static samplers: d3dmtl_static_sampler has IRStaticSamplerDescriptor's layout (asserted above).
+  desc.desc_1_1.NumStaticSamplers = a->num_static_samplers;
+  desc.desc_1_1.pStaticSamplers = reinterpret_cast<IRStaticSamplerDescriptor *>((uintptr_t)a->static_samplers);
 
   IRError *err = nullptr;
   IRRootSignature *rs = m.IRRootSignatureCreateFromDescriptor(&desc, &err);
@@ -163,8 +175,16 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   // MSC reports one top-level entry per root parameter, in parameter order (verified with
   // tools/m0/msc_smoke.c). Anything else means our offset mapping would be wrong: refuse.
   size_t n = m.IRRootSignatureGetResourceCount(rs);
-  if (n != a->num_params) {
+  // Static samplers add exactly one table entry after the parameters (verified with 1 and 3
+  // samplers, see docs/NOTES.md).
+  bool static_table = a->num_static_samplers > 0;
+  if (n != a->num_params + (static_table ? 1 : 0)) {
     BERR("root signature: MSC reports %zu top-level entries for %u parameters", n, a->num_params);
+    std::vector<IRResourceLocation> dbg(n);
+    m.IRRootSignatureGetResourceLocations(rs, dbg.data());
+    for (auto &l : dbg)
+      BERR("  type %d space %u slot %u offset %u size %llu", (int)l.resourceType, l.space, l.slot, l.topLevelOffset,
+           (unsigned long long)l.sizeBytes);
     m.IRRootSignatureDestroy(rs);
     return D3DMTL_E_FAIL;
   }
@@ -172,12 +192,48 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   if (n) m.IRRootSignatureGetResourceLocations(rs, locs.data());
   uint32_t end = 0;
   for (size_t i = 0; i < n; i++) {
-    a->param_offset[i] = locs[i].topLevelOffset;
+    if (i < a->num_params) a->param_offset[i] = locs[i].topLevelOffset;
     end = std::max<uint32_t>(end, locs[i].topLevelOffset + (uint32_t)locs[i].sizeBytes);
   }
   a->top_level_size = end;
+  a->static_table_offset = UINT32_MAX;
+  a->static_table_va = 0;
   auto *R = new RootSignature;
+  R->device = dev(a->device);
   R->ir = rs;
+  if (static_table) {
+    // The table, in declaration order: {sampler resource ID, 0, LOD bias} per sampler.
+    auto *ss = reinterpret_cast<const d3dmtl_static_sampler *>((uintptr_t)a->static_samplers);
+    id<MTLBuffer> buf = [R->device->mtl newBufferWithLength:a->num_static_samplers * D3DMTL_DESCRIPTOR_SIZE
+                                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    auto *entries = static_cast<d3dmtl_descriptor *>(buf.contents);
+    for (uint32_t i = 0; i < a->num_static_samplers; i++) {
+      d3dmtl_sampler_create sc = {};
+      sc.device = a->device;
+      sc.filter = ss[i].filter;
+      sc.address_u = ss[i].address_u;
+      sc.address_v = ss[i].address_v;
+      sc.address_w = ss[i].address_w;
+      sc.mip_lod_bias = ss[i].mip_lod_bias;
+      sc.max_anisotropy = ss[i].max_anisotropy;
+      sc.comparison = ss[i].comparison;
+      // D3D12_STATIC_BORDER_COLOR: 0 transparent black, 1/3 opaque black, 2/4 opaque white
+      float w = (ss[i].border_color == 2 || ss[i].border_color == 4) ? 1.0f : 0.0f;
+      float al = ss[i].border_color == 0 ? 0.0f : 1.0f;
+      sc.border_color[0] = sc.border_color[1] = sc.border_color[2] = w;
+      sc.border_color[3] = al;
+      sc.min_lod = ss[i].min_lod;
+      sc.max_lod = ss[i].max_lod;
+      if (sampler_create(&sc) != D3DMTL_OK) { delete R; return D3DMTL_E_FAIL; }
+      uint32_t bias;
+      memcpy(&bias, &ss[i].mip_lod_bias, 4);
+      entries[i] = {sc.resource_id, 0, bias};
+    }
+    R->device->add(buf);
+    R->static_table = buf;
+    a->static_table_offset = locs[n - 1].topLevelOffset;
+    a->static_table_va = buf.gpuAddress;
+  }
   a->rootsig = (d3dmtl_handle)(uintptr_t)R;
   return D3DMTL_OK;
 }
@@ -191,7 +247,7 @@ namespace {
 
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
-             NSString **fn, std::string &error) {
+             NSString **fn, std::string &error, uint32_t *threads = nullptr) {
   Msc &m = msc();
   std::unique_ptr<IRCompiler, void (*)(IRCompiler *)> c(m.IRCompilerCreate(), m.IRCompilerDestroy);
   m.IRCompilerSetMinimumGPUFamily(c.get(), (IRGPUFamily)(1000 + std::max<uint32_t>(d->apple_family, 7)));
@@ -220,6 +276,16 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   IRShaderReflection *refl = m.IRShaderReflectionCreate();
   m.IRObjectGetReflection(out, stage, refl);
   *fn = @(m.IRShaderReflectionGetEntryPointFunctionName(refl));
+  if (threads) {
+    IRVersionedCSInfo cs;
+    memset(&cs, 0, sizeof(cs));
+    if (m.IRShaderReflectionCopyComputeInfo(refl, IRReflectionVersion_1_0, &cs)) {
+      for (int i = 0; i < 3; i++) threads[i] = std::max<uint32_t>(1, cs.info_1_0.tg_size[i]);
+      m.IRShaderReflectionReleaseComputeInfo(&cs);
+    } else {
+      threads[0] = threads[1] = threads[2] = 1;
+    }
+  }
   m.IRShaderReflectionDestroy(refl);
 
   NSError *nserr = nil;
@@ -294,7 +360,41 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
 }
 
 uint32_t pso_destroy(d3dmtl_handle_arg *a) {
-  delete reinterpret_cast<GraphicsPipeline *>((uintptr_t)a->handle);
+  delete reinterpret_cast<Pipeline *>((uintptr_t)a->handle);
+  return D3DMTL_OK;
+}
+
+uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
+  Msc &m = msc();
+  if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
+  Device *d = dev(a->device);
+  auto *rs = reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig);
+  std::string error;
+  id<MTLLibrary> lib = nil;
+  NSString *name = nil;
+  uint32_t threads[3] = {1, 1, 1};
+  if (!convert(d, rs, (const void *)(uintptr_t)a->cs, a->cs_size, IRShaderStageCompute, &lib, &name, error, threads)) {
+    set_error(a->error, sizeof(a->error), "compute shader: " + error);
+    return D3DMTL_E_INVALIDARG;
+  }
+  MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+  fd.library = lib;
+  fd.name = name;
+  MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+  cpd.computeFunctionDescriptor = fd;
+  cpd.requiredThreadsPerThreadgroup = MTLSizeMake(threads[0], threads[1], threads[2]);
+  NSError *nserr = nil;
+  id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&nserr];
+  if (!pso) {
+    set_error(a->error, sizeof(a->error), std::string("compute pipeline: ") + nserr.localizedDescription.UTF8String);
+    return D3DMTL_E_INVALIDARG;
+  }
+  auto *P = new Pipeline;
+  P->compute = pso;
+  P->threads = MTLSizeMake(threads[0], threads[1], threads[2]);
+  memcpy(a->threads, threads, sizeof(threads));
+  a->pso = (d3dmtl_handle)(uintptr_t)P;
+  BLOG("compute PSO %s, numthreads %u,%u,%u", name.UTF8String, threads[0], threads[1], threads[2]);
   return D3DMTL_OK;
 }
 

@@ -1,12 +1,29 @@
 // d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
 // Resources, descriptor heaps, fences, command queues.
 #include "frontend.hpp"
+#include "../common/formats.hpp"
 
 #include <algorithm>
 
 namespace d3d12mtl {
 
 // ---- Resource ----
+
+namespace {
+bool is_typeless(DXGI_FORMAT f) {
+  switch (f) {
+  case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+  case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32_TYPELESS:
+    return true;
+  default: return false;
+  }
+}
+// Formats games commonly view as their sRGB twin (or the reverse).
+bool has_srgb_pair(DXGI_FORMAT f) {
+  return f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+} // namespace
 
 Resource::Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags,
                    const D3D12_RESOURCE_DESC &desc)
@@ -47,14 +64,28 @@ HRESULT Resource::init() {
   a.sample_count = desc_.SampleDesc.Count;
   bool array = desc_.DepthOrArraySize > 1;
   switch (desc_.Dimension) {
-  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: a.kind = array ? D3DMTL_TEX_1D_ARRAY : D3DMTL_TEX_1D; break;
-  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-    if (desc_.SampleDesc.Count > 1) a.kind = array ? D3DMTL_TEX_2D_MS_ARRAY : D3DMTL_TEX_2D_MS;
-    else a.kind = array ? D3DMTL_TEX_2D_ARRAY : D3DMTL_TEX_2D;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+    a.kind = array ? D3DMTL_TEX_1D_ARRAY : D3DMTL_TEX_1D;
+    texture_type_ = array ? mtltex::Type1DArray : mtltex::Type1D;
     break;
-  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: a.kind = D3DMTL_TEX_3D; break;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+    if (desc_.SampleDesc.Count > 1) {
+      a.kind = array ? D3DMTL_TEX_2D_MS_ARRAY : D3DMTL_TEX_2D_MS;
+      texture_type_ = array ? mtltex::Type2DMultisampleArray : mtltex::Type2DMultisample;
+    } else {
+      a.kind = array ? D3DMTL_TEX_2D_ARRAY : D3DMTL_TEX_2D;
+      texture_type_ = array ? mtltex::Type2DArray : mtltex::Type2D;
+    }
+    break;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+    a.kind = D3DMTL_TEX_3D;
+    texture_type_ = mtltex::Type3D;
+    break;
   default: return E_INVALIDARG;
   }
+  // Views in another format need MTLTextureUsagePixelFormatView, which can cost lossless
+  // compression on Apple GPUs: only where D3D12 makes such views likely.
+  if (is_typeless(desc_.Format) || has_srgb_pair(desc_.Format)) a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
   if (!(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) a.usage |= D3DMTL_TEX_USAGE_SHADER_READ;
   if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) a.usage |= D3DMTL_TEX_USAGE_SHADER_WRITE;
   if (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -64,10 +95,43 @@ HRESULT Resource::init() {
   a.storage = D3DMTL_STORAGE_PRIVATE;
   if (backend_call(D3DMTL_CALL_TEXTURE_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
   handle_ = a.texture;
+  resource_id_ = a.resource_id;
   return S_OK;
 }
 
+uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, uint32_t level_count, uint32_t slice_start,
+                           uint32_t slice_count) {
+  // The whole texture as it is: its own resource ID, no view.
+  if (fmt == mtl_format_ && type == texture_type_ && level_start == 0 && level_count == desc_.MipLevels &&
+      slice_start == 0 && slice_count == array_size())
+    return resource_id_;
+  uint32_t key[6] = {fmt, type, level_start, level_count, slice_start, slice_count};
+  std::lock_guard<std::mutex> g(views_lock_);
+  for (auto &v : views_)
+    if (!memcmp(v.key, key, sizeof(key))) return v.id;
+  d3dmtl_texture_view_create a = {};
+  a.device = device()->handle();
+  a.texture = handle_;
+  a.pixel_format = fmt;
+  a.texture_type = type;
+  a.level_start = level_start;
+  a.level_count = level_count;
+  a.slice_start = slice_start;
+  a.slice_count = slice_count;
+  if (backend_call(D3DMTL_CALL_TEXTURE_VIEW_CREATE, &a) != D3DMTL_OK) return 0;
+  View v;
+  memcpy(v.key, key, sizeof(key));
+  v.handle = a.view;
+  v.id = a.resource_id;
+  views_.push_back(v);
+  return v.id;
+}
+
 Resource::~Resource() {
+  for (auto &v : views_) {
+    d3dmtl_handle_arg r = {v.handle};
+    backend_call(D3DMTL_CALL_OBJECT_RELEASE, &r);
+  }
   if (handle_) {
     d3dmtl_resource_destroy a = {device()->handle(), handle_};
     backend_call(D3DMTL_CALL_RESOURCE_DESTROY, &a);
@@ -98,18 +162,40 @@ UINT DescriptorHeap::increment(D3D12_DESCRIPTOR_HEAP_TYPE type) {
   switch (type) {
   case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:
   case D3D12_DESCRIPTOR_HEAP_TYPE_DSV: return sizeof(RtvDescriptor);
-  default: return 32; // CBV/SRV/UAV and samplers: final layout is decided in M2
+  default: return D3DMTL_DESCRIPTOR_SIZE; // MSC's IRDescriptorTableEntry
   }
 }
 
 HRESULT DescriptorHeap::init() {
-  if (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
-    D3D12MTL_LOG("shader-visible descriptor heaps are CPU memory until M2");
-  cpu_ = static_cast<uint8_t *>(calloc(std::max<UINT>(desc_.NumDescriptors, 1), increment(desc_.Type)));
-  return cpu_ ? S_OK : E_OUTOFMEMORY;
+  size_t bytes = (size_t)std::max<UINT>(desc_.NumDescriptors, 1) * increment(desc_.Type);
+  bool gpu = (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+             (desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+  if (!gpu) {
+    cpu_ = static_cast<uint8_t *>(calloc(1, bytes));
+    return cpu_ ? S_OK : E_OUTOFMEMORY;
+  }
+  // Shader-visible: one shared MTLBuffer. The PE side writes descriptors straight into it, the
+  // GPU reads them by address (bindless); it is in the device residency set like any buffer.
+  d3dmtl_buffer_create a = {};
+  a.device = device()->handle();
+  a.size = bytes;
+  a.storage = D3DMTL_STORAGE_SHARED;
+  if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
+  buffer_ = a.buffer;
+  cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
+  gpu_ = a.gpu_address;
+  memset(cpu_, 0, bytes);
+  return S_OK;
 }
 
-DescriptorHeap::~DescriptorHeap() { free(cpu_); }
+DescriptorHeap::~DescriptorHeap() {
+  if (buffer_) {
+    d3dmtl_resource_destroy a = {device()->handle(), buffer_};
+    backend_call(D3DMTL_CALL_RESOURCE_DESTROY, &a);
+  } else {
+    free(cpu_);
+  }
+}
 
 // ---- Fence ----
 

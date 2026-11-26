@@ -54,6 +54,10 @@ enum d3dmtl_call_code {
   D3DMTL_CALL_SWAPCHAIN_DESTROY, /* struct d3dmtl_handle_arg */
   D3DMTL_CALL_SWAPCHAIN_RESIZE,  /* struct d3dmtl_swapchain_resize */
   D3DMTL_CALL_SWAPCHAIN_PRESENT, /* struct d3dmtl_swapchain_present */
+  D3DMTL_CALL_SAMPLER_CREATE,    /* struct d3dmtl_sampler_create */
+  D3DMTL_CALL_TEXTURE_VIEW_CREATE, /* struct d3dmtl_texture_view_create */
+  D3DMTL_CALL_OBJECT_RELEASE,    /* struct d3dmtl_handle_arg: release a retained Metal object (views) */
+  D3DMTL_CALL_PSO_CREATE_COMPUTE, /* struct d3dmtl_compute_pso_create */
   D3DMTL_CALL_COUNT
 };
 
@@ -128,6 +132,7 @@ enum d3dmtl_texture_kind { D3DMTL_TEX_1D, D3DMTL_TEX_1D_ARRAY, D3DMTL_TEX_2D, D3
 #define D3DMTL_TEX_USAGE_SHADER_READ 0x1u
 #define D3DMTL_TEX_USAGE_SHADER_WRITE 0x2u
 #define D3DMTL_TEX_USAGE_RENDER_TARGET 0x4u
+#define D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW 0x8u /* views with another format (typeless, sRGB pairs) */
 
 struct d3dmtl_texture_create {
   d3dmtl_handle device;
@@ -193,18 +198,32 @@ struct d3dmtl_root_param {
   uint64_t ranges;                /* pointer to struct d3dmtl_descriptor_range[num_ranges] */
 };
 
+/* Static sampler: D3D12_STATIC_SAMPLER_DESC's layout, which is also IRStaticSamplerDescriptor's. */
+struct d3dmtl_static_sampler {
+  uint32_t filter, address_u, address_v, address_w;
+  float mip_lod_bias;
+  uint32_t max_anisotropy, comparison, border_color;
+  float min_lod, max_lod;
+  uint32_t shader_register, register_space, visibility;
+};
+
 struct d3dmtl_rootsig_create {
   d3dmtl_handle device;
   uint64_t params;                /* pointer to struct d3dmtl_root_param[num_params] */
   uint32_t num_params;
   uint32_t flags;                 /* D3D12_ROOT_SIGNATURE_FLAGS */
-  uint32_t num_static_samplers;   /* must be 0 until M2 */
+  uint32_t num_static_samplers;
   uint32_t pad;
+  uint64_t static_samplers;       /* pointer to struct d3dmtl_static_sampler[num_static_samplers] */
   d3dmtl_handle rootsig;          /* out */
   /* out: byte offset of each root parameter in the top-level argument buffer, and its size */
   uint32_t param_offset[D3DMTL_MAX_ROOT_PARAMS];
   uint32_t top_level_size;
-  uint32_t pad2;
+  /* out: MSC puts all static samplers in one extra descriptor table after the parameters; the
+   * backend builds that table, and its GPU address must be stored at this offset in every
+   * top-level argument buffer (UINT32_MAX = no static samplers). */
+  uint32_t static_table_offset;
+  uint64_t static_table_va;
 };
 
 /* ---- pipelines ---- */
@@ -223,6 +242,51 @@ struct d3dmtl_graphics_pso_create {
   uint32_t pad;
   d3dmtl_handle pso;              /* out */
   char error[512];                /* out: message when the call fails */
+};
+
+/* ---- descriptors ----
+ * CBV/SRV/UAV and sampler heaps hold Metal Shader Converter's IRDescriptorTableEntry
+ * ({gpuVA, textureViewID, metadata}, 24 bytes), written by the PE side directly: buffers need no
+ * backend call. Samplers and texture views are Metal objects, so creating them crosses once. */
+#define D3DMTL_DESCRIPTOR_SIZE 24
+
+struct d3dmtl_descriptor {
+  uint64_t gpu_va;
+  uint64_t texture_view_id;       /* MTLResourceID */
+  uint64_t metadata;
+};
+
+/* D3D12_SAMPLER_DESC values */
+struct d3dmtl_sampler_create {
+  d3dmtl_handle device;
+  uint32_t filter, address_u, address_v, address_w;
+  float mip_lod_bias;
+  uint32_t max_anisotropy, comparison;
+  float border_color[4];
+  float min_lod, max_lod;
+  uint32_t pad;
+  uint64_t resource_id;           /* out: MTLSamplerState.gpuResourceID */
+};
+
+struct d3dmtl_texture_view_create {
+  d3dmtl_handle device;
+  d3dmtl_handle texture;
+  uint32_t pixel_format;          /* MTLPixelFormat */
+  uint32_t texture_type;          /* MTLTextureType */
+  uint32_t level_start, level_count;
+  uint32_t slice_start, slice_count;
+  d3dmtl_handle view;             /* out: release with D3DMTL_CALL_OBJECT_RELEASE */
+  uint64_t resource_id;           /* out */
+};
+
+struct d3dmtl_compute_pso_create {
+  d3dmtl_handle device;
+  d3dmtl_handle rootsig;
+  uint64_t cs, cs_size;           /* DXIL container */
+  d3dmtl_handle pso;              /* out */
+  uint32_t threads[3];            /* out: numthreads */
+  uint32_t pad;
+  char error[512];                /* out */
 };
 
 /* ---- swap chains (window output) ----
@@ -272,6 +336,10 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_SET_SCISSORS,         /* struct d3dmtl_cmd_set_scissors */
   D3DMTL_CMD_SET_ROOT_ARGS,        /* struct d3dmtl_cmd_set_root_args + bytes */
   D3DMTL_CMD_DRAW,                 /* struct d3dmtl_cmd_draw */
+  D3DMTL_CMD_SET_DESCRIPTOR_HEAPS, /* struct d3dmtl_cmd_set_descriptor_heaps */
+  D3DMTL_CMD_SET_COMPUTE_PSO,      /* struct d3dmtl_cmd_set_compute_pso */
+  D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS, /* struct d3dmtl_cmd_set_root_args + bytes */
+  D3DMTL_CMD_DISPATCH,             /* struct d3dmtl_cmd_dispatch */
 };
 
 struct d3dmtl_cmd_header {
@@ -377,6 +445,25 @@ struct d3dmtl_cmd_draw {
   struct d3dmtl_cmd_header h;
   uint32_t primitive;              /* MTLPrimitiveType */
   uint32_t vertex_count, instance_count, start_vertex, start_instance;
+  uint32_t pad;
+};
+
+/* GPU addresses of the shader-visible heaps (MSC bind points 0 and 1, for SM 6.6 direct heap
+ * indexing; descriptor tables point into the heaps by address on their own). */
+struct d3dmtl_cmd_set_descriptor_heaps {
+  struct d3dmtl_cmd_header h;
+  uint64_t resource_heap;
+  uint64_t sampler_heap;
+};
+
+struct d3dmtl_cmd_set_compute_pso {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle pso;
+};
+
+struct d3dmtl_cmd_dispatch {
+  struct d3dmtl_cmd_header h;
+  uint32_t x, y, z;
   uint32_t pad;
 };
 

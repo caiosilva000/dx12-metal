@@ -28,14 +28,15 @@ UNIX_FLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -
               -fvisibility=hidden -mmacosx-version-min=27.0
 
 FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
-                src/frontend/swapchain.cpp src/wine/pe_main.cpp
+                src/frontend/descriptors.cpp src/frontend/swapchain.cpp src/wine/pe_main.cpp
 BACKEND_SRC := src/backend/backend.mm src/backend/shader.mm src/backend/present.mm src/wine/unixlib.cpp
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/dxgi/*.hpp)
 
 DLL := $(B)/aarch64-windows/d3d12.dll
 SO := $(B)/aarch64-unix/d3d12.so
 DXGI := $(B)/aarch64-windows/dxgi.dll
-TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe
+TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
+         $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe
 
 all: $(DLL) $(SO) $(DXGI) $(TESTS)
 
@@ -55,7 +56,9 @@ $(SO): $(BACKEND_SRC) $(HEADERS)
 	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_SRC) \
 	  -framework Metal -framework Foundation -framework QuartzCore
 
-$(B)/tests/%.exe: tests/%.cpp $(DLL) build/shaders/triangle_vs.h build/shaders/triangle_ps.h
+SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
+                  build/shaders/texture_vs.h build/shaders/texture_ps.h
+$(B)/tests/%.exe: tests/%.cpp $(DLL) $(SHADER_HEADERS)
 	@mkdir -p $(dir $@)
 	$(PE_CXX) $(PE_CXXFLAGS) -Ibuild/shaders -static -o $@ $< -L$(B) -ld3d12 -ldxgi
 

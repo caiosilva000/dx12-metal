@@ -106,14 +106,20 @@ inline Queue *que(d3dmtl_handle h) { return reinterpret_cast<Queue *>((uintptr_t
 
 // Converted shaders (shader.mm).
 struct RootSignature;   // wraps IRRootSignature*
-struct GraphicsPipeline {
-  id<MTLRenderPipelineState> pso;
+struct Pipeline {
+  id<MTLRenderPipelineState> pso;          // graphics
+  id<MTLComputePipelineState> compute;     // compute
+  MTLSize threads = MTLSizeMake(1, 1, 1);  // compute: numthreads
 };
+using GraphicsPipeline = Pipeline;
 
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);
 uint32_t pso_destroy(d3dmtl_handle_arg *a);
+uint32_t pso_create_compute(d3dmtl_compute_pso_create *a);
+// backend.mm
+uint32_t sampler_create(d3dmtl_sampler_create *a);
 
 // present.mm
 uint32_t adapter_info(d3dmtl_device_create *a);

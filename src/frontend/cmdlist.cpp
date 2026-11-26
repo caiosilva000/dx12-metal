@@ -47,9 +47,8 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
   words_.clear();
   last_ = SIZE_MAX;
   closed_ = false;
-  gfx_root_ = nullptr;
-  gfx_root_bytes_.clear();
-  gfx_root_dirty_ = false;
+  gfx_ = {};
+  cmp_ = {};
   primitive_ = 3;
   if (pInitialState) SetPipelineState(pInitialState);
   return S_OK;
@@ -59,53 +58,99 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
 
 void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipelineState) {
   if (!pPipelineState) return;
-  auto *c = emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO);
-  static_cast<PipelineState *>(pPipelineState)->fill(c);
-}
-
-void STDMETHODCALLTYPE CommandList::SetGraphicsRootSignature(ID3D12RootSignature *pRootSignature) {
-  auto *rs = static_cast<RootSignature *>(pRootSignature);
-  if (rs == gfx_root_) return; // same signature: bindings stay
-  gfx_root_ = rs;
-  gfx_root_bytes_.assign(rs ? rs->top_level_size() : 0, 0);
-  gfx_root_dirty_ = true;
-}
-
-void CommandList::write_root(UINT index, const void *data, size_t bytes, size_t offset) {
-  if (!gfx_root_ || index >= gfx_root_->num_params()) {
-    D3D12MTL_ERR("root parameter %u set without a matching graphics root signature", index);
+  auto *p = static_cast<PipelineState *>(pPipelineState);
+  if (p->is_compute()) {
+    emit<d3dmtl_cmd_set_compute_pso>(D3DMTL_CMD_SET_COMPUTE_PSO)->pso = p->handle();
     return;
   }
-  size_t at = gfx_root_->param_offset(index) + offset;
-  if (at + bytes > gfx_root_bytes_.size()) {
+  p->fill(emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO));
+}
+
+// ---- root arguments (graphics and compute) ----
+
+void CommandList::set_root_signature(RootState &st, ID3D12RootSignature *sig) {
+  auto *rs = static_cast<RootSignature *>(sig);
+  if (rs == st.sig) return; // same signature: bindings stay
+  st.sig = rs;
+  if (rs) st.bytes = rs->root_template();
+  else st.bytes.clear();
+  st.dirty = true;
+}
+
+void CommandList::write_root(RootState &st, UINT index, const void *data, size_t bytes, size_t offset) {
+  if (!st.sig || index >= st.sig->num_params()) {
+    D3D12MTL_ERR("root parameter %u set without a matching root signature", index);
+    return;
+  }
+  size_t at = st.sig->param_offset(index) + offset;
+  if (at + bytes > st.bytes.size()) {
     D3D12MTL_ERR("root parameter %u write past the top-level argument buffer", index);
     return;
   }
-  memcpy(gfx_root_bytes_.data() + at, data, bytes);
-  gfx_root_dirty_ = true;
+  memcpy(st.bytes.data() + at, data, bytes);
+  st.dirty = true;
 }
+
+void CommandList::flush_root_args(RootState &st, uint16_t op) {
+  if (!st.dirty) return;
+  auto *c = emit<d3dmtl_cmd_set_root_args>(op, st.bytes.size());
+  c->size = (uint32_t)st.bytes.size();
+  if (c->size) memcpy(c + 1, st.bytes.data(), c->size);
+  st.dirty = false;
+}
+
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootSignature(ID3D12RootSignature *s) { set_root_signature(gfx_, s); }
+void STDMETHODCALLTYPE CommandList::SetComputeRootSignature(ID3D12RootSignature *s) { set_root_signature(cmp_, s); }
 
 void STDMETHODCALLTYPE CommandList::SetGraphicsRoot32BitConstant(UINT index, UINT data, UINT offset) {
-  write_root(index, &data, 4, offset * 4);
+  write_root(gfx_, index, &data, 4, offset * 4);
 }
-
 void STDMETHODCALLTYPE CommandList::SetGraphicsRoot32BitConstants(UINT index, UINT num, const void *data, UINT offset) {
-  write_root(index, data, num * 4, offset * 4);
+  write_root(gfx_, index, data, num * 4, offset * 4);
+}
+void STDMETHODCALLTYPE CommandList::SetComputeRoot32BitConstant(UINT index, UINT data, UINT offset) {
+  write_root(cmp_, index, &data, 4, offset * 4);
+}
+void STDMETHODCALLTYPE CommandList::SetComputeRoot32BitConstants(UINT index, UINT num, const void *data, UINT offset) {
+  write_root(cmp_, index, data, num * 4, offset * 4);
 }
 
-// Root descriptors are GPU addresses in MSC's layout (8 bytes).
-void STDMETHODCALLTYPE CommandList::SetGraphicsRootConstantBufferView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
-  write_root(index, &va, 8);
+// Root descriptors are GPU addresses in MSC's layout (8 bytes); a table is the GPU address of
+// its first descriptor in a shader-visible heap (D3D12_GPU_DESCRIPTOR_HANDLE = heap address +
+// index * 24, the size of MSC's IRDescriptorTableEntry).
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootConstantBufferView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) { write_root(gfx_, i, &va, 8); }
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootShaderResourceView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) { write_root(gfx_, i, &va, 8); }
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootUnorderedAccessView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) { write_root(gfx_, i, &va, 8); }
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) { write_root(gfx_, i, &h.ptr, 8); }
+void STDMETHODCALLTYPE CommandList::SetComputeRootConstantBufferView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) { write_root(cmp_, i, &va, 8); }
+void STDMETHODCALLTYPE CommandList::SetComputeRootShaderResourceView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) { write_root(cmp_, i, &va, 8); }
+void STDMETHODCALLTYPE CommandList::SetComputeRootUnorderedAccessView(UINT i, D3D12_GPU_VIRTUAL_ADDRESS va) { write_root(cmp_, i, &va, 8); }
+void STDMETHODCALLTYPE CommandList::SetComputeRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h) { write_root(cmp_, i, &h.ptr, 8); }
+
+void STDMETHODCALLTYPE CommandList::SetDescriptorHeaps(UINT n, ID3D12DescriptorHeap *const *heaps) {
+  auto *c = emit<d3dmtl_cmd_set_descriptor_heaps>(D3DMTL_CMD_SET_DESCRIPTOR_HEAPS);
+  for (UINT i = 0; i < n; i++) {
+    if (!heaps[i]) continue;
+#if defined(_MSC_VER) || !defined(_WIN32)
+    D3D12_DESCRIPTOR_HEAP_DESC d = heaps[i]->GetDesc();
+    D3D12_GPU_DESCRIPTOR_HANDLE g = heaps[i]->GetGPUDescriptorHandleForHeapStart();
+#else
+    D3D12_DESCRIPTOR_HEAP_DESC d;
+    heaps[i]->GetDesc(&d);
+    D3D12_GPU_DESCRIPTOR_HANDLE g;
+    heaps[i]->GetGPUDescriptorHandleForHeapStart(&g);
+#endif
+    if (d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) c->sampler_heap = g.ptr;
+    else c->resource_heap = g.ptr;
+  }
 }
-void STDMETHODCALLTYPE CommandList::SetGraphicsRootShaderResourceView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
-  write_root(index, &va, 8);
-}
-void STDMETHODCALLTYPE CommandList::SetGraphicsRootUnorderedAccessView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
-  write_root(index, &va, 8);
-}
-// A table is the GPU address of its first descriptor (shader-visible heaps arrive in M2).
-void STDMETHODCALLTYPE CommandList::SetGraphicsRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
-  write_root(index, &base.ptr, 8);
+
+void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
+  flush_root_args(cmp_, D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS);
+  auto *c = emit<d3dmtl_cmd_dispatch>(D3DMTL_CMD_DISPATCH);
+  c->x = x;
+  c->y = y;
+  c->z = z;
 }
 
 void STDMETHODCALLTYPE CommandList::IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) {
@@ -151,16 +196,8 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
   if (dsv) D3D12MTL_ERR("OMSetRenderTargets: depth/stencil views are not implemented yet; ignored");
 }
 
-void CommandList::flush_root_args() {
-  if (!gfx_root_dirty_) return;
-  auto *c = emit<d3dmtl_cmd_set_root_args>(D3DMTL_CMD_SET_ROOT_ARGS, gfx_root_bytes_.size());
-  c->size = (uint32_t)gfx_root_bytes_.size();
-  if (c->size) memcpy(c + 1, gfx_root_bytes_.data(), c->size);
-  gfx_root_dirty_ = false;
-}
-
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
-  flush_root_args();
+  flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);
   c->primitive = primitive_;
   c->vertex_count = vertices;

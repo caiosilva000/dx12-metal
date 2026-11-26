@@ -29,3 +29,9 @@ constexpr uint32_t Depth16Unorm = 250;
 constexpr uint32_t Depth32Float = 252;
 constexpr uint32_t Depth32Float_Stencil8 = 260;
 } // namespace d3d12mtl::mtlfmt
+
+// MTLTextureType raw values (asserted in backend.mm).
+namespace d3d12mtl::mtltex {
+constexpr uint32_t Type1D = 0, Type1DArray = 1, Type2D = 2, Type2DArray = 3, Type2DMultisample = 4, TypeCube = 5,
+                   TypeCubeArray = 6, Type3D = 7, Type2DMultisampleArray = 8;
+} // namespace d3d12mtl::mtltex
