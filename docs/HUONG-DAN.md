@@ -1,0 +1,46 @@
+# Hướng dẫn chơi game Steam bằng dx12-metal (tiếng Việt)
+
+## Đã làm sẵn cho bạn
+
+- Hai "công cụ tương thích" (Steam Play tool) đã được cài vào Steam (không cần quyền admin):
+  - **Metal via Direct3D 11 (DXMT, stable)**: chế độ **ổn định**. Game chạy bằng Direct3D 11 → Metal.
+    Expedition 33 chạy được, không văng (khoảng 9–10 khung hình/giây, cấu hình Low, 1728×1117).
+  - **D3D12 -> Metal 4 (dx12-metal, experimental)**: lớp D3D12 → Metal 4 của chúng ta. **Còn thử
+    nghiệm**: Expedition 33 vào được game nhưng hiện vẫn văng sau vài khung hình.
+- Cài đặt đồ hoạ của Expedition 33 đã được hạ xuống Low, cửa sổ 1728×1117 (bản cũ được lưu
+  thành `GameUserSettings.ini.bak`).
+
+## Cách chơi (làm một lần)
+
+1. **Thoát Steam hoàn toàn** rồi mở lại **theo cách bạn vẫn mở để dùng NotProton** (NotProton
+   cần được bật thì Steam mới hiện mục Compatibility cho game Windows).
+2. Trong Thư viện (Library): chuột phải **Clair Obscur: Expedition 33** → **Properties** →
+   **Compatibility**.
+3. Tích **Force the use of a specific Steam Play compatibility tool** và chọn
+   **Metal via Direct3D 11 (DXMT, stable)**.
+4. Bấm **Play**. Lần đầu sẽ chậm hơn (dựng prefix, biên dịch shader).
+
+Muốn thử lớp DX12 của chúng ta thì chọn **D3D12 -> Metal 4 (dx12-metal, experimental)** ở bước 3.
+
+## Nếu có lỗi
+
+- Nhật ký (log): `~/projects/protium-release/logs/1903340.log` và
+  `~/projects/protium-release/logs/steam-tool.log`.
+- Cài lại các công cụ (ví dụ sau khi Steam cập nhật):
+
+```bash
+~/dx12-metal/tools/install_steam_tool.sh
+```
+
+- Chạy thử không cần Steam bấm Play (Steam vẫn phải đang mở và đăng nhập):
+
+```bash
+~/dx12-metal/tools/run_game.sh 1903340
+```
+
+## Lưu ý
+
+- Máy M1 không có phép toán nguyên tử 64-bit trên GPU, thứ mà Nanite của Unreal Engine 5 cần.
+  Vì vậy chế độ DX12 phải bỏ qua một số shader, và đây là lý do chính khiến nó chưa ổn định.
+- Prefix (ổ C: ảo) của game nằm riêng ở `~/projects/protium-release/compatdata/1903340`,
+  không đụng tới dữ liệu của NotProton.

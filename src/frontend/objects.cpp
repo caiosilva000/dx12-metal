@@ -43,7 +43,10 @@ HRESULT Resource::init() {
     a.device = device()->handle();
     a.size = std::max<UINT64>(desc_.Width, 1);
     a.storage = storage;
-    if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
+    if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) {
+      D3D12MTL_ERR("buffer of %llu bytes (storage %u): backend allocation failed", (unsigned long long)a.size, storage);
+      return E_OUTOFMEMORY;
+    }
     handle_ = a.buffer;
     gpu_va_ = a.gpu_address;
     cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
@@ -102,7 +105,11 @@ HRESULT Resource::init() {
   // Textures stay private even in CPU-visible heaps: D3D12 maps those only for
   // WriteToSubresource/ReadFromSubresource, which go through copies here.
   a.storage = D3DMTL_STORAGE_PRIVATE;
-  if (backend_call(D3DMTL_CALL_TEXTURE_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
+  if (backend_call(D3DMTL_CALL_TEXTURE_CREATE, &a) != D3DMTL_OK) {
+    D3D12MTL_ERR("texture %llux%u x%u, format %u, %u mips, flags %#x: backend creation failed", (unsigned long long)desc_.Width,
+                 desc_.Height, desc_.DepthOrArraySize, desc_.Format, desc_.MipLevels, desc_.Flags);
+    return E_OUTOFMEMORY;
+  }
   handle_ = a.texture;
   resource_id_ = a.resource_id;
   return S_OK;
@@ -225,7 +232,10 @@ HRESULT DescriptorHeap::init() {
   a.device = device()->handle();
   a.size = bytes;
   a.storage = D3DMTL_STORAGE_SHARED;
-  if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
+  if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) {
+    D3D12MTL_ERR("buffer of %llu bytes: backend allocation failed", (unsigned long long)a.size);
+    return E_OUTOFMEMORY;
+  }
   buffer_ = a.buffer;
   cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
   gpu_ = a.gpu_address;

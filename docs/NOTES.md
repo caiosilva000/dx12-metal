@@ -20,13 +20,34 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   logs GPU errors (an aborted command buffer otherwise just leaves fences unsignaled).
   `D3D12MTL_TRACE_SYNC=1` logs submits, queue Signal/Wait and CPU fence signals; a CPU fence
   wait taking ≥10 s is always logged.
+- **ClearUnorderedAccessViewUint/Float** implemented (buffer + texture UAVs; a side table maps
+  each UAV's CPU descriptor address to its view). It was a stub: UE's virtual texture feedback
+  hash table (`BuildFeedbackHashTableCS`) was never cleared, its insert loop spun, and the GPU
+  timed out (MTL4CommandQueueError 1) every few frames. Fixed; test in `m3_formats`.
+- **Still crashing (not fixed)**: the render thread reads null+8 at
+  `SandFall-Win64-Shipping.exe+2B56EE6`, a few frames in. Disassembly: a virtual call (slot 3) on
+  an allocator at `this+0x598` of a stack object (most likely FRDGBuilder allocating a pooled
+  buffer, desc fields 0x50/0x54/0x58 = bytes per element, count, usage) returns null. None of
+  our D3D12 calls fail before it (allocation failures and missing QI interfaces are logged now).
+  Not affected by `r.VT.EnableFeedback=0`, resolution, or GPU timeouts. Suspect: a buffer sized
+  from GPU results that placeholder pipelines (64-bit atomics) never produce. Next step: get
+  the buffer desc at the crash (debugger under FEX), or test with Nanite off.
+- **DX11 path works**: Protium's own runtime (DXMT d3d11 + its dxgi) with `-dx11` runs the game
+  without crashing: 1236 frames in 120 s (~9–10 fps, 1728×1117, Low), with ~115k query flushes
+  per frame in DXMT's stats (occlusion queries; likely the bottleneck). Our dxgi.dll cannot
+  serve DXMT's d3d11 (it wants DXMT's private adapter interface), so DX11 mode uses Protium's
+  runtime instead of runtime-d3d12mtl.
 - **Steam Play tool** `d3d12-metal` (`tools/steam-tool`, installed by
   `tools/install_steam_tool.sh` into `~/Library/Application Support/Steam/compatibilitytools.d`,
   no admin rights): `to_oslist "macos"` like NotProton (whose Steam hook lists such tools);
   runs Protium's `steamplay-launch` with `WINE_INSTALL=runtime-d3d12mtl`, its own prefix under
   `~/projects/protium-release/compatdata/<appid>`, `D3D12MTL_ATOMIC64=1` by default. Log:
   `~/projects/protium-release/logs/<appid>.log`. Steam reads the folder at start-up: restart
-  Steam, then Properties → Compatibility → "D3D12 → Metal 4 (dx12-metal)".
+  Steam, then Properties → Compatibility. Two tools are installed: "D3D12 -> Metal 4
+  (dx12-metal, experimental)" (`D3D12METAL_MODE=dx12`) and "Metal via Direct3D 11 (DXMT,
+  stable)" (`dx11`: Protium's runtime, `-dx11` appended to the game's arguments).
+- Game settings in our prefix lowered to Low, windowed 1728×1117 (backup:
+  `GameUserSettings.ini.bak`): Epic at 3456×2234 is far beyond an M1 Pro.
 
 ## 2026-11-26 — M3 compatibility pass: what engines call on start-up and every frame
 

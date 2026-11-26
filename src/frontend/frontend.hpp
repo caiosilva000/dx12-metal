@@ -2,6 +2,7 @@
 // touches the GPU goes through backend_call() as described in include/d3d12mtl_abi.h.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
+#include <typeinfo>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -90,6 +91,12 @@ public:
       // Every implemented interface is on one single-inheritance chain, so they share `this`.
       *ppv = static_cast<IUnknown *>(this);
       return S_OK;
+    }
+    if (log_enabled()) {
+      const GUID &g = riid;
+      D3D12MTL_LOG("QueryInterface: no {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} on %s", (unsigned long)g.Data1,
+                   g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6],
+                   g.Data4[7], typeid(*this).name());
     }
     return E_NOINTERFACE;
   }
