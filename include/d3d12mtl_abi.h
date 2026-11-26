@@ -404,6 +404,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_CLEAR_DSV,            /* struct d3dmtl_cmd_clear_dsv */
   D3DMTL_CMD_EXECUTE_INDIRECT,     /* struct d3dmtl_cmd_execute_indirect */
   D3DMTL_CMD_FILL_U64,             /* struct d3dmtl_cmd_fill_u64 */
+  D3DMTL_CMD_CLEAR_UAV,            /* struct d3dmtl_cmd_clear_uav */
 };
 
 struct d3dmtl_cmd_header {
@@ -620,6 +621,19 @@ struct d3dmtl_cmd_fill_u64 {
   uint64_t dst_offset;
   uint64_t value, step;
   uint32_t count, stride;
+};
+
+/* ClearUnorderedAccessView*: fill a buffer range, or one mip level (slices first_slice..+num_slices,
+ * all depth planes) of a texture, with a repeated element of pattern_size bytes (1..16). */
+struct d3dmtl_cmd_clear_uav {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle dst;
+  uint64_t offset, size;           /* buffer: byte range */
+  uint32_t is_texture, level;
+  uint32_t first_slice, num_slices;
+  uint32_t width, height, depth;   /* texture: size of the level */
+  uint32_t pattern_size;
+  uint8_t pattern[16];
 };
 
 /* The one entry point of the backend. */

@@ -239,7 +239,7 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
 
   [q->mtl waitForDrawable:drawable];
   id<MTL4CommandBuffer> cbs[] = {cb};
-  [q->mtl commit:cbs count:1];
+  [q->mtl commit:cbs count:1 options:commit_options(q)];
   [q->mtl signalDrawable:drawable];
   [drawable present];
   q->submits++;

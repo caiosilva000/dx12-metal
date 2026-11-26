@@ -1,3 +1,4 @@
+#include <atomic>
 // d3d12mtl backend: root signatures and pipelines through Apple's Metal Shader Converter.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
@@ -378,6 +379,26 @@ MTLColorWriteMask write_mask(uint32_t d3d) {
   return m;
 }
 
+// A shader this GPU cannot run (MSC or Metal reject it for a missing hardware feature): hand back a
+// placeholder PSO instead of failing, since engines treat a failed PSO as fatal. Its draws and
+// dispatches are skipped. Off with D3D12MTL_STRICT_PSO=1.
+std::atomic<uint32_t> pso_counter{0};
+
+bool unsupported_feature(const std::string &err) {
+  static const bool strict = getenv("D3D12MTL_STRICT_PSO") != nullptr;
+  return !strict && (err.find("i64 atomic") != std::string::npos || err.find("Unsupported") != std::string::npos);
+}
+
+uint32_t placeholder_pso(d3dmtl_handle *out, const std::string &err, const char *kind) {
+  static int count;
+  if (count++ < 20) BLOG("%s PSO #%u replaced by a placeholder (%s)", kind, pso_counter + 1, err.c_str());
+  auto *P = new Pipeline;
+  P->placeholder = true;
+  P->id = ++pso_counter;
+  *out = (d3dmtl_handle)(uintptr_t)P;
+  return D3DMTL_OK;
+}
+
 } // namespace
 
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
@@ -392,10 +413,12 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   std::vector<std::pair<std::string, uint32_t>> inputs;
   if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
                &inputs)) {
+    if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error)) {
+    if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
@@ -458,6 +481,8 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   NSError *nserr = nil;
   id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
   if (!pso) {
+    std::string e = nserr.localizedDescription.UTF8String;
+    if (unsupported_feature(e)) return placeholder_pso(&a->pso, e, "graphics");
     set_error(a->error, sizeof(a->error), std::string("render pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
   }
@@ -477,7 +502,8 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
     P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
   }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
-  BLOG("graphics PSO: vs %s, ps %s", vsName.UTF8String, psName ? psName.UTF8String : "(none)");
+  P->id = ++pso_counter;
+  BLOG("graphics PSO #%u: vs %s, ps %s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)");
   return D3DMTL_OK;
 }
 
@@ -496,6 +522,7 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   NSString *name = nil;
   uint32_t threads[3] = {1, 1, 1};
   if (!convert(d, rs, (const void *)(uintptr_t)a->cs, a->cs_size, IRShaderStageCompute, &lib, &name, error, threads)) {
+    if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "compute");
     set_error(a->error, sizeof(a->error), "compute shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
@@ -508,6 +535,8 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   NSError *nserr = nil;
   id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&nserr];
   if (!pso) {
+    std::string e = nserr.localizedDescription.UTF8String;
+    if (unsupported_feature(e)) return placeholder_pso(&a->pso, e, "compute");
     set_error(a->error, sizeof(a->error), std::string("compute pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
   }
@@ -516,7 +545,8 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   P->threads = MTLSizeMake(threads[0], threads[1], threads[2]);
   memcpy(a->threads, threads, sizeof(threads));
   a->pso = (d3dmtl_handle)(uintptr_t)P;
-  BLOG("compute PSO %s, numthreads %u,%u,%u", name.UTF8String, threads[0], threads[1], threads[2]);
+  P->id = ++pso_counter;
+  BLOG("compute PSO #%u %s, numthreads %u,%u,%u", P->id, name.UTF8String, threads[0], threads[1], threads[2]);
   return D3DMTL_OK;
 }
 

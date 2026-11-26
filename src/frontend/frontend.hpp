@@ -60,6 +60,17 @@ struct FormatInfo {
   uint32_t block;      // 1, or 4 for 4x4 block-compressed formats
 };
 FormatInfo format_info(DXGI_FORMAT f);
+
+// What ClearUnorderedAccessView* needs about a UAV, recorded by CreateUnorderedAccessView under the
+// descriptor's CPU address (descriptors themselves hold only GPU addresses).
+struct UavInfo {
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // view format (UNKNOWN: raw/structured buffer)
+  uint64_t offset = 0, size = 0;            // buffer: byte range
+  uint32_t level = 0, first_slice = 0, num_slices = 1;
+};
+bool find_uav(uint64_t cpu_address, UavInfo *out);
+// Packs a clear value into one element of `format`; returns its size in bytes (0: unsupported).
+uint32_t pack_clear_value(DXGI_FORMAT format, const void *values, bool is_float, uint8_t out[16]);
 uint32_t vertex_format(DXGI_FORMAT f); // MTLVertexFormat, 0 = unsupported
 bool is_depth_format(uint32_t mtl_format);
 bool has_stencil(uint32_t mtl_format);
@@ -339,6 +350,14 @@ public:
   void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *) override {}
   void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
   void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                      ID3D12Resource *pResource, const UINT Values[4], UINT NumRects,
+                                                      const D3D12_RECT *pRects) override;
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                       ID3D12Resource *pResource, const FLOAT Values[4], UINT NumRects,
+                                                       const D3D12_RECT *pRects) override;
+  void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *, const D3D12_DISCARD_REGION *) override {}
+  void clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const void *values, bool is_float);
   void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex,
                                           UINT NumQueries, ID3D12Resource *pDestinationBuffer,
                                           UINT64 AlignedDestinationBufferOffset) override;

@@ -8,6 +8,9 @@
 #include "../common/stages.hpp"
 
 #include <algorithm>
+#include <vector>
+#include <string>
+#include <map>
 #include <cstring>
 
 using namespace d3d12mtl::backend;
@@ -126,9 +129,28 @@ private:
 
 // ---- command stream replay ----
 
+// What a submit did, for the GPU error log: counts and the pipelines used (D3D12MTL_TRACE_SYNC).
+struct SubmitSummary {
+  uint32_t draws = 0, dispatches = 0, indirect = 0;
+  std::vector<uint32_t> psos;
+  void use(const Pipeline *p) {
+    if (!p || !d3d12mtl::backend::trace_sync()) return;
+    if (std::find(psos.begin(), psos.end(), p->id) == psos.end() && psos.size() < 200) psos.push_back(p->id);
+  }
+  std::string str() const {
+    std::string s = std::to_string(draws) + " draws, " + std::to_string(dispatches) + " dispatches, " +
+                    std::to_string(indirect) + " indirect; PSOs";
+    for (uint32_t id : psos) s += " " + std::to_string(id);
+    return s;
+  }
+};
+
 class Replayer {
 public:
-  Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up) : queue_(q), cb_(cb), up_(up) {}
+  Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
+      : sum_(sum ? sum : &own_sum_), queue_(q), cb_(cb), up_(up) {}
+  SubmitSummary own_sum_;
+  SubmitSummary *sum_;
 
   void stream(const uint8_t *p, uint64_t size) {
     // D3D12 makes resource states decay/promote at ExecuteCommandLists boundaries; every
@@ -304,10 +326,53 @@ private:
                            size:(uint64_t)c->count * c->stride];
       break;
     }
+    case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     default:
       BERR("unknown command op %u", h->op);
       break;
     }
+  }
+
+  // Upload memory holding `bytes` bytes of the repeated pattern.
+  void pattern_block(const d3dmtl_cmd_clear_uav *c, uint64_t bytes, id<MTLBuffer> *buf, uint64_t *off) {
+    void *cpu = nullptr;
+    up_.alloc_in(bytes, 16, &cpu, buf, off);
+    auto *p = static_cast<uint8_t *>(cpu);
+    uint32_t ps = std::max<uint32_t>(1, std::min<uint32_t>(c->pattern_size, 16));
+    for (uint64_t i = 0; i < bytes; i += ps) memcpy(p + i, c->pattern, (size_t)std::min<uint64_t>(ps, bytes - i));
+  }
+
+  void clear_uav(const d3dmtl_cmd_clear_uav *c) {
+    uint32_t ps = std::max<uint32_t>(1, std::min<uint32_t>(c->pattern_size, 16));
+    if (!c->is_texture) {
+      if (!c->size) return;
+      id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
+      bool same = true;
+      for (uint32_t i = 1; i < ps; i++) same &= c->pattern[i] == c->pattern[0];
+      if (same) {
+        [compute() fillBuffer:dst range:NSMakeRange(c->offset, c->size) value:c->pattern[0]];
+        return;
+      }
+      uint64_t block = std::min<uint64_t>(c->size, (1u << 20) / ps * ps);
+      id<MTLBuffer> src = nil;
+      uint64_t off = 0;
+      pattern_block(c, block, &src, &off);
+      for (uint64_t done = 0; done < c->size; done += block)
+        [compute() copyFromBuffer:src sourceOffset:off toBuffer:dst destinationOffset:c->offset + done
+                             size:std::min<uint64_t>(block, c->size - done)];
+      return;
+    }
+    id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dst);
+    uint64_t row = (uint64_t)c->width * ps, plane = row * c->height;
+    // One depth plane at a time keeps the upload small for 3D textures.
+    id<MTLBuffer> src = nil;
+    uint64_t off = 0;
+    pattern_block(c, plane, &src, &off);
+    for (uint32_t s = 0; s < std::max<uint32_t>(1, c->num_slices); s++)
+      for (uint32_t z = 0; z < c->depth; z++)
+        [compute() copyFromBuffer:src sourceOffset:off sourceBytesPerRow:row sourceBytesPerImage:plane
+                       sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:tex
+                 destinationSlice:c->first_slice + s destinationLevel:c->level destinationOrigin:MTLOriginMake(0, 0, z)];
   }
 
   void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
@@ -421,6 +486,7 @@ private:
   // a draw needs except its parameters.
   bool prepare_draw() {
     if (!gfx_.pso) { BERR("draw without a pipeline state"); return false; }
+    if (gfx_.pso->placeholder) return false;
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
     uint32_t w = 1, h = 1;
     rt_size(&w, &h);
@@ -483,6 +549,8 @@ private:
 
   void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
     if (!prepare_draw()) return;
+    sum_->draws++;
+    sum_->use(gfx_.pso);
     // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
     // (20 bytes) at index 4, and a uint16 at index 5: 0 = non-indexed, else MTLIndexType + 1.
     void *cpu = nullptr;
@@ -521,6 +589,8 @@ private:
 
   void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
     if (!c->max_count || !c->args_va) return;
+    sum_->indirect++;
+    sum_->use(c->kind == D3DMTL_EI_DISPATCH ? cmp_.pso : gfx_.pso);
     bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
     uint64_t root_src = dispatch ? cmp_.root_args : gfx_.root_args;
     uint32_t root_size = dispatch ? cmp_.root_size : gfx_.root_size;
@@ -566,6 +636,7 @@ private:
     }
 
     if (dispatch) {
+      if (cmp_.pso && cmp_.pso->placeholder) return;
       if (!cmp_.pso || !cmp_.pso->compute) { BERR("ExecuteIndirect dispatch without a compute pipeline"); return; }
       id<MTL4ComputeCommandEncoder> enc = compute();
       if (cmp_.pso_dirty) {
@@ -617,6 +688,9 @@ private:
   }
 
   void dispatch_compute(const d3dmtl_cmd_dispatch *c) {
+    if (cmp_.pso && cmp_.pso->placeholder) return;
+    sum_->dispatches++;
+    sum_->use(cmp_.pso);
     if (!cmp_.pso || !cmp_.pso->compute) { BERR("dispatch without a compute pipeline state"); return; }
     id<MTL4ComputeCommandEncoder> enc = compute();
     if (cmp_.pso_dirty) {
@@ -792,27 +866,62 @@ uint32_t queue_destroy(d3dmtl_handle_arg *a) {
   return D3DMTL_OK;
 }
 
+bool trace_sync_impl() {
+  static const bool on = getenv("D3D12MTL_TRACE_SYNC") != nullptr;
+  return on;
+}
+
+// GPU errors (faults, timeouts) only reach us through commit feedback: log the first ones, since
+// an aborted command buffer leaves the fences after it unsignaled and the game waiting forever.
+std::mutex summaries_lock;
+std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
+
+MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
+  MTL4CommitOptions *o = [MTL4CommitOptions new];
+  uint64_t submit = q->submits + 1;
+  if (sum && trace_sync_impl()) {
+    std::lock_guard<std::mutex> g(summaries_lock);
+    summaries[{q, submit}] = sum->str();
+    if (submit > 300) summaries.erase(summaries.begin(), summaries.lower_bound({q, submit - 300}));
+  }
+  [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+    static std::atomic<int> errors{0};
+    if (!fb.error || errors++ >= 20) return;
+    std::string what;
+    {
+      std::lock_guard<std::mutex> g(summaries_lock);
+      auto it = summaries.find({q, submit});
+      if (it != summaries.end()) what = it->second;
+    }
+    BERR("GPU error on queue %p submit %llu: %s (code %ld), GPU time %.3f s; %s", (void *)q, (unsigned long long)submit,
+         fb.error.localizedDescription.UTF8String, (long)fb.error.code, fb.GPUEndTime - fb.GPUStartTime, what.c_str());
+  }];
+  return o;
+}
+
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
+  SubmitSummary sum;
   {
     Uploader up(q);
     auto *streams = reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams);
     for (uint32_t i = 0; i < a->count; i++) {
-      Replayer r(q, cb, up);
+      Replayer r(q, cb, up, &sum);
       r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size);
     }
   } // Uploader returns its chunks tagged with this submit's timeline value
   [cb endCommandBuffer];
   q->device->commit_residency(); // after replay: upload chunks may have been created
   id<MTL4CommandBuffer> cbs[] = {cb};
-  [q->mtl commit:cbs count:1];
+  [q->mtl commit:cbs count:1 options:commit_options_impl(q, &sum)];
   q->submits++;
   [q->mtl signalEvent:q->timeline value:q->submits];
   q->allocators.push_back({alloc, q->submits});
+  if (trace_sync_impl()) BLOG("queue %p submit %llu (%u lists)", (void *)q, (unsigned long long)q->submits, a->count);
   return D3DMTL_OK;
 }
 
@@ -820,6 +929,7 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
   return D3DMTL_OK;
 }
 
@@ -827,6 +937,8 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   [q->mtl waitForEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
+                         (unsigned long long)borrow<id<MTLSharedEvent>>(a->event).signaledValue);
   return D3DMTL_OK;
 }
 
@@ -896,6 +1008,7 @@ uint32_t event_value(d3dmtl_event_op *a) {
 
 uint32_t event_signal_cpu(d3dmtl_event_op *a) {
   borrow<id<MTLSharedEvent>>(a->event).signaledValue = a->value;
+  if (trace_sync_impl()) BLOG("CPU signal event %llx = %llu", (unsigned long long)a->event, (unsigned long long)a->value);
   return D3DMTL_OK;
 }
 
@@ -903,7 +1016,11 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
   id<MTLSharedEvent> e = borrow<id<MTLSharedEvent>>(a->event);
   uint64_t timeout = a->timeout_ms;
   if (timeout == UINT64_MAX) {
-    while (![e waitUntilSignaledValue:a->value timeoutMS:1000]) {}
+    int seconds = 0;
+    while (![e waitUntilSignaledValue:a->value timeoutMS:1000])
+      if (++seconds == 10 || (trace_sync_impl() && seconds == 3))
+        BERR("CPU wait for event %llx >= %llu has taken %d s (value is %llu)", (unsigned long long)a->event,
+             (unsigned long long)a->value, seconds, (unsigned long long)e.signaledValue);
     return D3DMTL_OK;
   }
   return [e waitUntilSignaledValue:a->value timeoutMS:timeout] ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
@@ -955,6 +1072,8 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 } // namespace
 
 namespace d3d12mtl::backend {
+MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q); }
+bool trace_sync() { return trace_sync_impl(); }
 // D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.
 uint32_t sampler_create(d3dmtl_sampler_create *a) {
   Device *d = dev(a->device);

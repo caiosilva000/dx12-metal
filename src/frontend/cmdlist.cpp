@@ -5,6 +5,7 @@
 #include "../common/stages.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace d3d12mtl {
 
@@ -483,6 +484,186 @@ void STDMETHODCALLTYPE CommandList::CopyResource(ID3D12Resource *pDst, ID3D12Res
     CopyTextureRegion(&t, 0, 0, 0, &s, nullptr);
   }
   (void)dst;
+}
+
+} // namespace d3d12mtl
+
+// ---- ClearUnorderedAccessView* ----------------------------------------------------------------
+namespace d3d12mtl {
+namespace {
+
+enum class Kind { Float, Unorm, Snorm, Uint, Sint };
+struct Layout {
+  uint8_t bits[4];
+  uint8_t channels;
+  Kind kind;
+  bool bgra;
+};
+
+bool layout_of(DXGI_FORMAT f, Layout *l) {
+  auto set = [&](std::initializer_list<int> b, Kind k, bool bgra = false) {
+    int i = 0;
+    for (int x : b) l->bits[i++] = (uint8_t)x;
+    l->channels = (uint8_t)i;
+    l->kind = k;
+    l->bgra = bgra;
+    return true;
+  };
+  switch (f) {
+  case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_UINT: return set({32, 32, 32, 32}, Kind::Uint);
+  case DXGI_FORMAT_R32G32B32A32_FLOAT: return set({32, 32, 32, 32}, Kind::Float);
+  case DXGI_FORMAT_R32G32B32A32_SINT: return set({32, 32, 32, 32}, Kind::Sint);
+  case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R32G32B32_UINT: return set({32, 32, 32}, Kind::Uint);
+  case DXGI_FORMAT_R32G32B32_FLOAT: return set({32, 32, 32}, Kind::Float);
+  case DXGI_FORMAT_R32G32B32_SINT: return set({32, 32, 32}, Kind::Sint);
+  case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_UINT: return set({16, 16, 16, 16}, Kind::Uint);
+  case DXGI_FORMAT_R16G16B16A16_FLOAT: return set({16, 16, 16, 16}, Kind::Float);
+  case DXGI_FORMAT_R16G16B16A16_UNORM: return set({16, 16, 16, 16}, Kind::Unorm);
+  case DXGI_FORMAT_R16G16B16A16_SNORM: return set({16, 16, 16, 16}, Kind::Snorm);
+  case DXGI_FORMAT_R16G16B16A16_SINT: return set({16, 16, 16, 16}, Kind::Sint);
+  case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_UINT: return set({32, 32}, Kind::Uint);
+  case DXGI_FORMAT_R32G32_FLOAT: return set({32, 32}, Kind::Float);
+  case DXGI_FORMAT_R32G32_SINT: return set({32, 32}, Kind::Sint);
+  case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UINT: return set({10, 10, 10, 2}, Kind::Uint);
+  case DXGI_FORMAT_R10G10B10A2_UNORM: return set({10, 10, 10, 2}, Kind::Unorm);
+  case DXGI_FORMAT_R11G11B10_FLOAT: return set({11, 11, 10}, Kind::Float);
+  case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UINT: return set({8, 8, 8, 8}, Kind::Uint);
+  case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return set({8, 8, 8, 8}, Kind::Unorm);
+  case DXGI_FORMAT_R8G8B8A8_SNORM: return set({8, 8, 8, 8}, Kind::Snorm);
+  case DXGI_FORMAT_R8G8B8A8_SINT: return set({8, 8, 8, 8}, Kind::Sint);
+  case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    return set({8, 8, 8, 8}, Kind::Unorm, true);
+  case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_UINT: return set({16, 16}, Kind::Uint);
+  case DXGI_FORMAT_R16G16_FLOAT: return set({16, 16}, Kind::Float);
+  case DXGI_FORMAT_R16G16_UNORM: return set({16, 16}, Kind::Unorm);
+  case DXGI_FORMAT_R16G16_SNORM: return set({16, 16}, Kind::Snorm);
+  case DXGI_FORMAT_R16G16_SINT: return set({16, 16}, Kind::Sint);
+  case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_UINT: return set({32}, Kind::Uint);
+  case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT: return set({32}, Kind::Float);
+  case DXGI_FORMAT_R32_SINT: return set({32}, Kind::Sint);
+  case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UINT: return set({8, 8}, Kind::Uint);
+  case DXGI_FORMAT_R8G8_UNORM: return set({8, 8}, Kind::Unorm);
+  case DXGI_FORMAT_R8G8_SNORM: return set({8, 8}, Kind::Snorm);
+  case DXGI_FORMAT_R8G8_SINT: return set({8, 8}, Kind::Sint);
+  case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UINT: return set({16}, Kind::Uint);
+  case DXGI_FORMAT_R16_FLOAT: return set({16}, Kind::Float);
+  case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM: return set({16}, Kind::Unorm);
+  case DXGI_FORMAT_R16_SNORM: return set({16}, Kind::Snorm);
+  case DXGI_FORMAT_R16_SINT: return set({16}, Kind::Sint);
+  case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UINT: return set({8}, Kind::Uint);
+  case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_A8_UNORM: return set({8}, Kind::Unorm);
+  case DXGI_FORMAT_R8_SNORM: return set({8}, Kind::Snorm);
+  case DXGI_FORMAT_R8_SINT: return set({8}, Kind::Sint);
+  default: return false;
+  }
+}
+
+// float -> small float with `mant` mantissa bits and 5 exponent bits (half, 11- and 10-bit
+// floats); sign kept only when `sign`. Rounds toward zero, flushes denormals.
+uint32_t small_float(float v, int mant, bool sign) {
+  uint32_t u;
+  memcpy(&u, &v, 4);
+  uint32_t s = u >> 31, e = (u >> 23) & 0xff, m = u & 0x7fffff;
+  if (!sign && s) return 0;
+  uint32_t out;
+  if (e == 0xff) out = (0x1f << mant) | (m ? 1 : 0);
+  else {
+    int ne = (int)e - 127 + 15;
+    if (ne >= 0x1f) out = 0x1f << mant;
+    else if (ne <= 0) out = 0;
+    else out = ((uint32_t)ne << mant) | (m >> (23 - mant));
+  }
+  return sign ? (out | (s << (mant + 5))) : out;
+}
+
+} // namespace
+
+uint32_t pack_clear_value(DXGI_FORMAT format, const void *values, bool is_float, uint8_t out[16]) {
+  const uint32_t *u = static_cast<const uint32_t *>(values);
+  const float *f = static_cast<const float *>(values);
+  memset(out, 0, 16);
+  if (format == DXGI_FORMAT_UNKNOWN) { // raw/structured: the first value as a 32-bit word
+    memcpy(out, &u[0], 4);
+    return 4;
+  }
+  Layout l;
+  if (!layout_of(format, &l)) return 0;
+  uint64_t lo = 0, hi = 0;
+  int pos = 0;
+  for (int c = 0; c < l.channels; c++) {
+    int src = l.bgra && c < 3 ? 2 - c : c;
+    int bits = l.bits[c];
+    uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
+    uint64_t v = 0;
+    if (!is_float) v = u[src] & mask; // integer clears write the low bits as they are
+    else {
+      float x = f[src];
+      switch (l.kind) {
+      case Kind::Float:
+        if (bits == 32) { uint32_t b; memcpy(&b, &x, 4); v = b; }
+        else v = small_float(x, bits == 16 ? 10 : bits - 5, bits == 16);
+        break;
+      case Kind::Unorm: v = (uint64_t)(std::clamp(x, 0.0f, 1.0f) * (float)mask + 0.5f); break;
+      case Kind::Snorm: {
+        float m = (float)(mask >> 1);
+        v = (uint64_t)(int64_t)(std::clamp(x, -1.0f, 1.0f) * m + (x >= 0 ? 0.5f : -0.5f)) & mask;
+        break;
+      }
+      case Kind::Uint: v = x <= 0 ? 0 : (uint64_t)x & mask; break;
+      case Kind::Sint: v = (uint64_t)(int64_t)x & mask; break;
+      }
+    }
+    if (pos < 64) {
+      lo |= v << pos;
+      if (pos + bits > 64) hi |= v >> (64 - pos);
+    } else hi |= v << (pos - 64);
+    pos += bits;
+  }
+  uint32_t bytes = (uint32_t)(pos + 7) / 8;
+  memcpy(out, &lo, 8);
+  memcpy(out + 8, &hi, 8);
+  return bytes;
+}
+
+void CommandList::clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const void *values, bool is_float) {
+  auto *r = static_cast<Resource *>(res);
+  UavInfo u;
+  if (!r || !find_uav(cpu.ptr, &u)) {
+    D3D12MTL_ERR("ClearUnorderedAccessView: unknown descriptor; not cleared");
+    return;
+  }
+  auto *c = emit<d3dmtl_cmd_clear_uav>(D3DMTL_CMD_CLEAR_UAV);
+  c->dst = r->handle();
+  c->pattern_size = pack_clear_value(r->is_buffer() ? u.format : u.format, values, is_float, c->pattern);
+  if (!c->pattern_size) {
+    D3D12MTL_ERR("ClearUnorderedAccessView: format %u not supported; cleared to zero", u.format);
+    c->pattern_size = std::max<uint32_t>(1, format_info(u.format).bytes);
+  }
+  if (r->is_buffer()) {
+    c->offset = u.offset;
+    c->size = u.size;
+    return;
+  }
+  const auto &d = r->desc();
+  c->is_texture = 1;
+  c->level = u.level;
+  c->first_slice = u.first_slice;
+  c->num_slices = u.num_slices;
+  c->width = std::max<uint32_t>(1, (uint32_t)(d.Width >> u.level));
+  c->height = std::max<uint32_t>(1, d.Height >> u.level);
+  c->depth = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max<uint32_t>(1, d.DepthOrArraySize >> u.level) : 1;
+}
+
+void STDMETHODCALLTYPE CommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                                 ID3D12Resource *res, const UINT values[4], UINT,
+                                                                 const D3D12_RECT *) {
+  clear_uav(cpu, res, values, false); // rects: the whole view is cleared
+}
+
+void STDMETHODCALLTYPE CommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                                                  ID3D12Resource *res, const FLOAT values[4], UINT,
+                                                                  const D3D12_RECT *) {
+  clear_uav(cpu, res, values, true);
 }
 
 } // namespace d3d12mtl

@@ -114,9 +114,15 @@ struct Pipeline {
   id<MTLDepthStencilState> depth_stencil;  // graphics (nil = depth/stencil off)
   id<MTLComputePipelineState> compute;     // compute
   MTLSize threads = MTLSizeMake(1, 1, 1);  // compute: numthreads
+  // The shader cannot run on this GPU (64-bit atomics on Apple7): the PSO exists so the game
+  // keeps going, and its draws and dispatches are skipped.
+  bool placeholder = false;
+  uint32_t id = 0; // creation order, in the log ("PSO #id")
 };
 using GraphicsPipeline = Pipeline;
 
+MTL4CommitOptions *commit_options(Queue *q);
+bool trace_sync();
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);

@@ -4,6 +4,30 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-26 — Expedition 33 (UE 5.4) on d3d12mtl; Steam Play tool
+
+- **UE 5.4 picks Direct3D 12 only with**: export ordinal 102 (`D3D12GetDebugInterface` etc. by
+  ordinal, 101–108), shader model 6.6, resource binding tier 3, feature level 12_0, and
+  **64-bit atomics** (OPTIONS9/11). Otherwise it falls back to D3D11. Apple7 (M1) has no 64-bit
+  atomics at all, so `D3D12MTL_ATOMIC64=1` (experiment) claims them anyway.
+- **Placeholder pipelines**: a shader MSC or Metal rejects for a missing hardware feature
+  ("Unsupported i64 atomic operation for given target": Nanite, virtual shadow maps) now gets a
+  PSO object whose draws/dispatches are skipped, instead of `E_INVALIDARG`. UE dereferenced the
+  failed PSO and crashed its render thread (null+8 read at `SandFall-Win64-Shipping.exe+2B56EE6`),
+  then hung in its crash handler (`RtlpWaitForCriticalSection` timeouts in the log were that
+  hang, not our bug). `D3D12MTL_STRICT_PSO=1` restores failing.
+- **GPU error reporting**: every commit carries `MTL4CommitOptions` with a feedback handler that
+  logs GPU errors (an aborted command buffer otherwise just leaves fences unsignaled).
+  `D3D12MTL_TRACE_SYNC=1` logs submits, queue Signal/Wait and CPU fence signals; a CPU fence
+  wait taking ≥10 s is always logged.
+- **Steam Play tool** `d3d12-metal` (`tools/steam-tool`, installed by
+  `tools/install_steam_tool.sh` into `~/Library/Application Support/Steam/compatibilitytools.d`,
+  no admin rights): `to_oslist "macos"` like NotProton (whose Steam hook lists such tools);
+  runs Protium's `steamplay-launch` with `WINE_INSTALL=runtime-d3d12mtl`, its own prefix under
+  `~/projects/protium-release/compatdata/<appid>`, `D3D12MTL_ATOMIC64=1` by default. Log:
+  `~/projects/protium-release/logs/<appid>.log`. Steam reads the folder at start-up: restart
+  Steam, then Properties → Compatibility → "D3D12 → Metal 4 (dx12-metal)".
+
 ## 2026-11-26 — M3 compatibility pass: what engines call on start-up and every frame
 
 - **Interfaces**: Device up to `ID3D12Device9`, `ID3D12GraphicsCommandList6`, `ID3D12Resource2`,

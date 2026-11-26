@@ -1,0 +1,26 @@
+#!/bin/bash
+# Steam Play compatibility tool "d3d12-metal": runs a Windows game with Protium's Wine and launcher,
+# but with d3d12.dll/dxgi.dll replaced by dx12-metal (Direct3D 12 straight to Metal 4).
+# Steam calls "<this> <verb> <game.exe> [args...]". Installed by tools/install_steam_tool.sh.
+conf="$(dirname "$0")/d3d12-metal.conf"
+[ -f "$conf" ] && . "$conf"
+R=${D3D12METAL_ROOT:-$HOME/projects/protium-release}
+verb=${1:-}; shift || true
+appid=${SteamAppId:-${SteamGameId:-0}}
+data=$R/compatdata/$appid
+case $verb in
+    getcompatpath) printf '%s\n' "$data"; exit 0 ;;
+    waitforexitandrun|run)
+        mkdir -p "$data" "$R/logs"
+        # our own prefix, never the one Steam or another tool made for this game
+        export STEAM_COMPAT_DATA_PATH=$data
+        export WINE_INSTALL=$R/runtime-d3d12mtl PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
+        export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
+        export D3D12MTL_LOG=${D3D12MTL_LOG:-1}
+        # Unreal Engine 5 needs 64-bit atomics for Direct3D 12 and has no other working path
+        # here; shaders that really use them get placeholder pipelines (Apple7 has none).
+        export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
+        { echo "=== $(date '+%F %T') d3d12-metal $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+        exec "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ;;
+    *) exit 0 ;;
+esac

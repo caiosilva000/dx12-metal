@@ -11,12 +11,21 @@
 #include "../common/formats.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 
 namespace d3d12mtl {
 
 namespace {
 
 d3dmtl_descriptor *slot(D3D12_CPU_DESCRIPTOR_HANDLE h) { return reinterpret_cast<d3dmtl_descriptor *>(h.ptr); }
+
+std::mutex uav_lock;
+std::unordered_map<uint64_t, UavInfo> uav_table;
+void remember_uav(D3D12_CPU_DESCRIPTOR_HANDLE h, const UavInfo &u) {
+  std::lock_guard<std::mutex> g(uav_lock);
+  uav_table[h.ptr] = u;
+}
 
 uint32_t float_bits(float f) {
   uint32_t u;
@@ -168,6 +177,14 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return;
     write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
                       desc->Buffer.StructureByteStride, desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true);
+    UavInfo u;
+    bool typed = !desc->Buffer.StructureByteStride && !(desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
+    uint32_t elem = desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride
+                    : typed ? format_info(desc->Format).bytes : 4;
+    u.format = typed ? desc->Format : DXGI_FORMAT_UNKNOWN;
+    u.offset = desc->Buffer.FirstElement * elem;
+    u.size = (uint64_t)desc->Buffer.NumElements * elem;
+    remember_uav(dest, u);
     return;
   }
 
@@ -196,6 +213,12 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     }
   }
   if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl)) write_texture(d, id, 0);
+  UavInfo u;
+  u.format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;
+  u.level = lvl;
+  u.first_slice = sl0;
+  u.num_slices = nsl;
+  remember_uav(dest, u);
 }
 
 void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
@@ -242,6 +265,14 @@ void STDMETHODCALLTYPE Device::CopyDescriptors(UINT ndst, const D3D12_CPU_DESCRI
     if (doff == dsize) { di++; doff = 0; }
     if (soff == ssize) { si++; soff = 0; }
   }
+}
+
+bool find_uav(uint64_t cpu_address, UavInfo *out) {
+  std::lock_guard<std::mutex> g(uav_lock);
+  auto it = uav_table.find(cpu_address);
+  if (it == uav_table.end()) return false;
+  *out = it->second;
+  return true;
 }
 
 } // namespace d3d12mtl

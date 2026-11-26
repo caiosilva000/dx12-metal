@@ -3,6 +3,8 @@
 //     other data) and writes RWBuffer<float4> (R32G32B32A32_FLOAT UAV).
 //  2. Block compression: an 8x8 BC1 texture (four solid red blocks) uploaded through a
 //     block-aware footprint and sampled into a 16x16 target; every pixel must be red.
+//  3. ClearUnorderedAccessView: typed (R32_UINT) and raw buffer views, and a float clear of an
+//     R16G16B16A16_FLOAT texture.
 #include "test_common.hpp"
 #include "formats_cs.h"
 #include "texture_ps.h"
@@ -171,6 +173,77 @@ int main() {
   const uint8_t *q = m + rfp.Offset;
   CHECK(badpx == 0, "BC1 texture sampled: pixel %u,%u,%u,%u (%u wrong of 256)", q[0], q[1], q[2], q[3], badpx);
   readback->Unmap(0, nullptr);
+
+  // ---- 3. UAV clears ----
+  {
+    ID3D12Resource *buf = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 1024, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    ID3D12Resource *tex = nullptr;
+    HR(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&tex));
+    D3D12_DESCRIPTOR_HEAP_DESC chd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    ID3D12DescriptorHeap *cpu_heap = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&chd, __uuidof(ID3D12DescriptorHeap), (void **)&cpu_heap));
+    D3D12_CPU_DESCRIPTOR_HANDLE h0 = cpu_start(cpu_heap), h1 = {h0.ptr + inc}, h2 = {h0.ptr + 2 * inc};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.Buffer.FirstElement = 16; // bytes 64..127
+    ud.Buffer.NumElements = 16;
+    g.dev->CreateUnorderedAccessView(buf, nullptr, &ud, h0);
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    ud.Buffer.FirstElement = 64; // bytes 256..319
+    g.dev->CreateUnorderedAccessView(buf, nullptr, &ud, h1);
+    g.dev->CreateUnorderedAccessView(tex, nullptr, nullptr, h2);
+    g.begin();
+    const UINT zero[4] = {}, u1[4] = {0x12345678u}, u2[4] = {0xabcdu};
+    const FLOAT fv[4] = {1.0f, 0.5f, -2.0f, 0.0f};
+    D3D12_GPU_DESCRIPTOR_HANDLE none = {};
+    g.list->ClearUnorderedAccessViewUint(none, h0, buf, zero, 0, nullptr); // overwritten next
+    ud.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+    g.list->ClearUnorderedAccessViewUint(none, h0, buf, u1, 0, nullptr);
+    g.list->ClearUnorderedAccessViewUint(none, h1, buf, u2, 0, nullptr);
+    g.list->ClearUnorderedAccessViewFloat(none, h2, tex, fv, 0, nullptr);
+    D3D12_RESOURCE_BARRIER tb[2] = {};
+    for (int i = 0; i < 2; i++) {
+      tb[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      tb[i].Transition = {i ? tex : buf, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_COPY_SOURCE};
+    }
+    g.list->ResourceBarrier(2, tb);
+    g.list->CopyBufferRegion(readback, 0, buf, 0, 1024);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT tfp = {};
+    g.dev->GetCopyableFootprints(&td, 0, 1, 2048, &tfp, nullptr, nullptr, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION tdst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    tdst.PlacedFootprint = tfp;
+    D3D12_TEXTURE_COPY_LOCATION tsrc = {tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    g.list->CopyTextureRegion(&tdst, 0, 0, 0, &tsrc, nullptr);
+    g.submit_and_wait();
+    uint8_t *mm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&mm));
+    const uint32_t *w = reinterpret_cast<const uint32_t *>(mm);
+    UINT badw = 0;
+    for (UINT i = 16; i < 32; i++) badw += w[i] != 0x12345678u;
+    for (UINT i = 64; i < 80; i++) badw += w[i] != 0xabcdu;
+    CHECK(badw == 0, "UAV clears of typed and raw buffer views: %08x %08x (%u wrong of 32)", w[16], w[64], badw);
+    const uint16_t *t = reinterpret_cast<const uint16_t *>(mm + tfp.Offset);
+    // half: 1.0 = 0x3c00, 0.5 = 0x3800, -2.0 = 0xc000, 0 = 0
+    UINT badt = 0;
+    for (UINT y = 0; y < 4; y++)
+      for (UINT x = 0; x < 4; x++) {
+        const uint16_t *px = reinterpret_cast<const uint16_t *>(mm + tfp.Offset + y * tfp.Footprint.RowPitch) + x * 4;
+        badt += px[0] != 0x3c00 || px[1] != 0x3800 || px[2] != 0xc000 || px[3] != 0;
+      }
+    CHECK(badt == 0, "UAV float clear of an RGBA16F texture: %04x %04x %04x %04x (%u wrong of 16)", t[0], t[1], t[2], t[3], badt);
+    readback->Unmap(0, nullptr);
+    cpu_heap->Release();
+    tex->Release();
+    buf->Release();
+  }
 
   for (auto *o : {(IUnknown *)rtv_heap, (IUnknown *)rt, (IUnknown *)upload, (IUnknown *)bc, (IUnknown *)gpso, (IUnknown *)groot,
                   (IUnknown *)heap, (IUnknown *)readback, (IUnknown *)dst, (IUnknown *)src, (IUnknown *)cpso, (IUnknown *)croot})
