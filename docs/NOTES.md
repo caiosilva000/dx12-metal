@@ -24,7 +24,19 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   each UAV's CPU descriptor address to its view). It was a stub: UE's virtual texture feedback
   hash table (`BuildFeedbackHashTableCS`) was never cleared, its insert loop spun, and the GPU
   timed out (MTL4CommandQueueError 1) every few frames. Fixed; test in `m3_formats`.
-- **Still crashing (not fixed)**: the render thread reads null+8 at
+- **Crash found: UE's RDG transient allocator.** A crash inspector (`D3D12MTL_CRASHDUMP=1`,
+  vectored handler in `src/wine/pe_main.cpp`: registers, memory, and the UTF-16 name RDG keeps
+  at `[rbx+8]`) showed the null comes from the transient allocator's CreateBuffer for
+  `Nanite.MainAndPostCandididateClustersBuffer` (4 B × 33,554,432 = 128 MB raw UAV); none of our
+  D3D12 calls was made or failed. With `-rdgtransientallocator=0` (UE command-line switch) the
+  game runs on our D3D12 at 3456×2234: 1200+ presents in 150 s, no GPU errors, no crash.
+  **`-dpcvars=` does not exist in this build** (an earlier "fixed" run with it was luck; the
+  crash is intermittent). The DX12 Steam tool passes `-rdgtransientallocator=0` to Unreal games
+  (executable under `Binaries/Win64`). Our placed resources do not alias heap memory anyway, so
+  the transient allocator buys nothing on d3d12mtl yet. Why UE's allocator refuses a 128 MB
+  buffer (exactly the 128 MB default minimum heap size) is not known; real fix together with
+  MTLHeap-backed placed resources.
+- (Earlier analysis of the crash, kept for reference:) the render thread reads null+8 at
   `SandFall-Win64-Shipping.exe+2B56EE6`, a few frames in. Disassembly: a virtual call (slot 3) on
   an allocator at `this+0x598` of a stack object (most likely FRDGBuilder allocating a pooled
   buffer, desc fields 0x50/0x54/0x58 = bytes per element, count, usage) returns null. None of

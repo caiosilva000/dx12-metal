@@ -6,7 +6,9 @@
   - **Metal via Direct3D 11 (DXMT, stable)**: chế độ **ổn định**. Game chạy bằng Direct3D 11 → Metal.
     Expedition 33 chạy được, không văng (khoảng 9–10 khung hình/giây, cấu hình Low, 1728×1117).
   - **D3D12 -> Metal 4 (dx12-metal, experimental)**: lớp D3D12 → Metal 4 của chúng ta. **Còn thử
-    nghiệm**: Expedition 33 vào được game nhưng hiện vẫn văng sau vài khung hình.
+    nghiệm**: Expedition 33 đã chạy 5 phút không văng (công cụ tự thêm `-rdgtransientallocator=0`
+    cho game Unreal). Một số shader Nanite bị bỏ qua nên hình có thể thiếu chi tiết; chưa ai
+    nhìn tận mắt hình ảnh ở chế độ này.
 - Cài đặt đồ hoạ của Expedition 33 đã được hạ xuống Low, cửa sổ 1728×1117 (bản cũ được lưu
   thành `GameUserSettings.ini.bak`).
 
