@@ -46,6 +46,13 @@ Muốn thử lớp DX12 của chúng ta thì chọn **D3D12 -> Metal 4 (dx12-met
 ~/dx12-metal/tools/run_game.sh 1903340
 ```
 
+## Bộ nhớ (RAM)
+
+- Mặc định game được giữ quanh **80% RAM** của máy (bộ nhớ đồ hoạ tự co lại khi game dùng nhiều).
+  Đổi tỉ lệ bằng biến `D3D12MTL_RAM_PERCENT` (ví dụ 70), đặt trong file
+  `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`
+  dưới dạng `export D3D12MTL_RAM_PERCENT=70`.
+
 ## Lưu ý
 
 - Máy M1 không có phép toán nguyên tử 64-bit trên GPU, thứ mà Nanite của Unreal Engine 5 cần.
