@@ -4,6 +4,7 @@
 // Owns every Metal object. Entered only through d3d12mtl_backend_call() (include/d3d12mtl_abi.h).
 // Built with ARC.
 #include "backend.hpp"
+#import <QuartzCore/QuartzCore.h>
 #include "../common/formats.hpp"
 #include "../common/stages.hpp"
 
@@ -133,6 +134,7 @@ private:
 // What a submit did, for the GPU error log: counts and the pipelines used (D3D12MTL_TRACE_SYNC).
 struct SubmitSummary {
   uint32_t draws = 0, dispatches = 0, indirect = 0;
+  uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0;
   std::vector<const Pipeline *> psos;
   void use(const Pipeline *p) {
     if (!p || psos.size() >= 64) return;
@@ -208,11 +210,22 @@ private:
     switch (h->op) {
     case D3DMTL_CMD_BARRIER: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
-      // M1: a barrier ends the encoder; the next encoder begins with a queue barrier.
-      end_encoder();
-      pending_after_ |= (MTLStages)c->after_stages;
-      pending_before_ |= (MTLStages)c->before_stages;
-      pending_vis_ |= (MTL4VisibilityOptions)c->visibility;
+      // A barrier inside the current encoder orders its earlier and later commands; work of
+      // earlier encoders is already ordered by the queue barrier every encoder starts with.
+      // Ending the encoder instead (as before) cost a render pass's tile load/store and a full
+      // GPU drain per D3D12 barrier.
+      if (kind_ == Kind::Compute) {
+        const MTLStages st = MTLStageDispatch | MTLStageBlit;
+        [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        sum_->barriers++;
+      } else {
+        // Render passes: Metal cannot wait for fragment work inside a pass (tile-based GPUs), so
+        // the pass ends and the next encoder starts with the barrier.
+        end_encoder();
+        pending_after_ |= (MTLStages)c->after_stages;
+        pending_before_ |= (MTLStages)c->before_stages;
+        pending_vis_ |= (MTL4VisibilityOptions)c->visibility;
+      }
       break;
     }
     case D3DMTL_CMD_CLEAR_RTV: clear_rtv(reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)); break;
@@ -512,6 +525,7 @@ private:
       noattach_w_ = noattach_h_ = 0;
     }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
+    sum_->render_encoders++;
     kind_ = Kind::Render;
     apply_pending_barrier(render_);
     [render_ setArgumentTable:queue_->args atStages:MTLRenderStageVertex | MTLRenderStageFragment];
@@ -628,6 +642,7 @@ private:
   void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
     if (!c->max_count || !c->args_va) return;
     sum_->indirect++;
+    sum_->ei_commands += c->max_count;
     sum_->use(c->kind == D3DMTL_EI_DISPATCH ? cmp_.pso : gfx_.pso);
     bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
     uint64_t root_src = dispatch ? cmp_.root_args : gfx_.root_args;
@@ -663,15 +678,31 @@ private:
         pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
         pp->patch[k * 3 + 2] = c->patches[k].size;
       }
-      end_encoder();
-      id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
-      apply_pending_barrier(enc);
-      [enc setComputePipelineState:queue_->ei_prepare];
-      [queue_->aux_args setAddress:params atIndex:0];
-      [enc setArgumentTable:queue_->aux_args];
-      [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-      [enc endEncoding];
-      // apply_pending_barrier of the next encoder orders it after this one.
+      if (dispatch) {
+        // Indirect dispatches: the pre-pass runs in the same compute encoder, ordered by
+        // in-encoder barriers (an encoder of its own per ExecuteIndirect was the costliest
+        // thing in a UE frame).
+        id<MTL4ComputeCommandEncoder> enc = compute();
+        const MTLStages st = MTLStageDispatch | MTLStageBlit;
+        [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        [enc setComputePipelineState:queue_->ei_prepare];
+        [queue_->aux_args setAddress:params atIndex:0];
+        [enc setArgumentTable:queue_->aux_args];
+        [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        [enc setArgumentTable:queue_->args];
+        cmp_.pso_dirty = true;
+      } else {
+        end_encoder();
+        id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+        apply_pending_barrier(enc);
+        [enc setComputePipelineState:queue_->ei_prepare];
+        [queue_->aux_args setAddress:params atIndex:0];
+        [enc setArgumentTable:queue_->aux_args];
+        [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        // apply_pending_barrier of the next encoder orders it after this one.
+      }
       act_base = act_out;
       act_stride = 32;
     }
@@ -759,7 +790,9 @@ private:
       pending_vis_ |= MTL4VisibilityOptionDevice;
     }
     encoders_++;
+    sum_->encoders++;
     if (pending_after_) {
+      sum_->barriers++;
       [enc barrierAfterQueueStages:pending_after_ beforeStages:pending_before_ visibilityOptions:pending_vis_];
       pending_after_ = 0;
       pending_before_ = 0;
@@ -919,6 +952,39 @@ bool trace_sync_impl() {
 
 // GPU errors (faults, timeouts) only reach us through commit feedback: log the first ones, since
 // an aborted command buffer leaves the fences after it unsignaled and the game waiting forever.
+bool profile_on() {
+  static const bool on = getenv("D3D12MTL_PROFILE") != nullptr;
+  return on;
+}
+
+// D3D12MTL_PROFILE=1: every 2 s of submits, log GPU time and what the submits contained, plus the
+// slowest submit of the period.
+void profile_record(double gpu_s, const SubmitSummary &s) {
+  static std::mutex m;
+  static double total = 0, worst = 0, t0 = 0;
+  static uint64_t n = 0, enc = 0, renc = 0, bar = 0, draws = 0, disp = 0, ei = 0, eic = 0;
+  static std::string worst_what;
+  std::lock_guard<std::mutex> g(m);
+  if (gpu_s < 0 || gpu_s > 100) gpu_s = 0;
+  total += gpu_s; n++; enc += s.encoders; renc += s.render_encoders; bar += s.barriers; draws += s.draws;
+  disp += s.dispatches; ei += s.indirect; eic += s.ei_commands;
+  if (gpu_s > worst) {
+    worst = gpu_s;
+    worst_what = std::to_string(s.encoders) + " enc (" + std::to_string(s.render_encoders) + " render), " +
+                 std::to_string(s.barriers) + " barriers, " + s.str();
+    if (worst_what.size() > 700) worst_what.resize(700);
+  }
+  double now = CACurrentMediaTime();
+  if (!t0) t0 = now;
+  if (now - t0 < 2.0) return;
+  BLOG("profile %.1fs: %llu submits, GPU %.1f ms busy (%.0f%%), %llu encoders (%llu render), %llu barriers, %llu draws, "
+       "%llu dispatches, %llu ExecuteIndirect (%llu commands); slowest submit %.1f ms: %s",
+       now - t0, (unsigned long long)n, total * 1000, 100 * total / (now - t0), (unsigned long long)enc,
+       (unsigned long long)renc, (unsigned long long)bar, (unsigned long long)draws, (unsigned long long)disp,
+       (unsigned long long)ei, (unsigned long long)eic, worst * 1000, worst_what.c_str());
+  total = worst = 0; n = enc = renc = bar = draws = disp = ei = eic = 0; t0 = now;
+}
+
 std::mutex summaries_lock;
 std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 
@@ -930,7 +996,9 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     summaries[{q, submit}] = sum->str();
     if (submit > 300) summaries.erase(summaries.begin(), summaries.lower_bound({q, submit - 300}));
   }
+  SubmitSummary copy = sum ? *sum : SubmitSummary{};
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+    if (profile_on()) profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
     static std::atomic<int> errors{0};
     if (!fb.error || errors++ >= 20) return;
     std::string what;
