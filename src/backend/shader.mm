@@ -513,6 +513,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   P->id = ++pso_counter;
+  P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
   BLOG("graphics PSO #%u: vs %s, ps %s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)");
   return D3DMTL_OK;
 }
@@ -556,6 +557,7 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   memcpy(a->threads, threads, sizeof(threads));
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   P->id = ++pso_counter;
+  P->name = name.UTF8String;
   BLOG("compute PSO #%u %s, numthreads %u,%u,%u", P->id, name.UTF8String, threads[0], threads[1], threads[2]);
   return D3DMTL_OK;
 }

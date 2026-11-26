@@ -88,6 +88,33 @@ struct Queue {
     return [device->mtl newCommandAllocator];
   }
 
+  // Frees finished upload chunks beyond what steady state needs: every oversized one (a big
+  // one-off upload) and the rest once more than 256 MB sit idle. Called after each submit.
+  void trim_chunks() {
+    uint64_t completed = timeline.signaledValue, idle = 0;
+    for (size_t i = chunks.size(); i-- > 0;) {
+      if (chunks[i].done_at > completed) continue;
+      uint64_t len = chunks[i].buf.length;
+      if (len > kUploadChunk || idle + len > (256ull << 20)) {
+        device->remove(chunks[i].buf);
+        chunks.erase(chunks.begin() + i);
+      } else {
+        idle += len;
+      }
+    }
+    if (allocators.size() > 64) {
+      for (size_t i = allocators.size(); i-- > 0 && allocators.size() > 64;)
+        if (allocators[i].done_at <= completed) allocators.erase(allocators.begin() + i);
+    }
+  }
+
+  // Keeps the CPU at most `ahead` submits in front of the GPU, so a stalled GPU does not let
+  // upload memory and command buffers pile up without bound.
+  void throttle(uint64_t ahead = 64) {
+    if (submits <= ahead) return;
+    [timeline waitUntilSignaledValue:submits - ahead timeoutMS:20000];
+  }
+
   id<MTLBuffer> acquire_chunk(uint64_t min_size) {
     uint64_t completed = timeline.signaledValue;
     for (size_t i = 0; i < chunks.size(); i++) {
@@ -118,6 +145,7 @@ struct Pipeline {
   // keeps going, and its draws and dispatches are skipped.
   bool placeholder = false;
   uint32_t samples = 1; // graphics: raster sample count
+  std::string name;  // shader entry points, for GPU error reports
   uint32_t id = 0; // creation order, in the log ("PSO #id")
 };
 using GraphicsPipeline = Pipeline;

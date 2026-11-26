@@ -133,15 +133,16 @@ private:
 // What a submit did, for the GPU error log: counts and the pipelines used (D3D12MTL_TRACE_SYNC).
 struct SubmitSummary {
   uint32_t draws = 0, dispatches = 0, indirect = 0;
-  std::vector<uint32_t> psos;
+  std::vector<const Pipeline *> psos;
   void use(const Pipeline *p) {
-    if (!p || !d3d12mtl::backend::trace_sync()) return;
-    if (std::find(psos.begin(), psos.end(), p->id) == psos.end() && psos.size() < 200) psos.push_back(p->id);
+    if (!p || psos.size() >= 64) return;
+    if (!psos.empty() && psos.back() == p) return;
+    if (std::find(psos.begin(), psos.end(), p) == psos.end()) psos.push_back(p);
   }
   std::string str() const {
     std::string s = std::to_string(draws) + " draws, " + std::to_string(dispatches) + " dispatches, " +
                     std::to_string(indirect) + " indirect; PSOs";
-    for (uint32_t id : psos) s += " " + std::to_string(id);
+    for (const Pipeline *p : psos) s += " #" + std::to_string(p->id) + " " + p->name;
     return s;
   }
 };
@@ -635,9 +636,10 @@ private:
     uint64_t act_base = c->args_va + c->action_offset, act_stride = c->stride;
     uint64_t root_base = 0;
 
-    if (c->count_va || c->num_patches) {
-      // GPU pre-pass: per command i, copy (or zero, past the count) the action arguments into a
-      // packed array, and build its top-level argument buffer from the current one + patches.
+    {
+      // GPU pre-pass: per command i, copy (or zero, past the count, or when out of D3D12's limits)
+      // the action arguments into a packed array, and build its top-level argument buffer from
+      // the current one + patches.
       if (!root_src) {
         void *cpu = nullptr;
         root_src = up_.alloc(16, 16, &cpu);
@@ -650,10 +652,12 @@ private:
         uint64_t src, count, act_out, root_src, root_out;
         uint32_t stride, max, act_off, act_words, root_size, npatch;
         uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
+        uint32_t kind; // 0 draw, 1 draw indexed, 2 dispatch
       } *pp;
       uint64_t params = up_.alloc(sizeof(Params), 16, (void **)&pp);
       *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
-             act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {}};
+             act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {},
+             dispatch ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
       for (uint32_t k = 0; k < pp->npatch; k++) {
         pp->patch[k * 3 + 0] = c->patches[k].src_offset;
         pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
@@ -832,7 +836,7 @@ NSString *const kEiPrepareSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "struct Params { ulong src, count, act_out, root_src, root_out; uint stride, max, act_off, act_words, root_size, npatch;\n"
-"  uint patch[48]; };\n"
+"  uint patch[48]; uint kind; };\n"
 "kernel void ei_prepare(constant Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
 "  if (i >= p.max) return;\n"
 "  uint n = p.count ? min(*(device const uint *)p.count, p.max) : p.max;\n"
@@ -840,6 +844,11 @@ NSString *const kEiPrepareSource = @
 "  device uint *act = (device uint *)(p.act_out + (ulong)i * 32);\n"
 "  for (uint k = 0; k < p.act_words; k++)\n"
 "    act[k] = i < n ? ((device const uint *)(cmd + p.act_off))[k] : 0u;\n"
+"  // Arguments past D3D12's limits (garbage from a skipped producer pass) would keep the GPU\n"
+"  // busy until the system kills the work: such commands are dropped.\n"
+"  bool bad = p.kind == 2u ? (act[0] > 65535u || act[1] > 65535u || act[2] > 65535u)\n"
+"                          : (act[0] > (1u << 26) || act[1] > (1u << 24));\n"
+"  if (bad) for (uint k = 0; k < p.act_words; k++) act[k] = 0u;\n"
 "  if (p.root_size) {\n"
 "    device uchar *r = (device uchar *)(p.root_out + (ulong)i * p.root_size);\n"
 "    device const uchar *t = (device const uchar *)p.root_src;\n"
@@ -916,7 +925,7 @@ std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
   MTL4CommitOptions *o = [MTL4CommitOptions new];
   uint64_t submit = q->submits + 1;
-  if (sum && trace_sync_impl()) {
+  if (sum) {
     std::lock_guard<std::mutex> g(summaries_lock);
     summaries[{q, submit}] = sum->str();
     if (submit > 300) summaries.erase(summaries.begin(), summaries.lower_bound({q, submit - 300}));
@@ -939,6 +948,7 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
+  q->throttle();
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
@@ -958,6 +968,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   q->submits++;
   [q->mtl signalEvent:q->timeline value:q->submits];
   q->allocators.push_back({alloc, q->submits});
+  q->trim_chunks();
   if (trace_sync_impl()) BLOG("queue %p submit %llu (%u lists)", (void *)q, (unsigned long long)q->submits, a->count);
   return D3DMTL_OK;
 }
