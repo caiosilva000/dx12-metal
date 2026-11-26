@@ -407,18 +407,20 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   Device *d = dev(a->device);
   auto *rs = reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig);
   std::string error;
+  if (a->skipped_stages & (D3DMTL_STAGE_HS | D3DMTL_STAGE_DS))
+    return placeholder_pso(&a->pso, "tessellation is not implemented", "graphics");
 
   id<MTLLibrary> vsLib = nil, psLib = nil;
   NSString *vsName = nil, *psName = nil;
   std::vector<std::pair<std::string, uint32_t>> inputs;
   if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
                &inputs)) {
-    if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "graphics");
+    if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error)) {
-    if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "graphics");
+    if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
@@ -489,7 +491,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   }
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
-    if (unsupported_feature(e)) return placeholder_pso(&a->pso, e, "graphics");
+    if (unsupported_feature(e) || a->skipped_stages) return placeholder_pso(&a->pso, e, "graphics");
     set_error(a->error, sizeof(a->error), std::string("render pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
   }

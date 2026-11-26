@@ -259,6 +259,13 @@ struct d3dmtl_depth_stencil {
   uint32_t front[4], back[4];
 };
 
+/* Graphics stages d3d12mtl does not translate yet (d3dmtl_graphics_pso_create.skipped_stages). With
+ * hull/domain shaders the PSO is a placeholder (its draws are skipped); with a geometry shader the
+ * VS -> PS pipeline is tried and becomes a placeholder if Metal refuses it. */
+#define D3DMTL_STAGE_HS 1u
+#define D3DMTL_STAGE_DS 2u
+#define D3DMTL_STAGE_GS 4u
+
 struct d3dmtl_graphics_pso_create {
   d3dmtl_handle device;
   d3dmtl_handle rootsig;
@@ -272,7 +279,7 @@ struct d3dmtl_graphics_pso_create {
   uint32_t alpha_to_coverage;
   struct d3dmtl_blend_rt blend[D3DMTL_MAX_RTS];
   uint32_t num_elements;
-  uint32_t pad2;
+  uint32_t skipped_stages;        /* D3DMTL_STAGE_HS/DS/GS: shaders given but not translated */
   uint64_t elements;              /* pointer to struct d3dmtl_input_element[num_elements] */
   struct d3dmtl_depth_stencil depth_stencil;
   d3dmtl_handle pso;              /* out */

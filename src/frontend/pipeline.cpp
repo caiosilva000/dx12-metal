@@ -333,13 +333,18 @@ HRESULT PipelineState::init() {
     return E_INVALIDARG;
   }
   desc_.pRootSignature = nullptr; // do not keep a dangling pointer around
-  if (d.HS.BytecodeLength || d.DS.BytecodeLength || d.GS.BytecodeLength)
-    D3D12MTL_ERR("PSO: hull/domain/geometry shaders are not implemented yet; ignored");
+  uint32_t skipped = (d.HS.BytecodeLength ? D3DMTL_STAGE_HS : 0) | (d.DS.BytecodeLength ? D3DMTL_STAGE_DS : 0) |
+                     (d.GS.BytecodeLength ? D3DMTL_STAGE_GS : 0);
+  if (skipped) {
+    static int n;
+    if (n++ < 10) D3D12MTL_ERR("PSO: hull/domain/geometry shaders are not implemented yet (stages %#x)", skipped);
+  }
   if (d.StreamOutput.NumEntries) D3D12MTL_ERR("PSO: stream output is not supported; ignored");
 
   d3dmtl_graphics_pso_create a = {};
   a.device = device()->handle();
   a.rootsig = root_->handle();
+  a.skipped_stages = skipped;
   a.vs = (uint64_t)(uintptr_t)d.VS.pShaderBytecode;
   a.vs_size = d.VS.BytecodeLength;
   a.ps = (uint64_t)(uintptr_t)d.PS.pShaderBytecode;
