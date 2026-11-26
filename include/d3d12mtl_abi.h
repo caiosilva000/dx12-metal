@@ -87,6 +87,8 @@ struct d3dmtl_device_create {
   uint32_t gpu_family_apple;      /* highest N with MTLGPUFamilyAppleN supported */
   uint32_t pad2;
   uint64_t current_allocated;     /* out: MTLDevice.currentAllocatedSize (process-wide) */
+  uint64_t total_memory;          /* out: physical RAM of the Mac */
+  uint64_t process_footprint;     /* out: this process's physical footprint (all memory, GPU included) */
 };
 
 enum d3dmtl_queue_type { D3DMTL_QUEUE_DIRECT, D3DMTL_QUEUE_COMPUTE, D3DMTL_QUEUE_COPY };

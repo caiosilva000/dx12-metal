@@ -13,6 +13,8 @@
 // waitForDrawable / commit / signalDrawable / present on the presenting queue, after the
 // application's own submissions to it.
 #include "backend.hpp"
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #include <cmath>
 
 #import <QuartzCore/CAMetalLayer.h>
@@ -142,6 +144,12 @@ void fill_adapter(id<MTLDevice> mtl, d3dmtl_device_create *a) {
   a->recommended_working_set = mtl.recommendedMaxWorkingSetSize;
   a->max_buffer_length = mtl.maxBufferLength;
   a->current_allocated = mtl.currentAllocatedSize;
+  uint64_t ram = 0;
+  size_t len = sizeof(ram);
+  if (sysctlbyname("hw.memsize", &ram, &len, nullptr, 0) == 0) a->total_memory = ram;
+  task_vm_info_data_t vm;
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS) a->process_footprint = vm.phys_footprint;
   a->supports_metal4 = [mtl supportsFamily:MTLGPUFamilyMetal4];
   a->argument_buffers_tier = (uint32_t)mtl.argumentBuffersSupport;
   a->gpu_family_apple = 0;

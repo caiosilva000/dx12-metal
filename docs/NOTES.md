@@ -73,6 +73,21 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   **Cutscene videos are magenta**: Protium's FFmpeg (libavcodec 58) has no H.264 decoder and
   Proton's winedmo substitutes a placeholder without `STEAM_COMPAT_TRANSCODED_MEDIA_PATH`;
   not a D3D12 issue (same in DX11 mode). Fix = FFmpeg with H.264 + winedmo change (separate).
+- **Pink image fixed**: the "video" theory was wrong (Proton's placeholder sends black YUY2
+  frames, `10 80 10 80`, verified by tracing the uploads). UE built its colour-grading LUT (a
+  volume texture) through a geometry shader, which we skip; the whole frame went through a
+  garbage LUT. Fix: report `VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation`
+  and support layered RTV/DSVs (renderTargetArrayLength; clears per slice). Verified with
+  back-buffer screenshots (`D3D12MTL_SCREENSHOT_DIR`): the title screen is correct now.
+  Debug aids added: `D3D12MTL_TRACE_PS=<PS name part>` (root CBVs, sampler/texture tables of
+  matching draws, video uploads), `D3D12MTL_DUMP_DIR` (DXIL of matching PSOs, disassemble
+  with build/dxc/bin/dxc -dumpbin), `D3D12MTL_PROFILE` (per-submit GPU time, encoders, barriers).
+- **Performance**: a D3D12 barrier no longer ends a compute encoder (in-encoder barrier);
+  ExecuteIndirect dispatch pre-pass runs in the same encoder. Menu throughput ~1.5–2×.
+  msync not needed: Protium's Wine runs fsync on os_sync_wait_on_address ("fsync: up and
+  running"); the game is GPU-bound anyway.
+- **RAM**: DXGI budget = min(working set / 3, 80% of RAM − the process's non-GPU memory),
+  recomputed per QueryVideoMemoryInfo (`D3D12MTL_RAM_PERCENT`, `D3D12MTL_VRAM_MB`). Menu ≈ 6.6 GB.
 - **"OS Error 260" from Steam**: the game's Launch Options were `MTL_HUD_ENABLED=1 WINEMSYNC=1
   %command%`; Mac Steam then spawns argv[0] = "MTL_HUD_ENABLED=1" ("Failed to spawn process",
   console_log.txt). NotProton's hook rewrites such commands through `/bin/sh -c` only for its own

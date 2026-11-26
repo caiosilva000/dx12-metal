@@ -271,11 +271,26 @@ public:
       // Engines size texture pools from this and back off as CurrentUsage nears it. Unified
       // memory is shared with the game's own RAM, so a third of Metal's recommended working set
       // (D3D12MTL_VRAM_MB overrides) instead of all of it.
-      info->Budget = budget();
-      info->AvailableForReservation = budget() / 2;
       d3dmtl_device_create now = {};
       auto fn = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
-      if (fn && SUCCEEDED(fn(&now))) info->CurrentUsage = now.current_allocated;
+      uint64_t b = budget();
+      if (fn && SUCCEEDED(fn(&now))) {
+        info->CurrentUsage = now.current_allocated;
+        // The whole game should stay under D3D12MTL_RAM_PERCENT (default 80) of the Mac's RAM:
+        // GPU memory gets what is left after the process's other memory, recomputed on every
+        // query, so engines shrink their texture pools as the process grows.
+        char v[8];
+        uint64_t pct = GetEnvironmentVariableA("D3D12MTL_RAM_PERCENT", v, sizeof(v)) ? strtoull(v, nullptr, 10) : 80;
+        if (pct < 30 || pct > 95) pct = 80;
+        if (now.total_memory && now.process_footprint) {
+          uint64_t limit = now.total_memory / 100 * pct;
+          uint64_t other = now.process_footprint > now.current_allocated ? now.process_footprint - now.current_allocated : 0;
+          uint64_t room = limit > other ? limit - other : 0;
+          b = std::min(b, std::max<uint64_t>(room, 1ull << 30));
+        }
+      }
+      info->Budget = b;
+      info->AvailableForReservation = b / 2;
     }
     return S_OK;
   }
