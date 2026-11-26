@@ -1168,6 +1168,22 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
   if (a->usage & D3DMTL_TEX_USAGE_RENDER_TARGET) usage |= MTLTextureUsageRenderTarget;
   if (a->usage & D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW) usage |= MTLTextureUsagePixelFormatView;
+  // UAV-only textures are zero-initialised too (see zero_new_textures), which needs a render
+  // pass: common colour formats get render-target usage for that.
+  if ((usage & MTLTextureUsageShaderWrite) && !(usage & MTLTextureUsageRenderTarget) && a->storage != D3DMTL_STORAGE_SHARED) {
+    switch ((MTLPixelFormat)a->pixel_format) {
+    case MTLPixelFormatR8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR32Float: case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint: case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Float: case MTLPixelFormatRG32Float:
+    case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Uint: case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Uint: case MTLPixelFormatR8Uint:
+      usage |= MTLTextureUsageRenderTarget;
+      break;
+    default:
+      break;
+    }
+  }
   td.usage = usage;
   td.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
