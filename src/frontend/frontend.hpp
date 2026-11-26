@@ -2,6 +2,7 @@
 // touches the GPU goes through backend_call() as described in include/d3d12mtl_abi.h.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
+#include <string>
 #include <typeinfo>
 
 #ifdef _WIN32
@@ -70,6 +71,17 @@ struct UavInfo {
   uint32_t level = 0, first_slice = 0, num_slices = 1;
 };
 bool find_uav(uint64_t cpu_address, UavInfo *out);
+
+// D3D12MTL_TRACE_PS=<substring of a pixel shader's entry name>: draws with a matching pipeline log
+// their root constant buffers and sampler tables (debugging a game's rendering).
+const char *getenv_any(const char *name);
+bool trace_enabled();
+void dbg_register_memory(uint64_t gpu, uint64_t size, const void *cpu);
+void dbg_unregister_memory(uint64_t gpu);
+const uint8_t *dbg_cpu(uint64_t gpu, uint64_t bytes);
+const D3D12_SAMPLER_DESC *dbg_sampler(uint64_t id);
+void dbg_note_texture(uint64_t id, const char *info);
+std::string dbg_texture(uint64_t id);
 // Packs a clear value into one element of `format`; returns its size in bytes (0: unsupported).
 uint32_t pack_clear_value(DXGI_FORMAT format, const void *values, bool is_float, uint8_t out[16]);
 uint32_t vertex_format(DXGI_FORMAT f); // MTLVertexFormat, 0 = unsupported
@@ -239,7 +251,7 @@ struct RtvDescriptor {
   uint32_t level;
   uint32_t slice;
   uint32_t mtl_format;
-  uint32_t pad;
+  uint32_t layers; // slices the view covers (layered rendering when > 1)
 };
 
 class DescriptorHeap final
@@ -409,6 +421,8 @@ private:
 
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
+  const class PipelineState *traced_pso_ = nullptr;
+  void trace_draw();
 };
 
 // ---- root signatures and pipelines (pipeline.cpp) ----
@@ -446,6 +460,9 @@ public:
   ~PipelineState();
   HRESULT init();
   bool is_compute() const { return compute_; }
+  bool traced() const { return traced_; }
+  const std::string &ps_name() const { return ps_name_; }
+  mutable int trace_count = 0;
   d3dmtl_handle handle() const { return handle_; }
   // The SET_PSO record for this pipeline, including encoder-side raster state.
   void fill(d3dmtl_cmd_set_pso *c) const;
@@ -459,6 +476,8 @@ private:
   RootSignature *root_ = nullptr;
   d3dmtl_handle handle_ = 0;
   uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
+  bool traced_ = false;
+  std::string ps_name_;
   float depth_bias_ = 0, depth_bias_slope_ = 0, depth_bias_clamp_ = 0;
 };
 

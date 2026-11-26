@@ -234,7 +234,15 @@ void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource *pResource,
   auto *r = static_cast<Resource *>(pResource);
   d->texture = r->handle();
   d->mtl_format = r->mtl_format();
+  d->layers = r->array_size();
   if (pDesc) {
+    d->layers = 1;
+    switch (pDesc->ViewDimension) {
+    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY: d->layers = pDesc->Texture1DArray.ArraySize; break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY: d->layers = pDesc->Texture2DArray.ArraySize; break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY: d->layers = pDesc->Texture2DMSArray.ArraySize; break;
+    default: break;
+    }
     switch (pDesc->ViewDimension) {
     case D3D12_DSV_DIMENSION_TEXTURE1D: d->level = pDesc->Texture1D.MipSlice; break;
     case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
@@ -246,6 +254,7 @@ void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource *pResource,
     default: break;
     }
   }
+  if (!d->layers || d->slice) d->layers = 1;
 }
 
 void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc,
@@ -256,7 +265,22 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource,
   auto *r = static_cast<Resource *>(pResource);
   d->texture = r->handle();
   d->mtl_format = r->mtl_format();
+  const auto &rd = r->desc();
+  auto depth_at = [&](uint32_t level) { return std::max<uint32_t>(1, rd.DepthOrArraySize >> level); };
+  d->layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? depth_at(0) : r->array_size();
   if (pDesc) {
+    d->layers = 1;
+    switch (pDesc->ViewDimension) {
+    case D3D12_RTV_DIMENSION_TEXTURE1DARRAY: d->layers = pDesc->Texture1DArray.ArraySize; break;
+    case D3D12_RTV_DIMENSION_TEXTURE2DARRAY: d->layers = pDesc->Texture2DArray.ArraySize; break;
+    case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY: d->layers = pDesc->Texture2DMSArray.ArraySize; break;
+    case D3D12_RTV_DIMENSION_TEXTURE3D: {
+      uint32_t w = pDesc->Texture3D.WSize, d0 = depth_at(pDesc->Texture3D.MipSlice);
+      d->layers = w == UINT(-1) ? d0 - std::min(d0, pDesc->Texture3D.FirstWSlice) : w;
+      break;
+    }
+    default: break;
+    }
     switch (pDesc->ViewDimension) {
     case D3D12_RTV_DIMENSION_TEXTURE1D: d->level = pDesc->Texture1D.MipSlice; break;
     case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
@@ -278,9 +302,17 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource,
         d->texture = v;
         d->level = 0;
         if (type != mtltex::Type3D) d->slice = 0;
+        else d->layers = std::max<uint32_t>(1, d->layers);
+        if (type != mtltex::Type3D) d->layers = 1; // a one-slice view
         d->mtl_format = fmt;
       }
     }
+  }
+  if (!d->layers) d->layers = 1;
+  if (d->layers > 1 && d->slice) {
+    static bool once;
+    if (!once) { once = true; D3D12MTL_ERR("layered render target view starting at slice %u: only that slice is bound", d->slice); }
+    d->layers = 1;
   }
 }
 

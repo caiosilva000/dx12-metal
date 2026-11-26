@@ -50,6 +50,9 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   case D3D12_FEATURE_D3D12_OPTIONS: {
     // Read the requested fields first? No: D3D12_OPTIONS is all output.
     FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS, o)
+    // Metal takes the layer and viewport from the vertex stage (render_target_array_index,
+    // viewport_array_index), so engines need no geometry shader for volume/cube rendering.
+    o->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
     // Tier 3: the whole heap is reachable (MSC tables and SM 6.6 heap indexing are bindless).
     o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
     o->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;

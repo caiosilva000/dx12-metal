@@ -11,6 +11,8 @@
 #include "../common/formats.hpp"
 
 #include <algorithm>
+#include <map>
+#include <string>
 #include <mutex>
 #include <unordered_map>
 
@@ -18,6 +20,8 @@ namespace d3d12mtl {
 
 namespace {
 
+std::mutex dbg_lock;
+std::unordered_map<uint64_t, D3D12_SAMPLER_DESC> dbg_samplers;
 d3dmtl_descriptor *slot(D3D12_CPU_DESCRIPTOR_HANDLE h) { return reinterpret_cast<d3dmtl_descriptor *>(h.ptr); }
 
 std::mutex uav_lock;
@@ -161,7 +165,16 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
       return;
     }
   }
-  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl)) write_texture(d, id, min_lod);
+  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl)) {
+    write_texture(d, id, min_lod);
+    if (trace_enabled()) {
+      char info[200];
+      snprintf(info, sizeof(info), "texture %llux%u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u",
+               (unsigned long long)rd.Width, rd.Height, rd.Format, desc ? desc->Format : 0, fmt,
+               desc ? desc->Shader4ComponentMapping : 0, nlvl);
+      dbg_note_texture(id, info);
+    }
+  }
 }
 
 void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID3D12Resource *counter,
@@ -238,6 +251,10 @@ void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D
   a.min_lod = desc->MinLOD;
   a.max_lod = desc->MaxLOD;
   if (backend_call(D3DMTL_CALL_SAMPLER_CREATE, &a) != D3DMTL_OK) return;
+  if (trace_enabled()) {
+    std::lock_guard<std::mutex> g(dbg_lock);
+    dbg_samplers[a.resource_id] = *desc;
+  }
   d->gpu_va = a.resource_id;
   d->metadata = float_bits(desc->MipLODBias);
 }
@@ -273,6 +290,68 @@ bool find_uav(uint64_t cpu_address, UavInfo *out) {
   if (it == uav_table.end()) return false;
   *out = it->second;
   return true;
+}
+
+// ---- debug registries (D3D12MTL_TRACE_PS) ----
+namespace {
+std::map<uint64_t, std::pair<uint64_t, const uint8_t *>> dbg_memory; // GPU address -> (size, CPU pointer)
+} // namespace
+
+// getenv that also sees variables set after a Windows process started (the PE side's getenv
+// reads the CRT's copy). Returns a pointer to static storage per name (debug use only).
+const char *getenv_any(const char *name) {
+  if (const char *v = std::getenv(name)) return v;
+#ifdef _WIN32
+  static std::mutex m;
+  static std::map<std::string, std::string> cache;
+  std::lock_guard<std::mutex> g(m);
+  char buf[256];
+  DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+  if (!n || n >= sizeof(buf)) return nullptr;
+  return (cache[name] = buf).c_str();
+#else
+  return nullptr;
+#endif
+}
+
+bool trace_enabled() {
+  static const bool on = getenv_any("D3D12MTL_TRACE_PS") != nullptr;
+  return on;
+}
+void dbg_register_memory(uint64_t gpu, uint64_t size, const void *cpu) {
+  if (!trace_enabled() || !gpu || !cpu) return;
+  std::lock_guard<std::mutex> g(dbg_lock);
+  dbg_memory[gpu] = {size, (const uint8_t *)cpu};
+}
+void dbg_unregister_memory(uint64_t gpu) {
+  if (!trace_enabled() || !gpu) return;
+  std::lock_guard<std::mutex> g(dbg_lock);
+  dbg_memory.erase(gpu);
+}
+const uint8_t *dbg_cpu(uint64_t gpu, uint64_t bytes) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  auto it = dbg_memory.upper_bound(gpu);
+  if (it == dbg_memory.begin()) return nullptr;
+  --it;
+  if (gpu + bytes > it->first + it->second.first) return nullptr;
+  return it->second.second + (gpu - it->first);
+}
+namespace {
+std::unordered_map<uint64_t, std::string> dbg_textures;
+}
+void dbg_note_texture(uint64_t id, const char *info) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  dbg_textures[id] = info;
+}
+std::string dbg_texture(uint64_t id) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  auto it = dbg_textures.find(id);
+  return it == dbg_textures.end() ? std::string() : it->second;
+}
+const D3D12_SAMPLER_DESC *dbg_sampler(uint64_t id) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  auto it = dbg_samplers.find(id);
+  return it == dbg_samplers.end() ? nullptr : &it->second;
 }
 
 } // namespace d3d12mtl

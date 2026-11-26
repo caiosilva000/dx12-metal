@@ -3,10 +3,13 @@
 //     other data) and writes RWBuffer<float4> (R32G32B32A32_FLOAT UAV).
 //  2. Block compression: an 8x8 BC1 texture (four solid red blocks) uploaded through a
 //     block-aware footprint and sampled into a 16x16 target; every pixel must be red.
+//  5. Layered rendering: SV_RenderTargetArrayIndex from the vertex shader into a 2-slice array.
 //  3. ClearUnorderedAccessView: typed (R32_UINT) and raw buffer views, and a float clear of an
 //     R16G16B16A16_FLOAT texture.
 #include "test_common.hpp"
 #include "formats_cs.h"
+#include "layered_ps.h"
+#include "layered_vs.h"
 #include "texture_ps.h"
 #include "texture_vs.h"
 
@@ -243,6 +246,152 @@ int main() {
     cpu_heap->Release();
     tex->Release();
     buf->Release();
+  }
+
+  // ---- 4. video-frame upload: B8G8R8A8_TYPELESS texture, YUY2 bytes, round trip ----
+  {
+    const UINT W = 960, H = 16;
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_B8G8R8A8_TYPELESS, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    ID3D12Resource *tex = nullptr;
+    HR(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&tex));
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+    UINT64 total = 0;
+    g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
+    ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ);
+    uint8_t *u8 = nullptr;
+    HR(up->Map(0, nullptr, (void **)&u8));
+    for (UINT y = 0; y < H; y++)
+      for (UINT x = 0; x < W; x++) {
+        uint8_t *px = u8 + fp.Offset + y * fp.Footprint.RowPitch + x * 4;
+        px[0] = 0x10; px[1] = 0x80; px[2] = 0x20; px[3] = 0x90; // Y0 U Y1 V
+      }
+    up->Unmap(0, nullptr);
+    g.begin();
+    D3D12_TEXTURE_COPY_LOCATION dst = {tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_TEXTURE_COPY_LOCATION src = {up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    src.PlacedFootprint = fp;
+    g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    g.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION rd = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    rd.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION ts = {tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    g.list->CopyTextureRegion(&rd, 0, 0, 0, &ts, nullptr);
+    g.submit_and_wait();
+    uint8_t *mm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&mm));
+    const uint8_t *q4 = mm + fp.Offset + 5 * fp.Footprint.RowPitch + 100 * 4;
+    UINT badb = 0;
+    for (UINT y = 0; y < H; y++)
+      for (UINT x = 0; x < W; x++) {
+        const uint8_t *px = mm + fp.Offset + y * fp.Footprint.RowPitch + x * 4;
+        badb += px[0] != 0x10 || px[1] != 0x80 || px[2] != 0x20 || px[3] != 0x90;
+      }
+    CHECK(badb == 0, "B8G8R8A8_TYPELESS upload round trip (pitch %u): %02x %02x %02x %02x (%u wrong of %u)",
+          fp.Footprint.RowPitch, q4[0], q4[1], q4[2], q4[3], badb, W * H);
+    readback->Unmap(0, nullptr);
+
+    // Sampled through a B8G8R8A8_UNORM SRV into the RGBA8 target: RGBA = (Y1, U, Y0, V).
+    D3D12_DESCRIPTOR_HEAP_DESC vhd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *vheap = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&vhd, __uuidof(ID3D12DescriptorHeap), (void **)&vheap));
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    g.dev->CreateShaderResourceView(tex, &sv, cpu_start(vheap));
+    g.begin();
+    D3D12_RESOURCE_BARRIER b2[2] = {transition(tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                                    transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+    g.list->ResourceBarrier(2, b2);
+    g.list->SetDescriptorHeaps(1, &vheap);
+    g.list->SetPipelineState(gpso);
+    g.list->SetGraphicsRootSignature(groot);
+    g.list->SetGraphicsRootDescriptorTable(0, gpu_start(vheap));
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp2 = {0, 0, 16, 16, 0, 1};
+    D3D12_RECT sc2 = {0, 0, 16, 16};
+    g.list->RSSetViewports(1, &vp2);
+    g.list->RSSetScissorRects(1, &sc2);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->DrawInstanced(3, 1, 0, 0);
+    D3D12_RESOURCE_BARRIER b3 = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b3);
+    D3D12_TEXTURE_COPY_LOCATION rdst2 = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    rdst2.PlacedFootprint = rfp;
+    D3D12_TEXTURE_COPY_LOCATION rsrc2 = {rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    g.list->CopyTextureRegion(&rdst2, 0, 0, 0, &rsrc2, nullptr);
+    g.submit_and_wait();
+    HR(readback->Map(0, nullptr, (void **)&mm));
+    const uint8_t *s5 = mm + rfp.Offset + 5 * rfp.Footprint.RowPitch + 5 * 4;
+    CHECK(s5[0] == 0x20 && s5[1] == 0x80 && s5[2] == 0x10 && s5[3] == 0x90,
+          "BGRA8 SRV of a typeless texture sampled: RGBA %02x %02x %02x %02x (want 20 80 10 90)", s5[0], s5[1], s5[2], s5[3]);
+    readback->Unmap(0, nullptr);
+    vheap->Release();
+    up->Release();
+    tex->Release();
+  }
+
+  // ---- 5. layered rendering (no geometry shader) ----
+  {
+    ID3D12RootSignature *lroot = make_root_signature(g.dev, {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC lp = pd;
+    lp.pRootSignature = lroot;
+    lp.VS = {layered_vs, layered_vs_len};
+    lp.PS = {layered_ps, layered_ps_len};
+    ID3D12PipelineState *lpso = nullptr;
+    HR(g.dev->CreateGraphicsPipelineState(&lp, __uuidof(ID3D12PipelineState), (void **)&lpso));
+    D3D12_RESOURCE_DESC ad = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 16, 16, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ID3D12Resource *arr = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&arr));
+    D3D12_RENDER_TARGET_VIEW_DESC rv = {};
+    rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    rv.Texture2DArray.ArraySize = 2;
+    g.dev->CreateRenderTargetView(arr, &rv, rtv);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT lf[2];
+    g.dev->GetCopyableFootprints(&ad, 0, 2, 0, lf, nullptr, nullptr, nullptr);
+    g.begin();
+    const float black[4] = {0, 0, 0, 1};
+    g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
+    g.list->SetPipelineState(lpso);
+    g.list->SetGraphicsRootSignature(lroot);
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp3 = {0, 0, 16, 16, 0, 1};
+    D3D12_RECT sc3 = {0, 0, 16, 16};
+    g.list->RSSetViewports(1, &vp3);
+    g.list->RSSetScissorRects(1, &sc3);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->DrawInstanced(3, 2, 0, 0);
+    D3D12_RESOURCE_BARRIER b4 = transition(arr, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b4);
+    for (UINT sl = 0; sl < 2; sl++) {
+      D3D12_TEXTURE_COPY_LOCATION ld = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      ld.PlacedFootprint = lf[sl];
+      D3D12_TEXTURE_COPY_LOCATION ls = {arr, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      ls.SubresourceIndex = sl;
+      g.list->CopyTextureRegion(&ld, 0, 0, 0, &ls, nullptr);
+    }
+    g.submit_and_wait();
+    uint8_t *lm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&lm));
+    const uint8_t *p0 = lm + lf[0].Offset + 5 * lf[0].Footprint.RowPitch + 20;
+    const uint8_t *p1 = lm + lf[1].Offset + 5 * lf[1].Footprint.RowPitch + 20;
+    CHECK(p0[0] == 255 && p0[1] == 0 && p1[0] == 0 && p1[1] == 255,
+          "layered rendering from the vertex shader: slice 0 = %u,%u,%u, slice 1 = %u,%u,%u (want red, green)", p0[0], p0[1],
+          p0[2], p1[0], p1[1], p1[2]);
+    readback->Unmap(0, nullptr);
+    arr->Release();
+    lpso->Release();
+    lroot->Release();
   }
 
   for (auto *o : {(IUnknown *)rtv_heap, (IUnknown *)rt, (IUnknown *)upload, (IUnknown *)bc, (IUnknown *)gpso, (IUnknown *)groot,

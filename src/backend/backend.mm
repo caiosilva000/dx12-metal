@@ -364,6 +364,14 @@ private:
   }
 
   void clear_uav(const d3dmtl_cmd_clear_uav *c) {
+    clear_uav_impl(c);
+    // Commands of one Metal 4 encoder run unordered; a clear must land before what follows it
+    // (D3D12 orders back-to-back clears and the work after them on the same queue in practice).
+    const MTLStages st = MTLStageDispatch | MTLStageBlit;
+    [compute() barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+  }
+
+  void clear_uav_impl(const d3dmtl_cmd_clear_uav *c) {
     uint32_t ps = std::max<uint32_t>(1, std::min<uint32_t>(c->pattern_size, 16));
     if (!c->is_texture) {
       if (!c->size) return;
@@ -397,19 +405,23 @@ private:
   }
 
   void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
+    for (uint32_t l = 0; l < std::max<uint32_t>(1, c->layers); l++) clear_rtv_slice(c, c->slice + l);
+  }
+
+  void clear_rtv_slice(const d3dmtl_cmd_clear_rtv *c, uint32_t slice) {
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     id<MTLTexture> tex = borrow<id<MTLTexture>>(c->texture);
     pass.colorAttachments[0].texture = tex;
     pass.colorAttachments[0].level = c->level;
     if (tex.textureType == MTLTextureType3D)
-      pass.colorAttachments[0].depthPlane = c->slice;
+      pass.colorAttachments[0].depthPlane = slice;
     else
-      pass.colorAttachments[0].slice = c->slice;
+      pass.colorAttachments[0].slice = slice;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(c->color[0], c->color[1], c->color[2], c->color[3]);
-    if (c->num_rects)
+    if (c->num_rects && slice == c->slice)
       BERR("ClearRenderTargetView with rects is not implemented; clearing the whole view");
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     apply_pending_barrier(enc);
@@ -417,6 +429,14 @@ private:
   }
 
   void clear_dsv(const d3dmtl_cmd_clear_dsv *c) {
+    for (uint32_t l = 0; l < std::max<uint32_t>(1, c->dsv.layers); l++) {
+      d3dmtl_cmd_clear_dsv one = *c;
+      one.dsv.slice = c->dsv.slice + l;
+      clear_dsv_slice(&one);
+    }
+  }
+
+  void clear_dsv_slice(const d3dmtl_cmd_clear_dsv *c) {
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dsv.texture);
@@ -507,6 +527,12 @@ private:
       }
       any = true;
     }
+    // Layered views (SV_RenderTargetArrayIndex from the vertex shader): all their slices.
+    uint32_t layers = 1;
+    for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
+      if (gfx_.rts.rt[i].texture) layers = std::max<uint32_t>(layers, gfx_.rts.rt[i].layers);
+    if (gfx_.rts.dsv.texture) layers = std::max<uint32_t>(layers, gfx_.rts.dsv.layers);
+    if (layers > 1) pass.renderTargetArrayLength = layers;
     if (!any) {
       // UAV-only rasterization (no render targets, no depth): an attachment-less pass sized by
       // the viewports, at the pipeline's sample count.
@@ -1229,6 +1255,7 @@ uint32_t sampler_create(d3dmtl_sampler_create *a) {
   const float *b = a->border_color;
   sd.borderColor = b[3] < 0.5f ? MTLSamplerBorderColorTransparentBlack
                  : (b[0] + b[1] + b[2]) > 1.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
+  if (getenv("D3D12MTL_TEST_BORDER_BLACK")) sd.borderColor = MTLSamplerBorderColorOpaqueBlack; // experiment
   sd.lodMinClamp = std::max(0.0f, a->min_lod);
   sd.lodMaxClamp = a->max_lod;
   sd.supportArgumentBuffers = YES;

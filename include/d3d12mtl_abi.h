@@ -437,7 +437,7 @@ struct d3dmtl_cmd_clear_rtv {
   float color[4];
   /* D3D12 allows rects; 0 rects = whole view. Rects are not supported in M1a. */
   uint32_t num_rects;
-  uint32_t pad;
+  uint32_t layers;                 /* slices of the view to clear (>= 1) */
 };
 
 struct d3dmtl_cmd_copy_buffer {
@@ -483,6 +483,8 @@ struct d3dmtl_cmd_set_pso {
 struct d3dmtl_rt_binding {
   d3dmtl_handle texture;           /* 0 = unbound */
   uint32_t level, slice;
+  uint32_t layers;                 /* >1: layered (slice from SV_RenderTargetArrayIndex), from slice 0 */
+  uint32_t pad;
 };
 
 struct d3dmtl_cmd_set_render_targets {

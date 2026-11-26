@@ -514,6 +514,20 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   P->id = ++pso_counter;
   P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
+  snprintf(a->error, sizeof(a->error), "%s", psName ? psName.UTF8String : ""); // on success: the PS entry name
+  // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
+  // matching pipelines (for disassembly with dxc -dumpbin).
+  if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
+    const char *match = getenv("D3D12MTL_DUMP_MATCH");
+    if (psName && (!match || strstr(psName.UTF8String, match))) {
+      auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
+        std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
+        if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)ptr, 1, size, f); fclose(f); }
+      };
+      dump("vs", a->vs, a->vs_size);
+      dump("ps", a->ps, a->ps_size);
+    }
+  }
   BLOG("graphics PSO #%u: vs %s, ps %s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)");
   return D3DMTL_OK;
 }

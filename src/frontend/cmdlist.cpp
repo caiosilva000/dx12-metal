@@ -65,6 +65,46 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
     return;
   }
   p->fill(emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO));
+  traced_pso_ = p->traced() ? p : nullptr;
+}
+
+// D3D12MTL_TRACE_PS: log what a matching draw binds (first few draws).
+void CommandList::trace_draw() {
+  if (!traced_pso_ || !gfx_.sig || traced_pso_->trace_count++ >= 3) return;
+  D3D12MTL_ERR("trace: draw with %s", traced_pso_->ps_name().c_str());
+  RootSignature *rs = gfx_.sig;
+  for (UINT i = 0; i < rs->num_params(); i++) {
+    uint32_t off = rs->param_offset(i), type = rs->param_type(i);
+    uint64_t v = 0;
+    if (off + 8 <= gfx_.bytes.size()) memcpy(&v, gfx_.bytes.data() + off, 8);
+    if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+      const uint8_t *p = dbg_cpu(v, 160);
+      D3D12MTL_ERR("trace: param %u root CBV %#llx%s", i, (unsigned long long)v, p ? "" : " (not CPU-visible)");
+      for (int r = 0; p && r < 10; r++) {
+        const float *f = (const float *)(p + r * 16);
+        const uint32_t *u = (const uint32_t *)(p + r * 16);
+        D3D12MTL_ERR("trace:   c%d = %g %g %g %g | %u %u %u %u", r, f[0], f[1], f[2], f[3], u[0], u[1], u[2], u[3]);
+      }
+    } else if (type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+      const uint8_t *p = dbg_cpu(v, 4 * 24);
+      D3D12MTL_ERR("trace: param %u table %#llx", i, (unsigned long long)v);
+      for (int k = 0; p && k < 4; k++) {
+        const uint64_t *e = (const uint64_t *)(p + k * 24);
+        const D3D12_SAMPLER_DESC *sd = dbg_sampler(e[0]);
+        if (sd)
+          D3D12MTL_ERR("trace:   [%d] sampler filter %#x address %u/%u/%u border %g %g %g %g lod %g..%g", k, sd->Filter, sd->AddressU,
+                       sd->AddressV, sd->AddressW, sd->BorderColor[0], sd->BorderColor[1], sd->BorderColor[2],
+                       sd->BorderColor[3], sd->MinLOD, sd->MaxLOD);
+        else if (!dbg_texture(e[1]).empty())
+          D3D12MTL_ERR("trace:   [%d] %s", k, dbg_texture(e[1]).c_str());
+        else
+          D3D12MTL_ERR("trace:   [%d] %#llx %#llx %#llx", k, (unsigned long long)e[0], (unsigned long long)e[1],
+                       (unsigned long long)e[2]);
+      }
+    } else {
+      D3D12MTL_ERR("trace: param %u type %u value %#llx", i, type, (unsigned long long)v);
+    }
+  }
 }
 
 // ---- root arguments (graphics and compute) ----
@@ -192,11 +232,11 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
   for (UINT i = 0; i < c->num_rts; i++) {
     SIZE_T ptr = single_range ? rtvs[0].ptr + i * sizeof(RtvDescriptor) : rtvs[i].ptr;
     auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
-    c->rt[i] = {d->texture, d->level, d->slice};
+    c->rt[i] = {d->texture, d->level, d->slice, d->layers, 0};
   }
   if (dsv) {
     auto *d = reinterpret_cast<const RtvDescriptor *>(dsv->ptr);
-    c->dsv = {d->texture, d->level, d->slice};
+    c->dsv = {d->texture, d->level, d->slice, d->layers, 0};
     c->dsv_has_stencil = has_stencil(d->mtl_format);
   }
 }
@@ -219,6 +259,7 @@ void STDMETHODCALLTYPE CommandList::IASetVertexBuffers(UINT start, UINT n, const
 
 void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT instances, UINT start_index, INT base_vertex,
                                                          UINT start_instance) {
+  if (traced_pso_) trace_draw();
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw_indexed>(D3DMTL_CMD_DRAW_INDEXED);
   c->primitive = primitive_;
@@ -244,7 +285,7 @@ void STDMETHODCALLTYPE CommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_H
   if (!d->texture) return;
   if (nrects) D3D12MTL_ERR("ClearDepthStencilView with rects is not implemented; clearing the whole view");
   auto *c = emit<d3dmtl_cmd_clear_dsv>(D3DMTL_CMD_CLEAR_DSV);
-  c->dsv = {d->texture, d->level, d->slice};
+  c->dsv = {d->texture, d->level, d->slice, d->layers, 0};
   c->flags = ((flags & D3D12_CLEAR_FLAG_DEPTH) ? D3DMTL_CLEAR_DEPTH : 0) | ((flags & D3D12_CLEAR_FLAG_STENCIL) ? D3DMTL_CLEAR_STENCIL : 0);
   c->depth = depth;
   c->stencil = stencil;
@@ -314,6 +355,7 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
 }
 
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
+  if (traced_pso_) trace_draw();
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);
   c->primitive = primitive_;
@@ -337,6 +379,7 @@ void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_H
   c->texture = d->texture;
   c->level = d->level;
   c->slice = d->slice;
+  c->layers = std::max<uint32_t>(1, d->layers);
   memcpy(c->color, color, sizeof(c->color));
   c->num_rects = num_rects;
 }
@@ -398,6 +441,33 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   auto *src = static_cast<Resource *>(pSrc->pResource);
   bool dst_is_buf = pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   bool src_is_buf = pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+
+  // D3D12MTL_TRACE_PS also logs uploads into 960-texel-wide BGRA textures (video frames): the first
+  // bytes of the source rows, to tell a decoder's real pixel layout.
+  if (trace_enabled() && !dst_is_buf && dst->desc().Width == 960) {
+    static int m;
+    if (m++ < 3) D3D12MTL_ERR("trace: copy into a 960-wide texture from a %s", src_is_buf ? "buffer" : "texture");
+  }
+  if (trace_enabled() && src_is_buf && !dst_is_buf && dst->desc().Width == 960) {
+    static int n;
+    const auto &fp = pSrc->PlacedFootprint;
+    const uint8_t *p = dbg_cpu(src->GetGPUVirtualAddress() + fp.Offset, (uint64_t)fp.Footprint.RowPitch * 600);
+    static int calls;
+    calls++;
+    if (!p && n < 3) {
+      n++;
+      D3D12MTL_ERR("trace: upload %ux%u fmt %u pitch %u from a buffer that is not CPU-visible", fp.Footprint.Width,
+                   fp.Footprint.Height, fp.Footprint.Format, fp.Footprint.RowPitch);
+    }
+    static int every;
+    if (p && (n < 3 || every++ % 100 == 0) && ++n)
+      for (int row : {300}) {
+        const uint8_t *r = p + (size_t)row * fp.Footprint.RowPitch + 1600;
+        D3D12MTL_ERR("trace: upload %ux%u fmt %u pitch %u row %d @1600: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                     fp.Footprint.Width, fp.Footprint.Height, fp.Footprint.Format, fp.Footprint.RowPitch, row, r[0], r[1], r[2],
+                     r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
+      }
+  }
 
   if (!dst_is_buf && !src_is_buf) {
     auto *c = emit<d3dmtl_cmd_copy_tex_tex>(D3DMTL_CMD_COPY_TEX_TO_TEX);

@@ -13,6 +13,7 @@
 // waitForDrawable / commit / signalDrawable / present on the presenting queue, after the
 // application's own submissions to it.
 #include "backend.hpp"
+#include <cmath>
 
 #import <QuartzCore/CAMetalLayer.h>
 #include <dlfcn.h>
@@ -63,6 +64,59 @@ struct SwapChain {
   uint64_t presents = 0;
   Queue *probe_queue = nullptr;
 };
+
+uint32_t bytes_per_pixel(MTLPixelFormat f) {
+  switch (f) {
+  case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatRGBA8Unorm:
+  case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: return 4;
+  case MTLPixelFormatRGBA16Float: return 8;
+  default: return 0;
+  }
+}
+
+float half_to_float(uint16_t h) {
+  uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+  float v = e == 0 ? m / 1024.0f / 16384.0f : e == 31 ? 65504.0f : (1.0f + m / 1024.0f) * std::ldexp(1.0f, (int)e - 15);
+  return s ? -v : v;
+}
+
+void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFormat f, uint32_t w, uint32_t h, uint32_t bpr) {
+  std::string path = std::string(dir) + "/frame" + std::to_string(n) + ".ppm";
+  FILE *out = fopen(path.c_str(), "wb");
+  if (!out) return;
+  uint32_t ow = w / 4, oh = h / 4;
+  fprintf(out, "P6\n%u %u\n255\n", ow, oh);
+  const uint8_t *base = (const uint8_t *)buf.contents;
+  for (uint32_t y = 0; y < oh; y++)
+    for (uint32_t x = 0; x < ow; x++) {
+      const uint8_t *p = base + (size_t)(y * 4) * bpr + (size_t)(x * 4) * bytes_per_pixel(f);
+      uint8_t rgb[3];
+      uint32_t v;
+      switch (f) {
+      case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB: rgb[0] = p[2]; rgb[1] = p[1]; rgb[2] = p[0]; break;
+      case MTLPixelFormatRGB10A2Unorm:
+        memcpy(&v, p, 4);
+        rgb[0] = (uint8_t)((v & 0x3ff) >> 2); rgb[1] = (uint8_t)(((v >> 10) & 0x3ff) >> 2); rgb[2] = (uint8_t)(((v >> 20) & 0x3ff) >> 2);
+        break;
+      case MTLPixelFormatBGR10A2Unorm:
+        memcpy(&v, p, 4);
+        rgb[2] = (uint8_t)((v & 0x3ff) >> 2); rgb[1] = (uint8_t)(((v >> 10) & 0x3ff) >> 2); rgb[0] = (uint8_t)(((v >> 20) & 0x3ff) >> 2);
+        break;
+      case MTLPixelFormatRGBA16Float:
+        for (int c = 0; c < 3; c++) {
+          uint16_t hv;
+          memcpy(&hv, p + c * 2, 2);
+          float fv = std::min(1.0f, std::max(0.0f, half_to_float(hv)));
+          rgb[c] = (uint8_t)(std::pow(fv, 1.0f / 2.2f) * 255.0f + 0.5f);
+        }
+        break;
+      default: rgb[0] = p[0]; rgb[1] = p[1]; rgb[2] = p[2]; break;
+      }
+      fwrite(rgb, 1, 3, out);
+    }
+  fclose(out);
+  BLOG("screenshot %s (%ux%u, format %lu)", path.c_str(), ow, oh, (unsigned long)f);
+}
 
 id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, std::string &error) {
   NSError *err = nil;
@@ -228,6 +282,26 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   [enc endEncoding];
+  // D3D12MTL_SCREENSHOT_DIR=<dir>: every 300th present, save the back buffer (what the game drew)
+  // as a quarter-size PPM image, for checking a game's output without screen access.
+  static const char *shot_dir = getenv("D3D12MTL_SCREENSHOT_DIR");
+  id<MTLBuffer> shot = nil;
+  uint32_t shot_bpr = 0;
+  if (shot_dir && S->presents % 300 == 299) {
+    shot_bpr = (uint32_t)(src.width * bytes_per_pixel(src.pixelFormat));
+    if (shot_bpr) {
+      shot = [S->device->mtl newBufferWithLength:(NSUInteger)shot_bpr * src.height options:MTLResourceStorageModeShared];
+      S->device->add(shot);
+      S->device->commit_residency();
+      if (id<MTLResidencySet> rs = S->device->residency) [cb useResidencySet:rs];
+      id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+      [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+      [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(src.width, src.height, 1) toBuffer:shot destinationOffset:0
+      destinationBytesPerRow:shot_bpr destinationBytesPerImage:(NSUInteger)shot_bpr * src.height];
+      [ce endEncoding];
+    }
+  }
   if (S->probe) {
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
@@ -248,6 +322,11 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   q->allocators.push_back({alloc, q->submits});
   S->probe_queue = q;
   S->probe_done_at = q->submits;
+  if (shot) {
+    [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
+    write_screenshot(shot_dir, S->presents + 1, shot, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, shot_bpr);
+    S->device->remove(shot);
+  }
   if (++S->presents % 600 == 1) BLOG("present #%llu (%ux%u)", (unsigned long long)S->presents, S->width, S->height);
   return D3DMTL_OK;
 }

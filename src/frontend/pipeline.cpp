@@ -424,6 +424,12 @@ HRESULT PipelineState::init() {
     D3D12MTL_ERR("CreateGraphicsPipelineState: %s", a.error);
     return E_INVALIDARG;
   }
+  if (trace_enabled() && a.error[0]) {
+    const char *want = getenv_any("D3D12MTL_TRACE_PS");
+    traced_ = want && strstr(a.error, want);
+    ps_name_ = a.error;
+    if (traced_) D3D12MTL_ERR("trace: pipeline %p (%s) matches", (void *)this, a.error);
+  }
   handle_ = a.pso;
 
   // Raster state that Metal sets on the encoder (values asserted in backend.mm)

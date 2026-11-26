@@ -49,6 +49,7 @@ HRESULT Resource::init() {
     }
     handle_ = a.buffer;
     gpu_va_ = a.gpu_address;
+    dbg_register_memory(gpu_va_, a.size, (const void *)(uintptr_t)a.cpu_address);
     cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
     return S_OK;
   }
@@ -180,6 +181,7 @@ bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t
 }
 
 Resource::~Resource() {
+  if (is_buffer()) dbg_unregister_memory(gpu_va_);
   for (auto &v : views_) {
     d3dmtl_handle_arg r = {v.handle};
     backend_call(D3DMTL_CALL_OBJECT_RELEASE, &r);
@@ -240,11 +242,13 @@ HRESULT DescriptorHeap::init() {
   cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
   gpu_ = a.gpu_address;
   memset(cpu_, 0, bytes);
+  dbg_register_memory(gpu_, bytes, cpu_);
   return S_OK;
 }
 
 DescriptorHeap::~DescriptorHeap() {
   if (buffer_) {
+    dbg_unregister_memory(gpu_);
     d3dmtl_resource_destroy a = {device()->handle(), buffer_};
     backend_call(D3DMTL_CALL_RESOURCE_DESTROY, &a);
   } else {
