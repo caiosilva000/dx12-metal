@@ -73,7 +73,14 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   **Cutscene videos are magenta**: Protium's FFmpeg (libavcodec 58) has no H.264 decoder and
   Proton's winedmo substitutes a placeholder without `STEAM_COMPAT_TRANSCODED_MEDIA_PATH`;
   not a D3D12 issue (same in DX11 mode). Fix = FFmpeg with H.264 + winedmo change (separate).
-- **Pink image fixed**: the "video" theory was wrong (Proton's placeholder sends black YUY2
+- **Pink image, real cause**: D3D12 committed resources start **zeroed**, Metal textures start
+  with leftover memory. UE displays render targets it has not written yet (the video output on
+  the title screen, likely more in game); on d3d12mtl that showed old GPU memory, which
+  flickered between black and magenta from frame to frame (measured on back-buffer dumps).
+  New render-target/depth textures are now cleared to zero at the start of the next submit
+  (`zero_new_textures`). The layered-RT change below is kept (correct, tested) but did not
+  fix the colour by itself; the "fixed" screenshot then was a lucky dark frame.
+- **Pink image (first, partial) investigation**: the "video" theory was wrong (Proton's placeholder sends black YUY2
   frames, `10 80 10 80`, verified by tracing the uploads). UE built its colour-grading LUT (a
   volume texture) through a geometry shader, which we skip; the whole frame went through a
   garbage LUT. Fix: report `VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation`

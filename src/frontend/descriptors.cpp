@@ -109,6 +109,16 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     return;
   }
 
+  if (desc && desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
+    static std::mutex m;
+    static std::vector<std::pair<UINT, UINT>> seen;
+    std::lock_guard<std::mutex> g(m);
+    std::pair<UINT, UINT> key{desc->Shader4ComponentMapping, (UINT)desc->Format};
+    if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 32) {
+      seen.push_back(key);
+      D3D12MTL_ERR("SRV component mapping %#x (format %u) is ignored", key.first, key.second);
+    }
+  }
   // Texture: format, type, mip and array range of the view
   uint32_t fmt = view_format(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
   uint32_t type = r->texture_type();
@@ -169,7 +179,7 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     write_texture(d, id, min_lod);
     if (trace_enabled()) {
       char info[200];
-      snprintf(info, sizeof(info), "texture %llux%u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u",
+      snprintf(info, sizeof(info), "texture %p %llux%u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u", (void *)r,
                (unsigned long long)rd.Width, rd.Height, rd.Format, desc ? desc->Format : 0, fmt,
                desc ? desc->Shader4ComponentMapping : 0, nlvl);
       dbg_note_texture(id, info);

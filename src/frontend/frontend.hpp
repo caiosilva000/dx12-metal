@@ -422,6 +422,7 @@ private:
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
   const class PipelineState *traced_pso_ = nullptr;
+  bool skip_draws_ = false; // D3D12MTL_SKIP_PS
   void trace_draw();
 };
 
@@ -461,6 +462,7 @@ public:
   HRESULT init();
   bool is_compute() const { return compute_; }
   bool traced() const { return traced_; }
+  bool skipped() const { return skipped_; }
   const std::string &ps_name() const { return ps_name_; }
   mutable int trace_count = 0;
   d3dmtl_handle handle() const { return handle_; }
@@ -477,6 +479,7 @@ private:
   d3dmtl_handle handle_ = 0;
   uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
   bool traced_ = false;
+  bool skipped_ = false;
   std::string ps_name_;
   float depth_bias_ = 0, depth_bias_slope_ = 0, depth_bias_clamp_ = 0;
 };

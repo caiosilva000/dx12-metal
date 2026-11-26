@@ -32,6 +32,10 @@ struct Device {
   id<MTLResidencySet> residency;
   std::mutex residency_lock;
   bool residency_dirty = false;
+  // D3D12 committed resources start zeroed; Metal textures start with old memory. Render-target
+  // and depth textures are cleared to zero by the next submit on any queue (before its work).
+  std::mutex zero_lock;
+  std::vector<id<MTLTexture>> zero_pending;
 
   void add(id<MTLAllocation> a) {
     std::lock_guard<std::mutex> g(residency_lock);

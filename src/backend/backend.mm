@@ -1039,6 +1039,56 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
   return o;
 }
 
+bool has_depth(MTLPixelFormat f) {
+  return f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
+         f == MTLPixelFormatDepth32Float_Stencil8;
+}
+bool has_stencil(MTLPixelFormat f) {
+  return f == MTLPixelFormatStencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 || f == MTLPixelFormatDepth32Float_Stencil8;
+}
+
+// Clears textures created since the last submit to zero (see Device::zero_pending): one render
+// pass per mip level, all slices at once.
+void zero_new_textures(Device *d, id<MTL4CommandBuffer> cb) {
+  std::vector<id<MTLTexture>> list;
+  {
+    std::lock_guard<std::mutex> g(d->zero_lock);
+    list.swap(d->zero_pending);
+  }
+  for (id<MTLTexture> t : list) {
+    for (NSUInteger level = 0; level < t.mipmapLevelCount; level++) {
+      MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+      NSUInteger layers = t.textureType == MTLTextureType3D ? std::max<NSUInteger>(1, t.depth >> level) : t.arrayLength;
+      if (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray) layers *= 6;
+      if (has_depth(t.pixelFormat) || has_stencil(t.pixelFormat)) {
+        if (has_depth(t.pixelFormat)) {
+          pass.depthAttachment.texture = t;
+          pass.depthAttachment.level = level;
+          pass.depthAttachment.loadAction = MTLLoadActionClear;
+          pass.depthAttachment.storeAction = MTLStoreActionStore;
+          pass.depthAttachment.clearDepth = 0.0;
+        }
+        if (has_stencil(t.pixelFormat)) {
+          pass.stencilAttachment.texture = t;
+          pass.stencilAttachment.level = level;
+          pass.stencilAttachment.loadAction = MTLLoadActionClear;
+          pass.stencilAttachment.storeAction = MTLStoreActionStore;
+          pass.stencilAttachment.clearStencil = 0;
+        }
+      } else {
+        pass.colorAttachments[0].texture = t;
+        pass.colorAttachments[0].level = level;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+      }
+      if (layers > 1) pass.renderTargetArrayLength = layers;
+      id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+      [enc endEncoding];
+    }
+  }
+}
+
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
@@ -1046,6 +1096,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
+  zero_new_textures(q->device, cb); // the replay's first encoder waits for all earlier work
   SubmitSummary sum;
   {
     Uploader up(q);
@@ -1123,6 +1174,10 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
   if (!t) return D3DMTL_E_OUTOFMEMORY;
   d->add(t);
+  if ((usage & MTLTextureUsageRenderTarget) && td.storageMode == MTLStorageModePrivate) {
+    std::lock_guard<std::mutex> g(d->zero_lock);
+    d->zero_pending.push_back(t);
+  }
   a->resource_id = t.gpuResourceID._impl;
   a->texture = retain(t);
   return D3DMTL_OK;

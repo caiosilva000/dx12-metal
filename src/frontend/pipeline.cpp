@@ -424,6 +424,10 @@ HRESULT PipelineState::init() {
     D3D12MTL_ERR("CreateGraphicsPipelineState: %s", a.error);
     return E_INVALIDARG;
   }
+  if (const char *skip = getenv_any("D3D12MTL_SKIP_PS"); skip && a.error[0] && strstr(a.error, skip)) {
+    skipped_ = true; // debugging: draws with this pixel shader are dropped
+    D3D12MTL_ERR("debug: draws with %s are skipped", a.error);
+  }
   if (trace_enabled() && a.error[0]) {
     const char *want = getenv_any("D3D12MTL_TRACE_PS");
     traced_ = want && strstr(a.error, want);

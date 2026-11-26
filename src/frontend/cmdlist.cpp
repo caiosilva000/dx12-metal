@@ -66,11 +66,12 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
   }
   p->fill(emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO));
   traced_pso_ = p->traced() ? p : nullptr;
+  skip_draws_ = p->skipped();
 }
 
 // D3D12MTL_TRACE_PS: log what a matching draw binds (first few draws).
 void CommandList::trace_draw() {
-  if (!traced_pso_ || !gfx_.sig || traced_pso_->trace_count++ >= 3) return;
+  if (!traced_pso_ || !gfx_.sig || traced_pso_->trace_count++ >= 40) return;
   D3D12MTL_ERR("trace: draw with %s", traced_pso_->ps_name().c_str());
   RootSignature *rs = gfx_.sig;
   for (UINT i = 0; i < rs->num_params(); i++) {
@@ -259,6 +260,7 @@ void STDMETHODCALLTYPE CommandList::IASetVertexBuffers(UINT start, UINT n, const
 
 void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT instances, UINT start_index, INT base_vertex,
                                                          UINT start_instance) {
+  if (skip_draws_) return;
   if (traced_pso_) trace_draw();
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw_indexed>(D3DMTL_CMD_DRAW_INDEXED);
@@ -355,6 +357,7 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
 }
 
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
+  if (skip_draws_) return;
   if (traced_pso_) trace_draw();
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);
@@ -446,7 +449,7 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   // bytes of the source rows, to tell a decoder's real pixel layout.
   if (trace_enabled() && !dst_is_buf && dst->desc().Width == 960) {
     static int m;
-    if (m++ < 3) D3D12MTL_ERR("trace: copy into a 960-wide texture from a %s", src_is_buf ? "buffer" : "texture");
+    if (m++ < 40) D3D12MTL_ERR("trace: copy into 960-wide texture %p from a %s", (void *)dst, src_is_buf ? "buffer" : "texture");
   }
   if (trace_enabled() && src_is_buf && !dst_is_buf && dst->desc().Width == 960) {
     static int n;
