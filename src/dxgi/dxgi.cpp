@@ -17,6 +17,11 @@ namespace d3d12mtl {
 // The front-end headers reference these; dxgi.dll never crosses to the unix side itself.
 std::atomic<uint64_t> g_backend_calls{0};
 uint32_t wine_unix_call(uint32_t, void *) { return D3DMTL_E_FAIL; }
+void log_line(const char *text) {
+  static auto fn = reinterpret_cast<void(WINAPI *)(const char *)>(
+      reinterpret_cast<void *>(GetProcAddress(LoadLibraryW(L"d3d12.dll"), "d3d12mtl_log_line")));
+  if (fn) fn(text);
+}
 
 namespace {
 

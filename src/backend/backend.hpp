@@ -71,6 +71,9 @@ struct Queue {
   // serves every draw (verified by tests/m1_triangle: two draws, two root constant values).
   id<MTL4ArgumentTable> args;
   std::mutex lock;
+  // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
+  id<MTLComputePipelineState> ei_prepare;
+  id<MTL4ArgumentTable> aux_args;
 
   id<MTL4CommandAllocator> acquire_allocator() {
     uint64_t completed = timeline.signaledValue;

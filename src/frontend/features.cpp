@@ -11,6 +11,17 @@
 namespace d3d12mtl {
 
 namespace {
+bool experimental_atomic64() {
+  static const bool on = [] {
+    const char *v = std::getenv("D3D12MTL_ATOMIC64");
+#ifdef _WIN32
+    char buf[8];
+    if (!v && GetEnvironmentVariableA("D3D12MTL_ATOMIC64", buf, sizeof(buf))) v = buf[0] == '1' ? "1" : nullptr;
+#endif
+    return v && v[0] == '1';
+  }();
+  return on;
+}
 template <class T> T *zeroed(void *data, UINT size) {
   if (size != sizeof(T)) return nullptr;
   memset(data, 0, sizeof(T));
@@ -19,6 +30,18 @@ template <class T> T *zeroed(void *data, UINT size) {
 } // namespace
 
 HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, void *data, UINT size) {
+  HRESULT hr = check_feature(feature, data, size);
+  // Bring-up trace: which capabilities games ask for, and what we said.
+  static std::atomic<uint64_t> seen{0};
+  uint64_t bit = 1ull << ((unsigned)feature & 63);
+  if (!(seen.fetch_or(bit) & bit) || feature == D3D12_FEATURE_SHADER_MODEL || feature == D3D12_FEATURE_FEATURE_LEVELS) {
+    uint32_t first = size >= 4 ? *static_cast<const uint32_t *>(data) : 0;
+    log_printf("d3d12mtl feature: ", "%u (size %u) -> %#x, first field %#x", feature, size, (unsigned)hr, first);
+  }
+  return hr;
+}
+
+HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   if (!data) return E_INVALIDARG;
 #define FEATURE(T, name)                                                                           \
   auto *name = zeroed<T>(data, size);                                                              \
@@ -27,7 +50,8 @@ HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, voi
   case D3D12_FEATURE_D3D12_OPTIONS: {
     // Read the requested fields first? No: D3D12_OPTIONS is all output.
     FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS, o)
-    o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
+    // Tier 3: the whole heap is reachable (MSC tables and SM 6.6 heap indexing are bindless).
+    o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
     o->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
     o->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
     o->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
@@ -58,14 +82,16 @@ HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, voi
     if (size != sizeof(*f)) return E_INVALIDARG;
     f->MaxSupportedFeatureLevel = (D3D_FEATURE_LEVEL)0;
     for (UINT i = 0; i < f->NumFeatureLevels; i++)
-      if (f->pFeatureLevelsRequested[i] <= D3D_FEATURE_LEVEL_11_1)
+      if (f->pFeatureLevelsRequested[i] <= kMaxFeatureLevel)
         f->MaxSupportedFeatureLevel = std::max(f->MaxSupportedFeatureLevel, f->pFeatureLevelsRequested[i]);
     return f->MaxSupportedFeatureLevel ? S_OK : DXGI_ERROR_UNSUPPORTED;
   }
   case D3D12_FEATURE_SHADER_MODEL: {
     auto *s = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(data);
     if (size != sizeof(*s)) return E_INVALIDARG;
-    s->HighestShaderModel = std::min(s->HighestShaderModel, D3D_SHADER_MODEL_6_0);
+    // Metal Shader Converter 4.0 takes SM 6.0-6.6 (SV_ViewID and sampler feedback excepted; 64-bit
+    // atomics limited, reported unsupported in OPTIONS9/11). Unreal 5's DX12 renderer needs 6.6.
+    s->HighestShaderModel = std::min(s->HighestShaderModel, D3D_SHADER_MODEL_6_6);
     return S_OK;
   }
   case D3D12_FEATURE_ROOT_SIGNATURE: {
@@ -129,7 +155,21 @@ HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, voi
     o->WaveLaneCountMax = 32;
     o->TotalLaneCount = 32 * 16 * 32; // order of magnitude for a 16-core GPU; engines use it to size work
     o->ExpandedComputeResourceStates = TRUE;
-    o->Int64ShaderOps = FALSE;
+    o->Int64ShaderOps = experimental_atomic64(); // Metal has 64-bit integers; see below for atomics
+    return S_OK;
+  }
+  case D3D12_FEATURE_D3D12_OPTIONS9: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS9, o)
+    // 64-bit atomics on typed resources: Apple7 (M1) GPUs have no hardware for them. Off unless
+    // D3D12MTL_ATOMIC64=1 asks for an experiment (shaders that use them may then fail).
+    o->AtomicInt64OnTypedResourceSupported = experimental_atomic64();
+    o->AtomicInt64OnGroupSharedSupported = experimental_atomic64();
+    o->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
+    return S_OK;
+  }
+  case D3D12_FEATURE_D3D12_OPTIONS11: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS11, o)
+    o->AtomicInt64OnDescriptorHeapResourceSupported = experimental_atomic64();
     return S_OK;
   }
   case D3D12_FEATURE_COMMAND_QUEUE_PRIORITY: {
@@ -167,9 +207,7 @@ HRESULT STDMETHODCALLTYPE Device::CheckFeatureSupport(D3D12_FEATURE feature, voi
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS4)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS8, D3D12_FEATURE_DATA_D3D12_OPTIONS8)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS9, D3D12_FEATURE_DATA_D3D12_OPTIONS9)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS10, D3D12_FEATURE_DATA_D3D12_OPTIONS10)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS11, D3D12_FEATURE_DATA_D3D12_OPTIONS11)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS13, D3D12_FEATURE_DATA_D3D12_OPTIONS13)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS14, D3D12_FEATURE_DATA_D3D12_OPTIONS14)

@@ -326,4 +326,7 @@ template <class T> struct Stub_ID3D12Heap1 : Stub_ID3D12Heap<T> {
   HRESULT STDMETHODCALLTYPE GetProtectedResourceSession(REFIID riid, _COM_Outptr_opt_ void **ppProtectedSession) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
 
+template <class T> struct Stub_ID3D12CommandSignature : Stub_ID3D12Pageable<T> {
+};
+
 } // namespace d3d12mtl

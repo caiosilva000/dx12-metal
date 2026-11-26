@@ -1,9 +1,15 @@
 LIBRARY d3d12.dll
 EXPORTS
-    D3D12CreateDevice
-    D3D12GetDebugInterface
-    D3D12SerializeRootSignature
-    D3D12SerializeVersionedRootSignature
+    ; Windows' ordinals: games import some of these by number (Unreal Engine 5 imports 102).
+    D3D12CreateDevice @101
+    D3D12GetDebugInterface @102
+    D3D12CreateRootSignatureDeserializer @103
+    D3D12CreateVersionedRootSignatureDeserializer @104
+    D3D12EnableExperimentalFeatures @105
+    D3D12GetInterface @106
+    D3D12SerializeRootSignature @107
+    D3D12SerializeVersionedRootSignature @108
     d3d12mtl_debug_backend_calls
     d3d12mtl_create_swapchain
     d3d12mtl_adapter_info
+    d3d12mtl_log_line

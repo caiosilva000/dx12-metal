@@ -34,6 +34,9 @@ __CRT_UUID_DECL(ID3D10Blob, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 
 
 namespace d3d12mtl {
 
+// Highest feature level reported and accepted by D3D12CreateDevice.
+constexpr D3D_FEATURE_LEVEL kMaxFeatureLevel = D3D_FEATURE_LEVEL_12_0;
+
 // ---- backend boundary ----
 // Every call to the backend goes through here, so the number of PE->unix transitions can be
 // counted (exported as d3d12mtl_debug_backend_calls for tests and benchmarks).
@@ -328,6 +331,9 @@ public:
                                          D3D12_RENDER_PASS_FLAGS Flags) override;
   void STDMETHODCALLTYPE EndRenderPass() override {}
   void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *) override {}
+  void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount,
+                                         ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset,
+                                         ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override;
 
   bool closed() const { return closed_; }
   d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
@@ -445,6 +451,22 @@ public:
 private:
   UINT64 initial_;
   d3dmtl_handle event_ = 0;
+};
+
+// ID3D12CommandSignature: the argument layout of ExecuteIndirect, resolved against the root
+// signature into MSC top-level offsets (patches) and the final draw/dispatch.
+class CommandSignature final
+    : public ComObject<DeviceChildBase<Stub_ID3D12CommandSignature<ID3D12CommandSignature>>, ID3D12CommandSignature,
+                       ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
+public:
+  CommandSignature(Device *device, const D3D12_COMMAND_SIGNATURE_DESC &desc, ID3D12RootSignature *root);
+  HRESULT init();
+  uint32_t kind = 0, stride = 0, action_offset = 0, num_patches = 0;
+  d3dmtl_ei_patch patches[D3DMTL_MAX_EI_PATCHES] = {};
+
+private:
+  std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args_;
+  class RootSignature *root_;
 };
 
 class Heap final
@@ -622,6 +644,10 @@ public:
                                                               HANDLE hEvent) override;
   HRESULT STDMETHODCALLTYPE CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid,
                                                 void **ppPipelineState) override;
+  HRESULT check_feature(D3D12_FEATURE feature, void *data, UINT size);
+  HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
+                                                   ID3D12RootSignature *pRootSignature, REFIID riid,
+                                                   void **ppvCommandSignature) override;
   D3D12_RESOURCE_ALLOCATION_INFO allocation_info(UINT n, const D3D12_RESOURCE_DESC *descs,
                                                  D3D12_RESOURCE_ALLOCATION_INFO1 *each);
 

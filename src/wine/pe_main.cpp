@@ -8,6 +8,9 @@
 #include <winternl.h>
 
 #include <cstdint>
+#include <cstdio>
+
+#include "d3d12mtl_abi.h"
 
 typedef UINT64 unixlib_handle_t;
 extern "C" {
@@ -32,6 +35,17 @@ uint32_t wine_unix_call(uint32_t code, void *params) {
 #endif
 }
 } // namespace d3d12mtl
+
+namespace d3d12mtl {
+void log_line(const char *text) {
+  d3dmtl_log a;
+  snprintf(a.text, sizeof(a.text), "%s", text);
+  wine_unix_call(D3DMTL_CALL_LOG, &a);
+}
+} // namespace d3d12mtl
+
+// For dxgi.dll, which has no unix library of its own.
+extern "C" void WINAPI d3d12mtl_log_line(const char *text) { d3d12mtl::log_line(text); }
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason != DLL_PROCESS_ATTACH) return TRUE;

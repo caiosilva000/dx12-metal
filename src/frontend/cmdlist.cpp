@@ -275,6 +275,24 @@ void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_P
   OMSetRenderTargets(n, handles, FALSE, ds ? &ds->cpuDescriptor : nullptr);
 }
 
+void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig, UINT max_count, ID3D12Resource *args,
+                                                    UINT64 args_offset, ID3D12Resource *count, UINT64 count_offset) {
+  if (!sig || !args || !max_count) return;
+  auto *s = static_cast<CommandSignature *>(sig);
+  bool dispatch = s->kind == D3DMTL_EI_DISPATCH;
+  flush_root_args(dispatch ? cmp_ : gfx_, dispatch ? D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS : D3DMTL_CMD_SET_ROOT_ARGS);
+  auto *c = emit<d3dmtl_cmd_execute_indirect>(D3DMTL_CMD_EXECUTE_INDIRECT);
+  c->kind = s->kind;
+  c->primitive = primitive_;
+  c->stride = s->stride;
+  c->max_count = max_count;
+  c->action_offset = s->action_offset;
+  c->num_patches = s->num_patches;
+  memcpy(c->patches, s->patches, sizeof(c->patches));
+  c->args_va = args->GetGPUVirtualAddress() + args_offset;
+  c->count_va = count ? count->GetGPUVirtualAddress() + count_offset : 0;
+}
+
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);

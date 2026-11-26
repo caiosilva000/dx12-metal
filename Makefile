@@ -15,13 +15,13 @@ OBJCXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter 
 LDFLAGS  := -framework Metal -framework Foundation -framework QuartzCore
 
 STUB_IFACES := ID3D12Device9 ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList6 \
-               ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1
+               ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature
 
-FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/dxguids.o
+FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxguids.o
 BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -62,7 +62,7 @@ $(B)/m1_triangle: tests/m1_triangle.cpp $(B)/shaders/triangle_vs.h $(B)/shaders/
 	$(CXX) $(CXXFLAGS) -I$(B)/shaders $< $(B)/obj/dxguids.o -L$(B) -ld3d12mtl -Wl,-rpath,@executable_path -o $@
 
 # The front end marks its exports with default visibility through this list.
-EXPORTS := _D3D12CreateDevice _D3D12GetDebugInterface _D3D12SerializeRootSignature _D3D12SerializeVersionedRootSignature _d3d12mtl_debug_backend_calls
+EXPORTS := _D3D12CreateDevice _D3D12GetDebugInterface _D3D12GetInterface _D3D12EnableExperimentalFeatures _D3D12CreateRootSignatureDeserializer _D3D12CreateVersionedRootSignatureDeserializer _D3D12SerializeRootSignature _D3D12SerializeVersionedRootSignature _d3d12mtl_debug_backend_calls
 
 $(B)/libd3d12mtl.dylib: $(FRONTEND) $(BACKEND)
 	$(CXX) -dynamiclib -install_name @rpath/libd3d12mtl.dylib $(addprefix -Wl$(comma)-exported_symbol$(comma),$(EXPORTS)) \
@@ -83,11 +83,12 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m2_texture
 	MTL_DEBUG_LAYER=1 $(B)/m2_mesh
 	MTL_DEBUG_LAYER=1 $(B)/m3_compat
+	MTL_DEBUG_LAYER=1 $(B)/m3_indirect
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp
 
 clean:
-	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat
+	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect
 
 .PHONY: all test stubs clean

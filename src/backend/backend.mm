@@ -65,6 +65,9 @@ static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0 && sizeof(d3dmtl_cmd_dispatch) % 
 static_assert(sizeof(d3dmtl_cmd_set_index_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_set_vertex_buffers) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_draw_indexed) % 8 == 0 && sizeof(d3dmtl_cmd_set_blend_factor) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_stencil_ref) % 8 == 0 && sizeof(d3dmtl_cmd_clear_dsv) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_execute_indirect) % 8 == 0);
+static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == 16 && sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == 20 &&
+              sizeof(MTLDispatchThreadgroupsIndirectArguments) == 12);
 static_assert(sizeof(d3dmtl_cmd_set_descriptor_heaps) % 8 == 0 && sizeof(d3dmtl_cmd_set_compute_pso) % 8 == 0);
 static_assert(sizeof(d3dmtl_descriptor) == D3DMTL_DESCRIPTOR_SIZE);
 static_assert(MTLCompareFunctionNever == 0 && MTLCompareFunctionAlways == 7);
@@ -165,6 +168,7 @@ private:
     d3dmtl_cmd_set_viewports vps = {};
     d3dmtl_cmd_set_scissors scs = {};
     uint64_t root_args = 0;     // GPU address of the current top-level argument buffer copy
+    uint32_t root_size = 16;
     bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
     d3dmtl_cmd_set_index_buffer ib = {};
     d3dmtl_vertex_buffer vbs[D3DMTL_MAX_VERTEX_BUFFERS] = {};
@@ -175,6 +179,7 @@ private:
   struct ComputeState {
     Pipeline *pso = nullptr;
     uint64_t root_args = 0;
+    uint32_t root_size = 16;
     bool pso_dirty = false;
   };
 
@@ -244,8 +249,9 @@ private:
     case D3DMTL_CMD_SET_ROOT_ARGS: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
       void *cpu = nullptr;
-      gfx_.root_args = up_.alloc(std::max<uint32_t>(c->size, 16), 16, &cpu);
-      memset(cpu, 0, std::max<uint32_t>(c->size, 16));
+      gfx_.root_size = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
+      gfx_.root_args = up_.alloc(gfx_.root_size, 16, &cpu);
+      memset(cpu, 0, gfx_.root_size);
       memcpy(cpu, c + 1, c->size);
       break;
     }
@@ -260,8 +266,9 @@ private:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
       void *cpu = nullptr;
-      cmp_.root_args = up_.alloc(std::max<uint32_t>(c->size, 16), 16, &cpu);
-      memset(cpu, 0, std::max<uint32_t>(c->size, 16));
+      cmp_.root_size = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
+      cmp_.root_args = up_.alloc(cmp_.root_size, 16, &cpu);
+      memset(cpu, 0, cmp_.root_size);
       memcpy(cpu, c + 1, c->size);
       break;
     }
@@ -284,6 +291,7 @@ private:
       break;
     case D3DMTL_CMD_CLEAR_DSV: clear_dsv(reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h)); break;
     case D3DMTL_CMD_DRAW_INDEXED: draw(nullptr, reinterpret_cast<const d3dmtl_cmd_draw_indexed *>(h)); break;
+    case D3DMTL_CMD_EXECUTE_INDIRECT: execute_indirect(reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)); break;
     default:
       BERR("unknown command op %u", h->op);
       break;
@@ -397,9 +405,11 @@ private:
     return true;
   }
 
-  void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
-    if (!gfx_.pso) { BERR("draw without a pipeline state"); return; }
-    if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return;
+  // Render pass, pipeline and fixed-function state, heaps, vertex buffers, root arguments: all
+  // a draw needs except its parameters.
+  bool prepare_draw() {
+    if (!gfx_.pso) { BERR("draw without a pipeline state"); return false; }
+    if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
     uint32_t w = 1, h = 1;
     rt_size(&w, &h);
 
@@ -451,6 +461,16 @@ private:
       gfx_.root_args = up_.alloc(16, 16, &cpu);
       memset(cpu, 0, 16);
     }
+    bind_heaps();
+    [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint];
+    for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++)
+      if (gfx_.vbs[i].va)
+        [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
+    return true;
+  }
+
+  void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
+    if (!prepare_draw()) return;
     // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
     // (20 bytes) at index 4, and a uint16 at index 5: 0 = non-indexed, else MTLIndexType + 1.
     void *cpu = nullptr;
@@ -470,13 +490,8 @@ private:
       dp[4] = ci->start_instance;
       *reinterpret_cast<uint16_t *>(dp + 8) = (uint16_t)(gfx_.ib.index_type + 1);
     }
-    bind_heaps();
-    [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint];
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
     [queue_->args setAddress:params + 32 atIndex:kIRArgumentBufferUniformsBindPoint];
-    for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++)
-      if (gfx_.vbs[i].va)
-        [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
     if (c) {
       [render_ drawPrimitives:(MTLPrimitiveType)c->primitive vertexStart:c->start_vertex vertexCount:c->vertex_count
                 instanceCount:c->instance_count baseInstance:c->start_instance];
@@ -490,6 +505,86 @@ private:
                          indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:gfx_.ib.va + first
                  indexBufferLength:gfx_.ib.size - first instanceCount:ci->instance_count
                         baseVertex:ci->base_vertex baseInstance:ci->start_instance];
+  }
+
+  void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
+    if (!c->max_count || !c->args_va) return;
+    bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
+    uint64_t root_src = dispatch ? cmp_.root_args : gfx_.root_args;
+    uint32_t root_size = dispatch ? cmp_.root_size : gfx_.root_size;
+    uint32_t act_size = c->kind == D3DMTL_EI_DRAW ? 16 : c->kind == D3DMTL_EI_DRAW_INDEXED ? 20 : 12;
+    uint64_t act_base = c->args_va + c->action_offset, act_stride = c->stride;
+    uint64_t root_base = 0;
+
+    if (c->count_va || c->num_patches) {
+      // GPU pre-pass: per command i, copy (or zero, past the count) the action arguments into a
+      // packed array, and build its top-level argument buffer from the current one + patches.
+      if (!root_src) {
+        void *cpu = nullptr;
+        root_src = up_.alloc(16, 16, &cpu);
+        memset(cpu, 0, 16);
+      }
+      void *cpu = nullptr;
+      uint64_t act_out = up_.alloc((uint64_t)c->max_count * 32, 16, &cpu);
+      if (c->num_patches) root_base = up_.alloc((uint64_t)c->max_count * root_size, 16, &cpu);
+      struct Params {
+        uint64_t src, count, act_out, root_src, root_out;
+        uint32_t stride, max, act_off, act_words, root_size, npatch;
+        uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
+      } *pp;
+      uint64_t params = up_.alloc(sizeof(Params), 16, (void **)&pp);
+      *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
+             act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {}};
+      for (uint32_t k = 0; k < pp->npatch; k++) {
+        pp->patch[k * 3 + 0] = c->patches[k].src_offset;
+        pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
+        pp->patch[k * 3 + 2] = c->patches[k].size;
+      }
+      end_encoder();
+      id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+      apply_pending_barrier(enc);
+      [enc setComputePipelineState:queue_->ei_prepare];
+      [queue_->aux_args setAddress:params atIndex:0];
+      [enc setArgumentTable:queue_->aux_args];
+      [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      [enc endEncoding];
+      // apply_pending_barrier of the next encoder orders it after this one.
+      act_base = act_out;
+      act_stride = 32;
+    }
+
+    if (dispatch) {
+      if (!cmp_.pso || !cmp_.pso->compute) { BERR("ExecuteIndirect dispatch without a compute pipeline"); return; }
+      id<MTL4ComputeCommandEncoder> enc = compute();
+      if (cmp_.pso_dirty) {
+        [enc setComputePipelineState:cmp_.pso->compute];
+        cmp_.pso_dirty = false;
+      }
+      bind_heaps();
+      for (uint32_t i = 0; i < c->max_count; i++) {
+        [queue_->args setAddress:root_base ? root_base + (uint64_t)i * root_size : (root_src ? root_src : 0)
+                         atIndex:kIRArgumentBufferBindPoint];
+        [enc dispatchThreadgroupsWithIndirectBuffer:act_base + i * act_stride threadsPerThreadgroup:cmp_.pso->threads];
+      }
+      return;
+    }
+
+    if (!prepare_draw()) return;
+    void *cpu = nullptr;
+    uint64_t uniforms = up_.alloc(16, 16, &cpu);
+    *static_cast<uint16_t *>(cpu) = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
+    [queue_->args setAddress:uniforms atIndex:kIRArgumentBufferUniformsBindPoint];
+    if (c->kind == D3DMTL_EI_DRAW_INDEXED && !gfx_.ib.va) { BERR("ExecuteIndirect: indexed draws without an index buffer"); return; }
+    for (uint32_t i = 0; i < c->max_count; i++) {
+      uint64_t act = act_base + i * act_stride;
+      if (root_base) [queue_->args setAddress:root_base + (uint64_t)i * root_size atIndex:kIRArgumentBufferBindPoint];
+      [queue_->args setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint]; // MSC reads the same struct
+      if (c->kind == D3DMTL_EI_DRAW)
+        [render_ drawPrimitives:(MTLPrimitiveType)c->primitive indirectBuffer:act];
+      else
+        [render_ drawIndexedPrimitives:(MTLPrimitiveType)c->primitive indexType:(MTLIndexType)gfx_.ib.index_type
+                           indexBuffer:gfx_.ib.va indexBufferLength:gfx_.ib.size indirectBuffer:act];
+    }
   }
 
   id<MTL4ComputeCommandEncoder> compute() {
@@ -527,6 +622,16 @@ private:
   }
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
+    // Metal 4 runs encoders of one command buffer concurrently unless a barrier orders them.
+    // D3D12 orders some work without an application barrier (a clear and the draws that follow
+    // on the same render target, render-target writes between passes), so every encoder after
+    // the first of a command list waits for the earlier ones. Coarse; refined in M5.
+    if (encoders_ > 0) {
+      pending_after_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+      pending_before_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+      pending_vis_ |= MTL4VisibilityOptionDevice;
+    }
+    encoders_++;
     if (pending_after_) {
       [enc barrierAfterQueueStages:pending_after_ beforeStages:pending_before_ visibilityOptions:pending_vis_];
       pending_after_ = 0;
@@ -552,6 +657,7 @@ private:
   GfxState gfx_;
   ComputeState cmp_;
   d3dmtl_cmd_set_descriptor_heaps heaps_ = {};
+  uint32_t encoders_ = 0; // encoders begun in this command list
   MTLStages pending_after_ = 0, pending_before_ = 0;
   MTL4VisibilityOptions pending_vis_ = MTL4VisibilityOptionNone;
 };
@@ -598,6 +704,44 @@ uint32_t device_create(d3dmtl_device_create *a) {
   return D3DMTL_OK;
 }
 
+// ExecuteIndirect pre-pass (see execute_indirect). Pointers are GPU addresses.
+NSString *const kEiPrepareSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct Params { ulong src, count, act_out, root_src, root_out; uint stride, max, act_off, act_words, root_size, npatch;\n"
+"  uint patch[48]; };\n"
+"kernel void ei_prepare(constant Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"  if (i >= p.max) return;\n"
+"  uint n = p.count ? min(*(device const uint *)p.count, p.max) : p.max;\n"
+"  device const uchar *cmd = (device const uchar *)p.src + (ulong)i * p.stride;\n"
+"  device uint *act = (device uint *)(p.act_out + (ulong)i * 32);\n"
+"  for (uint k = 0; k < p.act_words; k++)\n"
+"    act[k] = i < n ? ((device const uint *)(cmd + p.act_off))[k] : 0u;\n"
+"  if (p.root_size) {\n"
+"    device uchar *r = (device uchar *)(p.root_out + (ulong)i * p.root_size);\n"
+"    device const uchar *t = (device const uchar *)p.root_src;\n"
+"    for (uint k = 0; k < p.root_size; k++) r[k] = t[k];\n"
+"    for (uint q = 0; q < p.npatch; q++)\n"
+"      for (uint k = 0; k < p.patch[q * 3 + 2]; k++) r[p.patch[q * 3 + 1] + k] = cmd[p.patch[q * 3] + k];\n"
+"  }\n"
+"}\n";
+
+id<MTLComputePipelineState> ei_prepare_pipeline(Device *d) {
+  NSError *err = nil;
+  MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+  ld.source = kEiPrepareSource;
+  id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+  if (!lib) { BERR("ExecuteIndirect kernel: %s", err.localizedDescription.UTF8String); return nil; }
+  MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+  fd.library = lib;
+  fd.name = @"ei_prepare";
+  MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+  cpd.computeFunctionDescriptor = fd;
+  id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+  if (!pso) BERR("ExecuteIndirect pipeline: %s", err.localizedDescription.UTF8String);
+  return pso;
+}
+
 uint32_t queue_create(d3dmtl_queue_create *a) {
   Device *d = dev(a->device);
   id<MTL4CommandQueue> q = [d->mtl newMTL4CommandQueue];
@@ -616,6 +760,10 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->device = d;
   Q->mtl = q;
   Q->args = args;
+  if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
+  MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
+  aux.maxBufferBindCount = 1;
+  Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
   Q->timeline = [d->mtl newSharedEvent];
   Q->timeline.signaledValue = 0;
   a->queue = (d3dmtl_handle)(uintptr_t)Q;
@@ -850,6 +998,9 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_TEXTURE_VIEW_CREATE: return texture_view_create((d3dmtl_texture_view_create *)params);
     case D3DMTL_CALL_OBJECT_RELEASE: release(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
     case D3DMTL_CALL_PSO_CREATE_COMPUTE: return pso_create_compute((d3dmtl_compute_pso_create *)params);
+    case D3DMTL_CALL_LOG:
+      fprintf(stderr, "%.*s\n", (int)sizeof(((d3dmtl_log *)params)->text), ((d3dmtl_log *)params)->text);
+      return D3DMTL_OK;
     default: BERR("unknown call %u", code); return D3DMTL_E_INVALIDARG;
     }
   }

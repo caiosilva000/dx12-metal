@@ -58,6 +58,7 @@ enum d3dmtl_call_code {
   D3DMTL_CALL_TEXTURE_VIEW_CREATE, /* struct d3dmtl_texture_view_create */
   D3DMTL_CALL_OBJECT_RELEASE,    /* struct d3dmtl_handle_arg: release a retained Metal object (views) */
   D3DMTL_CALL_PSO_CREATE_COMPUTE, /* struct d3dmtl_compute_pso_create */
+  D3DMTL_CALL_LOG,               /* struct d3dmtl_log: a log line from the PE side (GUI games have no console) */
   D3DMTL_CALL_COUNT
 };
 
@@ -322,6 +323,10 @@ struct d3dmtl_compute_pso_create {
   char error[512];                /* out */
 };
 
+struct d3dmtl_log {
+  char text[1024];
+};
+
 /* ---- swap chains (window output) ----
  * The window's CAMetalLayer comes from Wine's winemac.drv (its exported `macdrv_functions`
  * table, as DXMT uses it). Back buffers are ordinary textures of the device; Present copies one
@@ -379,6 +384,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_SET_BLEND_FACTOR,     /* struct d3dmtl_cmd_set_blend_factor */
   D3DMTL_CMD_SET_STENCIL_REF,      /* struct d3dmtl_cmd_set_stencil_ref */
   D3DMTL_CMD_CLEAR_DSV,            /* struct d3dmtl_cmd_clear_dsv */
+  D3DMTL_CMD_EXECUTE_INDIRECT,     /* struct d3dmtl_cmd_execute_indirect */
 };
 
 struct d3dmtl_cmd_header {
@@ -555,6 +561,36 @@ struct d3dmtl_cmd_clear_dsv {
   float depth;
   uint32_t stencil;
   uint32_t has_stencil;
+};
+
+/* ExecuteIndirect. D3D12's indirect argument layouts equal Metal's (MTLDrawPrimitivesIndirect-
+ * Arguments, MTLDrawIndexedPrimitivesIndirectArguments, MTLDispatchThreadgroupsIndirectArguments)
+ * and MSC's draw-parameter structs. With a count buffer or per-command root arguments, a GPU
+ * pre-pass zeroes commands beyond the count and builds one top-level argument buffer per
+ * command; then max_count indirect draws/dispatches are encoded. */
+#define D3DMTL_EI_DRAW 0
+#define D3DMTL_EI_DRAW_INDEXED 1
+#define D3DMTL_EI_DISPATCH 2
+#define D3DMTL_MAX_EI_PATCHES 16
+
+struct d3dmtl_ei_patch {
+  uint32_t src_offset;             /* in the command's argument bytes */
+  uint32_t dst_offset;             /* in the top-level argument buffer */
+  uint32_t size;
+  uint32_t pad;
+};
+
+struct d3dmtl_cmd_execute_indirect {
+  struct d3dmtl_cmd_header h;
+  uint32_t kind;                   /* D3DMTL_EI_* */
+  uint32_t primitive;              /* MTLPrimitiveType (draws) */
+  uint32_t stride;                 /* bytes per command */
+  uint32_t max_count;
+  uint32_t action_offset;          /* offset of the draw/dispatch arguments in a command */
+  uint32_t num_patches;
+  uint64_t args_va;                /* first command */
+  uint64_t count_va;               /* 0 = always max_count */
+  struct d3dmtl_ei_patch patches[D3DMTL_MAX_EI_PATCHES];
 };
 
 /* The one entry point of the backend. */

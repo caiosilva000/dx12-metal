@@ -8,6 +8,13 @@ namespace d3d12mtl {
 
 std::atomic<uint64_t> g_backend_calls{0};
 
+#ifndef _WIN32
+void log_line(const char *text) {
+  fputs(text, stderr);
+  fputc('\n', stderr);
+}
+#endif
+
 FormatInfo format_info(DXGI_FORMAT f) {
   namespace m = mtlfmt;
   switch (f) {
@@ -276,8 +283,9 @@ using namespace d3d12mtl;
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid,
                                             void **ppDevice) {
   if (ppDevice) *ppDevice = nullptr;
-  if (MinimumFeatureLevel > D3D_FEATURE_LEVEL_11_1) {
-    D3D12MTL_ERR("D3D12CreateDevice: feature level %#x requested, 11_1 is the maximum so far", MinimumFeatureLevel);
+  log_printf("d3d12mtl: ", "D3D12CreateDevice(adapter %p, minimum feature level %#x)", (void *)pAdapter, MinimumFeatureLevel);
+  if (MinimumFeatureLevel > kMaxFeatureLevel) {
+    D3D12MTL_ERR("D3D12CreateDevice: feature level %#x requested, %#x is the maximum", MinimumFeatureLevel, kMaxFeatureLevel);
     return E_INVALIDARG;
   }
   // pAdapter is ignored: there is exactly one Metal device. M1c matches it to DXMT's DXGI adapter.
@@ -285,8 +293,36 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, 
 }
 
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, void **ppvDebug) {
+  D3D12MTL_LOG("D3D12GetDebugInterface: no debug layer");
   if (ppvDebug) *ppvDebug = nullptr;
   return E_NOINTERFACE;
+}
+
+// Agility SDK configuration (ID3D12SDKConfiguration, device factories) and experimental features
+// are not offered: callers then use the plain D3D12CreateDevice path.
+extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **ppv) {
+  D3D12MTL_LOG("D3D12GetInterface: not supported");
+  if (ppv) *ppv = nullptr;
+  return E_NOINTERFACE;
+}
+
+extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT n, const IID *iids, void *configs,
+                                                                         UINT *sizes) {
+  D3D12MTL_LOG("D3D12EnableExperimentalFeatures(%u): not supported", n);
+  return E_NOINTERFACE;
+}
+
+extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *, SIZE_T, REFIID, void **ppv) {
+  D3D12MTL_ERR("D3D12CreateRootSignatureDeserializer is not implemented yet");
+  if (ppv) *ppv = nullptr;
+  return E_NOTIMPL;
+}
+
+extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(const void *, SIZE_T, REFIID,
+                                                                                       void **ppv) {
+  D3D12MTL_ERR("D3D12CreateVersionedRootSignatureDeserializer is not implemented yet");
+  if (ppv) *ppv = nullptr;
+  return E_NOTIMPL;
 }
 
 extern "C" D3D12MTL_EXPORT uint64_t d3d12mtl_debug_backend_calls(void) { return g_backend_calls.load(); }
