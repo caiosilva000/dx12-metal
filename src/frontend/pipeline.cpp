@@ -3,6 +3,7 @@
 #include "frontend.hpp"
 #include "../common/formats.hpp"
 
+#include <cctype>
 #include <cstddef>
 #include <string>
 
@@ -213,13 +214,9 @@ HRESULT PipelineState::init() {
   root_ = static_cast<RootSignature *>(d.pRootSignature);
   root_->AddRef();
   desc_.pRootSignature = nullptr; // do not keep a dangling pointer around
-  if (d.InputLayout.NumElements) D3D12MTL_ERR("PSO: input layouts (vertex buffers) are not implemented yet; ignored");
-  if (d.DSVFormat != DXGI_FORMAT_UNKNOWN) D3D12MTL_ERR("PSO: depth/stencil is not implemented yet; ignored");
   if (d.HS.BytecodeLength || d.DS.BytecodeLength || d.GS.BytecodeLength)
     D3D12MTL_ERR("PSO: hull/domain/geometry shaders are not implemented yet; ignored");
-  for (UINT i = 0; i < d.NumRenderTargets && i < 8; i++)
-    if (d.BlendState.RenderTarget[i].BlendEnable || d.BlendState.RenderTarget[i].LogicOpEnable)
-      D3D12MTL_ERR("PSO: blending is not implemented yet; RT %u writes unblended", i);
+  if (d.StreamOutput.NumEntries) D3D12MTL_ERR("PSO: stream output is not supported; ignored");
 
   d3dmtl_graphics_pso_create a = {};
   a.device = device()->handle();
@@ -235,6 +232,62 @@ HRESULT PipelineState::init() {
     a.rt_write_mask[i] = d.BlendState.RenderTarget[rt].RenderTargetWriteMask;
   }
   a.sample_count = d.SampleDesc.Count;
+  a.alpha_to_coverage = d.BlendState.AlphaToCoverageEnable;
+  for (UINT i = 0; i < a.num_rts; i++) {
+    const auto &b = d.BlendState.RenderTarget[d.BlendState.IndependentBlendEnable ? i : 0];
+    if (b.LogicOpEnable) D3D12MTL_ERR("PSO: logic ops are not supported on Metal; RT %u blends normally", i);
+    a.blend[i] = {(uint32_t)b.BlendEnable, (uint32_t)b.SrcBlend, (uint32_t)b.DestBlend, (uint32_t)b.BlendOp,
+                  (uint32_t)b.SrcBlendAlpha, (uint32_t)b.DestBlendAlpha, (uint32_t)b.BlendOpAlpha, 0};
+  }
+  // Input layout: resolve APPEND_ALIGNED offsets per slot, map formats, lower-case semantics
+  // (MSC's reflection names vertex inputs "position0", "texcoord3", ...).
+  d3dmtl_input_element elems[D3DMTL_MAX_INPUT_ELEMENTS] = {};
+  uint32_t slot_end[D3DMTL_MAX_VERTEX_BUFFERS] = {};
+  a.num_elements = std::min<UINT>(d.InputLayout.NumElements, D3DMTL_MAX_INPUT_ELEMENTS);
+  for (UINT i = 0; i < a.num_elements; i++) {
+    const D3D12_INPUT_ELEMENT_DESC &e = d.InputLayout.pInputElementDescs[i];
+    d3dmtl_input_element &o = elems[i];
+    for (size_t k = 0; e.SemanticName[k] && k + 1 < sizeof(o.semantic); k++) o.semantic[k] = (char)tolower(e.SemanticName[k]);
+    o.semantic_index = e.SemanticIndex;
+    o.vertex_format = vertex_format(e.Format);
+    if (!o.vertex_format) {
+      D3D12MTL_ERR("PSO: vertex format %u not supported", e.Format);
+      return E_INVALIDARG;
+    }
+    o.slot = std::min<UINT>(e.InputSlot, D3DMTL_MAX_VERTEX_BUFFERS - 1);
+    o.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? ((slot_end[o.slot] + 3) & ~3u) : e.AlignedByteOffset;
+    UINT bytes = format_info(e.Format).bytes;
+    if (!bytes) { // vertex-only formats not in the texture table
+      switch (e.Format) {
+      case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: bytes = 12; break;
+      case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: bytes = 16; break;
+      case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: bytes = 8; break;
+      case DXGI_FORMAT_R32_SINT: bytes = 4; break;
+      default: bytes = 8; break;
+      }
+    }
+    slot_end[o.slot] = o.offset + bytes;
+    o.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+    o.step_rate = e.InstanceDataStepRate;
+  }
+  a.elements = (uint64_t)(uintptr_t)elems;
+  const auto &dsd = d.DepthStencilState;
+  if (d.DSVFormat != DXGI_FORMAT_UNKNOWN) {
+    a.depth_stencil.depth_enable = dsd.DepthEnable;
+    a.depth_stencil.depth_write = dsd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    a.depth_stencil.depth_func = dsd.DepthFunc;
+    a.depth_stencil.stencil_enable = dsd.StencilEnable;
+    a.depth_stencil.stencil_read_mask = dsd.StencilReadMask;
+    a.depth_stencil.stencil_write_mask = dsd.StencilWriteMask;
+    const D3D12_DEPTH_STENCILOP_DESC *faces[2] = {&dsd.FrontFace, &dsd.BackFace};
+    uint32_t *outs[2] = {a.depth_stencil.front, a.depth_stencil.back};
+    for (int f = 0; f < 2; f++) {
+      outs[f][0] = faces[f]->StencilFailOp;
+      outs[f][1] = faces[f]->StencilDepthFailOp;
+      outs[f][2] = faces[f]->StencilPassOp;
+      outs[f][3] = faces[f]->StencilFunc;
+    }
+  }
   switch (d.PrimitiveTopologyType) {
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: a.topology_class = 1; break;
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: a.topology_class = 2; break;
@@ -255,6 +308,11 @@ HRESULT PipelineState::init() {
   winding_ = rs.FrontCounterClockwise ? 1 : 0;
   fill_ = rs.FillMode == D3D12_FILL_MODE_WIREFRAME ? 1 : 0;
   clip_ = rs.DepthClipEnable ? 0 : 1;
+  // D3D12's DepthBias is in units of the depth format's minimum resolvable difference; Metal's
+  // setDepthBias takes the same kind of constant (float formats differ slightly).
+  depth_bias_ = (float)rs.DepthBias;
+  depth_bias_slope_ = rs.SlopeScaledDepthBias;
+  depth_bias_clamp_ = rs.DepthBiasClamp;
   return S_OK;
 }
 
@@ -272,6 +330,9 @@ void PipelineState::fill(d3dmtl_cmd_set_pso *c) const {
   c->winding = winding_;
   c->fill_mode = fill_;
   c->depth_clip_mode = clip_;
+  c->depth_bias = depth_bias_;
+  c->depth_bias_slope = depth_bias_slope_;
+  c->depth_bias_clamp = depth_bias_clamp_;
 }
 
 // ---- Device ----

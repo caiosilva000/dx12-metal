@@ -17,6 +17,8 @@
 
 namespace d3d12mtl::backend {
 
+static_assert(MTLStencilOperationKeep == 0 && MTLStencilOperationDecrementWrap == 7);
+
 // The ABI's root-signature numbers must be MSC's (they are also D3D12's).
 static_assert(D3DMTL_ROOT_PARAM_TABLE == IRRootParameterTypeDescriptorTable);
 static_assert(D3DMTL_ROOT_PARAM_CONSTANTS == IRRootParameterType32BitConstants);
@@ -56,6 +58,8 @@ struct Msc {
   MSC_FN(IRShaderReflectionDestroy)
   MSC_FN(IRShaderReflectionGetEntryPointFunctionName)
   MSC_FN(IRShaderReflectionCopyComputeInfo)
+  MSC_FN(IRShaderReflectionCopyVertexInfo)
+  MSC_FN(IRShaderReflectionReleaseVertexInfo)
   MSC_FN(IRShaderReflectionReleaseComputeInfo)
   MSC_FN(IRErrorGetCode)
   MSC_FN(IRErrorDestroy)
@@ -93,6 +97,7 @@ Msc &msc() {
     MSC_LOAD(IRShaderReflectionCreate) MSC_LOAD(IRShaderReflectionDestroy)
     MSC_LOAD(IRShaderReflectionGetEntryPointFunctionName) MSC_LOAD(IRErrorGetCode) MSC_LOAD(IRErrorDestroy)
     MSC_LOAD(IRShaderReflectionCopyComputeInfo) MSC_LOAD(IRShaderReflectionReleaseComputeInfo)
+    MSC_LOAD(IRShaderReflectionCopyVertexInfo) MSC_LOAD(IRShaderReflectionReleaseVertexInfo)
     MSC_LOAD(IRRootSignatureCreateFromDescriptor) MSC_LOAD(IRRootSignatureDestroy)
     MSC_LOAD(IRRootSignatureGetResourceCount) MSC_LOAD(IRRootSignatureGetResourceLocations)
 #undef MSC_LOAD
@@ -247,7 +252,8 @@ namespace {
 
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
-             NSString **fn, std::string &error, uint32_t *threads = nullptr) {
+             NSString **fn, std::string &error, uint32_t *threads = nullptr,
+             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr) {
   Msc &m = msc();
   std::unique_ptr<IRCompiler, void (*)(IRCompiler *)> c(m.IRCompilerCreate(), m.IRCompilerDestroy);
   m.IRCompilerSetMinimumGPUFamily(c.get(), (IRGPUFamily)(1000 + std::max<uint32_t>(d->apple_family, 7)));
@@ -276,6 +282,15 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   IRShaderReflection *refl = m.IRShaderReflectionCreate();
   m.IRObjectGetReflection(out, stage, refl);
   *fn = @(m.IRShaderReflectionGetEntryPointFunctionName(refl));
+  if (vertex_inputs) {
+    IRVersionedVSInfo vs;
+    memset(&vs, 0, sizeof(vs));
+    if (m.IRShaderReflectionCopyVertexInfo(refl, IRReflectionVersion_1_0, &vs)) {
+      for (size_t i = 0; i < vs.info_1_0.num_vertex_inputs; i++)
+        vertex_inputs->emplace_back(vs.info_1_0.vertex_inputs[i].name, vs.info_1_0.vertex_inputs[i].attributeIndex);
+      m.IRShaderReflectionReleaseVertexInfo(&vs);
+    }
+  }
   if (threads) {
     IRVersionedCSInfo cs;
     memset(&cs, 0, sizeof(cs));
@@ -299,6 +314,61 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   return true;
 }
 
+constexpr NSUInteger kVertexBufferBindPoint = 6;   // metal_irconverter_runtime.h
+constexpr NSUInteger kStageInAttributeStart = 11;  // kIRStageInAttributeStartIndex
+
+MTLBlendFactor blend_factor(uint32_t b) { // D3D12_BLEND
+  switch (b) {
+  case 1: return MTLBlendFactorZero;
+  case 2: return MTLBlendFactorOne;
+  case 3: return MTLBlendFactorSourceColor;
+  case 4: return MTLBlendFactorOneMinusSourceColor;
+  case 5: return MTLBlendFactorSourceAlpha;
+  case 6: return MTLBlendFactorOneMinusSourceAlpha;
+  case 7: return MTLBlendFactorDestinationAlpha;
+  case 8: return MTLBlendFactorOneMinusDestinationAlpha;
+  case 9: return MTLBlendFactorDestinationColor;
+  case 10: return MTLBlendFactorOneMinusDestinationColor;
+  case 11: return MTLBlendFactorSourceAlphaSaturated;
+  case 14: return MTLBlendFactorBlendColor;
+  case 15: return MTLBlendFactorOneMinusBlendColor;
+  case 16: return MTLBlendFactorSource1Color;
+  case 17: return MTLBlendFactorOneMinusSource1Color;
+  case 18: return MTLBlendFactorSource1Alpha;
+  case 19: return MTLBlendFactorOneMinusSource1Alpha;
+  case 20: return MTLBlendFactorBlendAlpha;
+  case 21: return MTLBlendFactorOneMinusBlendAlpha;
+  default: return MTLBlendFactorOne;
+  }
+}
+
+MTLBlendOperation blend_op(uint32_t o) { // D3D12_BLEND_OP
+  switch (o) {
+  case 2: return MTLBlendOperationSubtract;
+  case 3: return MTLBlendOperationReverseSubtract;
+  case 4: return MTLBlendOperationMin;
+  case 5: return MTLBlendOperationMax;
+  default: return MTLBlendOperationAdd;
+  }
+}
+
+// D3D12_COMPARISON_FUNC 1..8 (NEVER..ALWAYS) = MTLCompareFunction 0..7
+MTLCompareFunction compare(uint32_t f) { return f >= 1 && f <= 8 ? (MTLCompareFunction)(f - 1) : MTLCompareFunctionAlways; }
+
+// D3D12_STENCIL_OP 1..8 (KEEP..DECR) = MTLStencilOperation 0..7
+MTLStencilOperation stencil_op(uint32_t o) { return o >= 1 && o <= 8 ? (MTLStencilOperation)(o - 1) : MTLStencilOperationKeep; }
+
+MTLStencilDescriptor *stencil(const uint32_t face[4], uint32_t read_mask, uint32_t write_mask) {
+  MTLStencilDescriptor *s = [MTLStencilDescriptor new];
+  s.stencilFailureOperation = stencil_op(face[0]);
+  s.depthFailureOperation = stencil_op(face[1]);
+  s.depthStencilPassOperation = stencil_op(face[2]);
+  s.stencilCompareFunction = compare(face[3]);
+  s.readMask = read_mask;
+  s.writeMask = write_mask;
+  return s;
+}
+
 MTLColorWriteMask write_mask(uint32_t d3d) {
   MTLColorWriteMask m = MTLColorWriteMaskNone;
   if (d3d & 1) m |= MTLColorWriteMaskRed;
@@ -319,7 +389,9 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
 
   id<MTLLibrary> vsLib = nil, psLib = nil;
   NSString *vsName = nil, *psName = nil;
-  if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error)) {
+  std::vector<std::pair<std::string, uint32_t>> inputs;
+  if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
+               &inputs)) {
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
@@ -340,8 +412,45 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
     rpd.fragmentFunctionDescriptor = ff;
   }
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
-    rpd.colorAttachments[i].pixelFormat = (MTLPixelFormat)a->rt_format[i];
-    rpd.colorAttachments[i].writeMask = write_mask(a->rt_write_mask[i]);
+    auto *ca = rpd.colorAttachments[i];
+    ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
+    ca.writeMask = write_mask(a->rt_write_mask[i]);
+    const d3dmtl_blend_rt &b = a->blend[i];
+    if (b.enable) {
+      ca.blendingState = MTL4BlendStateEnabled;
+      ca.sourceRGBBlendFactor = blend_factor(b.src);
+      ca.destinationRGBBlendFactor = blend_factor(b.dst);
+      ca.rgbBlendOperation = blend_op(b.op);
+      ca.sourceAlphaBlendFactor = blend_factor(b.src_alpha);
+      ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
+      ca.alphaBlendOperation = blend_op(b.op_alpha);
+    }
+  }
+  if (a->alpha_to_coverage) rpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+
+  // Vertex input: MSC's "Metal vertex fetch". Shader input i (reflection) is Metal attribute
+  // 11 + i (kIRStageInAttributeStartIndex); D3D12 input slot s is buffer 6 + s
+  // (kIRVertexBufferBindPoint), with dynamic strides set per draw from IASetVertexBuffers.
+  if (a->num_elements) {
+    auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    for (auto &in : inputs) {
+      const d3dmtl_input_element *e = nullptr;
+      for (uint32_t k = 0; k < a->num_elements && !e; k++)
+        if (in.first == std::string(els[k].semantic) + std::to_string(els[k].semantic_index)) e = &els[k];
+      if (!e) {
+        set_error(a->error, sizeof(a->error), "vertex shader input " + in.first + " is not in the input layout");
+        return D3DMTL_E_INVALIDARG;
+      }
+      NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + e->slot;
+      vd.attributes[attr].format = (MTLVertexFormat)e->vertex_format;
+      vd.attributes[attr].offset = e->offset;
+      vd.attributes[attr].bufferIndex = buf;
+      vd.layouts[buf].stride = MTLBufferLayoutStrideDynamic;
+      vd.layouts[buf].stepFunction = e->per_instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+      vd.layouts[buf].stepRate = e->per_instance ? std::max<uint32_t>(1, e->step_rate) : 1;
+    }
+    rpd.vertexDescriptor = vd;
   }
   rpd.rasterSampleCount = a->sample_count ? a->sample_count : 1;
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
@@ -354,6 +463,19 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   }
   auto *P = new GraphicsPipeline;
   P->pso = pso;
+  const d3dmtl_depth_stencil &ds = a->depth_stencil;
+  if (ds.depth_enable || ds.stencil_enable) {
+    MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+    if (ds.depth_enable) {
+      dsd.depthCompareFunction = compare(ds.depth_func);
+      dsd.depthWriteEnabled = ds.depth_write != 0;
+    }
+    if (ds.stencil_enable) {
+      dsd.frontFaceStencil = stencil(ds.front, ds.stencil_read_mask, ds.stencil_write_mask);
+      dsd.backFaceStencil = stencil(ds.back, ds.stencil_read_mask, ds.stencil_write_mask);
+    }
+    P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
+  }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   BLOG("graphics PSO: vs %s, ps %s", vsName.UTF8String, psName ? psName.UTF8String : "(none)");
   return D3DMTL_OK;

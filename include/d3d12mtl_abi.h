@@ -228,6 +228,34 @@ struct d3dmtl_rootsig_create {
 
 /* ---- pipelines ---- */
 #define D3DMTL_MAX_RTS 8
+#define D3DMTL_MAX_INPUT_ELEMENTS 32
+#define D3DMTL_MAX_VERTEX_BUFFERS 16
+
+/* Blend state of one render target, D3D12_BLEND / D3D12_BLEND_OP values. */
+struct d3dmtl_blend_rt {
+  uint32_t enable;
+  uint32_t src, dst, op;
+  uint32_t src_alpha, dst_alpha, op_alpha;
+  uint32_t pad;
+};
+
+/* One D3D12_INPUT_ELEMENT_DESC, resolved: absolute offset, Metal vertex format. */
+struct d3dmtl_input_element {
+  char semantic[32];              /* lower case, as MSC's reflection names inputs ("position") */
+  uint32_t semantic_index;
+  uint32_t vertex_format;         /* MTLVertexFormat */
+  uint32_t slot;                  /* input slot = vertex buffer index */
+  uint32_t offset;
+  uint32_t per_instance;
+  uint32_t step_rate;
+};
+
+/* D3D12_DEPTH_STENCIL_DESC, D3D12 values. face = {fail, depth_fail, pass, func}. */
+struct d3dmtl_depth_stencil {
+  uint32_t depth_enable, depth_write, depth_func;
+  uint32_t stencil_enable, stencil_read_mask, stencil_write_mask;
+  uint32_t front[4], back[4];
+};
 
 struct d3dmtl_graphics_pso_create {
   d3dmtl_handle device;
@@ -239,7 +267,12 @@ struct d3dmtl_graphics_pso_create {
   uint32_t rt_write_mask[D3DMTL_MAX_RTS]; /* D3D12 mask: R=1 G=2 B=4 A=8 */
   uint32_t sample_count;
   uint32_t topology_class;        /* MTLPrimitiveTopologyClass */
-  uint32_t pad;
+  uint32_t alpha_to_coverage;
+  struct d3dmtl_blend_rt blend[D3DMTL_MAX_RTS];
+  uint32_t num_elements;
+  uint32_t pad2;
+  uint64_t elements;              /* pointer to struct d3dmtl_input_element[num_elements] */
+  struct d3dmtl_depth_stencil depth_stencil;
   d3dmtl_handle pso;              /* out */
   char error[512];                /* out: message when the call fails */
 };
@@ -340,6 +373,12 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_SET_COMPUTE_PSO,      /* struct d3dmtl_cmd_set_compute_pso */
   D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS, /* struct d3dmtl_cmd_set_root_args + bytes */
   D3DMTL_CMD_DISPATCH,             /* struct d3dmtl_cmd_dispatch */
+  D3DMTL_CMD_SET_INDEX_BUFFER,     /* struct d3dmtl_cmd_set_index_buffer */
+  D3DMTL_CMD_SET_VERTEX_BUFFERS,   /* struct d3dmtl_cmd_set_vertex_buffers */
+  D3DMTL_CMD_DRAW_INDEXED,         /* struct d3dmtl_cmd_draw_indexed */
+  D3DMTL_CMD_SET_BLEND_FACTOR,     /* struct d3dmtl_cmd_set_blend_factor */
+  D3DMTL_CMD_SET_STENCIL_REF,      /* struct d3dmtl_cmd_set_stencil_ref */
+  D3DMTL_CMD_CLEAR_DSV,            /* struct d3dmtl_cmd_clear_dsv */
 };
 
 struct d3dmtl_cmd_header {
@@ -403,6 +442,8 @@ struct d3dmtl_cmd_set_pso {
   uint32_t winding;                /* MTLWinding */
   uint32_t fill_mode;              /* MTLTriangleFillMode */
   uint32_t depth_clip_mode;        /* MTLDepthClipMode */
+  float depth_bias, depth_bias_slope, depth_bias_clamp;
+  uint32_t pad;
 };
 
 struct d3dmtl_rt_binding {
@@ -413,8 +454,9 @@ struct d3dmtl_rt_binding {
 struct d3dmtl_cmd_set_render_targets {
   struct d3dmtl_cmd_header h;
   uint32_t num_rts;
-  uint32_t pad;
+  uint32_t dsv_has_stencil;        /* the depth texture's format has a stencil plane */
   struct d3dmtl_rt_binding rt[D3DMTL_MAX_RTS];
+  struct d3dmtl_rt_binding dsv;    /* texture 0 = no depth/stencil */
 };
 
 #define D3DMTL_MAX_VIEWPORTS 16
@@ -465,6 +507,54 @@ struct d3dmtl_cmd_dispatch {
   struct d3dmtl_cmd_header h;
   uint32_t x, y, z;
   uint32_t pad;
+};
+
+struct d3dmtl_cmd_set_index_buffer {
+  struct d3dmtl_cmd_header h;
+  uint64_t va;                     /* D3D12_INDEX_BUFFER_VIEW.BufferLocation = MTLGPUAddress */
+  uint32_t size;
+  uint32_t index_type;             /* MTLIndexType */
+};
+
+struct d3dmtl_vertex_buffer {
+  uint64_t va;
+  uint32_t size, stride;
+};
+
+struct d3dmtl_cmd_set_vertex_buffers {
+  struct d3dmtl_cmd_header h;
+  uint32_t start, count;
+  struct d3dmtl_vertex_buffer vb[D3DMTL_MAX_VERTEX_BUFFERS];
+};
+
+struct d3dmtl_cmd_draw_indexed {
+  struct d3dmtl_cmd_header h;
+  uint32_t primitive;              /* MTLPrimitiveType */
+  uint32_t index_count, instance_count, start_index;
+  int32_t base_vertex;
+  uint32_t start_instance;
+};
+
+struct d3dmtl_cmd_set_blend_factor {
+  struct d3dmtl_cmd_header h;
+  float rgba[4];
+};
+
+struct d3dmtl_cmd_set_stencil_ref {
+  struct d3dmtl_cmd_header h;
+  uint32_t ref;
+  uint32_t pad;
+};
+
+#define D3DMTL_CLEAR_DEPTH 1u
+#define D3DMTL_CLEAR_STENCIL 2u
+struct d3dmtl_cmd_clear_dsv {
+  struct d3dmtl_cmd_header h;
+  struct d3dmtl_rt_binding dsv;
+  uint32_t flags;                  /* D3DMTL_CLEAR_* */
+  float depth;
+  uint32_t stencil;
+  uint32_t has_stencil;
 };
 
 /* The one entry point of the backend. */

@@ -108,6 +108,7 @@ inline Queue *que(d3dmtl_handle h) { return reinterpret_cast<Queue *>((uintptr_t
 struct RootSignature;   // wraps IRRootSignature*
 struct Pipeline {
   id<MTLRenderPipelineState> pso;          // graphics
+  id<MTLDepthStencilState> depth_stencil;  // graphics (nil = depth/stencil off)
   id<MTLComputePipelineState> compute;     // compute
   MTLSize threads = MTLSizeMake(1, 1, 1);  // compute: numthreads
 };

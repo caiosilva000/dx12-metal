@@ -39,10 +39,51 @@ FormatInfo format_info(DXGI_FORMAT f) {
   // Apple GPUs have no 24-bit depth: D24S8 becomes D32S8 (8 bytes in copies: the depth
   // plane alone is what copies see on Metal; planes are handled in M2).
   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_R32G8X24_TYPELESS:
   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return {m::Depth32Float_Stencil8, 4};
+  case DXGI_FORMAT_R16_TYPELESS:
+  case DXGI_FORMAT_R16_UNORM: return {m::Depth16Unorm, 2};
   default: return {0, 0};
   }
 }
+
+uint32_t vertex_format(DXGI_FORMAT f) {
+  namespace v = mtlvtx;
+  switch (f) {
+  case DXGI_FORMAT_R32_FLOAT: return v::Float;
+  case DXGI_FORMAT_R32G32_FLOAT: return v::Float2;
+  case DXGI_FORMAT_R32G32B32_FLOAT: return v::Float3;
+  case DXGI_FORMAT_R32G32B32A32_FLOAT: return v::Float4;
+  case DXGI_FORMAT_R32_SINT: return v::Int;
+  case DXGI_FORMAT_R32G32_SINT: return v::Int2;
+  case DXGI_FORMAT_R32G32B32_SINT: return v::Int3;
+  case DXGI_FORMAT_R32G32B32A32_SINT: return v::Int4;
+  case DXGI_FORMAT_R32_UINT: return v::UInt;
+  case DXGI_FORMAT_R32G32_UINT: return v::UInt2;
+  case DXGI_FORMAT_R32G32B32_UINT: return v::UInt3;
+  case DXGI_FORMAT_R32G32B32A32_UINT: return v::UInt4;
+  case DXGI_FORMAT_R16_FLOAT: return v::Half;
+  case DXGI_FORMAT_R16G16_FLOAT: return v::Half2;
+  case DXGI_FORMAT_R16G16B16A16_FLOAT: return v::Half4;
+  case DXGI_FORMAT_R16G16_UNORM: return v::UShort2Normalized;
+  case DXGI_FORMAT_R16G16B16A16_UNORM: return v::UShort4Normalized;
+  case DXGI_FORMAT_R16G16_SNORM: return v::Short2Normalized;
+  case DXGI_FORMAT_R16G16B16A16_SNORM: return v::Short4Normalized;
+  case DXGI_FORMAT_R8G8_UNORM: return v::UChar2Normalized;
+  case DXGI_FORMAT_R8G8B8A8_UNORM: return v::UChar4Normalized;
+  case DXGI_FORMAT_R8G8B8A8_UINT: return v::UChar4;
+  case DXGI_FORMAT_B8G8R8A8_UNORM: return v::UChar4Normalized_BGRA;
+  case DXGI_FORMAT_R10G10B10A2_UNORM: return v::UInt1010102Normalized;
+  case DXGI_FORMAT_R11G11B10_FLOAT: return v::FloatRG11B10;
+  default: return 0;
+  }
+}
+
+bool is_depth_format(uint32_t m) {
+  return m == mtlfmt::Depth16Unorm || m == mtlfmt::Depth32Float || m == mtlfmt::Depth32Float_Stencil8;
+}
+bool has_stencil(uint32_t m) { return m == mtlfmt::Depth32Float_Stencil8; }
 
 D3D12_RESOURCE_DESC normalize_desc(const D3D12_RESOURCE_DESC &in) {
   D3D12_RESOURCE_DESC d = in;
@@ -119,6 +160,28 @@ HRESULT STDMETHODCALLTYPE Device::CreateDescriptorHeap(const D3D12_DESCRIPTOR_HE
 
 UINT STDMETHODCALLTYPE Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) {
   return DescriptorHeap::increment(type);
+}
+
+void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc,
+                                                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  auto *d = reinterpret_cast<RtvDescriptor *>(dest.ptr);
+  memset(d, 0, sizeof(*d));
+  if (!pResource) return;
+  auto *r = static_cast<Resource *>(pResource);
+  d->texture = r->handle();
+  d->mtl_format = r->mtl_format();
+  if (pDesc) {
+    switch (pDesc->ViewDimension) {
+    case D3D12_DSV_DIMENSION_TEXTURE1D: d->level = pDesc->Texture1D.MipSlice; break;
+    case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
+      d->level = pDesc->Texture1DArray.MipSlice; d->slice = pDesc->Texture1DArray.FirstArraySlice; break;
+    case D3D12_DSV_DIMENSION_TEXTURE2D: d->level = pDesc->Texture2D.MipSlice; break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
+      d->level = pDesc->Texture2DArray.MipSlice; d->slice = pDesc->Texture2DArray.FirstArraySlice; break;
+    case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY: d->slice = pDesc->Texture2DMSArray.FirstArraySlice; break;
+    default: break;
+    }
+  }
 }
 
 void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc,

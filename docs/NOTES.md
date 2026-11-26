@@ -4,6 +4,38 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-26 — M2 done: vertex/index buffers, depth/stencil, blending
+
+- **Vertex input** = MSC's default "Metal vertex fetch" (manual §"Metal vertex fetch"): shader
+  input *i* from MSC's vertex reflection (`IRShaderReflectionCopyVertexInfo`; names are the
+  lower-cased semantic + index, e.g. `position0`, `texcoord3`) is Metal attribute 11 + *i*;
+  D3D12 input slot *s* is Metal buffer 6 + *s* with `MTLBufferLayoutStrideDynamic`, bound per
+  draw with `-[MTL4ArgumentTable setAddress:attributeStride:atIndex:]` (table created with
+  `supportAttributeStrides = YES`). APPEND_ALIGNED offsets resolved in the front end.
+- **Index buffers**: Metal 4's `drawIndexedPrimitives:…indexBuffer:(MTLGPUAddress)` takes the
+  address D3D12 gives (`D3D12_INDEX_BUFFER_VIEW.BufferLocation`) — no lookup. MSC draw params:
+  `IRRuntimeDrawIndexedArgument` at index 4, `MTLIndexType + 1` at index 5.
+- **Depth/stencil**: DSVs reuse the RTV descriptor struct; render passes get depth (+ stencil
+  for D32S8) attachments; `ClearDepthStencilView` = own pass with clear load actions; PSO's
+  `D3D12_DEPTH_STENCIL_DESC` → `MTLDepthStencilState` built at PSO creation; depth bias, blend
+  factor and stencil reference set on the encoder. Typeless depth resources (R32_TYPELESS with
+  ALLOW_DEPTH_STENCIL) become `Depth32Float`; their SRVs read the depth texture as is.
+  Metal 4 render pipelines carry no depth format — nothing to match there.
+- **Blending**: per-RT `blendingState` + factors/ops (D3D12_BLEND → MTLBlendFactor incl. dual
+  source and blend factor), alpha-to-coverage. Logic ops are unsupported on Metal (logged).
+- Makefile: generated shader headers marked `.SECONDARY` (make deleted them as intermediates,
+  which broke parallel builds).
+
+Test `m2_mesh` (native + Wine, validation on): two vertex buffers (per-vertex + per-instance),
+16-bit index buffer with `BaseVertexLocation`, root CBV transform, D32 depth clear/test/write,
+an occluded quad, and a 50% alpha-blended quad — left half (0,128,128,255), right half
+(0,255,0,255), every pixel exact.
+
+**Status: all 5 native tests and 6 Wine tests pass.** Not yet: typed buffer views, UAV
+counters, `ClearUnorderedAccessView*`, clears with rects, RTS0 root-signature blobs, resolve,
+queries, ExecuteIndirect, geometry/tessellation (MSC has Metal 4 emulation helpers), placed
+resources/heaps, IDXGIOutput, x86-64 programs through FEX.
+
 ## 2026-11-26 — M2 core done: bindless descriptors, textures + samplers, compute
 
 **User preference:** fully autonomous from here ("auto làm tất cả"); no confirmations. Git set up

@@ -193,7 +193,61 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
     auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
     c->rt[i] = {d->texture, d->level, d->slice};
   }
-  if (dsv) D3D12MTL_ERR("OMSetRenderTargets: depth/stencil views are not implemented yet; ignored");
+  if (dsv) {
+    auto *d = reinterpret_cast<const RtvDescriptor *>(dsv->ptr);
+    c->dsv = {d->texture, d->level, d->slice};
+    c->dsv_has_stencil = has_stencil(d->mtl_format);
+  }
+}
+
+void STDMETHODCALLTYPE CommandList::IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *v) {
+  auto *c = emit<d3dmtl_cmd_set_index_buffer>(D3DMTL_CMD_SET_INDEX_BUFFER);
+  if (!v) return; // unbinds
+  c->va = v->BufferLocation;
+  c->size = v->SizeInBytes;
+  c->index_type = v->Format == DXGI_FORMAT_R32_UINT ? 1 : 0; // MTLIndexTypeUInt32 / UInt16
+}
+
+void STDMETHODCALLTYPE CommandList::IASetVertexBuffers(UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW *views) {
+  auto *c = emit<d3dmtl_cmd_set_vertex_buffers>(D3DMTL_CMD_SET_VERTEX_BUFFERS);
+  c->start = start;
+  c->count = std::min<UINT>(n, D3DMTL_MAX_VERTEX_BUFFERS);
+  for (UINT i = 0; i < c->count; i++)
+    if (views) c->vb[i] = {views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes};
+}
+
+void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT instances, UINT start_index, INT base_vertex,
+                                                         UINT start_instance) {
+  flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
+  auto *c = emit<d3dmtl_cmd_draw_indexed>(D3DMTL_CMD_DRAW_INDEXED);
+  c->primitive = primitive_;
+  c->index_count = indices;
+  c->instance_count = instances;
+  c->start_index = start_index;
+  c->base_vertex = base_vertex;
+  c->start_instance = start_instance;
+}
+
+void STDMETHODCALLTYPE CommandList::OMSetBlendFactor(const FLOAT f[4]) {
+  auto *c = emit<d3dmtl_cmd_set_blend_factor>(D3DMTL_CMD_SET_BLEND_FACTOR);
+  for (int i = 0; i < 4; i++) c->rgba[i] = f ? f[i] : 1.0f;
+}
+
+void STDMETHODCALLTYPE CommandList::OMSetStencilRef(UINT ref) {
+  emit<d3dmtl_cmd_set_stencil_ref>(D3DMTL_CMD_SET_STENCIL_REF)->ref = ref;
+}
+
+void STDMETHODCALLTYPE CommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags,
+                                                          FLOAT depth, UINT8 stencil, UINT nrects, const D3D12_RECT *) {
+  auto *d = reinterpret_cast<const RtvDescriptor *>(dsv.ptr);
+  if (!d->texture) return;
+  if (nrects) D3D12MTL_ERR("ClearDepthStencilView with rects is not implemented; clearing the whole view");
+  auto *c = emit<d3dmtl_cmd_clear_dsv>(D3DMTL_CMD_CLEAR_DSV);
+  c->dsv = {d->texture, d->level, d->slice};
+  c->flags = ((flags & D3D12_CLEAR_FLAG_DEPTH) ? D3DMTL_CLEAR_DEPTH : 0) | ((flags & D3D12_CLEAR_FLAG_STENCIL) ? D3DMTL_CLEAR_STENCIL : 0);
+  c->depth = depth;
+  c->stencil = stencil;
+  c->has_stencil = has_stencil(d->mtl_format);
 }
 
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {

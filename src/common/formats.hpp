@@ -30,6 +30,15 @@ constexpr uint32_t Depth32Float = 252;
 constexpr uint32_t Depth32Float_Stencil8 = 260;
 } // namespace d3d12mtl::mtlfmt
 
+// MTLVertexFormat raw values (asserted in backend.mm).
+namespace d3d12mtl::mtlvtx {
+constexpr uint32_t Invalid = 0, UChar4 = 3, UChar2Normalized = 7, UChar4Normalized = 9, UShort2Normalized = 19,
+                   UShort4Normalized = 21, Short2Normalized = 22, Short4Normalized = 24, Half2 = 25, Half4 = 27,
+                   Float = 28, Float2 = 29, Float3 = 30, Float4 = 31, Int = 32, Int2 = 33, Int3 = 34, Int4 = 35,
+                   UInt = 36, UInt2 = 37, UInt3 = 38, UInt4 = 39, UInt1010102Normalized = 41,
+                   UChar4Normalized_BGRA = 42, Half = 53, FloatRG11B10 = 54;
+} // namespace d3d12mtl::mtlvtx
+
 // MTLTextureType raw values (asserted in backend.mm).
 namespace d3d12mtl::mtltex {
 constexpr uint32_t Type1D = 0, Type1DArray = 1, Type2D = 2, Type2DArray = 3, Type2DMultisample = 4, TypeCube = 5,

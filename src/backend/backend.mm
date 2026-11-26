@@ -62,9 +62,25 @@ static_assert(sizeof(d3dmtl_cmd_copy_tex_tex) % 8 == 0 && sizeof(d3dmtl_cmd_set_
 static_assert(sizeof(d3dmtl_cmd_set_render_targets) % 8 == 0 && sizeof(d3dmtl_cmd_set_viewports) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_scissors) % 8 == 0 && sizeof(d3dmtl_cmd_set_root_args) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0 && sizeof(d3dmtl_cmd_dispatch) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_set_index_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_set_vertex_buffers) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_draw_indexed) % 8 == 0 && sizeof(d3dmtl_cmd_set_blend_factor) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_set_stencil_ref) % 8 == 0 && sizeof(d3dmtl_cmd_clear_dsv) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_descriptor_heaps) % 8 == 0 && sizeof(d3dmtl_cmd_set_compute_pso) % 8 == 0);
 static_assert(sizeof(d3dmtl_descriptor) == D3DMTL_DESCRIPTOR_SIZE);
 static_assert(MTLCompareFunctionNever == 0 && MTLCompareFunctionAlways == 7);
+namespace vx = d3d12mtl::mtlvtx;
+static_assert(vx::UChar4 == MTLVertexFormatUChar4 && vx::UChar2Normalized == MTLVertexFormatUChar2Normalized);
+static_assert(vx::UChar4Normalized == MTLVertexFormatUChar4Normalized && vx::UShort2Normalized == MTLVertexFormatUShort2Normalized);
+static_assert(vx::UShort4Normalized == MTLVertexFormatUShort4Normalized && vx::Short2Normalized == MTLVertexFormatShort2Normalized);
+static_assert(vx::Short4Normalized == MTLVertexFormatShort4Normalized && vx::Half2 == MTLVertexFormatHalf2);
+static_assert(vx::Half4 == MTLVertexFormatHalf4 && vx::Float == MTLVertexFormatFloat && vx::Float2 == MTLVertexFormatFloat2);
+static_assert(vx::Float3 == MTLVertexFormatFloat3 && vx::Float4 == MTLVertexFormatFloat4 && vx::Int == MTLVertexFormatInt);
+static_assert(vx::Int2 == MTLVertexFormatInt2 && vx::Int3 == MTLVertexFormatInt3 && vx::Int4 == MTLVertexFormatInt4);
+static_assert(vx::UInt == MTLVertexFormatUInt && vx::UInt2 == MTLVertexFormatUInt2 && vx::UInt3 == MTLVertexFormatUInt3);
+static_assert(vx::UInt4 == MTLVertexFormatUInt4 && vx::UInt1010102Normalized == MTLVertexFormatUInt1010102Normalized);
+static_assert(vx::UChar4Normalized_BGRA == MTLVertexFormatUChar4Normalized_BGRA && vx::Half == MTLVertexFormatHalf);
+static_assert(vx::FloatRG11B10 == MTLVertexFormatFloatRG11B10);
+static_assert(MTLIndexTypeUInt16 == 0 && MTLIndexTypeUInt32 == 1);
 namespace tx = d3d12mtl::mtltex;
 static_assert(tx::Type1D == MTLTextureType1D && tx::Type1DArray == MTLTextureType1DArray && tx::Type2D == MTLTextureType2D);
 static_assert(tx::Type2DArray == MTLTextureType2DArray && tx::Type2DMultisample == MTLTextureType2DMultisample);
@@ -79,6 +95,7 @@ constexpr NSUInteger kIRSamplerHeapBindPoint = 1;
 constexpr NSUInteger kIRArgumentBufferBindPoint = 2;
 constexpr NSUInteger kIRArgumentBufferDrawArgumentsBindPoint = 4;
 constexpr NSUInteger kIRArgumentBufferUniformsBindPoint = 5;
+constexpr NSUInteger kIRVertexBufferBindPoint = 6;
 
 // Bump allocator over the queue's upload chunks for one submit.
 class Uploader {
@@ -149,6 +166,11 @@ private:
     d3dmtl_cmd_set_scissors scs = {};
     uint64_t root_args = 0;     // GPU address of the current top-level argument buffer copy
     bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
+    d3dmtl_cmd_set_index_buffer ib = {};
+    d3dmtl_vertex_buffer vbs[D3DMTL_MAX_VERTEX_BUFFERS] = {};
+    float blend[4] = {0, 0, 0, 0};
+    uint32_t stencil_ref = 0;
+    bool dyn_dirty = true;      // blend factor + stencil reference
   };
   struct ComputeState {
     Pipeline *pso = nullptr;
@@ -227,7 +249,7 @@ private:
       memcpy(cpu, c + 1, c->size);
       break;
     }
-    case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h)); break;
+    case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h), nullptr); break;
     case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       heaps_ = *reinterpret_cast<const d3dmtl_cmd_set_descriptor_heaps *>(h);
       break;
@@ -244,6 +266,24 @@ private:
       break;
     }
     case D3DMTL_CMD_DISPATCH: dispatch_compute(reinterpret_cast<const d3dmtl_cmd_dispatch *>(h)); break;
+    case D3DMTL_CMD_SET_INDEX_BUFFER:
+      gfx_.ib = *reinterpret_cast<const d3dmtl_cmd_set_index_buffer *>(h);
+      break;
+    case D3DMTL_CMD_SET_VERTEX_BUFFERS: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_vertex_buffers *>(h);
+      for (uint32_t i = 0; i < c->count && c->start + i < D3DMTL_MAX_VERTEX_BUFFERS; i++) gfx_.vbs[c->start + i] = c->vb[i];
+      break;
+    }
+    case D3DMTL_CMD_SET_BLEND_FACTOR:
+      memcpy(gfx_.blend, reinterpret_cast<const d3dmtl_cmd_set_blend_factor *>(h)->rgba, sizeof(gfx_.blend));
+      gfx_.dyn_dirty = true;
+      break;
+    case D3DMTL_CMD_SET_STENCIL_REF:
+      gfx_.stencil_ref = reinterpret_cast<const d3dmtl_cmd_set_stencil_ref *>(h)->ref;
+      gfx_.dyn_dirty = true;
+      break;
+    case D3DMTL_CMD_CLEAR_DSV: clear_dsv(reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h)); break;
+    case D3DMTL_CMD_DRAW_INDEXED: draw(nullptr, reinterpret_cast<const d3dmtl_cmd_draw_indexed *>(h)); break;
     default:
       BERR("unknown command op %u", h->op);
       break;
@@ -270,8 +310,37 @@ private:
     [enc endEncoding];
   }
 
+  void clear_dsv(const d3dmtl_cmd_clear_dsv *c) {
+    end_encoder();
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dsv.texture);
+    pass.depthAttachment.texture = tex;
+    pass.depthAttachment.level = c->dsv.level;
+    pass.depthAttachment.slice = c->dsv.slice;
+    pass.depthAttachment.loadAction = (c->flags & D3DMTL_CLEAR_DEPTH) ? MTLLoadActionClear : MTLLoadActionLoad;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.clearDepth = c->depth;
+    if (c->has_stencil) {
+      pass.stencilAttachment.texture = tex;
+      pass.stencilAttachment.level = c->dsv.level;
+      pass.stencilAttachment.slice = c->dsv.slice;
+      pass.stencilAttachment.loadAction = (c->flags & D3DMTL_CLEAR_STENCIL) ? MTLLoadActionClear : MTLLoadActionLoad;
+      pass.stencilAttachment.storeAction = MTLStoreActionStore;
+      pass.stencilAttachment.clearStencil = c->stencil;
+    }
+    id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+    apply_pending_barrier(enc);
+    [enc endEncoding];
+  }
+
   // Size of the first bound render target, for default viewports and scissor clamping.
   bool rt_size(uint32_t *w, uint32_t *h) {
+    if (!gfx_.rts.num_rts && gfx_.rts.dsv.texture) {
+      id<MTLTexture> t = borrow<id<MTLTexture>>(gfx_.rts.dsv.texture);
+      *w = std::max<uint32_t>(1, (uint32_t)t.width >> gfx_.rts.dsv.level);
+      *h = std::max<uint32_t>(1, (uint32_t)t.height >> gfx_.rts.dsv.level);
+      return true;
+    }
     for (uint32_t i = 0; i < gfx_.rts.num_rts; i++) {
       if (gfx_.rts.rt[i].texture) {
         id<MTLTexture> t = borrow<id<MTLTexture>>(gfx_.rts.rt[i].texture);
@@ -299,8 +368,24 @@ private:
       pass.colorAttachments[i].storeAction = MTLStoreActionStore;
       any = true;
     }
+    if (gfx_.rts.dsv.texture) {
+      id<MTLTexture> t = borrow<id<MTLTexture>>(gfx_.rts.dsv.texture);
+      pass.depthAttachment.texture = t;
+      pass.depthAttachment.level = gfx_.rts.dsv.level;
+      pass.depthAttachment.slice = gfx_.rts.dsv.slice;
+      pass.depthAttachment.loadAction = MTLLoadActionLoad;
+      pass.depthAttachment.storeAction = MTLStoreActionStore;
+      if (gfx_.rts.dsv_has_stencil) {
+        pass.stencilAttachment.texture = t;
+        pass.stencilAttachment.level = gfx_.rts.dsv.level;
+        pass.stencilAttachment.slice = gfx_.rts.dsv.slice;
+        pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+      }
+      any = true;
+    }
     if (!any) {
-      BERR("draw without a render target (depth-only passes come with DSV support)");
+      BERR("draw without render targets or depth");
       return false;
     }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
@@ -308,11 +393,11 @@ private:
     apply_pending_barrier(render_);
     [render_ setArgumentTable:queue_->args atStages:MTLRenderStageVertex | MTLRenderStageFragment];
     gfx_.rts_dirty = false;
-    gfx_.pso_dirty = gfx_.vps_dirty = gfx_.scs_dirty = true; // state does not survive encoders
+    gfx_.pso_dirty = gfx_.vps_dirty = gfx_.scs_dirty = gfx_.dyn_dirty = true; // state does not survive encoders
     return true;
   }
 
-  void draw(const d3dmtl_cmd_draw *c) {
+  void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
     if (!gfx_.pso) { BERR("draw without a pipeline state"); return; }
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return;
     uint32_t w = 1, h = 1;
@@ -324,7 +409,14 @@ private:
       [render_ setFrontFacingWinding:(MTLWinding)gfx_.pso_cmd.winding];
       [render_ setTriangleFillMode:(MTLTriangleFillMode)gfx_.pso_cmd.fill_mode];
       [render_ setDepthClipMode:(MTLDepthClipMode)gfx_.pso_cmd.depth_clip_mode];
+      [render_ setDepthStencilState:gfx_.pso->depth_stencil];
+      [render_ setDepthBias:gfx_.pso_cmd.depth_bias slopeScale:gfx_.pso_cmd.depth_bias_slope clamp:gfx_.pso_cmd.depth_bias_clamp];
       gfx_.pso_dirty = false;
+    }
+    if (gfx_.dyn_dirty) {
+      [render_ setBlendColorRed:gfx_.blend[0] green:gfx_.blend[1] blue:gfx_.blend[2] alpha:gfx_.blend[3]];
+      [render_ setStencilReferenceValue:gfx_.stencil_ref];
+      gfx_.dyn_dirty = false;
     }
     if (gfx_.vps_dirty) {
       MTLViewport vp[D3DMTL_MAX_VIEWPORTS];
@@ -359,20 +451,45 @@ private:
       gfx_.root_args = up_.alloc(16, 16, &cpu);
       memset(cpu, 0, 16);
     }
+    // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
+    // (20 bytes) at index 4, and a uint16 at index 5: 0 = non-indexed, else MTLIndexType + 1.
     void *cpu = nullptr;
-    uint64_t params = up_.alloc(32, 16, &cpu);
+    uint64_t params = up_.alloc(48, 16, &cpu);
     uint32_t *dp = static_cast<uint32_t *>(cpu);
-    dp[0] = c->vertex_count;   // IRRuntimeDrawArgument
-    dp[1] = c->instance_count;
-    dp[2] = c->start_vertex;
-    dp[3] = c->start_instance;
-    *reinterpret_cast<uint16_t *>(dp + 4) = 0; // kIRNonIndexedDraw
+    if (c) {
+      dp[0] = c->vertex_count;
+      dp[1] = c->instance_count;
+      dp[2] = c->start_vertex;
+      dp[3] = c->start_instance;
+      *reinterpret_cast<uint16_t *>(dp + 8) = 0;
+    } else {
+      dp[0] = ci->index_count;
+      dp[1] = ci->instance_count;
+      dp[2] = ci->start_index;
+      dp[3] = (uint32_t)ci->base_vertex;
+      dp[4] = ci->start_instance;
+      *reinterpret_cast<uint16_t *>(dp + 8) = (uint16_t)(gfx_.ib.index_type + 1);
+    }
     bind_heaps();
     [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint];
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
-    [queue_->args setAddress:params + 16 atIndex:kIRArgumentBufferUniformsBindPoint];
-    [render_ drawPrimitives:(MTLPrimitiveType)c->primitive vertexStart:c->start_vertex vertexCount:c->vertex_count
-              instanceCount:c->instance_count baseInstance:c->start_instance];
+    [queue_->args setAddress:params + 32 atIndex:kIRArgumentBufferUniformsBindPoint];
+    for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++)
+      if (gfx_.vbs[i].va)
+        [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
+    if (c) {
+      [render_ drawPrimitives:(MTLPrimitiveType)c->primitive vertexStart:c->start_vertex vertexCount:c->vertex_count
+                instanceCount:c->instance_count baseInstance:c->start_instance];
+      return;
+    }
+    if (!gfx_.ib.va) { BERR("DrawIndexedInstanced without an index buffer"); return; }
+    uint32_t isize = gfx_.ib.index_type == MTLIndexTypeUInt32 ? 4 : 2;
+    uint64_t first = (uint64_t)ci->start_index * isize;
+    if (first >= gfx_.ib.size) return;
+    [render_ drawIndexedPrimitives:(MTLPrimitiveType)ci->primitive indexCount:ci->index_count
+                         indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:gfx_.ib.va + first
+                 indexBufferLength:gfx_.ib.size - first instanceCount:ci->instance_count
+                        baseVertex:ci->base_vertex baseInstance:ci->start_instance];
   }
 
   id<MTL4ComputeCommandEncoder> compute() {
@@ -487,7 +604,8 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!q) return D3DMTL_E_FAIL;
   [q addResidencySet:d->residency];
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-  atd.maxBufferBindCount = 16;
+  atd.maxBufferBindCount = kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS;
+  atd.supportAttributeStrides = YES; // D3D12 vertex strides are per binding
   NSError *err = nil;
   id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
   if (!args) {

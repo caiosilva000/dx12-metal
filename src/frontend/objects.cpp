@@ -54,9 +54,16 @@ HRESULT Resource::init() {
     return E_INVALIDARG;
   }
   mtl_format_ = fi.mtl;
+  // A depth buffer made from a typeless/colour-looking format (R32_TYPELESS, R16 for depth):
+  // Metal needs the depth format on the texture itself. Its SRVs then read the depth texture.
+  if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+    if (mtl_format_ == mtlfmt::R32Float) mtl_format_ = mtlfmt::Depth32Float;
+  } else if (mtl_format_ == mtlfmt::Depth16Unorm && desc_.Format != DXGI_FORMAT_D16_UNORM) {
+    D3D12MTL_ERR("R16 colour textures are not mapped yet");
+  }
   d3dmtl_texture_create a = {};
   a.device = device()->handle();
-  a.pixel_format = fi.mtl;
+  a.pixel_format = mtl_format_;
   a.width = (uint32_t)desc_.Width;
   a.height = desc_.Height;
   a.depth_or_array = desc_.DepthOrArraySize;
@@ -85,7 +92,8 @@ HRESULT Resource::init() {
   }
   // Views in another format need MTLTextureUsagePixelFormatView, which can cost lossless
   // compression on Apple GPUs: only where D3D12 makes such views likely.
-  if (is_typeless(desc_.Format) || has_srgb_pair(desc_.Format)) a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
+  if ((is_typeless(desc_.Format) || has_srgb_pair(desc_.Format)) && !is_depth_format(mtl_format_))
+    a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
   if (!(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) a.usage |= D3DMTL_TEX_USAGE_SHADER_READ;
   if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) a.usage |= D3DMTL_TEX_USAGE_SHADER_WRITE;
   if (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))

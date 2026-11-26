@@ -55,6 +55,9 @@ struct FormatInfo {
   uint32_t bytes;      // bytes per pixel (uncompressed formats only)
 };
 FormatInfo format_info(DXGI_FORMAT f);
+uint32_t vertex_format(DXGI_FORMAT f); // MTLVertexFormat, 0 = unsupported
+bool is_depth_format(uint32_t mtl_format);
+bool has_stencil(uint32_t mtl_format);
 
 // ---- COM plumbing ----
 
@@ -298,6 +301,14 @@ public:
   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT RootParameterIndex,
                                                        D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) override;
   void STDMETHODCALLTYPE Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override;
+  void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override;
+  void STDMETHODCALLTYPE IASetVertexBuffers(UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW *pViews) override;
+  void STDMETHODCALLTYPE DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
+                                              INT BaseVertexLocation, UINT StartInstanceLocation) override;
+  void STDMETHODCALLTYPE OMSetBlendFactor(const FLOAT BlendFactor[4]) override;
+  void STDMETHODCALLTYPE OMSetStencilRef(UINT StencilRef) override;
+  void STDMETHODCALLTYPE ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags,
+                                               FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT *pRects) override;
 
   bool closed() const { return closed_; }
   d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
@@ -382,6 +393,7 @@ private:
   RootSignature *root_ = nullptr;
   d3dmtl_handle handle_ = 0;
   uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
+  float depth_bias_ = 0, depth_bias_slope_ = 0, depth_bias_clamp_ = 0;
 };
 
 // ID3DBlob holding a copy of some bytes.
@@ -470,6 +482,8 @@ public:
                                                  void **ppvHeap) override;
   UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType) override;
   void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc,
+                                                D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
+  void STDMETHODCALLTYPE CreateDepthStencilView(ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc,
                                                 D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
   HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *pHeapProperties,
                                                     D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,

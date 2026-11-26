@@ -49,7 +49,8 @@ bool buffer_range(Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT num, UINT str
 }
 
 uint32_t view_format(Resource *r, DXGI_FORMAT f) {
-  if (f == DXGI_FORMAT_UNKNOWN) return r->mtl_format();
+  // Depth textures are read as themselves (Metal cannot view them in a colour format).
+  if (f == DXGI_FORMAT_UNKNOWN || is_depth_format(r->mtl_format())) return r->mtl_format();
   uint32_t m = format_info(f).mtl;
   return m ? m : r->mtl_format();
 }
