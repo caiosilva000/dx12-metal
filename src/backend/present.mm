@@ -20,6 +20,8 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <dlfcn.h>
 #include <cstring>
+#include <map>
+#include <algorithm>
 
 namespace d3d12mtl::backend {
 
@@ -343,6 +345,40 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     BLOG("present #%llu (%ux%u): Metal allocated %.0f MB, process footprint %.0f MB, residency %.0f MB",
          (unsigned long long)S->presents, S->width, S->height, S->device->mtl.currentAllocatedSize / 1048576.0,
          vm.phys_footprint / 1048576.0, S->device->residency.allocatedSize / 1048576.0);
+    // D3D12MTL_MEMDUMP=1: the 40 largest allocations, by kind and size class.
+    if (getenv("D3D12MTL_MEMDUMP")) {
+      NSArray<id<MTLAllocation>> *all;
+      {
+        std::lock_guard<std::mutex> g(S->device->residency_lock);
+        all = S->device->residency.allAllocations;
+      }
+      std::vector<std::pair<uint64_t, std::string>> v;
+      std::map<std::string, std::pair<uint64_t, uint64_t>> groups;
+      for (id<MTLAllocation> a in all) {
+        uint64_t size = a.allocatedSize;
+        char d[200];
+        if ([(id)a conformsToProtocol:@protocol(MTLTexture)]) {
+          id<MTLTexture> t = (id<MTLTexture>)a;
+          snprintf(d, sizeof(d), "texture %lux%lux%lu fmt %lu mips %lu type %lu", (unsigned long)t.width, (unsigned long)t.height,
+                   (unsigned long)std::max(t.depth, t.arrayLength), (unsigned long)t.pixelFormat, (unsigned long)t.mipmapLevelCount,
+                   (unsigned long)t.textureType);
+          groups[t.storageMode == MTLStorageModePrivate ? "textures (private)" : "textures (shared)"].first += size;
+          groups[t.storageMode == MTLStorageModePrivate ? "textures (private)" : "textures (shared)"].second++;
+        } else {
+          id<MTLBuffer> b = (id<MTLBuffer>)a;
+          snprintf(d, sizeof(d), "buffer %lu %s %s", (unsigned long)b.length, b.storageMode == MTLStorageModePrivate ? "private" : "shared",
+                   b.label ? b.label.UTF8String : "");
+          std::string k = b.storageMode == MTLStorageModePrivate ? "buffers (private)" : "buffers (shared)";
+          if (b.label) k += std::string(" ") + b.label.UTF8String;
+          groups[k].first += size;
+          groups[k].second++;
+        }
+        v.push_back({size, d});
+      }
+      std::sort(v.begin(), v.end(), [](auto &x, auto &y) { return x.first > y.first; });
+      for (auto &g : groups) BLOG("memdump: %s: %llu allocations, %.0f MB", g.first.c_str(), (unsigned long long)g.second.second, g.second.first / 1048576.0);
+      for (size_t i = 0; i < v.size() && i < 40; i++) BLOG("memdump: %.1f MB %s", v[i].first / 1048576.0, v[i].second.c_str());
+    }
   }
   return D3DMTL_OK;
 }

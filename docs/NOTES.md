@@ -4,7 +4,7 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
-## 2026-11-27 — Expedition 33 gameplay: black frame fixed (four separate causes)
+## 2026-11-27 — Expedition 33 gameplay: black frame fixed (five separate causes)
 
 The title screen was right but gameplay was black (before the zero-init fix: pink). Found with
 new tools that look at what the GPU really sees (below); each cause was confirmed in the game.
@@ -32,9 +32,19 @@ new tools that look at what the GPU really sees (below); each cause was confirme
    the next submit on any queue; when that was the async-compute queue the clear could land after
    the graphics queue had drawn into the texture. Now cleared on a private queue, CPU waits.
 
-Also: shader-writable textures are created with `allowGPUOptimizedContents = NO` (no lossless
-compression); not proven necessary, kept while black frames were being chased
-(`D3D12MTL_GPU_OPT=1` restores compression).
+5. **Lossless compression of shader-writable textures.** With everything above in place,
+   `allowGPUOptimizedContents = NO` on textures with shader-write usage is still needed: two runs
+   with compression (`D3D12MTL_GPU_OPT=1`) were black, five without it were right. Not yet
+   understood (likely compression state vs. UAV writes under untracked hazards in Metal 4).
+
+Memory (gameplay, measured with `D3D12MTL_MEMDUMP=1`, a dump of the largest Metal allocations):
+6.5 GB Metal (2.3 GB buffers: one 576 MB Nanite streaming pool; 4 GB textures: 512 MB virtual
+shadow map pages, ~500 MB virtual texture pools, ~600 MB Lumen atlases) of a 12.8 GB footprint;
+the rest is the game's own CPU memory under Wine/FEX. The Steam tool now sets for Unreal games on
+M1 `r.Nanite=0` (Nanite cannot rasterise without 64-bit atomics; with it on, Nanite meshes were
+simply missing) and, with 16 GB or less, `r.Shadow.Virtual.MaxPhysicalPages=2048` and
+`r.Streaming.PoolSize=1500`: Metal 5.2 GB. `r.VT.PoolSizeScale=0.5` caused a tiled pattern over
+the frame: not used. The game ignored lowered scalability values written to GameUserSettings.ini.
 
 Still wrong: characters are speckled black/white (not SSS checkerboard); FFT bloom's kernel
 constants are sometimes broken (its FindKernelCenter uses a threadgroup spin lock; the bloom

@@ -53,6 +53,22 @@ Muốn thử lớp DX12 của chúng ta thì chọn **D3D12 -> Metal 4 (dx12-met
   `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`
   dưới dạng `export D3D12MTL_RAM_PERCENT=70`.
 
+## Thiết lập Unreal tự động (game UE như Expedition 33)
+
+Mỗi lần bấm Play, công cụ tự ghi vài dòng vào `Engine.ini` của game trong prefix riêng
+(`.../AppData/Local/<TênDựÁn>/Saved/Config/Windows/Engine.ini`, mục `[SystemSettings]`).
+Nếu bạn đã tự đặt cùng biến đó thì giá trị của bạn được giữ nguyên.
+
+- `r.PostProcessing.PreferCompute=1` và `r.LUT.UpdateEveryFrame=1`: sửa lỗi **màn hình đen khi
+  vào game** (bảng màu LUT của UE cần geometry shader, lớp DX12 chưa hỗ trợ).
+- `r.Nanite=0` (chỉ trên chip M1): M1 không vẽ được Nanite, nên tắt đi để hiện địa hình đang bị thiếu.
+- `r.Shadow.Virtual.MaxPhysicalPages=2048`, `r.Streaming.PoolSize=1500` (máy 16 GB RAM trở xuống):
+  bớt khoảng 1,3 GB bộ nhớ đồ hoạ.
+
+Muốn giảm RAM thêm: trong game vào **Settings → Graphics**, hạ Texture, Shadows, Global
+Illumination xuống Medium hoặc Low. Phần lớn RAM còn lại (khoảng 7–8 GB) là bộ nhớ CPU của chính
+game, lớp đồ hoạ không giảm được phần đó.
+
 ## Lưu ý
 
 - Máy M1 không có phép toán nguyên tử 64-bit trên GPU, thứ mà Nanite của Unreal Engine 5 cần.
