@@ -86,6 +86,7 @@ struct d3dmtl_device_create {
   uint32_t argument_buffers_tier; /* MTLArgumentBuffersTier raw value */
   uint32_t gpu_family_apple;      /* highest N with MTLGPUFamilyAppleN supported */
   uint32_t pad2;
+  uint64_t current_allocated;     /* out: MTLDevice.currentAllocatedSize (process-wide) */
 };
 
 enum d3dmtl_queue_type { D3DMTL_QUEUE_DIRECT, D3DMTL_QUEUE_COMPUTE, D3DMTL_QUEUE_COPY };

@@ -87,6 +87,7 @@ void fill_adapter(id<MTLDevice> mtl, d3dmtl_device_create *a) {
   snprintf(a->name, sizeof(a->name), "%s", mtl.name.UTF8String);
   a->recommended_working_set = mtl.recommendedMaxWorkingSetSize;
   a->max_buffer_length = mtl.maxBufferLength;
+  a->current_allocated = mtl.currentAllocatedSize;
   a->supports_metal4 = [mtl supportsFamily:MTLGPUFamilyMetal4];
   a->argument_buffers_tier = (uint32_t)mtl.argumentBuffersSupport;
   a->gpu_family_apple = 0;

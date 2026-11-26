@@ -213,8 +213,8 @@ public:
     MultiByteToWideChar(CP_UTF8, 0, info_.name, -1, d->Description, (int)(sizeof(d->Description) / sizeof(WCHAR)));
     d->VendorId = 0x106b; // Apple
     // Unified memory: report the GPU working set as dedicated memory (games size budgets by it).
-    d->DedicatedVideoMemory = info_.recommended_working_set;
-    d->SharedSystemMemory = info_.recommended_working_set;
+    d->DedicatedVideoMemory = budget();
+    d->SharedSystemMemory = info_.recommended_working_set - budget();
     d->AdapterLuid = kAdapterLuid;
     d->Flags = DXGI_ADAPTER_FLAG3_NONE;
     d->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -268,8 +268,14 @@ public:
     if (!info || node) return E_INVALIDARG;
     memset(info, 0, sizeof(*info));
     if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
-      info->Budget = info_.recommended_working_set;
-      info->AvailableForReservation = info_.recommended_working_set / 2;
+      // Engines size texture pools from this and back off as CurrentUsage nears it. Unified
+      // memory is shared with the game's own RAM, so half of Metal's recommended working set
+      // (D3D12MTL_VRAM_MB overrides) instead of all of it.
+      info->Budget = budget();
+      info->AvailableForReservation = budget() / 2;
+      d3dmtl_device_create now = {};
+      auto fn = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
+      if (fn && SUCCEEDED(fn(&now))) info->CurrentUsage = now.current_allocated;
     }
     return S_OK;
   }
@@ -285,6 +291,14 @@ public:
 
 private:
   d3dmtl_device_create info_ = {};
+  uint64_t budget() const {
+    char v[16];
+    if (GetEnvironmentVariableA("D3D12MTL_VRAM_MB", v, sizeof(v))) {
+      uint64_t mb = strtoull(v, nullptr, 10);
+      if (mb) return mb << 20;
+    }
+    return std::max<uint64_t>(info_.recommended_working_set / 2, 2ull << 30);
+  }
   DWORD cookies_ = 0;
 };
 
