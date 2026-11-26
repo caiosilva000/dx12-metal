@@ -26,6 +26,12 @@ Muốn thử lớp DX12 của chúng ta thì chọn **D3D12 -> Metal 4 (dx12-met
 
 ## Nếu có lỗi
 
+- **"OS Error 260"** khi bấm Play: game đang có Launch Options dạng `TÊN=giá_trị ... %command%`
+  (ví dụ `MTL_HUD_ENABLED=1 WINEMSYNC=1 %command%`). Steam trên Mac không chạy được kiểu đó với
+  công cụ của chúng ta. Vào Properties → General → **Launch Options** và **xoá trống** ô đó.
+  Muốn bật HUD của Metal thì thêm dòng `D3D12METAL_HUD=1` vào file
+  `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`.
+
 - Nhật ký (log): `~/projects/protium-release/logs/1903340.log` và
   `~/projects/protium-release/logs/steam-tool.log`.
 - Cài lại các công cụ (ví dụ sau khi Steam cập nhật):

@@ -58,6 +58,12 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   Steam, then Properties → Compatibility. Two tools are installed: "D3D12 -> Metal 4
   (dx12-metal, experimental)" (`D3D12METAL_MODE=dx12`) and "Metal via Direct3D 11 (DXMT,
   stable)" (`dx11`: Protium's runtime, `-dx11` appended to the game's arguments).
+- **"OS Error 260" from Steam**: the game's Launch Options were `MTL_HUD_ENABLED=1 WINEMSYNC=1
+  %command%`; Mac Steam then spawns argv[0] = "MTL_HUD_ENABLED=1" ("Failed to spawn process",
+  console_log.txt). NotProton's hook rewrites such commands through `/bin/sh -c` only for its own
+  tool. Launch Options must be empty (or `%command% args`) for our tools; the HUD is
+  `D3D12METAL_HUD=1` in the tool's conf. Steam starts `Expedition33_Steam.exe` (UE bootstrap,
+  forwards its arguments), so Unreal is detected by `Engine/Binaries` next to the executable too.
 - Game settings in our prefix lowered to Low, windowed 1728×1117 (backup:
   `GameUserSettings.ini.bak`): Epic at 3456×2234 is far beyond an M1 Pro.
 

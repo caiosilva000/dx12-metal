@@ -28,9 +28,18 @@ case $verb in
             # allocator needs placed resources that alias heap memory, which d3d12mtl does not do
             # yet (each placed resource gets its own memory); with it on, UE 5.4 crashes on a null
             # transient buffer a few frames in.
-            case ${1:-} in */Binaries/Win64/*) extra=("-rdgtransientallocator=0") ;; esac
+            # Steam often starts the small launcher in the install folder (Game_Steam.exe), which
+            # passes its arguments on to <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe.
+            exe_dir=$(dirname "${1:-.}")
+            case ${1:-} in
+                */Binaries/Win64/*) extra=("-rdgtransientallocator=0") ;;
+                *) [ -d "$exe_dir/Engine/Binaries" ] && extra=("-rdgtransientallocator=0") ;;
+            esac
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
+        # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
+        # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
+        [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
         export D3D12MTL_LOG=${D3D12MTL_LOG:-1}
         # Unreal Engine 5 needs 64-bit atomics for Direct3D 12 and has no other working path
