@@ -24,6 +24,11 @@ case $verb in
             extra=(-dx11)
         else
             export WINE_INSTALL=$R/runtime-d3d12mtl
+            # Unreal Engine (its executables live in <Project>/Binaries/Win64): RDG's transient
+            # allocator needs placed resources that alias heap memory, which d3d12mtl does not do
+            # yet (each placed resource gets its own memory); with it on, UE 5.4 crashes on a null
+            # transient buffer a few frames in.
+            case ${1:-} in */Binaries/Win64/*) extra=("-dpcvars=r.RDG.TransientAllocator=0") ;; esac
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
