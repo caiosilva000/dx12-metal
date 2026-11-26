@@ -66,6 +66,13 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   without render targets or depth", 142 times right before the exit): now an attachment-less
   render pass sized by the viewports (`renderTargetWidth/Height`, `defaultRasterSampleCount`).
   Not yet verified in game (needs someone to press New Game).
+- **Gameplay (user screenshots)**: GPU timeouts gone after clamping ExecuteIndirect arguments;
+  RAM was 19 GB on a 16 GB Mac (swapping). DXGI now reports a third of Metal's working set as
+  VRAM/budget (`D3D12MTL_VRAM_MB` overrides) and real CurrentUsage; upload chunks are trimmed.
+  Metal memory fell 8.9 → 7.3 GB, app total still ~16.8 GB. Speed ~4–6 fps at 1080p–1440p.
+  **Cutscene videos are magenta**: Protium's FFmpeg (libavcodec 58) has no H.264 decoder and
+  Proton's winedmo substitutes a placeholder without `STEAM_COMPAT_TRANSCODED_MEDIA_PATH`;
+  not a D3D12 issue (same in DX11 mode). Fix = FFmpeg with H.264 + winedmo change (separate).
 - **"OS Error 260" from Steam**: the game's Launch Options were `MTL_HUD_ENABLED=1 WINEMSYNC=1
   %command%`; Mac Steam then spawns argv[0] = "MTL_HUD_ENABLED=1" ("Failed to spawn process",
   console_log.txt). NotProton's hook rewrites such commands through `/bin/sh -c` only for its own

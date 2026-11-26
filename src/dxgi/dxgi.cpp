@@ -269,7 +269,7 @@ public:
     memset(info, 0, sizeof(*info));
     if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
       // Engines size texture pools from this and back off as CurrentUsage nears it. Unified
-      // memory is shared with the game's own RAM, so half of Metal's recommended working set
+      // memory is shared with the game's own RAM, so a third of Metal's recommended working set
       // (D3D12MTL_VRAM_MB overrides) instead of all of it.
       info->Budget = budget();
       info->AvailableForReservation = budget() / 2;
@@ -297,7 +297,7 @@ private:
       uint64_t mb = strtoull(v, nullptr, 10);
       if (mb) return mb << 20;
     }
-    return std::max<uint64_t>(info_.recommended_working_set / 2, 2ull << 30);
+    return std::max<uint64_t>(info_.recommended_working_set / 3, 2ull << 30);
   }
   DWORD cookies_ = 0;
 };
