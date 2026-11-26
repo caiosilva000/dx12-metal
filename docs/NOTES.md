@@ -4,6 +4,61 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Expedition 33 gameplay: black frame fixed (four separate causes)
+
+The title screen was right but gameplay was black (before the zero-init fix: pink). Found with
+new tools that look at what the GPU really sees (below); each cause was confirmed in the game.
+
+1. **Texture view type vs. shader declaration.** UE's TSR history is a 3840x2160x4 R11G11B10
+   array; it reads one slice through a one-slice `Texture2DArray` SRV bound to a `Texture2D`
+   declaration (D3D12's only way to pick a slice; real GPUs accept it) and writes it through a
+   `RWTexture2DArray`. Metal returns garbage when the view type does not match the shader (a GPU
+   probe kernel read a flat colour through the descriptor while a blit of the same texture showed
+   the right image). Fix, as the MSC manual recommends for this case:
+   `IRCompatibilityFlagForceTextureArray` on every shader and every 1D/2D view created as a 2D
+   array (cubes as cube arrays, MS as MS arrays); 1D textures are allocated 2D (MSC reads HLSL 1D
+   as 2D). Tests: m3_formats parts 9–10.
+2. **No colour-grading LUT.** UE builds its 32^3 LUT with `WriteToSliceMainVS` + a **geometry
+   shader** (it does not take the vertex-shader layer path here). d3d12mtl rejects GS pipelines,
+   so the LUT pass never ran and the LUT stayed zero: tonemapper output 0 everywhere. Workaround
+   until GS emulation exists: `r.PostProcessing.PreferCompute=1` (LUT built by a compute shader,
+   which works: m3_formats part 11) and `r.LUT.UpdateEveryFrame=1` (the cached LUT was sometimes
+   built wrong once and stayed black; rebuilding every frame is cheap). The Steam tool writes both
+   into the game's Engine.ini in our prefix (values the player set win).
+3. **Encoder barriers did not order later encoders.** A D3D12 barrier inside a compute encoder
+   became an in-encoder barrier only; the next encoder (a render pass sampling the result)
+   started without a queue barrier and ran concurrently. Now it also leaves a pending queue barrier.
+4. **Zero-initialisation raced with other queues.** New render-target textures were cleared in
+   the next submit on any queue; when that was the async-compute queue the clear could land after
+   the graphics queue had drawn into the texture. Now cleared on a private queue, CPU waits.
+
+Also: shader-writable textures are created with `allowGPUOptimizedContents = NO` (no lossless
+compression); not proven necessary, kept while black frames were being chased
+(`D3D12MTL_GPU_OPT=1` restores compression).
+
+Still wrong: characters are speckled black/white (not SSS checkerboard); FFT bloom's kernel
+constants are sometimes broken (its FindKernelCenter uses a threadgroup spin lock; the bloom
+"SceneColorApply" factor became (0,0,NaN)); GS pipelines are rejected (LUT, volumetric fog
+injection, translucency volume filter use them).
+
+### Debugging tools added (all off unless the variable is set)
+
+- `D3D12MTL_PEEK_DIR=<dir>`: `echo '<filter>' > <dir>/trigger` while the game runs; the next frame
+  logs, per render pass / dispatch / draw input, the texture's format, size, NaN/Inf count, mean and
+  max (`peekN.txt`) plus thumbnails. Filter: `|`-separated substrings of `#<pso id> <names>`,
+  `@full` = full-size passes. `D3D12MTL_PEEK_DRAWS=1` also peeks draw inputs,
+  `D3D12MTL_PEEK_VIEWS=1` copies through the view objects, `D3D12MTL_PEEK_ONLY` filters at start.
+- `D3D12MTL_TRACE_PS=h:<FNV-1a of the DXIL>` selects one pipeline (names like MainCS repeat);
+  traces now cover dispatches, print descriptor bytes, buffer contents (with
+  `D3D12MTL_SHARED_BUFFERS=1`), extra cbuffer rows (`D3D12MTL_TRACE_ROWS=135,238`), any count
+  (`D3D12MTL_TRACE_MAX`), and the root signature layout of a hashed compute shader.
+- `D3D12MTL_PROBE_PSO=h:<hash>`: a kernel reads descriptor 0 of root tables 0/1 after each dispatch
+  of that pipeline, exactly as a shader would, and reports size and texels.
+- `D3D12MTL_DUMP_DIR` now dumps compute shaders too; `D3D12MTL_SYNC_ALL=1` serialises everything
+  (rules synchronisation in or out); `tests/m4_tsr` replays a dumped compute shader on synthetic
+  input; `tools/keysend` presses keys in a game under the same Wine prefix (menus without hands).
+- The log now prints Metal-allocated memory and process footprint every 300 presents.
+
 ## 2026-11-26 — Expedition 33 (UE 5.4) on d3d12mtl; Steam Play tool
 
 - **UE 5.4 picks Direct3D 12 only with**: export ordinal 102 (`D3D12GetDebugInterface` etc. by

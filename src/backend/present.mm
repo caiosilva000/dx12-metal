@@ -335,7 +335,15 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     write_screenshot(shot_dir, S->presents + 1, shot, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, shot_bpr);
     S->device->remove(shot);
   }
-  if (++S->presents % 600 == 1) BLOG("present #%llu (%ux%u)", (unsigned long long)S->presents, S->width, S->height);
+  peek_present();
+  if (++S->presents % 300 == 1) {
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count);
+    BLOG("present #%llu (%ux%u): Metal allocated %.0f MB, process footprint %.0f MB, residency %.0f MB",
+         (unsigned long long)S->presents, S->width, S->height, S->device->mtl.currentAllocatedSize / 1048576.0,
+         vm.phys_footprint / 1048576.0, S->device->residency.allocatedSize / 1048576.0);
+  }
   return D3DMTL_OK;
 }
 

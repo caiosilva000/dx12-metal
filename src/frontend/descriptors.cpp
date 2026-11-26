@@ -94,6 +94,19 @@ void STDMETHODCALLTYPE Device::CreateConstantBufferView(const D3D12_CONSTANT_BUF
   write_buffer(d, desc->BufferLocation, desc->SizeInBytes);
 }
 
+// Shaders are converted with IRCompatibilityFlagForceTextureArray (shader.mm): HLSL can read an
+// array view through a Texture2D declaration and the reverse, and Metal returns garbage when the
+// view type does not match the shader. So every 1D/2D view is a 2D-array view, cubes are cube
+// arrays and multisampled textures multisampled arrays.
+uint32_t array_view_type(uint32_t type) {
+  switch (type) {
+  case mtltex::Type1D: case mtltex::Type1DArray: case mtltex::Type2D: case mtltex::Type2DArray: return mtltex::Type2DArray;
+  case mtltex::TypeCube: case mtltex::TypeCubeArray: return mtltex::TypeCubeArray;
+  case mtltex::Type2DMultisample: case mtltex::Type2DMultisampleArray: return mtltex::Type2DMultisampleArray;
+  default: return type;
+  }
+}
+
 void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
                                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
@@ -175,13 +188,16 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
       return;
     }
   }
+  type = array_view_type(type);
   if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl)) {
     write_texture(d, id, min_lod);
+    if (peek_enabled()) dbg_note_srv(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl0, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
     if (trace_enabled()) {
       char info[200];
-      snprintf(info, sizeof(info), "texture %p %llux%u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u", (void *)r,
-               (unsigned long long)rd.Width, rd.Height, rd.Format, desc ? desc->Format : 0, fmt,
-               desc ? desc->Shader4ComponentMapping : 0, nlvl);
+      snprintf(info, sizeof(info), "texture %p %llux%ux%u dim %u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u@%u view dim %u type %u slices %u@%u",
+               (void *)r, (unsigned long long)rd.Width, rd.Height, rd.DepthOrArraySize, rd.Dimension, rd.Format,
+               desc ? desc->Format : 0, fmt, desc ? desc->Shader4ComponentMapping : 0, nlvl, lvl0,
+               desc ? desc->ViewDimension : 0, type, nsl, sl0);
       dbg_note_texture(id, info);
     }
   }
@@ -235,7 +251,11 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
       return;
     }
   }
-  if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl)) write_texture(d, id, 0);
+  type = array_view_type(type);
+  if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl)) {
+    write_texture(d, id, 0);
+    if (peek_enabled()) dbg_note_uav(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
+  }
   UavInfo u;
   u.format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;
   u.level = lvl;
@@ -325,7 +345,7 @@ const char *getenv_any(const char *name) {
 }
 
 bool trace_enabled() {
-  static const bool on = getenv_any("D3D12MTL_TRACE_PS") != nullptr;
+  static const bool on = getenv_any("D3D12MTL_TRACE_PS") != nullptr || getenv_any("D3D12MTL_PEEK_DIR") != nullptr;
   return on;
 }
 void dbg_register_memory(uint64_t gpu, uint64_t size, const void *cpu) {
@@ -357,6 +377,36 @@ std::string dbg_texture(uint64_t id) {
   std::lock_guard<std::mutex> g(dbg_lock);
   auto it = dbg_textures.find(id);
   return it == dbg_textures.end() ? std::string() : it->second;
+}
+bool peek_enabled() {
+  static const bool on = getenv_any("D3D12MTL_PEEK_DIR") != nullptr;
+  return on;
+}
+namespace {
+std::unordered_map<uint64_t, DbgUav> dbg_uavs;
+}
+std::unordered_map<uint64_t, DbgUav> dbg_srvs;
+void dbg_note_srv(uint64_t id, DbgUav u) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  dbg_srvs[id] = u;
+}
+bool dbg_srv(uint64_t id, DbgUav *out) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  auto it = dbg_srvs.find(id);
+  if (it == dbg_srvs.end()) return false;
+  *out = it->second;
+  return true;
+}
+void dbg_note_uav(uint64_t id, DbgUav u) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  dbg_uavs[id] = u;
+}
+bool dbg_uav(uint64_t id, DbgUav *out) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  auto it = dbg_uavs.find(id);
+  if (it == dbg_uavs.end()) return false;
+  *out = it->second;
+  return true;
 }
 const D3D12_SAMPLER_DESC *dbg_sampler(uint64_t id) {
   std::lock_guard<std::mutex> g(dbg_lock);

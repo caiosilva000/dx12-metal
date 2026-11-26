@@ -43,6 +43,9 @@ $(B)/shaders/%_ps.h: tests/shaders/%.hlsl | $(B)/shaders
 $(B)/shaders/%_cs.h: tests/shaders/%.hlsl | $(B)/shaders
 	$(DXC) -T cs_6_0 -E cs_main $< -Fo $(B)/shaders/$*_cs.dxil
 	cd $(B)/shaders && xxd -i -n $*_cs $*_cs.dxil > $*_cs.h
+$(B)/shaders/%_cs66.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T cs_6_6 -E cs_main $< -Fo $(B)/shaders/$*_cs66.dxil
+	cd $(B)/shaders && xxd -i -n $*_cs66 $*_cs66.dxil > $*_cs66.h
 $(B)/shaders/%_rs.h: tests/shaders/%.hlsl | $(B)/shaders
 	$(DXC) -T rootsig_1_1 -E RS $< -Fo $(B)/shaders/$*_rs.dxbc
 	cd $(B)/shaders && xxd -i -n $*_rs $*_rs.dxbc > $*_rs.h
@@ -53,7 +56,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/texture_vs.h $(B)/shaders/texture_ps.h \
                   $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h \
                   $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h \
-                  $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h
+                  $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
 $(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o

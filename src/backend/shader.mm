@@ -46,6 +46,7 @@ struct Msc {
   MSC_FN(IRCompilerSetMinimumGPUFamily)
   MSC_FN(IRCompilerSetMinimumDeploymentTarget)
   MSC_FN(IRCompilerSetGlobalRootSignature)
+  MSC_FN(IRCompilerSetCompatibilityFlags)
   MSC_FN(IRCompilerAllocCompileAndLink)
   MSC_FN(IRObjectCreateFromDXIL)
   MSC_FN(IRObjectDestroy)
@@ -92,6 +93,7 @@ Msc &msc() {
   if (!m.name) { all = false; m.error += " missing " #name; }
     MSC_LOAD(IRCompilerCreate) MSC_LOAD(IRCompilerDestroy) MSC_LOAD(IRCompilerSetMinimumGPUFamily)
     MSC_LOAD(IRCompilerSetMinimumDeploymentTarget) MSC_LOAD(IRCompilerSetGlobalRootSignature)
+    MSC_LOAD(IRCompilerSetCompatibilityFlags)
     MSC_LOAD(IRCompilerAllocCompileAndLink) MSC_LOAD(IRObjectCreateFromDXIL) MSC_LOAD(IRObjectDestroy)
     MSC_LOAD(IRObjectGetMetalIRShaderStage) MSC_LOAD(IRObjectGetMetalLibBinary) MSC_LOAD(IRObjectGetReflection)
     MSC_LOAD(IRMetalLibBinaryCreate) MSC_LOAD(IRMetalLibBinaryDestroy) MSC_LOAD(IRMetalLibGetBytecodeData)
@@ -124,6 +126,7 @@ struct RootSignature {
   Device *device = nullptr;
   IRRootSignature *ir = nullptr;
   id<MTLBuffer> static_table; // static samplers (IRDescriptorTableEntry each)
+  std::string text; // its parameters, for D3D12MTL_TRACE_PS=h:<hash> logs
   ~RootSignature() {
     if (ir) msc().IRRootSignatureDestroy(ir);
     if (static_table) device->remove(static_table);
@@ -160,6 +163,19 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
       q.Descriptor = {p.shader_register, p.register_space, IRRootDescriptorFlagNone};
       break;
     }
+  }
+  std::string text = "flags " + std::to_string(a->flags) + ", " + std::to_string(a->num_static_samplers) + " static samplers;";
+  for (uint32_t i = 0; i < a->num_params; i++) {
+    const d3dmtl_root_param &p = params[i];
+    text += " [" + std::to_string(i) + "] type " + std::to_string(p.type) + " vis " + std::to_string(p.visibility);
+    if (p.type == D3DMTL_ROOT_PARAM_TABLE)
+      for (auto &r : ranges[i])
+        text += " {range " + std::to_string((int)r.RangeType) + " n " + std::to_string(r.NumDescriptors) + " reg " +
+                std::to_string(r.BaseShaderRegister) + " space " + std::to_string(r.RegisterSpace) + " off " +
+                std::to_string(r.OffsetInDescriptorsFromTableStart) + " flags " + std::to_string((int)r.Flags) + "}";
+    else
+      text += " reg " + std::to_string(p.shader_register) + " space " + std::to_string(p.register_space) + " n32 " +
+              std::to_string(p.num_32bit_values);
   }
   IRVersionedRootSignatureDescriptor desc;
   memset(&desc, 0, sizeof(desc));
@@ -207,6 +223,7 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   auto *R = new RootSignature;
   R->device = dev(a->device);
   R->ir = rs;
+  R->text = text;
   if (static_table) {
     // The table, in declaration order: {sampler resource ID, 0, LOD bias} per sampler.
     auto *ss = reinterpret_cast<const d3dmtl_static_sampler *>((uintptr_t)a->static_samplers);
@@ -260,6 +277,14 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   m.IRCompilerSetMinimumGPUFamily(c.get(), (IRGPUFamily)(1000 + std::max<uint32_t>(d->apple_family, 7)));
   m.IRCompilerSetMinimumDeploymentTarget(c.get(), IROperatingSystem_macOS, "26.0.0");
   if (rs) m.IRCompilerSetGlobalRootSignature(c.get(), rs->ir);
+  // HLSL may read an array view through a Texture2D declaration and a 2D view through a
+  // Texture2DArray one (UE 5.4's TSR does both with its history); Metal needs the view type to
+  // match the shader. With this flag every 1D/2D texture is a 2D array in the shader (cubes are
+  // cube arrays, MS textures MS arrays), and descriptors always hold array views
+  // (descriptors.cpp, array_view_type).
+  static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
+  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(IRCompatibilityFlagForceTextureArray |
+                                                                    (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
   if (!in) { error = "not a DXIL container"; return false; }
@@ -514,7 +539,8 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   P->id = ++pso_counter;
   P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
-  snprintf(a->error, sizeof(a->error), "%s", psName ? psName.UTF8String : ""); // on success: the PS entry name
+  if (psName) snprintf(a->error, sizeof(a->error), "%s #%u", psName.UTF8String, P->id); // on success: the PS entry name
+  else a->error[0] = 0;
   // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
   // matching pipelines (for disassembly with dxc -dumpbin).
   if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
@@ -573,6 +599,24 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   P->id = ++pso_counter;
   P->name = name.UTF8String;
   BLOG("compute PSO #%u %s, numthreads %u,%u,%u", P->id, name.UTF8String, threads[0], threads[1], threads[2]);
+  snprintf(a->error, sizeof(a->error), "%s #%u", name.UTF8String, P->id); // for D3D12MTL_TRACE_PS
+  if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2)) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t i = 0; i < a->cs_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->cs)[i]) * 1099511628211ull;
+    if (strtoull(want + 2, nullptr, 16) == h) BERR("trace: PSO #%u root signature: %s", P->id, rs->text.c_str());
+  }
+  if (const char *want = getenv("D3D12MTL_PROBE_PSO"); want && !strncmp(want, "h:", 2)) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t i = 0; i < a->cs_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->cs)[i]) * 1099511628211ull;
+    P->probe = strtoull(want + 2, nullptr, 16) == h;
+  }
+  if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
+    const char *match = getenv("D3D12MTL_DUMP_MATCH");
+    if (!match || strstr(name.UTF8String, match)) {
+      std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + name.UTF8String + ".cs.dxil";
+      if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)a->cs, 1, a->cs_size, f); fclose(f); }
+    }
+  }
   return D3DMTL_OK;
 }
 

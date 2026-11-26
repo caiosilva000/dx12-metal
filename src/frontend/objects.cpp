@@ -36,7 +36,9 @@ HRESULT Resource::init() {
   // become shared storage, DEFAULT becomes private.
   bool cpu_visible = heap_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_.Type == D3D12_HEAP_TYPE_READBACK ||
                      (heap_.Type == D3D12_HEAP_TYPE_CUSTOM && heap_.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
-  uint32_t storage = cpu_visible ? D3DMTL_STORAGE_SHARED : D3DMTL_STORAGE_PRIVATE;
+  // D3D12MTL_SHARED_BUFFERS=1 (debugging): every buffer CPU-visible, so D3D12MTL_TRACE_PS can print them.
+  static const bool shared_buffers = getenv_any("D3D12MTL_SHARED_BUFFERS") != nullptr;
+  uint32_t storage = cpu_visible || (shared_buffers && is_buffer()) ? D3DMTL_STORAGE_SHARED : D3DMTL_STORAGE_PRIVATE;
 
   if (is_buffer()) {
     d3dmtl_buffer_create a = {};
@@ -77,8 +79,9 @@ HRESULT Resource::init() {
   bool array = desc_.DepthOrArraySize > 1;
   switch (desc_.Dimension) {
   case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-    a.kind = array ? D3DMTL_TEX_1D_ARRAY : D3DMTL_TEX_1D;
-    texture_type_ = array ? mtltex::Type1DArray : mtltex::Type1D;
+    // Metal shader converter reads HLSL 1D textures as 2D (arrays): allocate them 2D, 1 texel high.
+    a.kind = array ? D3DMTL_TEX_2D_ARRAY : D3DMTL_TEX_2D;
+    texture_type_ = array ? mtltex::Type2DArray : mtltex::Type2D;
     break;
   case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
     if (desc_.SampleDesc.Count > 1) {
@@ -118,6 +121,7 @@ HRESULT Resource::init() {
 
 uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, uint32_t level_count, uint32_t slice_start,
                            uint32_t slice_count) {
+  last_view_ = handle_;
   // The whole texture as it is: its own resource ID, no view.
   if (fmt == mtl_format_ && type == texture_type_ && level_start == 0 && level_count == desc_.MipLevels &&
       slice_start == 0 && slice_count == array_size())
@@ -125,7 +129,7 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   uint32_t key[6] = {fmt, type, level_start, level_count, slice_start, slice_count};
   std::lock_guard<std::mutex> g(views_lock_);
   for (auto &v : views_)
-    if (!memcmp(v.key, key, sizeof(key))) return v.id;
+    if (!memcmp(v.key, key, sizeof(key))) { last_view_ = v.handle; return v.id; }
   d3dmtl_texture_view_create a = {};
   a.device = device()->handle();
   a.texture = handle_;
@@ -141,6 +145,7 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   v.handle = a.view;
   v.id = a.resource_id;
   views_.push_back(v);
+  last_view_ = v.handle;
   return v.id;
 }
 

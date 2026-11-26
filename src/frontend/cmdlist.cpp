@@ -62,6 +62,17 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
   auto *p = static_cast<PipelineState *>(pPipelineState);
   if (p->is_compute()) {
     emit<d3dmtl_cmd_set_compute_pso>(D3DMTL_CMD_SET_COMPUTE_PSO)->pso = p->handle();
+    traced_cs_ = p->traced() ? p : nullptr;
+    peek_inputs_ = false;
+    if (const char *only = peek_enabled() ? getenv_any("D3D12MTL_PEEK_ONLY") : nullptr) {
+      for (const char *q = only; *q;) {
+        const char *e = strchr(q, '|');
+        std::string tok(q, e ? (size_t)(e - q) : strlen(q));
+        if (!tok.empty() && tok[0] != '@' && p->ps_name().find(tok) != std::string::npos) peek_inputs_ = true;
+        if (!e) break;
+        q = e + 1;
+      }
+    }
     return;
   }
   p->fill(emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO));
@@ -70,26 +81,44 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
 }
 
 // D3D12MTL_TRACE_PS: log what a matching draw binds (first few draws).
-void CommandList::trace_draw() {
-  if (!traced_pso_ || !gfx_.sig || traced_pso_->trace_count++ >= 40) return;
-  D3D12MTL_ERR("trace: draw with %s", traced_pso_->ps_name().c_str());
-  RootSignature *rs = gfx_.sig;
+void CommandList::trace_draw() { trace_args(gfx_, "draw", traced_pso_); }
+
+void CommandList::trace_args(RootState &st, const char *what, PipelineState *pso) {
+  static const int max_traces = getenv_any("D3D12MTL_TRACE_MAX") ? atoi(getenv_any("D3D12MTL_TRACE_MAX")) : 40;
+  if (!pso || !st.sig || pso->trace_count++ >= max_traces) return;
+  D3D12MTL_ERR("trace: %s with %s", what, pso->ps_name().c_str());
+  RootSignature *rs = st.sig;
   for (UINT i = 0; i < rs->num_params(); i++) {
     uint32_t off = rs->param_offset(i), type = rs->param_type(i);
     uint64_t v = 0;
-    if (off + 8 <= gfx_.bytes.size()) memcpy(&v, gfx_.bytes.data() + off, 8);
+    if (off + 8 <= st.bytes.size()) memcpy(&v, st.bytes.data() + off, 8);
     if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
       const uint8_t *p = dbg_cpu(v, 160);
       D3D12MTL_ERR("trace: param %u root CBV %#llx%s", i, (unsigned long long)v, p ? "" : " (not CPU-visible)");
+      // D3D12MTL_TRACE_ROWS=135,238: extra 16-byte rows to print
+      if (const char *rows = getenv_any("D3D12MTL_TRACE_ROWS")) {
+        for (const char *q = rows; *q;) {
+          int r = atoi(q);
+          if (const uint8_t *pr = dbg_cpu(v + r * 16, 16)) {
+            const float *f = (const float *)pr;
+            const uint32_t *u = (const uint32_t *)pr;
+            D3D12MTL_ERR("trace:   c%d = %g %g %g %g | %u %u %u %u", r, f[0], f[1], f[2], f[3], u[0], u[1], u[2], u[3]);
+          } else {
+            D3D12MTL_ERR("trace:   c%d not CPU-visible", r);
+          }
+          while (*q && *q != ',') q++;
+          if (*q) q++;
+        }
+      }
       for (int r = 0; p && r < 10; r++) {
         const float *f = (const float *)(p + r * 16);
         const uint32_t *u = (const uint32_t *)(p + r * 16);
         D3D12MTL_ERR("trace:   c%d = %g %g %g %g | %u %u %u %u", r, f[0], f[1], f[2], f[3], u[0], u[1], u[2], u[3]);
       }
     } else if (type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-      const uint8_t *p = dbg_cpu(v, 4 * 24);
+      const uint8_t *p = dbg_cpu(v, 12 * 24);
       D3D12MTL_ERR("trace: param %u table %#llx", i, (unsigned long long)v);
-      for (int k = 0; p && k < 4; k++) {
+      for (int k = 0; p && k < 12; k++) {
         const uint64_t *e = (const uint64_t *)(p + k * 24);
         const D3D12_SAMPLER_DESC *sd = dbg_sampler(e[0]);
         if (sd)
@@ -97,10 +126,15 @@ void CommandList::trace_draw() {
                        sd->AddressV, sd->AddressW, sd->BorderColor[0], sd->BorderColor[1], sd->BorderColor[2],
                        sd->BorderColor[3], sd->MinLOD, sd->MaxLOD);
         else if (!dbg_texture(e[1]).empty())
-          D3D12MTL_ERR("trace:   [%d] %s", k, dbg_texture(e[1]).c_str());
-        else
+          D3D12MTL_ERR("trace:   [%d] %#llx %#llx %#llx %s", k, (unsigned long long)e[0], (unsigned long long)e[1],
+                       (unsigned long long)e[2], dbg_texture(e[1]).c_str());
+        else {
           D3D12MTL_ERR("trace:   [%d] %#llx %#llx %#llx", k, (unsigned long long)e[0], (unsigned long long)e[1],
                        (unsigned long long)e[2]);
+          if (const float *bf = e[0] ? (const float *)dbg_cpu(e[0], 64) : nullptr)
+            D3D12MTL_ERR("trace:       buffer: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", bf[0], bf[1], bf[2],
+                         bf[3], bf[4], bf[5], bf[6], bf[7], bf[8], bf[9], bf[10], bf[11], bf[12], bf[13], bf[14], bf[15]);
+        }
       }
     } else {
       D3D12MTL_ERR("trace: param %u type %u value %#llx", i, type, (unsigned long long)v);
@@ -193,6 +227,55 @@ void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
   c->x = x;
   c->y = y;
   c->z = z;
+  if (peek_enabled()) peek_outputs();
+  if (traced_cs_) trace_args(cmp_, "dispatch", traced_cs_);
+}
+
+// D3D12MTL_PEEK_DIR: after a dispatch, ask the backend to copy every texture UAV in the bound
+// descriptor tables (the first 32 descriptors of each table).
+bool CommandList::peek_draws() {
+  static const bool on = peek_enabled() && getenv_any("D3D12MTL_PEEK_DRAWS");
+  return on;
+}
+
+void CommandList::peek_outputs() { peek_tables(cmp_, true); }
+
+// Every texture in the bound tables (all of them for draws; for dispatches the UAVs, and the SRVs
+// of pipelines D3D12MTL_TRACE_PS or D3D12MTL_PEEK_ONLY name).
+void CommandList::peek_tables(RootState &st, bool compute) {
+  RootSignature *rs = st.sig;
+  if (!rs) return;
+  uint64_t seen[16];
+  int nseen = 0;
+  for (UINT i = 0; i < rs->num_params(); i++) {
+    if (rs->param_type(i) != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+    uint64_t v = 0;
+    uint32_t off = rs->param_offset(i);
+    if (off + 8 > st.bytes.size()) continue;
+    memcpy(&v, st.bytes.data() + off, 8);
+    const uint8_t *p = nullptr;
+    int n = 32;
+    for (; n > 0 && !(p = dbg_cpu(v, (uint64_t)n * 24)); n /= 2) {}
+    for (int k = 0; p && k < n; k++) {
+      const uint64_t *e = (const uint64_t *)(p + k * 24);
+      DbgUav u;
+      // inputs too for the pipeline named by D3D12MTL_TRACE_PS
+      if (!e[1] || !(dbg_uav(e[1], &u) || ((!compute || traced_cs_ || peek_inputs_) && dbg_srv(e[1], &u)))) continue;
+      bool dup = false;
+      for (int j = 0; j < nseen; j++) dup |= seen[j] == e[1];
+      if (dup || nseen >= 16) continue;
+      seen[nseen++] = e[1];
+      auto *pk = emit<d3dmtl_cmd_peek>(D3DMTL_CMD_PEEK);
+      pk->texture = u.texture;
+      pk->level = u.level;
+      pk->slice = u.slice;
+    }
+    if (!compute) {
+      static int logged;
+      if (logged++ < 30)
+        D3D12MTL_ERR("peek: draw table param %u at %#llx: %d entries readable, %d textures so far", i, (unsigned long long)v, p ? n : 0, nseen);
+    }
+  }
 }
 
 void STDMETHODCALLTYPE CommandList::IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) {
@@ -270,6 +353,7 @@ void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT inst
   c->start_index = start_index;
   c->base_vertex = base_vertex;
   c->start_instance = start_instance;
+  if (peek_draws()) peek_tables(gfx_); // after the draw: the backend copies once it ran
 }
 
 void STDMETHODCALLTYPE CommandList::OMSetBlendFactor(const FLOAT f[4]) {
@@ -366,6 +450,7 @@ void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances,
   c->instance_count = instances;
   c->start_vertex = start_vertex;
   c->start_instance = start_instance;
+  if (peek_draws()) peek_tables(gfx_); // after the draw: the backend copies once it ran
 }
 
 HRESULT STDMETHODCALLTYPE CommandList::Close() {

@@ -415,6 +415,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_EXECUTE_INDIRECT,     /* struct d3dmtl_cmd_execute_indirect */
   D3DMTL_CMD_FILL_U64,             /* struct d3dmtl_cmd_fill_u64 */
   D3DMTL_CMD_CLEAR_UAV,            /* struct d3dmtl_cmd_clear_uav */
+  D3DMTL_CMD_PEEK,                 /* struct d3dmtl_cmd_peek (debugging: D3D12MTL_PEEK_DIR) */
 };
 
 struct d3dmtl_cmd_header {
@@ -627,6 +628,13 @@ struct d3dmtl_cmd_execute_indirect {
 
 /* Write `count` records of `stride` bytes into a buffer, in GPU order: the first 8 bytes of
  * record i are value + i * step, the rest zero (query results: see ResolveQueryData). */
+/* Debugging (D3D12MTL_PEEK_DIR): after the last dispatch, copy a crop of this texture UAV. */
+struct d3dmtl_cmd_peek {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle texture;
+  uint32_t level, slice;
+};
+
 struct d3dmtl_cmd_fill_u64 {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle dst;

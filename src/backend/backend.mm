@@ -14,6 +14,8 @@
 #include <string>
 #include <map>
 #include <cstring>
+#include <unistd.h>
+#include <atomic>
 
 using namespace d3d12mtl::backend;
 
@@ -149,6 +151,177 @@ struct SubmitSummary {
   }
 };
 
+
+// ---- D3D12MTL_PEEK_DIR: per-render-pass statistics of one frame (debugging) ----
+// Touch <dir>/trigger while the game runs: the next frame's render passes copy a crop of
+// render target 0 to memory, and at the following present every pass is logged in order with
+// its format, NaN/Inf count, mean and max, plus a thumbnail of the full-screen ones.
+struct PeekEntry {
+  Queue *q; uint64_t done_at; uint32_t seq;
+  id<MTLBuffer> buf; MTLPixelFormat fmt; uint32_t w, h, bpr, full_w, full_h;
+  std::string names;
+};
+std::mutex peek_lock;
+std::vector<PeekEntry> peek_entries;
+std::atomic<bool> peek_active{false};
+uint64_t peek_bytes = 0;
+uint32_t peek_seq = 0;
+
+const char *peek_dir() {
+  static const char *d = getenv("D3D12MTL_PEEK_DIR");
+  return d;
+}
+// D3D12MTL_PEEK_ONLY=<name>: only passes and dispatches whose pipeline names contain it.
+std::string peek_filter; // from the trigger file's contents, else D3D12MTL_PEEK_ONLY
+bool peek_wanted(const std::string &names, uint32_t width = 0) {
+  static const char *env = getenv("D3D12MTL_PEEK_ONLY");
+  const char *only = !peek_filter.empty() ? peek_filter.c_str() : env;
+  if (!only) return true;
+  for (const char *p = only; *p;) {
+    const char *e = strchr(p, '|');
+    std::string tok(p, e ? (size_t)(e - p) : strlen(p));
+    if (tok == "@full" ? width >= 1400 : (!tok.empty() && names.find(tok) != std::string::npos)) return true;
+    if (!e) break;
+    p = e + 1;
+  }
+  return false;
+}
+
+static float h2f(uint16_t h) { __fp16 v; memcpy(&v, &h, 2); return (float)v; }
+static float f11(uint32_t v, int mbits) {
+  uint32_t m = v & ((1u << mbits) - 1), e = v >> mbits;
+  if (e == 31) return m ? NAN : INFINITY;
+  if (e == 0) return ldexpf((float)m, -14 - mbits);
+  return ldexpf(1.0f + (float)m / (1 << mbits), (int)e - 15);
+}
+
+// Decodes one texel into up to 4 floats; returns the channel count, 0 if the format is unknown.
+static int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
+  switch (f) {
+  case MTLPixelFormatRGBA16Float: for (int i = 0; i < 4; i++) o[i] = h2f(((const uint16_t *)p)[i]); return 4;
+  case MTLPixelFormatRG16Float: for (int i = 0; i < 2; i++) o[i] = h2f(((const uint16_t *)p)[i]); return 2;
+  case MTLPixelFormatR16Float: o[0] = h2f(*(const uint16_t *)p); return 1;
+  case MTLPixelFormatRGBA32Float: memcpy(o, p, 16); return 4;
+  case MTLPixelFormatRG32Float: memcpy(o, p, 8); return 2;
+  case MTLPixelFormatR32Float: memcpy(o, p, 4); return 1;
+  case MTLPixelFormatRG11B10Float: {
+    uint32_t v; memcpy(&v, p, 4);
+    o[0] = f11(v & 0x7ff, 6); o[1] = f11((v >> 11) & 0x7ff, 6); o[2] = f11(v >> 22, 5); return 3;
+  }
+  case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
+    for (int i = 0; i < 4; i++) o[i] = p[i] / 255.0f; return 4;
+  case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+    o[0] = p[2] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[0] / 255.0f; o[3] = p[3] / 255.0f; return 4;
+  case MTLPixelFormatRGB10A2Unorm: {
+    uint32_t v; memcpy(&v, p, 4);
+    o[0] = (v & 1023) / 1023.0f; o[1] = ((v >> 10) & 1023) / 1023.0f; o[2] = ((v >> 20) & 1023) / 1023.0f; return 3;
+  }
+  case MTLPixelFormatR8Unorm: o[0] = p[0] / 255.0f; return 1;
+  case MTLPixelFormatRG8Unorm: o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; return 2;
+  case MTLPixelFormatR32Uint: { uint32_t v; memcpy(&v, p, 4); o[0] = (float)v; return 1; }
+  default: return 0;
+  }
+}
+
+static uint32_t peek_bpp(MTLPixelFormat f) {
+  switch (f) {
+  case MTLPixelFormatRGBA32Float: return 16;
+  case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: return 8;
+  case MTLPixelFormatR8Unorm: return 1;
+  case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: return 2;
+  case MTLPixelFormatRG16Float: case MTLPixelFormatR32Float: case MTLPixelFormatRG11B10Float:
+  case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm:
+  case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatR32Uint: return 4;
+  default: return 0;
+  }
+}
+
+// Called at every present: finishes a peeked frame, and arms the next one when triggered.
+void peek_present_impl() {
+  const char *dir = peek_dir();
+  if (!dir) return;
+  if (peek_active.exchange(false)) {
+    std::vector<PeekEntry> list;
+    { std::lock_guard<std::mutex> g(peek_lock); list.swap(peek_entries); peek_bytes = 0; }
+    static int frame = 0;
+    frame++;
+    std::string logpath = std::string(dir) + "/peek" + std::to_string(frame) + ".txt";
+    FILE *log = fopen(logpath.c_str(), "w");
+    for (PeekEntry &e : list) {
+      [e.q->timeline waitUntilSignaledValue:e.done_at timeoutMS:10000];
+      const uint8_t *base = (const uint8_t *)e.buf.contents;
+      if (e.fmt == MTLPixelFormatInvalid) {
+        const uint64_t *u = (const uint64_t *)base;
+        const float *f = (const float *)base;
+        if (log)
+          fprintf(log, "%4u %s: tables %#llx %#llx ids %#llx %#llx | t0 %gx%g centre %g %g %g quarter %g %g %g | u0 %gx%g centre %g %g %g\n",
+                  e.seq, e.names.c_str(), (unsigned long long)u[0], (unsigned long long)u[1], (unsigned long long)u[2],
+                  (unsigned long long)u[3], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19], f[20]);
+        e.q->device->remove(e.buf);
+        continue;
+      }
+      uint32_t bpp = peek_bpp(e.fmt);
+      double sum[4] = {0, 0, 0, 0}; float mx = -INFINITY; uint64_t nan = 0, inf = 0, n = 0; int ch = 0;
+      for (uint32_t y = 0; y < e.h; y++)
+        for (uint32_t x = 0; x < e.w; x++) {
+          float o[4] = {0, 0, 0, 0};
+          ch = peek_texel(e.fmt, base + (size_t)y * e.bpr + (size_t)x * bpp, o);
+          for (int i = 0; i < ch; i++) {
+            if (std::isnan(o[i])) { nan++; continue; }
+            if (std::isinf(o[i])) { inf++; continue; }
+            sum[i] += o[i]; mx = std::max(mx, o[i]);
+          }
+          n++;
+        }
+      if (log)
+        fprintf(log, "%4u fmt %3lu %ux%u (crop %ux%u): nan %llu inf %llu mean %.4g %.4g %.4g %.4g max %.4g | %s\n", e.seq,
+                (unsigned long)e.fmt, e.full_w, e.full_h, e.w, e.h, (unsigned long long)nan, (unsigned long long)inf,
+                n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0, n ? sum[3] / n : 0, mx, e.names.c_str());
+      if (e.full_w >= 640 && ch >= 1) {
+        std::string path = std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + ".ppm";
+        if (FILE *f = fopen(path.c_str(), "wb")) {
+          uint32_t tw = e.w / 4, th = e.h / 4;
+          fprintf(f, "P6\n%u %u\n255\n", tw, th);
+          for (uint32_t y = 0; y < th; y++)
+            for (uint32_t x = 0; x < tw; x++) {
+              float o[4] = {0, 0, 0, 0};
+              peek_texel(e.fmt, base + (size_t)(y * 4) * e.bpr + (size_t)(x * 4) * bpp, o);
+              uint8_t px[3];
+              for (int i = 0; i < 3; i++) {
+                float v = ch == 1 ? o[0] : o[i];
+                if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
+                v = v < 0 ? 0 : v / (1 + v) * 2; // compress HDR
+                px[i] = (uint8_t)std::min(255.0f, v * 255);
+              }
+              fwrite(px, 1, 3, f);
+            }
+          fclose(f);
+        }
+      }
+      e.q->device->remove(e.buf);
+    }
+    if (log) fclose(log);
+    BLOG("peek: frame %d logged %zu render passes to %s", frame, list.size(), logpath.c_str());
+  }
+  std::string trig = std::string(dir) + "/trigger";
+  if (access(trig.c_str(), F_OK) == 0) {
+    peek_filter.clear();
+    if (FILE *f = fopen(trig.c_str(), "r")) {
+      char buf[512] = {0};
+      size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+      fclose(f);
+      while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = 0;
+      peek_filter = buf;
+    }
+    unlink(trig.c_str());
+    peek_seq = 0;
+    peek_active = true;
+  }
+}
+
+bool sync_all();
+id<MTLComputePipelineState> probe_pipeline(Device *d);
+
 class Replayer {
 public:
   Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
@@ -218,6 +391,12 @@ private:
         const MTLStages st = MTLStageDispatch | MTLStageBlit;
         [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
         sum_->barriers++;
+        // An encoder barrier orders this encoder only: later encoders (a render pass sampling
+        // what these dispatches wrote) must still start with a queue barrier. Without it Metal
+        // runs them concurrently and they read the texture before it is written.
+        pending_after_ |= (MTLStages)c->after_stages | st;
+        pending_before_ |= (MTLStages)c->before_stages;
+        pending_vis_ |= (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
       } else {
         // Render passes: Metal cannot wait for fragment work inside a pass (tile-based GPUs), so
         // the pass ends and the next encoder starts with the barrier.
@@ -348,6 +527,7 @@ private:
       break;
     }
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
+    case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     default:
       BERR("unknown command op %u", h->op);
       break;
@@ -550,6 +730,13 @@ private:
     } else {
       noattach_w_ = noattach_h_ = 0;
     }
+    peek_tex_ = nil;
+    if (peek_active && gfx_.rts.num_rts && gfx_.rts.rt[0].texture) {
+      peek_tex_ = borrow<id<MTLTexture>>(gfx_.rts.rt[0].texture);
+      peek_level_ = gfx_.rts.rt[0].level;
+      peek_slice_ = gfx_.rts.rt[0].slice;
+      peek_names_ = "[tex " + std::to_string((uint64_t)gfx_.rts.rt[0].texture % 100000) + "] ";
+    }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
     sum_->render_encoders++;
     kind_ = Kind::Render;
@@ -629,6 +816,9 @@ private:
     if (!prepare_draw()) return;
     sum_->draws++;
     sum_->use(gfx_.pso);
+    peek_after_draw_ = true;
+    if (peek_tex_ && gfx_.pso && peek_names_.size() < 300 && peek_names_.find(gfx_.pso->name) == std::string::npos)
+      peek_names_ += "#" + std::to_string(gfx_.pso->id) + " " + gfx_.pso->name + " ";
     // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
     // (20 bytes) at index 4, and a uint16 at index 5: 0 = non-indexed, else MTLIndexType + 1.
     void *cpu = nullptr;
@@ -671,6 +861,8 @@ private:
     sum_->ei_commands += c->max_count;
     sum_->use(c->kind == D3DMTL_EI_DISPATCH ? cmp_.pso : gfx_.pso);
     bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
+    if (!dispatch && peek_tex_ && gfx_.pso && peek_names_.size() < 300)
+      peek_names_ += "EI#" + std::to_string(gfx_.pso->id) + " " + gfx_.pso->name + " ";
     uint64_t root_src = dispatch ? cmp_.root_args : gfx_.root_args;
     uint32_t root_size = dispatch ? cmp_.root_size : gfx_.root_size;
     uint32_t act_size = c->kind == D3DMTL_EI_DRAW ? 16 : c->kind == D3DMTL_EI_DRAW_INDEXED ? 20 : 12;
@@ -786,6 +978,7 @@ private:
   }
 
   void dispatch_compute(const d3dmtl_cmd_dispatch *c) {
+    peek_after_draw_ = false;
     if (cmp_.pso && cmp_.pso->placeholder) return;
     sum_->dispatches++;
     sum_->use(cmp_.pso);
@@ -803,6 +996,38 @@ private:
     bind_heaps();
     [queue_->args setAddress:cmp_.root_args atIndex:kIRArgumentBufferBindPoint];
     [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
+    if (peek_active && cmp_.pso->probe) probe(enc, c);
+    if (sync_all())
+      [enc barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit
+               visibilityOptions:MTL4VisibilityOptionDevice];
+  }
+
+  void probe(id<MTL4ComputeCommandEncoder> enc, const d3dmtl_cmd_dispatch *c) {
+    id<MTLComputePipelineState> pso = probe_pipeline(queue_->device);
+    if (!pso) return;
+    id<MTLBuffer> out = [queue_->device->mtl newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    memset(out.contents, 0xff, 256);
+    queue_->device->add(out);
+    queue_->device->commit_residency();
+    void *cpu = nullptr;
+    uint64_t params = up_.alloc(16, 16, &cpu);
+    uint64_t pv[2] = {cmp_.root_args, out.gpuAddress};
+    memcpy(cpu, pv, 16);
+    const MTLStages st = MTLStageDispatch | MTLStageBlit;
+    [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    [enc setComputePipelineState:pso];
+    [queue_->aux_args setAddress:params atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    [enc setArgumentTable:queue_->args];
+    cmp_.pso_dirty = true;
+    [enc setComputePipelineState:cmp_.pso->compute];
+    cmp_.pso_dirty = false;
+    std::string names = "PROBE dispatch " + std::to_string(c->x) + "x" + std::to_string(c->y) + "x" + std::to_string(c->z) +
+                        " root " + std::to_string(cmp_.root_args);
+    std::lock_guard<std::mutex> g(peek_lock);
+    peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, out, MTLPixelFormatInvalid, 0, 0, 0, 0, 0, names});
   }
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
@@ -827,12 +1052,93 @@ private:
   }
 
   void end_encoder() {
+    if (kind_ != Kind::None && sync_all()) {
+      pending_after_ = pending_before_ = MTLStageAll;
+      pending_vis_ = MTL4VisibilityOptionDevice;
+    }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
     if (kind_ == Kind::Render) [render_ endEncoding];
+    if (kind_ == Kind::Render && peek_tex_) peek_copy();
     compute_ = nil;
     render_ = nil;
     kind_ = Kind::None;
   }
+
+  // D3D12MTL_PEEK_DIR: copies a centred crop of the pass's render target 0 for peek_present.
+  void peek_copy() {
+    id<MTLTexture> t = peek_tex_;
+    peek_tex_ = nil;
+    if (!peek_wanted(peek_names_, (uint32_t)t.width >> peek_level_)) return;
+    uint32_t bpp = peek_bpp(t.pixelFormat);
+    if (!bpp || t.sampleCount > 1) return;
+    bool vol = t.textureType == MTLTextureType3D;
+    uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> peek_level_), fh = std::max<uint32_t>(1, (uint32_t)t.height >> peek_level_);
+    uint32_t w = std::min<uint32_t>(fw, 1024), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
+    {
+      std::lock_guard<std::mutex> g(peek_lock);
+      if (peek_bytes + (uint64_t)bpr * h > (768ull << 20)) return;
+      peek_bytes += (uint64_t)bpr * h;
+    }
+    id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
+    queue_->device->add(b);
+    queue_->device->commit_residency();
+    id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    [enc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [enc copyFromTexture:t sourceSlice:vol ? 0 : peek_slice_ sourceLevel:peek_level_ sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, vol ? std::max<NSUInteger>(1, t.depth >> peek_level_) / 2 : 0)
+              sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr
+ destinationBytesPerImage:(NSUInteger)bpr * h];
+    [enc endEncoding];
+    pending_after_ |= MTLStageBlit; // the next pass may overwrite the target
+    pending_before_ |= MTLStageAll;
+    pending_vis_ = MTL4VisibilityOptionDevice;
+    std::lock_guard<std::mutex> g(peek_lock);
+    peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, b, t.pixelFormat, w, h, bpr, fw, fh, peek_names_});
+  }
+
+  void peek_uav(const d3dmtl_cmd_peek *c) {
+    if (!peek_active || !c->texture || kind_ == Kind::None) return;
+    bool render = kind_ == Kind::Render;
+    const Pipeline *pp = peek_after_draw_ ? gfx_.pso : cmp_.pso;
+    std::string who = pp ? "#" + std::to_string(pp->id) + " " + pp->name : std::string();
+    if (!peek_wanted(who)) return;
+    if (render) { // a copy cannot run inside a render pass: end it (the next draw starts another)
+      end_encoder();
+      pending_after_ |= MTLStageAll;
+      pending_before_ |= MTLStageAll;
+      pending_vis_ |= MTL4VisibilityOptionDevice;
+      compute();
+      gfx_.rts_dirty = true;
+    }
+    id<MTLTexture> t = borrow<id<MTLTexture>>(c->texture);
+    uint32_t bpp = peek_bpp(t.pixelFormat);
+    if (!bpp || t.sampleCount > 1) return;
+    bool vol = t.textureType == MTLTextureType3D; // its middle depth plane
+    uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> c->level), fh = std::max<uint32_t>(1, (uint32_t)t.height >> c->level);
+    if (fw > 8192) return;
+    uint32_t w = std::min<uint32_t>(fw, 1440), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
+    {
+      std::lock_guard<std::mutex> g(peek_lock);
+      if (peek_bytes + (uint64_t)bpr * h > (1536ull << 20)) return;
+      peek_bytes += (uint64_t)bpr * h;
+    }
+    id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
+    queue_->device->add(b);
+    queue_->device->commit_residency();
+    [compute_ barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [compute_ copyFromTexture:t sourceSlice:c->slice sourceLevel:c->level sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, vol ? std::max<NSUInteger>(1, t.depth >> c->level) / 2 : 0)
+                   sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr
+     destinationBytesPerImage:(NSUInteger)bpr * h];
+    [compute_ barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    std::string names = std::string(peek_after_draw_ ? "DRAW" : "CS") + " [tex " + std::to_string((uint64_t)c->texture % 100000) + " L" +
+                        std::to_string(c->level) + "] " + who;
+    std::lock_guard<std::mutex> g(peek_lock);
+    peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, b, t.pixelFormat, w, h, bpr, fw, fh, names});
+  }
+
+  bool peek_after_draw_ = false; // the last draw/dispatch was a draw (peek records follow it)
+  id<MTLTexture> peek_tex_ = nil;
+  uint32_t peek_level_ = 0, peek_slice_ = 0;
+  std::string peek_names_;
 
   Queue *queue_;
   id<MTL4CommandBuffer> cb_;
@@ -888,6 +1194,53 @@ uint32_t device_create(d3dmtl_device_create *a) {
   d->apple_family = a->gpu_family_apple;
   BLOG("device %s, apple%u, Metal 4", a->name, a->gpu_family_apple);
   return D3DMTL_OK;
+}
+
+// D3D12MTL_PROBE_PSO=<id> (debugging, with D3D12MTL_PEEK_DIR): after dispatches of that pipeline in a
+// peeked frame, a kernel reads descriptor 0 of the tables in root parameters 0 and 1 the way the
+// shader does and reports what the GPU sees there.
+NSString *const kProbeSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct E { ulong va; texture2d<float> t; ulong meta; };\n"
+"struct P { ulong root, out; };\n"
+"kernel void probe(constant P &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"  if (i) return;\n"
+"  device const ulong *root = (device const ulong *)p.root;\n"
+"  device float *o = (device float *)p.out;\n"
+"  device ulong *ou = (device ulong *)p.out;\n"
+"  device const E *srv = (device const E *)root[0];\n"
+"  device const E *uav = (device const E *)root[1];\n"
+"  ou[0] = root[0]; ou[1] = root[1]; ou[2] = ((device const ulong *)srv)[1]; ou[3] = ((device const ulong *)uav)[1];\n"
+"  texture2d<float> t = srv[0].t;\n"
+"  uint w = t.get_width(), h = t.get_height();\n"
+"  o[8] = w; o[9] = h;\n"
+"  float4 c = t.read(uint2(w / 2, h / 2)); o[10] = c.x; o[11] = c.y; o[12] = c.z;\n"
+"  c = t.read(uint2(w / 4, h / 4)); o[13] = c.x; o[14] = c.y; o[15] = c.z;\n"
+"  texture2d<float> u = uav[0].t;\n"
+"  o[16] = u.get_width(); o[17] = u.get_height();\n"
+"  c = u.read(uint2(u.get_width() / 2, u.get_height() / 2)); o[18] = c.x; o[19] = c.y; o[20] = c.z;\n"
+"}\n";
+
+id<MTLComputePipelineState> probe_pipeline(Device *d) {
+  static id<MTLComputePipelineState> pso;
+  static std::once_flag once;
+  std::call_once(once, [&] {
+    NSError *err = nil;
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kProbeSource;
+    ld.name = @"probe";
+    id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (!lib) { BERR("probe kernel: %s", err.localizedDescription.UTF8String); return; }
+    MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+    fd.library = lib;
+    fd.name = @"probe";
+    MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+    cpd.computeFunctionDescriptor = fd;
+    pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+    if (!pso) BERR("probe pipeline: %s", err.localizedDescription.UTF8String);
+  });
+  return pso;
 }
 
 // ExecuteIndirect pre-pass (see execute_indirect). Pointers are GPU addresses.
@@ -978,6 +1331,13 @@ bool trace_sync_impl() {
 
 // GPU errors (faults, timeouts) only reach us through commit feedback: log the first ones, since
 // an aborted command buffer leaves the fences after it unsignaled and the game waiting forever.
+// D3D12MTL_SYNC_ALL=1 (debugging): a full barrier after every dispatch and encoder, and every
+// submit waits for the GPU. Rules synchronisation in or out as the cause of a rendering bug.
+bool sync_all() {
+  static const bool on = getenv("D3D12MTL_SYNC_ALL") != nullptr;
+  return on;
+}
+
 bool profile_on() {
   static const bool on = getenv("D3D12MTL_PROFILE") != nullptr;
   return on;
@@ -1049,12 +1409,25 @@ bool has_stencil(MTLPixelFormat f) {
 
 // Clears textures created since the last submit to zero (see Device::zero_pending): one render
 // pass per mip level, all slices at once.
-void zero_new_textures(Device *d, id<MTL4CommandBuffer> cb) {
+// New render-target textures are cleared on a queue of their own, and the CPU waits for it, before
+// the submit that found them commits. Clearing inside that submit raced with the other queues:
+// when an async-compute submit picked the list up, its clears could land after the graphics queue
+// had already drawn into the texture. UE draws its colour-grading LUT once, so the LUT stayed
+// black and so did every frame.
+void zero_new_textures(Device *d) {
+  std::lock_guard<std::mutex> g(d->zero_lock);
+  if (d->zero_pending.empty()) return;
   std::vector<id<MTLTexture>> list;
-  {
-    std::lock_guard<std::mutex> g(d->zero_lock);
-    list.swap(d->zero_pending);
+  list.swap(d->zero_pending);
+  if (!d->zero_queue) {
+    d->zero_queue = [d->mtl newMTL4CommandQueue];
+    [d->zero_queue addResidencySet:d->residency];
+    d->zero_alloc = [d->mtl newCommandAllocator];
+    d->zero_event = [d->mtl newSharedEvent];
   }
+  [d->zero_alloc reset];
+  id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
+  [cb beginCommandBufferWithAllocator:d->zero_alloc];
   for (id<MTLTexture> t : list) {
     for (NSUInteger level = 0; level < t.mipmapLevelCount; level++) {
       MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
@@ -1087,6 +1460,12 @@ void zero_new_textures(Device *d, id<MTL4CommandBuffer> cb) {
       [enc endEncoding];
     }
   }
+  [cb endCommandBuffer];
+  d->commit_residency();
+  id<MTL4CommandBuffer> cbs[] = {cb};
+  [d->zero_queue commit:cbs count:1];
+  [d->zero_queue signalEvent:d->zero_event value:++d->zero_serial];
+  if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
 }
 
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
@@ -1096,7 +1475,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
-  zero_new_textures(q->device, cb); // the replay's first encoder waits for all earlier work
+  zero_new_textures(q->device); // done on the GPU before this submit commits
   SubmitSummary sum;
   {
     Uploader up(q);
@@ -1114,6 +1493,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   [q->mtl signalEvent:q->timeline value:q->submits];
   q->allocators.push_back({alloc, q->submits});
   q->trim_chunks();
+  if (sync_all()) [q->timeline waitUntilSignaledValue:q->submits timeoutMS:20000];
   if (trace_sync_impl()) BLOG("queue %p submit %llu (%u lists)", (void *)q, (unsigned long long)q->submits, a->count);
   return D3DMTL_OK;
 }
@@ -1187,6 +1567,11 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   td.usage = usage;
   td.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  // Shader-writable textures without lossless compression: a UAV-written texture read back
+  // through a descriptor returned stale contents (a constant colour) while a blit of it saw the
+  // written data — UE's TSR output was a flat colour and the frame black (D3D12MTL_GPU_OPT=1: off).
+  static const bool gpu_opt = getenv("D3D12MTL_GPU_OPT") != nullptr;
+  if ((usage & MTLTextureUsageShaderWrite) && !gpu_opt) td.allowGPUOptimizedContents = NO;
   id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
   if (!t) return D3DMTL_E_OUTOFMEMORY;
   d->add(t);
@@ -1285,6 +1670,8 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 } // namespace
 
 namespace d3d12mtl::backend {
+
+void peek_present() { peek_present_impl(); }
 MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q); }
 bool trace_sync() { return trace_sync_impl(); }
 // D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.

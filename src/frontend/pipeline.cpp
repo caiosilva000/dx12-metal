@@ -319,6 +319,18 @@ HRESULT PipelineState::init_compute() {
     return E_INVALIDARG;
   }
   handle_ = a.pso;
+  if (trace_enabled() && a.error[0]) {
+    const char *want = getenv_any("D3D12MTL_TRACE_PS");
+    // "h:<16 hex digits>": FNV-1a of the DXIL container (names like MainCS are not unique)
+    uint64_t h = 1469598103934665603ull;
+    for (SIZE_T i = 0; i < cdesc_.CS.BytecodeLength; i++)
+      h = (h ^ static_cast<const uint8_t *>(cdesc_.CS.pShaderBytecode)[i]) * 1099511628211ull;
+    char hs[24];
+    snprintf(hs, sizeof(hs), "h:%016llx", (unsigned long long)h);
+    traced_ = want && (strstr(a.error, want) || !strcmp(want, hs));
+    ps_name_ = a.error;
+    if (traced_) D3D12MTL_ERR("trace: compute pipeline %p (%s) matches", (void *)this, a.error);
+  }
   return S_OK;
 }
 
@@ -430,7 +442,12 @@ HRESULT PipelineState::init() {
   }
   if (trace_enabled() && a.error[0]) {
     const char *want = getenv_any("D3D12MTL_TRACE_PS");
-    traced_ = want && strstr(a.error, want);
+    uint64_t h = 1469598103934665603ull;
+    for (SIZE_T i = 0; i < desc_.PS.BytecodeLength; i++)
+      h = (h ^ static_cast<const uint8_t *>(desc_.PS.pShaderBytecode)[i]) * 1099511628211ull;
+    char hs[24];
+    snprintf(hs, sizeof(hs), "h:%016llx", (unsigned long long)h);
+    traced_ = want && (strstr(a.error, want) || !strcmp(want, hs));
     ps_name_ = a.error;
     if (traced_) D3D12MTL_ERR("trace: pipeline %p (%s) matches", (void *)this, a.error);
   }

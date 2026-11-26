@@ -31,10 +31,35 @@ case $verb in
             # Steam often starts the small launcher in the install folder (Game_Steam.exe), which
             # passes its arguments on to <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe.
             exe_dir=$(dirname "${1:-.}")
+            ue_project=""
             case ${1:-} in
-                */Binaries/Win64/*) extra=("-rdgtransientallocator=0") ;;
-                *) [ -d "$exe_dir/Engine/Binaries" ] && extra=("-rdgtransientallocator=0") ;;
+                */Binaries/Win64/*) extra=("-rdgtransientallocator=0")
+                    ue_project=$(basename "$(dirname "$(dirname "$exe_dir")")") ;;
+                *) if [ -d "$exe_dir/Engine/Binaries" ]; then
+                       extra=("-rdgtransientallocator=0")
+                       ue_project=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
+                       [ -n "$ue_project" ] && ue_project=$(basename "$(dirname "$(dirname "$(dirname "$ue_project")")")")
+                   fi ;;
             esac
+            # Unreal console variables d3d12mtl needs, merged into the game's own Engine.ini in our
+            # prefix (a value the player set there wins):
+            #  - r.PostProcessing.PreferCompute=1: UE builds its 3D colour-grading LUT with a geometry
+            #    shader otherwise, which d3d12mtl cannot run yet: no LUT, a black frame.
+            #  - r.LUT.UpdateEveryFrame=1: the LUT is built once and cached; rebuilt every frame
+            #    (32x32x32, cheap) a bad first build cannot leave the game black for good.
+            if [ -n "$ue_project" ]; then
+                ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/Engine.ini"
+                mkdir -p "$(dirname "$ini")"
+                touch "$ini"
+                for kv in r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1; do
+                    grep -qi "^${kv%%=*}=" "$ini" && continue
+                    if grep -q '^\[SystemSettings\]' "$ini"; then
+                        awk -v line="$kv" '{print} /^\[SystemSettings\]/{print line}' "$ini" > "$ini.tmp" && mv "$ini.tmp" "$ini"
+                    else
+                        printf '\n[SystemSettings]\n%s\n' "$kv" >> "$ini"
+                    fi
+                done
+            fi
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass

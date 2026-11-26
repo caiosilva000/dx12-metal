@@ -71,6 +71,13 @@ struct UavInfo {
   uint32_t level = 0, first_slice = 0, num_slices = 1;
 };
 bool find_uav(uint64_t cpu_address, UavInfo *out);
+// D3D12MTL_PEEK_DIR: texture UAV descriptors by view id, so dispatches can name their outputs.
+struct DbgUav { d3dmtl_handle texture; uint32_t level, slice; };
+bool peek_enabled();
+void dbg_note_uav(uint64_t id, DbgUav u);
+void dbg_note_srv(uint64_t id, DbgUav u);
+bool dbg_srv(uint64_t id, DbgUav *out);
+bool dbg_uav(uint64_t id, DbgUav *out);
 
 // D3D12MTL_TRACE_PS=<substring of a pixel shader's entry name>: draws with a matching pipeline log
 // their root constant buffers and sampler tables (debugging a game's rendering).
@@ -243,6 +250,9 @@ private:
   struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; };
   std::vector<View> views_;
   std::mutex views_lock_;
+public:
+  d3dmtl_handle last_view_ = 0; // the texture behind the id view_id returned last (debugging, D3D12MTL_PEEK_DIR)
+private:
 };
 
 // What a CPU descriptor handle of an RTV heap points at.
@@ -421,9 +431,14 @@ private:
 
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
-  const class PipelineState *traced_pso_ = nullptr;
+  class PipelineState *traced_pso_ = nullptr, *traced_cs_ = nullptr;
+  bool peek_inputs_ = false; // D3D12MTL_PEEK_ONLY matches the compute pipeline: peek its SRVs too
   bool skip_draws_ = false; // D3D12MTL_SKIP_PS
   void trace_draw();
+  void trace_args(RootState &st, const char *what, PipelineState *pso);
+  void peek_outputs();
+  void peek_tables(RootState &st, bool compute = false);
+  static bool peek_draws();
 };
 
 // ---- root signatures and pipelines (pipeline.cpp) ----

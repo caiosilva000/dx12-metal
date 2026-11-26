@@ -13,7 +13,10 @@ install_one() { # <folder> <display name> <mode>
   chmod +x "$dst/run"
   sed -e "s|\"d3d12-metal\"|\"$1\"|" -e "s|\"display_name\" \".*\"|\"display_name\" \"$2\"|" \
     "$src/compatibilitytool.vdf" > "$dst/compatibilitytool.vdf"
+  # keep the player's own settings (D3D12METAL_HUD=1 ...) across reinstalls
+  keep=$(grep -v '^D3D12METAL_ROOT=\|^D3D12METAL_MODE=' "$dst/d3d12-metal.conf" 2>/dev/null || true)
   printf 'D3D12METAL_ROOT="%s"\nD3D12METAL_MODE=%s\n' "$HOME/projects/protium-release" "$3" > "$dst/d3d12-metal.conf"
+  [ -n "$keep" ] && printf '%s\n' "$keep" >> "$dst/d3d12-metal.conf"
   echo "installed: $dst ($3)"
 }
 install_one d3d12-metal "D3D12 -> Metal 4 (dx12-metal, experimental)" dx12

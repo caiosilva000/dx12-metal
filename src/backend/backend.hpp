@@ -36,6 +36,10 @@ struct Device {
   // and depth textures are cleared to zero by the next submit on any queue (before its work).
   std::mutex zero_lock;
   std::vector<id<MTLTexture>> zero_pending;
+  id<MTL4CommandQueue> zero_queue;      // clears them (zero_new_textures), lazily created
+  id<MTL4CommandAllocator> zero_alloc;
+  id<MTLSharedEvent> zero_event;
+  uint64_t zero_serial = 0;
 
   void add(id<MTLAllocation> a) {
     std::lock_guard<std::mutex> g(residency_lock);
@@ -151,6 +155,7 @@ struct Pipeline {
   uint32_t samples = 1; // graphics: raster sample count
   std::string name;  // shader entry points, for GPU error reports
   uint32_t id = 0; // creation order, in the log ("PSO #id")
+  bool probe = false; // D3D12MTL_PROBE_PSO=h:<DXIL hash> (debugging)
 };
 using GraphicsPipeline = Pipeline;
 
@@ -164,6 +169,7 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a);
 // backend.mm
 uint32_t sampler_create(d3dmtl_sampler_create *a);
 
+void peek_present(); // backend.mm, D3D12MTL_PEEK_DIR
 // present.mm
 uint32_t adapter_info(d3dmtl_device_create *a);
 uint32_t swapchain_create(d3dmtl_swapchain_create *a);

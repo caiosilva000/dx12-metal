@@ -12,6 +12,10 @@
 #include "layered_vs.h"
 #include "texture_ps.h"
 #include "texture_vs.h"
+#include "uavtex_cs.h"
+#include "wave_cs66.h"
+#include "uavread_cs.h"
+#include "uav3d_cs.h"
 
 #include <initializer_list>
 
@@ -392,6 +396,378 @@ int main() {
     arr->Release();
     lpso->Release();
     lroot->Release();
+  }
+
+  // ---- 6. layered rendering into a 3D texture (UE's colour-grading LUT) ----
+  {
+    ID3D12RootSignature *lroot = make_root_signature(g.dev, {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC lp = pd;
+    lp.pRootSignature = lroot;
+    lp.VS = {layered_vs, layered_vs_len};
+    lp.PS = {layered_ps, layered_ps_len};
+    ID3D12PipelineState *lpso = nullptr;
+    HR(g.dev->CreateGraphicsPipelineState(&lp, __uuidof(ID3D12PipelineState), (void **)&lpso));
+    D3D12_RESOURCE_DESC vd = {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0, 16, 16, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ID3D12Resource *vol = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&vol));
+    D3D12_RENDER_TARGET_VIEW_DESC rv = {};
+    rv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+    rv.Texture3D.MipSlice = 0;
+    rv.Texture3D.FirstWSlice = 0;
+    rv.Texture3D.WSize = UINT(-1);
+    g.dev->CreateRenderTargetView(vol, &rv, rtv);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT vf;
+    g.dev->GetCopyableFootprints(&vd, 0, 1, 0, &vf, nullptr, nullptr, nullptr);
+    g.begin();
+    g.list->SetPipelineState(lpso);
+    g.list->SetGraphicsRootSignature(lroot);
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp3 = {0, 0, 16, 16, 0, 1};
+    D3D12_RECT sc3 = {0, 0, 16, 16};
+    g.list->RSSetViewports(1, &vp3);
+    g.list->RSSetScissorRects(1, &sc3);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->DrawInstanced(3, 2, 0, 0);
+    D3D12_RESOURCE_BARRIER b5 = transition(vol, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b5);
+    D3D12_TEXTURE_COPY_LOCATION vdst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    vdst.PlacedFootprint = vf;
+    D3D12_TEXTURE_COPY_LOCATION vsrc = {vol, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    vsrc.SubresourceIndex = 0;
+    g.list->CopyTextureRegion(&vdst, 0, 0, 0, &vsrc, nullptr);
+    g.submit_and_wait();
+    uint8_t *vm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&vm));
+    size_t slice = (size_t)vf.Footprint.RowPitch * vf.Footprint.Height;
+    const uint8_t *q0 = vm + vf.Offset + 5 * vf.Footprint.RowPitch + 20;
+    const uint8_t *q1 = q0 + slice;
+    CHECK(q0[0] == 255 && q0[1] == 0 && q1[0] == 0 && q1[1] == 255,
+          "layered rendering into a 3D texture: depth 0 = %u,%u,%u, depth 1 = %u,%u,%u (want red, green)", q0[0], q0[1],
+          q0[2], q1[0], q1[1], q1[2]);
+    readback->Unmap(0, nullptr);
+    vol->Release();
+    lpso->Release();
+    lroot->Release();
+  }
+
+  // ---- 7. typed texture UAV stores, per format ----
+  {
+    D3D12_DESCRIPTOR_RANGE ur = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER up7 = {};
+    up7.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    up7.DescriptorTable = {1, &ur};
+    ID3D12RootSignature *uroot = make_root_signature(g.dev, {1, &up7, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC ud = {};
+    ud.pRootSignature = uroot;
+    ud.CS = {uavtex_cs, uavtex_cs_len};
+    ID3D12PipelineState *upso = nullptr;
+    HR(g.dev->CreateComputePipelineState(&ud, __uuidof(ID3D12PipelineState), (void **)&upso));
+    D3D12_DESCRIPTOR_HEAP_DESC hd7 = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *h7 = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&hd7, __uuidof(ID3D12DescriptorHeap), (void **)&h7));
+    struct { DXGI_FORMAT f; const char *name; UINT bpp; } fmts[] = {
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, "RGBA16F", 8}, {DXGI_FORMAT_R11G11B10_FLOAT, "R11G11B10F", 4},
+        {DXGI_FORMAT_R8G8B8A8_UNORM, "RGBA8", 4},       {DXGI_FORMAT_R10G10B10A2_UNORM, "RGB10A2", 4},
+        {DXGI_FORMAT_R16_FLOAT, "R16F", 2},             {DXGI_FORMAT_R32_FLOAT, "R32F", 4},
+        {DXGI_FORMAT_R16G16_FLOAT, "RG16F", 4},         {DXGI_FORMAT_R32G32B32A32_FLOAT, "RGBA32F", 16},
+        {DXGI_FORMAT_B8G8R8A8_UNORM, "BGRA8", 4},       {DXGI_FORMAT_R8_UNORM, "R8", 1}};
+    for (auto &fm : fmts) {
+      D3D12_RESOURCE_DESC ttd = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1, fm.f, {1, 0},
+                                 D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      ID3D12Resource *t = nullptr;
+      HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ttd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                        __uuidof(ID3D12Resource), (void **)&t));
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+      uv.Format = fm.f;
+      uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      g.dev->CreateUnorderedAccessView(t, nullptr, &uv, cpu_start(h7));
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT tf;
+      g.dev->GetCopyableFootprints(&ttd, 0, 1, 0, &tf, nullptr, nullptr, nullptr);
+      g.begin();
+      g.list->SetDescriptorHeaps(1, &h7);
+      g.list->SetPipelineState(upso);
+      g.list->SetComputeRootSignature(uroot);
+      g.list->SetComputeRootDescriptorTable(0, gpu_start(h7));
+      g.list->Dispatch(1, 1, 1);
+      D3D12_RESOURCE_BARRIER tb = transition(t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      g.list->ResourceBarrier(1, &tb);
+      D3D12_TEXTURE_COPY_LOCATION cd7 = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      cd7.PlacedFootprint = tf;
+      D3D12_TEXTURE_COPY_LOCATION cs7 = {t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      g.list->CopyTextureRegion(&cd7, 0, 0, 0, &cs7, nullptr);
+      g.submit_and_wait();
+      uint8_t *tm = nullptr;
+      HR(readback->Map(0, nullptr, (void **)&tm));
+      const uint8_t *q = tm + tf.Offset + 3 * tf.Footprint.RowPitch + 3 * fm.bpp;
+      bool zero = true;
+      char hex[64] = {0};
+      for (UINT i = 0; i < fm.bpp && i < 16; i++) { if (q[i]) zero = false; snprintf(hex + 3 * i, 4, "%02x ", q[i]); }
+      CHECK(!zero, "compute store to a %s texture UAV: texel (3,3) = %s", fm.name, hex);
+      readback->Unmap(0, nullptr);
+      t->Release();
+    }
+    h7->Release();
+    upso->Release();
+    uroot->Release();
+  }
+
+  // ---- 8. wave intrinsics (WaveSize 32, WaveReadLaneAt) ----
+  {
+    D3D12_ROOT_PARAMETER wp = {};
+    wp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    ID3D12RootSignature *wroot = make_root_signature(g.dev, {1, &wp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC wd = {};
+    wd.pRootSignature = wroot;
+    wd.CS = {wave_cs66, wave_cs66_len};
+    ID3D12PipelineState *wpso = nullptr;
+    HR(g.dev->CreateComputePipelineState(&wd, __uuidof(ID3D12PipelineState), (void **)&wpso));
+    ID3D12Resource *wb = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 32 * 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    g.begin();
+    g.list->SetPipelineState(wpso);
+    g.list->SetComputeRootSignature(wroot);
+    g.list->SetComputeRootUnorderedAccessView(0, wb->GetGPUVirtualAddress());
+    g.list->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER wbb = transition(wb, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &wbb);
+    g.list->CopyBufferRegion(readback, 0, wb, 0, 32 * 16);
+    g.submit_and_wait();
+    uint32_t *wm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&wm));
+    UINT wbad = 0;
+    for (UINT i = 0; i < 32; i++) {
+      const uint32_t *e = wm + i * 4;
+      float half = (float)(i ^ 5) * 0.5f;
+      uint32_t hb;
+      memcpy(&hb, &half, 4);
+      if (e[0] != i || e[1] != ((i + 1) & 31) * 10 + 7 || e[2] != hb || e[3] != 32) wbad++;
+    }
+    CHECK(wbad == 0, "wave ops: thread 3 = lane %u, ReadLaneAt %u, xor %#x, count %u (%u wrong of 32)", wm[12], wm[13], wm[14],
+          wm[15], wbad);
+    readback->Unmap(0, nullptr);
+    wb->Release();
+    wpso->Release();
+    wroot->Release();
+  }
+
+  // ---- 9. compute store, then compute Load of the same texture (UE TSR history) ----
+  {
+    D3D12_DESCRIPTOR_RANGE ur = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_DESCRIPTOR_RANGE sr = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER wp[2] = {};
+    wp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    wp[0].DescriptorTable = {1, &ur};
+    ID3D12RootSignature *wroot = make_root_signature(g.dev, {1, wp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    wp[0].DescriptorTable = {1, &sr};
+    wp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    ID3D12RootSignature *rroot = make_root_signature(g.dev, {2, wp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d9 = {};
+    d9.pRootSignature = wroot;
+    d9.CS = {uavtex_cs, uavtex_cs_len};
+    ID3D12PipelineState *wpso = nullptr, *rpso = nullptr;
+    HR(g.dev->CreateComputePipelineState(&d9, __uuidof(ID3D12PipelineState), (void **)&wpso));
+    d9.pRootSignature = rroot;
+    d9.CS = {uavread_cs, uavread_cs_len};
+    HR(g.dev->CreateComputePipelineState(&d9, __uuidof(ID3D12PipelineState), (void **)&rpso));
+    D3D12_DESCRIPTOR_HEAP_DESC hd9 = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *h9 = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&hd9, __uuidof(ID3D12DescriptorHeap), (void **)&h9));
+    UINT inc9 = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    ID3D12Resource *ob = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64 * 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    for (DXGI_FORMAT f : {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+      D3D12_RESOURCE_DESC td9 = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      ID3D12Resource *t9 = nullptr;
+      HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td9, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                        __uuidof(ID3D12Resource), (void **)&t9));
+      D3D12_CPU_DESCRIPTOR_HANDLE c0 = cpu_start(h9), c1 = c0;
+      c1.ptr += inc9;
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+      uv.Format = f;
+      uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      g.dev->CreateUnorderedAccessView(t9, nullptr, &uv, c0);
+      g.dev->CreateShaderResourceView(t9, nullptr, c1);
+      D3D12_GPU_DESCRIPTOR_HANDLE g0 = gpu_start(h9), g1 = g0;
+      g1.ptr += inc9;
+      g.begin();
+      g.list->SetDescriptorHeaps(1, &h9);
+      g.list->SetPipelineState(wpso);
+      g.list->SetComputeRootSignature(wroot);
+      g.list->SetComputeRootDescriptorTable(0, g0);
+      g.list->Dispatch(1, 1, 1);
+      D3D12_RESOURCE_BARRIER tb = transition(t9, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      g.list->ResourceBarrier(1, &tb);
+      g.list->SetPipelineState(rpso);
+      g.list->SetComputeRootSignature(rroot);
+      g.list->SetComputeRootDescriptorTable(0, g1);
+      g.list->SetComputeRootUnorderedAccessView(1, ob->GetGPUVirtualAddress());
+      g.list->Dispatch(1, 1, 1);
+      D3D12_RESOURCE_BARRIER ob9 = transition(ob, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      g.list->ResourceBarrier(1, &ob9);
+      g.list->CopyBufferRegion(readback, 0, ob, 0, 64 * 16);
+      D3D12_RESOURCE_BARRIER ob10 = transition(ob, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      g.list->ResourceBarrier(1, &ob10);
+      g.submit_and_wait();
+      float *rm = nullptr;
+      HR(readback->Map(0, nullptr, (void **)&rm));
+      const float *q = rm + 27 * 4;
+      CHECK(fabsf(q[0] - 1) < 0.01f && fabsf(q[1] - 0.5f) < 0.01f && fabsf(q[2] - 0.25f) < 0.01f,
+            "%s texture: compute store then compute Load: %g %g %g (want 1 0.5 0.25)",
+            f == DXGI_FORMAT_R11G11B10_FLOAT ? "R11G11B10" : "RGBA16F", q[0], q[1], q[2]);
+      readback->Unmap(0, nullptr);
+      t9->Release();
+    }
+    ob->Release();
+    h9->Release();
+    wpso->Release();
+    rpso->Release();
+    wroot->Release();
+    rroot->Release();
+  }
+
+  // ---- 10. a one-slice Texture2DArray SRV read by a Texture2D declaration (UE TSR history) ----
+  {
+    D3D12_DESCRIPTOR_RANGE sr = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[0].DescriptorTable = {1, &sr};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    ID3D12RootSignature *rroot = make_root_signature(g.dev, {2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d10 = {};
+    d10.pRootSignature = rroot;
+    d10.CS = {uavread_cs, uavread_cs_len};
+    ID3D12PipelineState *rpso = nullptr;
+    HR(g.dev->CreateComputePipelineState(&d10, __uuidof(ID3D12PipelineState), (void **)&rpso));
+    D3D12_RESOURCE_DESC ad = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 3, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    ID3D12Resource *arr = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&arr));
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT af[3];
+    UINT64 atotal = 0;
+    g.dev->GetCopyableFootprints(&ad, 0, 3, 0, af, nullptr, nullptr, &atotal);
+    ID3D12Resource *aup = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, atotal, D3D12_RESOURCE_STATE_GENERIC_READ);
+    uint8_t *am = nullptr;
+    HR(aup->Map(0, nullptr, (void **)&am));
+    for (UINT sl = 0; sl < 3; sl++)
+      for (UINT y = 0; y < 8; y++)
+        for (UINT x = 0; x < 8; x++) {
+          uint8_t *px = am + af[sl].Offset + y * af[sl].Footprint.RowPitch + x * 4;
+          px[0] = sl == 1 ? 255 : 0; px[1] = sl == 1 ? 128 : 0; px[2] = sl == 1 ? 64 : 255; px[3] = 255;
+        }
+    aup->Unmap(0, nullptr);
+    D3D12_DESCRIPTOR_HEAP_DESC hd10 = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *h10 = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&hd10, __uuidof(ID3D12DescriptorHeap), (void **)&h10));
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2DArray.MipLevels = 1;
+    sv.Texture2DArray.FirstArraySlice = 1;
+    sv.Texture2DArray.ArraySize = 1;
+    g.dev->CreateShaderResourceView(arr, &sv, cpu_start(h10));
+    ID3D12Resource *ob = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64 * 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    g.begin();
+    for (UINT sl = 0; sl < 3; sl++) {
+      D3D12_TEXTURE_COPY_LOCATION dst = {arr, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      dst.SubresourceIndex = sl;
+      D3D12_TEXTURE_COPY_LOCATION src = {aup, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      src.PlacedFootprint = af[sl];
+      g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    D3D12_RESOURCE_BARRIER ab = transition(arr, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.list->ResourceBarrier(1, &ab);
+    g.list->SetDescriptorHeaps(1, &h10);
+    g.list->SetPipelineState(rpso);
+    g.list->SetComputeRootSignature(rroot);
+    g.list->SetComputeRootDescriptorTable(0, gpu_start(h10));
+    g.list->SetComputeRootUnorderedAccessView(1, ob->GetGPUVirtualAddress());
+    g.list->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER obb = transition(ob, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &obb);
+    g.list->CopyBufferRegion(readback, 0, ob, 0, 64 * 16);
+    g.submit_and_wait();
+    float *rm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&rm));
+    const float *q = rm + 27 * 4;
+    CHECK(fabsf(q[0] - 1) < 0.01f && fabsf(q[1] - 0.502f) < 0.01f && fabsf(q[2] - 0.251f) < 0.01f,
+          "Texture2D read of a one-slice Texture2DArray SRV (slice 1 of 3): %g %g %g (want 1 0.5 0.25)", q[0], q[1], q[2]);
+    readback->Unmap(0, nullptr);
+    ob->Release();
+    h10->Release();
+    aup->Release();
+    arr->Release();
+    rpso->Release();
+    rroot->Release();
+  }
+
+  // ---- 11. compute stores into a 3D texture through a Texture3D UAV ----
+  {
+    D3D12_DESCRIPTOR_RANGE ur = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp = {};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp.DescriptorTable = {1, &ur};
+    ID3D12RootSignature *r11 = make_root_signature(g.dev, {1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d11 = {};
+    d11.pRootSignature = r11;
+    d11.CS = {uav3d_cs, uav3d_cs_len};
+    ID3D12PipelineState *p11 = nullptr;
+    HR(g.dev->CreateComputePipelineState(&d11, __uuidof(ID3D12PipelineState), (void **)&p11));
+    D3D12_DESCRIPTOR_HEAP_DESC hd11 = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *h11 = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&hd11, __uuidof(ID3D12DescriptorHeap), (void **)&h11));
+    for (DXGI_FORMAT f : {DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT}) {
+      D3D12_RESOURCE_DESC vd = {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0, 8, 8, 8, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+      ID3D12Resource *vol = nullptr;
+      HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &vd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                        __uuidof(ID3D12Resource), (void **)&vol));
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+      uv.Format = f;
+      uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+      uv.Texture3D.WSize = UINT(-1);
+      g.dev->CreateUnorderedAccessView(vol, nullptr, &uv, cpu_start(h11));
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT vf;
+      g.dev->GetCopyableFootprints(&vd, 0, 1, 0, &vf, nullptr, nullptr, nullptr);
+      g.begin();
+      g.list->SetDescriptorHeaps(1, &h11);
+      g.list->SetPipelineState(p11);
+      g.list->SetComputeRootSignature(r11);
+      g.list->SetComputeRootDescriptorTable(0, gpu_start(h11));
+      g.list->Dispatch(2, 2, 2);
+      D3D12_RESOURCE_BARRIER vb = transition(vol, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      g.list->ResourceBarrier(1, &vb);
+      D3D12_TEXTURE_COPY_LOCATION vdst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      vdst.PlacedFootprint = vf;
+      D3D12_TEXTURE_COPY_LOCATION vsrc = {vol, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      g.list->CopyTextureRegion(&vdst, 0, 0, 0, &vsrc, nullptr);
+      g.submit_and_wait();
+      uint8_t *vm = nullptr;
+      HR(readback->Map(0, nullptr, (void **)&vm));
+      // texel (7, 0, 7): red 1, blue 1
+      const uint8_t *q = vm + vf.Offset + 7 * (size_t)vf.Footprint.RowPitch * vf.Footprint.Height + 7 * (f == DXGI_FORMAT_R10G10B10A2_UNORM ? 4 : 8);
+      bool ok;
+      if (f == DXGI_FORMAT_R10G10B10A2_UNORM) {
+        uint32_t v; memcpy(&v, q, 4);
+        ok = (v & 1023) == 1023 && ((v >> 20) & 1023) == 1023;
+      } else {
+        uint16_t h[4]; memcpy(h, q, 8);
+        ok = h[0] == 0x3c00 && h[2] == 0x3c00;
+      }
+      CHECK(ok, "compute store into a 3D %s texture: texel (7,0,7) = %02x %02x %02x %02x", f == DXGI_FORMAT_R10G10B10A2_UNORM ? "RGB10A2" : "RGBA16F",
+            q[0], q[1], q[2], q[3]);
+      readback->Unmap(0, nullptr);
+      vol->Release();
+    }
+    h11->Release();
+    p11->Release();
+    r11->Release();
   }
 
   for (auto *o : {(IUnknown *)rtv_heap, (IUnknown *)rt, (IUnknown *)upload, (IUnknown *)bc, (IUnknown *)gpso, (IUnknown *)groot,
