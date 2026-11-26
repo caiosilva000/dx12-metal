@@ -1,0 +1,31 @@
+// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// MTLPixelFormat raw values, usable on the PE side without Metal headers. The backend
+// static_asserts every value against <Metal/MTLPixelFormat.h> (backend.mm), so a wrong number
+// fails the build instead of producing a wrong texture.
+#pragma once
+#include <cstdint>
+
+namespace d3d12mtl::mtlfmt {
+constexpr uint32_t Invalid = 0;
+constexpr uint32_t R8Unorm = 10;
+constexpr uint32_t R8Uint = 13;
+constexpr uint32_t R16Float = 25;
+constexpr uint32_t RG8Unorm = 30;
+constexpr uint32_t R32Uint = 53;
+constexpr uint32_t R32Float = 55;
+constexpr uint32_t RG16Float = 65;
+constexpr uint32_t RGBA8Unorm = 70;
+constexpr uint32_t RGBA8Unorm_sRGB = 71;
+constexpr uint32_t RGBA8Uint = 73;
+constexpr uint32_t BGRA8Unorm = 80;
+constexpr uint32_t BGRA8Unorm_sRGB = 81;
+constexpr uint32_t RGB10A2Unorm = 90;
+constexpr uint32_t RG11B10Float = 92;
+constexpr uint32_t RG32Float = 105;
+constexpr uint32_t RGBA16Float = 115;
+constexpr uint32_t RGBA32Float = 125;
+constexpr uint32_t Depth16Unorm = 250;
+constexpr uint32_t Depth32Float = 252;
+constexpr uint32_t Depth32Float_Stencil8 = 260;
+} // namespace d3d12mtl::mtlfmt

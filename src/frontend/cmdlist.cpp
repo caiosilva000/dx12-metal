@@ -1,0 +1,320 @@
+// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
+// ID3D12GraphicsCommandList: records into a flat command stream. Nothing here may call the
+// backend (checked by tests via d3d12mtl_debug_backend_calls).
+#include "frontend.hpp"
+#include "../common/stages.hpp"
+
+#include <algorithm>
+
+namespace d3d12mtl {
+
+namespace {
+// MTLStages bit values come from common/stages.hpp, checked against the SDK in backend.mm.
+constexpr uint64_t kStageVertex = mtlstage::Vertex;
+constexpr uint64_t kStageFragment = mtlstage::Fragment;
+constexpr uint64_t kStageObject = mtlstage::Object;
+constexpr uint64_t kStageMesh = mtlstage::Mesh;
+constexpr uint64_t kStageDispatch = mtlstage::Dispatch;
+constexpr uint64_t kStageBlit = mtlstage::Blit;
+constexpr uint64_t kStageAll = mtlstage::All;
+constexpr uint32_t kVisibilityDevice = mtlstage::VisibilityDevice;
+constexpr uint32_t kVisibilityResourceAlias = mtlstage::VisibilityResourceAlias;
+
+constexpr uint64_t kShaderStages = kStageVertex | kStageFragment | kStageObject | kStageMesh | kStageDispatch;
+
+// Which GPU stages touch a resource in a given D3D12 state.
+uint64_t stages_for(D3D12_RESOURCE_STATES s) {
+  if (s == D3D12_RESOURCE_STATE_COMMON) return kStageAll; // also PRESENT
+  uint64_t m = 0;
+  if (s & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER))
+    m |= kStageVertex | kStageObject | kStageMesh | kStageFragment | kStageDispatch;
+  if (s & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ))
+    m |= kStageFragment;
+  if (s & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) m |= kShaderStages;
+  if (s & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) m |= kStageVertex | kStageObject | kStageMesh | kStageDispatch;
+  if (s & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) m |= kStageFragment;
+  if (s & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) m |= kShaderStages | kStageBlit;
+  if (s & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_DEST |
+           D3D12_RESOURCE_STATE_RESOLVE_SOURCE))
+    m |= kStageBlit;
+  if (s & D3D12_RESOURCE_STATE_STREAM_OUT) m |= kStageVertex;
+  return m ? m : kStageAll;
+}
+} // namespace
+
+HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
+  if (!pAllocator) return E_INVALIDARG;
+  words_.clear();
+  last_ = SIZE_MAX;
+  closed_ = false;
+  gfx_root_ = nullptr;
+  gfx_root_bytes_.clear();
+  gfx_root_dirty_ = false;
+  primitive_ = 3;
+  if (pInitialState) SetPipelineState(pInitialState);
+  return S_OK;
+}
+
+// ---- graphics state ----
+
+void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipelineState) {
+  if (!pPipelineState) return;
+  auto *c = emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO);
+  static_cast<PipelineState *>(pPipelineState)->fill(c);
+}
+
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootSignature(ID3D12RootSignature *pRootSignature) {
+  auto *rs = static_cast<RootSignature *>(pRootSignature);
+  if (rs == gfx_root_) return; // same signature: bindings stay
+  gfx_root_ = rs;
+  gfx_root_bytes_.assign(rs ? rs->top_level_size() : 0, 0);
+  gfx_root_dirty_ = true;
+}
+
+void CommandList::write_root(UINT index, const void *data, size_t bytes, size_t offset) {
+  if (!gfx_root_ || index >= gfx_root_->num_params()) {
+    D3D12MTL_ERR("root parameter %u set without a matching graphics root signature", index);
+    return;
+  }
+  size_t at = gfx_root_->param_offset(index) + offset;
+  if (at + bytes > gfx_root_bytes_.size()) {
+    D3D12MTL_ERR("root parameter %u write past the top-level argument buffer", index);
+    return;
+  }
+  memcpy(gfx_root_bytes_.data() + at, data, bytes);
+  gfx_root_dirty_ = true;
+}
+
+void STDMETHODCALLTYPE CommandList::SetGraphicsRoot32BitConstant(UINT index, UINT data, UINT offset) {
+  write_root(index, &data, 4, offset * 4);
+}
+
+void STDMETHODCALLTYPE CommandList::SetGraphicsRoot32BitConstants(UINT index, UINT num, const void *data, UINT offset) {
+  write_root(index, data, num * 4, offset * 4);
+}
+
+// Root descriptors are GPU addresses in MSC's layout (8 bytes).
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootConstantBufferView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+  write_root(index, &va, 8);
+}
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootShaderResourceView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+  write_root(index, &va, 8);
+}
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootUnorderedAccessView(UINT index, D3D12_GPU_VIRTUAL_ADDRESS va) {
+  write_root(index, &va, 8);
+}
+// A table is the GPU address of its first descriptor (shader-visible heaps arrive in M2).
+void STDMETHODCALLTYPE CommandList::SetGraphicsRootDescriptorTable(UINT index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+  write_root(index, &base.ptr, 8);
+}
+
+void STDMETHODCALLTYPE CommandList::IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY t) {
+  switch (t) { // -> MTLPrimitiveType (values asserted in backend.mm)
+  case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: primitive_ = 0; break;
+  case D3D_PRIMITIVE_TOPOLOGY_LINELIST: primitive_ = 1; break;
+  case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: primitive_ = 2; break;
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: primitive_ = 3; break;
+  case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: primitive_ = 4; break;
+  default: D3D12MTL_ERR("primitive topology %u not supported", t); break;
+  }
+}
+
+void STDMETHODCALLTYPE CommandList::RSSetViewports(UINT n, const D3D12_VIEWPORT *v) {
+  auto *c = emit<d3dmtl_cmd_set_viewports>(D3DMTL_CMD_SET_VIEWPORTS);
+  c->count = std::min<UINT>(n, D3DMTL_MAX_VIEWPORTS);
+  for (UINT i = 0; i < c->count; i++) {
+    c->vp[i][0] = v[i].TopLeftX; c->vp[i][1] = v[i].TopLeftY;
+    c->vp[i][2] = v[i].Width; c->vp[i][3] = v[i].Height;
+    c->vp[i][4] = v[i].MinDepth; c->vp[i][5] = v[i].MaxDepth;
+  }
+}
+
+void STDMETHODCALLTYPE CommandList::RSSetScissorRects(UINT n, const D3D12_RECT *r) {
+  auto *c = emit<d3dmtl_cmd_set_scissors>(D3DMTL_CMD_SET_SCISSORS);
+  c->count = std::min<UINT>(n, D3DMTL_MAX_VIEWPORTS);
+  for (UINT i = 0; i < c->count; i++) {
+    c->rect[i][0] = r[i].left; c->rect[i][1] = r[i].top;
+    c->rect[i][2] = r[i].right; c->rect[i][3] = r[i].bottom;
+  }
+}
+
+void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE *rtvs, BOOL single_range,
+                                                       const D3D12_CPU_DESCRIPTOR_HANDLE *dsv) {
+  // D3D12 reads CPU descriptors at this call, so their contents are copied into the record.
+  auto *c = emit<d3dmtl_cmd_set_render_targets>(D3DMTL_CMD_SET_RENDER_TARGETS);
+  c->num_rts = std::min<UINT>(n, D3DMTL_MAX_RTS);
+  for (UINT i = 0; i < c->num_rts; i++) {
+    SIZE_T ptr = single_range ? rtvs[0].ptr + i * sizeof(RtvDescriptor) : rtvs[i].ptr;
+    auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
+    c->rt[i] = {d->texture, d->level, d->slice};
+  }
+  if (dsv) D3D12MTL_ERR("OMSetRenderTargets: depth/stencil views are not implemented yet; ignored");
+}
+
+void CommandList::flush_root_args() {
+  if (!gfx_root_dirty_) return;
+  auto *c = emit<d3dmtl_cmd_set_root_args>(D3DMTL_CMD_SET_ROOT_ARGS, gfx_root_bytes_.size());
+  c->size = (uint32_t)gfx_root_bytes_.size();
+  if (c->size) memcpy(c + 1, gfx_root_bytes_.data(), c->size);
+  gfx_root_dirty_ = false;
+}
+
+void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
+  flush_root_args();
+  auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);
+  c->primitive = primitive_;
+  c->vertex_count = vertices;
+  c->instance_count = instances;
+  c->start_vertex = start_vertex;
+  c->start_instance = start_instance;
+}
+
+HRESULT STDMETHODCALLTYPE CommandList::Close() {
+  if (closed_) return E_FAIL;
+  closed_ = true;
+  return S_OK;
+}
+
+void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4],
+                                                          UINT num_rects, const D3D12_RECT *rects) {
+  auto *d = reinterpret_cast<const RtvDescriptor *>(rtv.ptr);
+  if (!d->texture) return;
+  auto *c = emit<d3dmtl_cmd_clear_rtv>(D3DMTL_CMD_CLEAR_RTV);
+  c->texture = d->texture;
+  c->level = d->level;
+  c->slice = d->slice;
+  memcpy(c->color, color, sizeof(c->color));
+  c->num_rects = num_rects;
+}
+
+void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER *b) {
+  uint64_t after = 0, before = 0;
+  uint32_t vis = 0;
+  for (UINT i = 0; i < n; i++) {
+    switch (b[i].Type) {
+    case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+      // END_ONLY halves carry the work; BEGIN_ONLY (split barriers) is a hint we can skip.
+      if (b[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
+      after |= stages_for(b[i].Transition.StateBefore);
+      before |= stages_for(b[i].Transition.StateAfter);
+      vis |= kVisibilityDevice;
+      break;
+    case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+      after |= kShaderStages;
+      before |= kShaderStages;
+      vis |= kVisibilityDevice;
+      break;
+    case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+      after |= kStageAll;
+      before |= kStageAll;
+      vis |= kVisibilityDevice | kVisibilityResourceAlias;
+      break;
+    }
+  }
+  if (!after) return;
+  // Merge with a barrier recorded right before (games often issue barriers one by one).
+  if (last_ != SIZE_MAX) {
+    auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_[last_]);
+    if (prev->h.op == D3DMTL_CMD_BARRIER) {
+      prev->after_stages |= after;
+      prev->before_stages |= before;
+      prev->visibility |= vis;
+      return;
+    }
+  }
+  auto *c = emit<d3dmtl_cmd_barrier>(D3DMTL_CMD_BARRIER);
+  c->after_stages = after;
+  c->before_stages = before;
+  c->visibility = vis;
+}
+
+void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT64 dst_off, ID3D12Resource *pSrc,
+                                                     UINT64 src_off, UINT64 bytes) {
+  auto *c = emit<d3dmtl_cmd_copy_buffer>(D3DMTL_CMD_COPY_BUFFER);
+  c->src = static_cast<Resource *>(pSrc)->handle();
+  c->dst = static_cast<Resource *>(pDst)->handle();
+  c->src_offset = src_off;
+  c->dst_offset = dst_off;
+  c->size = bytes;
+}
+
+void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT dx, UINT dy, UINT dz,
+                                                      const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *box) {
+  auto *dst = static_cast<Resource *>(pDst->pResource);
+  auto *src = static_cast<Resource *>(pSrc->pResource);
+  bool dst_is_buf = pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  bool src_is_buf = pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+
+  if (!dst_is_buf && !src_is_buf) {
+    auto *c = emit<d3dmtl_cmd_copy_tex_tex>(D3DMTL_CMD_COPY_TEX_TO_TEX);
+    c->src = src->handle();
+    c->dst = dst->handle();
+    src->subresource(pSrc->SubresourceIndex, &c->src_level, &c->src_slice);
+    dst->subresource(pDst->SubresourceIndex, &c->dst_level, &c->dst_slice);
+    const auto &sd = src->desc();
+    uint32_t w = std::max<uint32_t>(1, (uint32_t)(sd.Width >> c->src_level));
+    uint32_t h = std::max<uint32_t>(1, sd.Height >> c->src_level);
+    uint32_t d = sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max<uint32_t>(1, sd.DepthOrArraySize >> c->src_level) : 1;
+    if (box) { c->src_x = box->left; c->src_y = box->top; c->src_z = box->front; w = box->right - box->left; h = box->bottom - box->top; d = box->back - box->front; }
+    c->dst_x = dx; c->dst_y = dy; c->dst_z = dz;
+    c->width = w; c->height = h; c->depth = d;
+    return;
+  }
+  if (dst_is_buf && src_is_buf) {
+    D3D12MTL_ERR("CopyTextureRegion between two footprints is invalid");
+    return;
+  }
+
+  // One side is a texture, the other a buffer with a placed footprint.
+  const D3D12_TEXTURE_COPY_LOCATION *tex_loc = dst_is_buf ? pSrc : pDst;
+  const D3D12_TEXTURE_COPY_LOCATION *buf_loc = dst_is_buf ? pDst : pSrc;
+  auto *tex = static_cast<Resource *>(tex_loc->pResource);
+  const auto &fp = buf_loc->PlacedFootprint;
+  FormatInfo fi = format_info(fp.Footprint.Format);
+
+  auto *c = emit<d3dmtl_cmd_copy_tex_buf>(dst_is_buf ? D3DMTL_CMD_COPY_TEX_TO_BUF : D3DMTL_CMD_COPY_BUF_TO_TEX);
+  c->texture = tex->handle();
+  c->buffer = static_cast<Resource *>(buf_loc->pResource)->handle();
+  tex->subresource(tex_loc->SubresourceIndex, &c->level, &c->slice);
+  c->buffer_offset = fp.Offset;
+  c->bytes_per_row = fp.Footprint.RowPitch;
+  if (dst_is_buf) {
+    // texture -> buffer: the box selects texels; (dx,dy,dz) is the texel offset in the footprint
+    uint32_t x = 0, y = 0, z = 0, w = fp.Footprint.Width, h = fp.Footprint.Height, d = fp.Footprint.Depth;
+    if (box) { x = box->left; y = box->top; z = box->front; w = box->right - box->left; h = box->bottom - box->top; d = box->back - box->front; }
+    c->x = x; c->y = y; c->z = z;
+    c->width = w; c->height = h; c->depth = d;
+    c->buffer_offset += (uint64_t)dz * fp.Footprint.RowPitch * fp.Footprint.Height + (uint64_t)dy * fp.Footprint.RowPitch + (uint64_t)dx * fi.bytes;
+  } else {
+    // buffer -> texture: the box selects a region of the footprint; (dx,dy,dz) is the texel destination
+    uint32_t w = fp.Footprint.Width, h = fp.Footprint.Height, d = fp.Footprint.Depth;
+    if (box) {
+      c->buffer_offset += (uint64_t)box->front * fp.Footprint.RowPitch * fp.Footprint.Height + (uint64_t)box->top * fp.Footprint.RowPitch + (uint64_t)box->left * fi.bytes;
+      w = box->right - box->left; h = box->bottom - box->top; d = box->back - box->front;
+    }
+    c->x = dx; c->y = dy; c->z = dz;
+    c->width = w; c->height = h; c->depth = d;
+  }
+  c->bytes_per_image = fp.Footprint.RowPitch * fp.Footprint.Height;
+}
+
+void STDMETHODCALLTYPE CommandList::CopyResource(ID3D12Resource *pDst, ID3D12Resource *pSrc) {
+  auto *dst = static_cast<Resource *>(pDst);
+  auto *src = static_cast<Resource *>(pSrc);
+  if (src->is_buffer()) {
+    CopyBufferRegion(pDst, 0, pSrc, 0, src->desc().Width);
+    return;
+  }
+  const auto &d = src->desc();
+  UINT array = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize;
+  for (UINT sub = 0; sub < (UINT)d.MipLevels * array; sub++) {
+    D3D12_TEXTURE_COPY_LOCATION s = {pSrc, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    D3D12_TEXTURE_COPY_LOCATION t = {pDst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    s.SubresourceIndex = sub;
+    t.SubresourceIndex = sub;
+    CopyTextureRegion(&t, 0, 0, 0, &s, nullptr);
+  }
+  (void)dst;
+}
+
+} // namespace d3d12mtl

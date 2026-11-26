@@ -1,0 +1,31 @@
+// d3d12mtl — Wine PE side glue (d3d12.dll). SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Connects the front end's backend_call() to the unix library (d3d12.so) through Wine's
+// unix-call mechanism: __wine_init_unix_call() (winecrt0) looks up the .so that belongs to
+// this builtin DLL, and every call goes through ntdll's dispatcher. Declarations match Wine's
+// include/wine/unixlib.h at the Protium-pinned commit (989127a2).
+#include <windows.h>
+#include <winternl.h>
+
+#include <cstdint>
+
+typedef UINT64 unixlib_handle_t;
+extern "C" {
+extern unixlib_handle_t __wine_unixlib_handle;                                          // winecrt0
+extern NTSTATUS(WINAPI *__wine_unix_call_dispatcher)(unixlib_handle_t, unsigned int, void *); // ntdll
+NTSTATUS WINAPI __wine_init_unix_call(void);                                            // winecrt0
+}
+
+namespace d3d12mtl {
+uint32_t wine_unix_call(uint32_t code, void *params) {
+  return (uint32_t)__wine_unix_call_dispatcher(__wine_unixlib_handle, code, params);
+}
+} // namespace d3d12mtl
+
+extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+  if (reason != DLL_PROCESS_ATTACH) return TRUE;
+  DisableThreadLibraryCalls(instance);
+  // Fails when the DLL is not loaded as a Wine builtin or d3d12.so is missing next to Wine's
+  // other unix libraries.
+  return __wine_init_unix_call() == 0;
+}

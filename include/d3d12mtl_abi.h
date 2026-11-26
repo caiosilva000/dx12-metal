@@ -1,0 +1,390 @@
+/*
+ * d3d12mtl: Direct3D 12 on Metal 4.
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ *
+ * The boundary between the D3D12 front end (PE side under Wine: d3d12.dll) and the Metal 4
+ * backend (unix side: d3d12mtl.so, arm64 Mach-O, Objective-C++).
+ *
+ * Rules (ARCHITECTURE.md §4):
+ *  - Every crossing is one call: d3d12mtl_call(code, params). Under Wine that becomes
+ *    __wine_unix_call; in the native macOS build it is a direct function call.
+ *  - Command list recording never crosses. Command lists are recorded into a flat byte
+ *    stream (struct d3dmtl_cmd_* below) in PE memory; ExecuteCommandLists passes all of them
+ *    to the backend in ONE call, which replays them into an MTL4CommandBuffer.
+ *  - Everything here is plain C with fixed-width fields, so that a 32-bit (WoW64) PE side
+ *    shares the layout with the 64-bit unix side. Pointers travel as uint64_t.
+ *  - Backend objects are opaque uint64_t handles (a retained Objective-C object or a backend
+ *    C++ object pointer). 0 is null.
+ */
+#ifndef D3D12MTL_ABI_H
+#define D3D12MTL_ABI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef uint64_t d3dmtl_handle;
+
+#define D3DMTL_ABI_VERSION 1
+
+enum d3dmtl_call_code {
+  D3DMTL_CALL_DEVICE_CREATE,     /* struct d3dmtl_device_create */
+  D3DMTL_CALL_DEVICE_DESTROY,    /* struct d3dmtl_handle_arg */
+  D3DMTL_CALL_QUEUE_CREATE,      /* struct d3dmtl_queue_create */
+  D3DMTL_CALL_QUEUE_DESTROY,     /* struct d3dmtl_handle_arg */
+  D3DMTL_CALL_QUEUE_SUBMIT,      /* struct d3dmtl_queue_submit */
+  D3DMTL_CALL_QUEUE_SIGNAL,      /* struct d3dmtl_queue_event */
+  D3DMTL_CALL_QUEUE_WAIT,        /* struct d3dmtl_queue_event */
+  D3DMTL_CALL_BUFFER_CREATE,     /* struct d3dmtl_buffer_create */
+  D3DMTL_CALL_TEXTURE_CREATE,    /* struct d3dmtl_texture_create */
+  D3DMTL_CALL_RESOURCE_DESTROY,  /* struct d3dmtl_resource_destroy */
+  D3DMTL_CALL_EVENT_CREATE,      /* struct d3dmtl_event_create */
+  D3DMTL_CALL_EVENT_DESTROY,     /* struct d3dmtl_handle_arg */
+  D3DMTL_CALL_EVENT_VALUE,       /* struct d3dmtl_event_op: read signaled value */
+  D3DMTL_CALL_EVENT_SIGNAL_CPU,  /* struct d3dmtl_event_op */
+  D3DMTL_CALL_EVENT_WAIT_CPU,    /* struct d3dmtl_event_op */
+  D3DMTL_CALL_ROOTSIG_CREATE,    /* struct d3dmtl_rootsig_create */
+  D3DMTL_CALL_ROOTSIG_DESTROY,   /* struct d3dmtl_handle_arg */
+  D3DMTL_CALL_PSO_CREATE_GRAPHICS, /* struct d3dmtl_graphics_pso_create */
+  D3DMTL_CALL_PSO_DESTROY,       /* struct d3dmtl_handle_arg */
+  D3DMTL_CALL_ADAPTER_INFO,      /* struct d3dmtl_device_create (only the adapter facts are filled) */
+  D3DMTL_CALL_SWAPCHAIN_CREATE,  /* struct d3dmtl_swapchain_create */
+  D3DMTL_CALL_SWAPCHAIN_DESTROY, /* struct d3dmtl_handle_arg */
+  D3DMTL_CALL_SWAPCHAIN_RESIZE,  /* struct d3dmtl_swapchain_resize */
+  D3DMTL_CALL_SWAPCHAIN_PRESENT, /* struct d3dmtl_swapchain_present */
+  D3DMTL_CALL_COUNT
+};
+
+/* Status codes (NTSTATUS-compatible: 0 is success). */
+#define D3DMTL_OK 0u
+#define D3DMTL_E_FAIL 0xC0000001u
+#define D3DMTL_E_OUTOFMEMORY 0xC0000017u
+#define D3DMTL_E_INVALIDARG 0xC000000Du
+#define D3DMTL_E_TIMEOUT 0x00000102u /* STATUS_TIMEOUT */
+
+struct d3dmtl_handle_arg {
+  d3dmtl_handle handle;
+};
+
+struct d3dmtl_device_create {
+  uint32_t abi_version;           /* in: D3DMTL_ABI_VERSION */
+  uint32_t pad;
+  d3dmtl_handle device;           /* out */
+  /* out: adapter facts the front end reports through D3D12/DXGI */
+  char name[128];
+  uint64_t recommended_working_set;
+  uint64_t max_buffer_length;
+  uint32_t supports_metal4;
+  uint32_t argument_buffers_tier; /* MTLArgumentBuffersTier raw value */
+  uint32_t gpu_family_apple;      /* highest N with MTLGPUFamilyAppleN supported */
+  uint32_t pad2;
+};
+
+enum d3dmtl_queue_type { D3DMTL_QUEUE_DIRECT, D3DMTL_QUEUE_COMPUTE, D3DMTL_QUEUE_COPY };
+
+struct d3dmtl_queue_create {
+  d3dmtl_handle device;
+  uint32_t type;                  /* enum d3dmtl_queue_type */
+  uint32_t pad;
+  d3dmtl_handle queue;            /* out */
+};
+
+/* One recorded command list. */
+struct d3dmtl_stream {
+  uint64_t data;                  /* pointer to the first struct d3dmtl_cmd_header */
+  uint64_t size;                  /* bytes */
+};
+
+struct d3dmtl_queue_submit {
+  d3dmtl_handle queue;
+  uint64_t streams;               /* pointer to struct d3dmtl_stream[count] */
+  uint32_t count;
+  uint32_t pad;
+};
+
+struct d3dmtl_queue_event {
+  d3dmtl_handle queue;
+  d3dmtl_handle event;
+  uint64_t value;
+};
+
+enum d3dmtl_storage { D3DMTL_STORAGE_PRIVATE, D3DMTL_STORAGE_SHARED };
+
+struct d3dmtl_buffer_create {
+  d3dmtl_handle device;
+  uint64_t size;
+  uint32_t storage;               /* enum d3dmtl_storage */
+  uint32_t pad;
+  d3dmtl_handle buffer;           /* out */
+  uint64_t gpu_address;           /* out: MTLBuffer.gpuAddress, used as D3D12_GPU_VIRTUAL_ADDRESS */
+  uint64_t cpu_address;           /* out: contents, shared storage only */
+};
+
+enum d3dmtl_texture_kind { D3DMTL_TEX_1D, D3DMTL_TEX_1D_ARRAY, D3DMTL_TEX_2D, D3DMTL_TEX_2D_ARRAY,
+                           D3DMTL_TEX_2D_MS, D3DMTL_TEX_2D_MS_ARRAY, D3DMTL_TEX_3D };
+
+#define D3DMTL_TEX_USAGE_SHADER_READ 0x1u
+#define D3DMTL_TEX_USAGE_SHADER_WRITE 0x2u
+#define D3DMTL_TEX_USAGE_RENDER_TARGET 0x4u
+
+struct d3dmtl_texture_create {
+  d3dmtl_handle device;
+  uint32_t kind;                  /* enum d3dmtl_texture_kind */
+  uint32_t pixel_format;          /* MTLPixelFormat raw value */
+  uint32_t width, height, depth_or_array;
+  uint32_t mip_levels;
+  uint32_t sample_count;
+  uint32_t usage;                 /* D3DMTL_TEX_USAGE_* */
+  uint32_t storage;               /* enum d3dmtl_storage */
+  uint32_t pad;
+  d3dmtl_handle texture;          /* out */
+  uint64_t resource_id;           /* out: MTLResourceID._impl, for descriptor heaps */
+};
+
+struct d3dmtl_resource_destroy {
+  d3dmtl_handle device;
+  d3dmtl_handle resource;
+};
+
+struct d3dmtl_event_create {
+  d3dmtl_handle device;
+  uint64_t initial_value;
+  d3dmtl_handle event;            /* out: MTLSharedEvent */
+};
+
+struct d3dmtl_event_op {
+  d3dmtl_handle event;
+  uint64_t value;                 /* in for SIGNAL/WAIT, out for VALUE */
+  uint64_t timeout_ms;            /* WAIT: UINT64_MAX = infinite */
+};
+
+/* ---- root signatures ----
+ * Values are D3D12's, which are also Metal Shader Converter's (IRRootParameterType,
+ * IRDescriptorRangeType, IRShaderVisibility, IRRootSignatureFlags); both sides static_assert. */
+#define D3DMTL_ROOT_PARAM_TABLE 0
+#define D3DMTL_ROOT_PARAM_CONSTANTS 1
+#define D3DMTL_ROOT_PARAM_CBV 2
+#define D3DMTL_ROOT_PARAM_SRV 3
+#define D3DMTL_ROOT_PARAM_UAV 4
+#define D3DMTL_RANGE_SRV 0
+#define D3DMTL_RANGE_UAV 1
+#define D3DMTL_RANGE_CBV 2
+#define D3DMTL_RANGE_SAMPLER 3
+#define D3DMTL_MAX_ROOT_PARAMS 64
+
+struct d3dmtl_descriptor_range {
+  uint32_t type;                  /* D3DMTL_RANGE_* */
+  uint32_t num_descriptors;       /* UINT32_MAX = unbounded */
+  uint32_t base_register;
+  uint32_t register_space;
+  uint32_t offset_from_table_start; /* UINT32_MAX = append */
+  uint32_t flags;                 /* D3D12_DESCRIPTOR_RANGE_FLAGS */
+};
+
+struct d3dmtl_root_param {
+  uint32_t type;                  /* D3DMTL_ROOT_PARAM_* */
+  uint32_t visibility;            /* D3D12_SHADER_VISIBILITY */
+  uint32_t shader_register;       /* constants / root descriptors */
+  uint32_t register_space;
+  uint32_t num_32bit_values;      /* constants */
+  uint32_t num_ranges;            /* tables */
+  uint64_t ranges;                /* pointer to struct d3dmtl_descriptor_range[num_ranges] */
+};
+
+struct d3dmtl_rootsig_create {
+  d3dmtl_handle device;
+  uint64_t params;                /* pointer to struct d3dmtl_root_param[num_params] */
+  uint32_t num_params;
+  uint32_t flags;                 /* D3D12_ROOT_SIGNATURE_FLAGS */
+  uint32_t num_static_samplers;   /* must be 0 until M2 */
+  uint32_t pad;
+  d3dmtl_handle rootsig;          /* out */
+  /* out: byte offset of each root parameter in the top-level argument buffer, and its size */
+  uint32_t param_offset[D3DMTL_MAX_ROOT_PARAMS];
+  uint32_t top_level_size;
+  uint32_t pad2;
+};
+
+/* ---- pipelines ---- */
+#define D3DMTL_MAX_RTS 8
+
+struct d3dmtl_graphics_pso_create {
+  d3dmtl_handle device;
+  d3dmtl_handle rootsig;
+  uint64_t vs, vs_size;           /* DXIL container */
+  uint64_t ps, ps_size;           /* DXIL container, 0 = no pixel shader */
+  uint32_t num_rts;
+  uint32_t rt_format[D3DMTL_MAX_RTS];     /* MTLPixelFormat */
+  uint32_t rt_write_mask[D3DMTL_MAX_RTS]; /* D3D12 mask: R=1 G=2 B=4 A=8 */
+  uint32_t sample_count;
+  uint32_t topology_class;        /* MTLPrimitiveTopologyClass */
+  uint32_t pad;
+  d3dmtl_handle pso;              /* out */
+  char error[512];                /* out: message when the call fails */
+};
+
+/* ---- swap chains (window output) ----
+ * The window's CAMetalLayer comes from Wine's winemac.drv (its exported `macdrv_functions`
+ * table, as DXMT uses it). Back buffers are ordinary textures of the device; Present copies one
+ * into the layer's next drawable on the presenting queue. */
+struct d3dmtl_swapchain_create {
+  d3dmtl_handle device;
+  uint64_t hwnd;                  /* HWND of the window */
+  uint32_t width, height;         /* back buffer size = drawable size */
+  uint32_t layer_format;          /* MTLPixelFormat of the CAMetalLayer */
+  uint32_t pad;
+  d3dmtl_handle swapchain;        /* out */
+  char error[256];                /* out */
+};
+
+struct d3dmtl_swapchain_resize {
+  d3dmtl_handle swapchain;
+  uint32_t width, height;
+  uint32_t layer_format;          /* 0 = keep */
+  uint32_t pad;
+};
+
+struct d3dmtl_swapchain_present {
+  d3dmtl_handle swapchain;
+  d3dmtl_handle queue;
+  d3dmtl_handle texture;          /* the back buffer to show */
+  uint32_t sync_interval;         /* 0 = no vsync */
+  uint32_t pad;
+};
+
+/* ---------------------------------------------------------------------------------------
+ * Command stream. Records are packed back to back, each 8-byte aligned, starting with a
+ * header whose size covers the whole record (header included).
+ * ------------------------------------------------------------------------------------- */
+
+enum d3dmtl_cmd_op {
+  D3DMTL_CMD_BARRIER = 1,          /* struct d3dmtl_cmd_barrier */
+  D3DMTL_CMD_CLEAR_RTV,            /* struct d3dmtl_cmd_clear_rtv */
+  D3DMTL_CMD_COPY_BUFFER,          /* struct d3dmtl_cmd_copy_buffer */
+  D3DMTL_CMD_COPY_TEX_TO_BUF,      /* struct d3dmtl_cmd_copy_tex_buf */
+  D3DMTL_CMD_COPY_BUF_TO_TEX,      /* struct d3dmtl_cmd_copy_tex_buf */
+  D3DMTL_CMD_COPY_TEX_TO_TEX,      /* struct d3dmtl_cmd_copy_tex_tex */
+  D3DMTL_CMD_SET_PSO,              /* struct d3dmtl_cmd_set_pso */
+  D3DMTL_CMD_SET_RENDER_TARGETS,   /* struct d3dmtl_cmd_set_render_targets */
+  D3DMTL_CMD_SET_VIEWPORTS,        /* struct d3dmtl_cmd_set_viewports */
+  D3DMTL_CMD_SET_SCISSORS,         /* struct d3dmtl_cmd_set_scissors */
+  D3DMTL_CMD_SET_ROOT_ARGS,        /* struct d3dmtl_cmd_set_root_args + bytes */
+  D3DMTL_CMD_DRAW,                 /* struct d3dmtl_cmd_draw */
+};
+
+struct d3dmtl_cmd_header {
+  uint16_t op;                     /* enum d3dmtl_cmd_op */
+  uint16_t reserved;
+  uint32_t size;                   /* bytes, multiple of 8 */
+};
+
+/* A D3D12 ResourceBarrier batch, reduced to Metal 4 stage masks. */
+struct d3dmtl_cmd_barrier {
+  struct d3dmtl_cmd_header h;
+  uint64_t after_stages;           /* MTLStages: producers to wait for */
+  uint64_t before_stages;          /* MTLStages: consumers that wait */
+  uint32_t visibility;             /* MTL4VisibilityOptions */
+  uint32_t pad;
+};
+
+struct d3dmtl_cmd_clear_rtv {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle texture;
+  uint32_t level, slice;           /* slice: array layer or depth plane */
+  float color[4];
+  /* D3D12 allows rects; 0 rects = whole view. Rects are not supported in M1a. */
+  uint32_t num_rects;
+  uint32_t pad;
+};
+
+struct d3dmtl_cmd_copy_buffer {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle src, dst;
+  uint64_t src_offset, dst_offset, size;
+};
+
+struct d3dmtl_cmd_copy_tex_buf {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle texture;
+  d3dmtl_handle buffer;
+  uint32_t level, slice;
+  uint32_t x, y, z;
+  uint32_t width, height, depth;
+  uint64_t buffer_offset;
+  uint32_t bytes_per_row;
+  uint32_t bytes_per_image;
+};
+
+struct d3dmtl_cmd_copy_tex_tex {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle src, dst;
+  uint32_t src_level, src_slice, dst_level, dst_slice;
+  uint32_t src_x, src_y, src_z;
+  uint32_t dst_x, dst_y, dst_z;
+  uint32_t width, height, depth;
+  uint32_t pad;
+};
+
+/* Pipeline plus the fixed-function state D3D12 keeps in the PSO but Metal sets on the encoder. */
+struct d3dmtl_cmd_set_pso {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle pso;
+  uint32_t cull_mode;              /* MTLCullMode */
+  uint32_t winding;                /* MTLWinding */
+  uint32_t fill_mode;              /* MTLTriangleFillMode */
+  uint32_t depth_clip_mode;        /* MTLDepthClipMode */
+};
+
+struct d3dmtl_rt_binding {
+  d3dmtl_handle texture;           /* 0 = unbound */
+  uint32_t level, slice;
+};
+
+struct d3dmtl_cmd_set_render_targets {
+  struct d3dmtl_cmd_header h;
+  uint32_t num_rts;
+  uint32_t pad;
+  struct d3dmtl_rt_binding rt[D3DMTL_MAX_RTS];
+};
+
+#define D3DMTL_MAX_VIEWPORTS 16
+
+struct d3dmtl_cmd_set_viewports {
+  struct d3dmtl_cmd_header h;
+  uint32_t count;
+  uint32_t pad;
+  float vp[D3DMTL_MAX_VIEWPORTS][6]; /* x, y, width, height, min depth, max depth */
+};
+
+struct d3dmtl_cmd_set_scissors {
+  struct d3dmtl_cmd_header h;
+  uint32_t count;
+  uint32_t pad;
+  int32_t rect[D3DMTL_MAX_VIEWPORTS][4]; /* left, top, right, bottom */
+};
+
+/* The graphics top-level argument buffer contents (root parameters, MSC layout), followed by
+ * `size` bytes, padded to 8. The backend copies them to GPU memory and binds the copy. */
+struct d3dmtl_cmd_set_root_args {
+  struct d3dmtl_cmd_header h;
+  uint32_t size;
+  uint32_t pad;
+};
+
+struct d3dmtl_cmd_draw {
+  struct d3dmtl_cmd_header h;
+  uint32_t primitive;              /* MTLPrimitiveType */
+  uint32_t vertex_count, instance_count, start_vertex, start_instance;
+  uint32_t pad;
+};
+
+/* The one entry point of the backend. */
+uint32_t d3d12mtl_backend_call(uint32_t code, void *params);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

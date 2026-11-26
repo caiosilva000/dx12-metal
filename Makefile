@@ -1,0 +1,74 @@
+# d3d12mtl native macOS build (M1a). Needs only the Command Line Tools.
+#
+#   make            build build/libd3d12mtl.dylib and the tests
+#   make test       build and run the tests
+#   make stubs      regenerate src/frontend/d3d12_stubs.hpp from DirectX-Headers
+#
+# Under Wine (M1b) the same sources build as d3d12.dll (PE, llvm-mingw) + d3d12mtl.so.
+
+B        := build
+DXH      := third_party/DirectX-Headers
+CXX      := clang++
+CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+            -Iinclude -I$(DXH)/include -I$(DXH)/include/wsl/stubs -fvisibility=hidden
+OBJCXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Iinclude -fvisibility=hidden -I/usr/local/include
+LDFLAGS  := -framework Metal -framework Foundation -framework QuartzCore
+
+STUB_IFACES := ID3D12Device ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList \
+               ID3D12Resource ID3D12Fence ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap
+
+FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/dxguids.o
+BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o
+HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp)
+
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle
+
+$(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxguids.o: $(DXH)/src/dxguids.cpp | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/%.o: src/backend/%.mm $(HEADERS) src/backend/backend.hpp | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+# Test shaders: HLSL -> DXIL with our DXC build, embedded as C arrays (tests need no compiler).
+DXC := $(B)/dxc/bin/dxc
+$(B)/shaders/%_vs.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T vs_6_0 -E vs_main $< -Fo $(B)/shaders/$*_vs.dxil
+	cd $(B)/shaders && xxd -i -n $*_vs $*_vs.dxil > $*_vs.h
+$(B)/shaders/%_ps.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T ps_6_0 -E ps_main $< -Fo $(B)/shaders/$*_ps.dxil
+	cd $(B)/shaders && xxd -i -n $*_ps $*_ps.dxil > $*_ps.h
+$(B)/shaders:
+	mkdir -p $@
+
+$(B)/m1_triangle: tests/m1_triangle.cpp $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
+	$(CXX) $(CXXFLAGS) -I$(B)/shaders $< $(B)/obj/dxguids.o -L$(B) -ld3d12mtl -Wl,-rpath,@executable_path -o $@
+
+# The front end marks its exports with default visibility through this list.
+EXPORTS := _D3D12CreateDevice _D3D12GetDebugInterface _D3D12SerializeRootSignature _D3D12SerializeVersionedRootSignature _d3d12mtl_debug_backend_calls
+
+$(B)/libd3d12mtl.dylib: $(FRONTEND) $(BACKEND)
+	$(CXX) -dynamiclib -install_name @rpath/libd3d12mtl.dylib $(addprefix -Wl$(comma)-exported_symbol$(comma),$(EXPORTS)) \
+	  $^ $(LDFLAGS) -o $@
+
+comma := ,
+
+$(B)/m1a_clear_readback: tests/m1a_clear_readback.cpp $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
+	$(CXX) $(CXXFLAGS) $< $(B)/obj/dxguids.o -L$(B) -ld3d12mtl -Wl,-rpath,@executable_path -o $@
+
+$(B)/obj:
+	mkdir -p $@
+
+test: all
+	MTL_DEBUG_LAYER=1 $(B)/m1a_clear_readback
+	MTL_DEBUG_LAYER=1 $(B)/m1_triangle
+
+stubs:
+	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp
+
+clean:
+	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle
+
+.PHONY: all test stubs clean

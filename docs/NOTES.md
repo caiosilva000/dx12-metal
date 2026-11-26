@@ -1,0 +1,406 @@
+# Progress notes and decisions
+
+Newest first. Each entry says what was verified (and how) versus what is still assumed.
+
+---
+
+## 2026-11-26 — M1c done: D3D12 renders into a real window (DXGI swap chain → CAMetalLayer)
+
+**User preference from now on:** pick technical options myself, keep going; still ask for
+sudo, paid items, Apple-ID steps.
+
+**Decision (mine): own minimal `dxgi.dll`, not DXMT's.** DXMT's dxgi needs Xcode's `metal`
+compiler (its meson runs `xcrun metal` on `.metal` files) plus a LLVM 15 build, and its
+`IMTLSwapChainFactory` is DXMT-internal. Ours: `src/dxgi/dxgi.cpp`, PE only (no unixlib) —
+factory (IDXGIFactory6 chain) and one adapter (IDXGIAdapter4: "Apple M1 Pro", vendor 0x106B,
+working set as dedicated memory, budget event signalled at registration); swap chains are
+delegated to `d3d12.dll`'s export `d3d12mtl_create_swapchain`, adapter facts to
+`d3d12mtl_adapter_info`. It replaces Wine's dxgi in our test install (Wine's d3d11 won't work
+there). Interop with DXMT's dxgi (`IMTLSwapChainFactory`) can be added when bundling with
+Protium (M3).
+
+Swap chain (`src/frontend/swapchain.cpp`, IDXGISwapChain4): back buffers are committed RT
+textures; `Present` = **1 backend call**; ResizeBuffers, GetCurrentBackBufferIndex, latency
+waitable event, colour space (sRGB only), fullscreen = borderless no-op.
+
+Backend (`src/backend/present.mm`), verified against Protium's winemac.drv source:
+- `dlsym(RTLD_DEFAULT, "macdrv_functions")` → `get_win_data(hwnd)` → 4th pointer = client view →
+  `macdrv_view_create_metal_view(view, MTLDevice)` → `macdrv_view_get_metal_layer` → CAMetalLayer.
+- Present: `nextDrawable` → render pass copying the back buffer texel-exact (MSL compiled at
+  runtime by MTL4Compiler; RGBA→BGRA) → `waitForDrawable:` → commit → `signalDrawable:` →
+  `[drawable present]` on the app's MTL4 queue, after a queue barrier on its earlier work.
+- **Metal 4 needs `CAMetalLayer.residencySet`** (macOS 26+) used on any command buffer that
+  renders into a drawable (`useResidencySet:`).
+- `displaySyncEnabled` follows the sync interval. Layer formats: BGRA8 (for RGBA8/BGRA8),
+  RGBA16F, RGB10A2.
+
+**Result** (`tests/m1c_window.cpp`, Win32 window 640×480, FLIP_DISCARD ×2, 300 frames of a
+moving rectangle over a cycling background): 0 Present failures, back-buffer index alternates,
+all frames complete, **~120 fps with Present(1)** (the M1 Pro's 120 Hz ProMotion display),
+Metal validation silent. **Window contents verified**: with `D3D12MTL_PRESENT_PROBE=1` the
+backend copies drawable pixel (4,4) out of the real drawable each present; last frame =
+B58 G31 R1 A255, exactly the expected background. (`screencapture` and computer-use need
+Screen Recording / Accessibility permissions, not granted — the probe avoids them.)
+
+**Wine gotcha:** without `WINEDLLOVERRIDES="mscoree=;mshtml="`, wineboot waits ~5 min on the
+Mono/Gecko install prompt and later runs get killed (exit 137) while it is still updating the
+prefix. `wine.mk test` now sets it (as Protium does).
+
+Run everything: `make test` (native) and `make -f wine.mk test` (Wine: M1a, M1, M1c).
+
+## 2026-11-26 — M1b done: Windows ARM64 programs draw through our d3d12.dll under Wine
+
+**Result:** `build/wine/tests/m1a_clear_readback.exe` and `m1_triangle.exe` (aarch64 Windows
+PE, built with llvm-mingw) pass under Protium's Wine, also with `MTL_DEBUG_LAYER=1
+MTL_SHADER_VALIDATION=1`. Same numbers as native: 0 unix calls while recording, 1 per
+ExecuteCommandLists, 1 per PSO. They import `d3d12mtl_debug_backend_calls`, which only our DLL
+exports, so Wine's own d3d12 cannot have stood in. Run: `make -f wine.mk test`.
+
+Toolchain and installs (user-approved):
+- Homebrew: `bison autoconf gnutls libgcrypt`, then `pkgconf freetype` (configure needs them).
+- llvm-mingw **20261020** ucrt-macos-universal (124 MB), sha256 `e9c13e4e…c17e` = GitHub's
+  digest, in `~/projects/proton-macos-toolchain/` (clang 23.1.4).
+- Wine = Protium's submodule `0xLeathery/protium-wine` @ `989127a2` (branch macos-arm64,
+  shallow, 342 MB) in `refs/protium/wine`; built by `refs/protium/macos/build-wine.sh`
+  (aarch64 PE side, mingw mode, ad hoc signed with the x18 entitlement) into
+  `~/projects/proton-macos-build/wine-aarch64`, installed to `…/install-aarch64`.
+- **Needs the macOS 27 SDK**: Wine calls `posix_spawnattr_set_4k_page_size_np` (loader/main.c,
+  dlls/ntdll/unix/loader.c), absent from CLT 26.2. The user installed **Command Line Tools 27.2**
+  (SDK `MacOSX27.2.sdk`, Apple clang 21.0.0). Our native build and tests pass on it too.
+
+How our d3d12 plugs into Wine (verified in `dlls/ntdll/unix/loader.c`):
+- A builtin is searched in Wine's own `dlls/` / `lib/wine` **before** `WINEDLLPATH`, so ours must
+  replace Wine's `lib/wine/aarch64-windows/d3d12.dll` (Wine's kept as `d3d12.dll.wine`); its
+  unixlib is the same name with `.so` in `aarch64-unix/` → `d3d12.so`.
+- PE side (`src/wine/pe_main.cpp`): `DllMain` → `__wine_init_unix_call()` (winecrt0); calls go
+  through `__wine_unix_call_dispatcher(__wine_unixlib_handle, code, args)`. Linked with
+  `-static` (libc++ inside the DLL), `-lwinecrt0 -lntdll`, exports from `src/wine/d3d12.def`,
+  marked builtin with `winebuild --builtin`.
+- Unix side (`src/wine/unixlib.cpp`): `__wine_unix_call_funcs[]`, one entry per ABI call code,
+  each forwarding to `d3d12mtl_backend_call`. Links only Metal/Foundation (not ntdll.so).
+- **ABI note:** with mingw, `d3d12.h` declares struct-returning methods (`GetDesc`,
+  `GetCPUDescriptorHandleForHeapStart`, …) in their hidden-`RetVal` form, which is how MSVC-built
+  games call them. Our DLL implements that form under `_WIN32` (generated stubs keep both
+  `#if` branches), so it is ABI-compatible with real games. Tests use a helper for it.
+- `__uuidof` under mingw needs `dxguids.h` too; `ID3D10Blob`'s IID is declared by us.
+
+Known: Wine prints a FreeType warning at run time (Homebrew's freetype is not on Wine's library
+path; Protium bundles it in `lib/external`). Harmless for these tests.
+
+Next: M1c (windowed present through DXMT's dxgi), and/or x86-64 test programs through FEX —
+those need the loader signed with the cross-architecture entitlement (paid Apple Developer
+Program) or a Protium release's signed loader.
+
+## 2026-11-26 — M1a done: a D3D12 program draws on Metal 4 (native macOS)
+
+`tests/m1_triangle.cpp` — plain D3D12 code: `D3D12SerializeRootSignature` (4 root constants
+at b0) → `CreateRootSignature` → `CreateGraphicsPipelineState` from DXIL (built by our DXC at
+`make` time, embedded) → one command list: clear, **two draws in one render pass** with
+different scissors and different `SetGraphicsRoot32BitConstants`, barrier, copy to readback.
+**Passed under `MTL_DEBUG_LAYER=1` and `MTL_SHADER_VALIDATION=1`**: both halves exact,
+0 backend calls while recording, PSO creation = 1 backend call. M1a test still passes.
+
+What was added:
+- ABI: `ROOTSIG_CREATE/DESTROY`, `PSO_CREATE_GRAPHICS/DESTROY`; commands `SET_PSO` (+ raster
+  state Metal sets on the encoder), `SET_RENDER_TARGETS` (RTV contents copied at record time,
+  as D3D12 reads CPU descriptors at the call), `SET_VIEWPORTS`, `SET_SCISSORS`,
+  `SET_ROOT_ARGS` (variable-length copy of the top-level argument buffer), `DRAW`.
+- `src/backend/shader.mm`: **MSC loaded with `dlopen`** (`$D3D12MTL_MSC_PATH` or
+  `/usr/local/lib/libmetalirconverter.dylib`), so a missing MSC fails PSO creation with an
+  install hint instead of failing the DLL load. Root signature → `IRRootSignature`; per-parameter
+  top-level offsets taken from MSC (refuses if its entry count ≠ parameter count). DXIL →
+  metallib → `newLibraryWithData:` → `MTL4Compiler` render PSO; entry name from MSC reflection.
+- `src/backend/backend.mm`: per-queue **upload ring** (1 MB shared chunks, recycled on the queue
+  timeline) for root arguments and MSC draw params; one `MTL4ArgumentTable` per queue bound at
+  each render encoder; indices 2 (top-level AB), 4 (draw args), 5 (non-indexed flag) set per draw.
+  Render passes open on the first draw after a target change (load/store), close on
+  barrier/copy/clear. Scissors clamped to the target (Metal requires it).
+- `src/frontend/pipeline.cpp`: serialized root signature = private flat "D3MR" blob (1.0 and
+  1.1 descs); `RootSignature`, `PipelineState`, `Blob`. Command list keeps a CPU copy of the
+  top-level AB and emits it once per draw only when changed.
+- Enum values crossing the ABI are `static_assert`ed on both sides (D3D12 side in the front
+  end, MSC/Metal side in the backend).
+
+Not yet (next steps in M1/M2): DXBC/RTS0 root-signature blobs from shipped games, root
+signatures embedded in shaders, input layouts / vertex buffers (MSC stage-in), index buffers
+(`DrawIndexedInstanced`), blending, depth/stencil, static samplers, shader-visible descriptor
+heaps, compute PSOs. Then M1b (Wine build) and M1c (present through DXMT's dxgi).
+
+## 2026-11-26 — DXC built; DXIL → MSC → Metal 4 draw verified
+
+- With user approval: `brew install cmake ninja` (cmake 4.5.1, ninja 1.13.2).
+- DXC **v1.9.2609** (commit `01b62ad4`, matches the release) cloned to `third_party/dxc-src`,
+  built to `build/dxc/bin/dxc` in **3 min 20 s** (target `dxc` only; SPIR-V, tests, docs off;
+  `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` needed with CMake 4). Configure/build logs in `build/`.
+  Produces signed-looking DXIL containers with a shader hash on macOS.
+- `tests/shaders/triangle.hlsl` → `vs_6_0`/`ps_6_0` DXIL → `metal-shaderconverter
+  --minimum-gpu-family=Apple7 --deployment-os=macOS --minimum-os-build-version=26.0.0` → metallibs.
+- MSC reflection without a root signature: `b0` = one 24-byte `IRDescriptorTableEntry` at
+  top-level AB offset 0 (`{gpuVA, textureViewID, metadata=size}`).
+- **`tools/m0/msc_metal4_draw.m` — passed under `MTL_DEBUG_LAYER=1`:** metallibs loaded,
+  `MTL4Compiler` builds the render PSO, full-screen triangle drawn with every pixel exactly the
+  tint (64,128,255,255). Binding model proven for the backend:
+  - top-level argument buffer → `MTL4ArgumentTable setAddress:atIndex:2`;
+  - MSC draw params (`IRRuntimeDrawArgument`) → index 4 and the non-indexed flag (`uint16 0`)
+    → index 5, written into a GPU buffer, since Metal 4 has no `setVertexBytes`. The backend will
+    keep a per-submit upload ring for these and for root-parameter blocks.
+  - `setArgumentTable:atStages:` with `MTLRenderStageVertex | MTLRenderStageFragment`.
+
+**Next:** put this into d3d12mtl — `D3D12SerializeRootSignature`/`CreateRootSignature` →
+`IRRootSignature`, `CreateGraphicsPipelineState` → DXIL conversion through `libmetalirconverter`
+in the backend + `MTL4Compiler` PSO, and `SetGraphicsRoot*`/`DrawInstanced` in the command stream.
+
+## 2026-11-26 — Metal Shader Converter installed and checked
+
+Installed by the user (pkg `com.apple.metal` 1.0.1): **metal-irconverter 4.0.3**
+(`ir_version.h` 4.0.3, default triple `air64-apple-macosx15.0.0`).
+
+| Item | Where |
+|---|---|
+| CLI | `/usr/local/bin/metal-shaderconverter` |
+| Library | `/usr/local/lib/libmetalirconverter.dylib` (universal x86_64 + arm64, `@rpath` install name) |
+| Headers | `/usr/local/include/metal_irconverter{,_runtime,_ext}/` |
+| Manual | `/opt/metal-shaderconverter/docs/UserManual.md` |
+
+**License (read on disk):** `LICENSE.txt` next to both header folders is **Apache-2.0**
+(© 2023-2025 Apple). That covers the headers / runtime header. **No file on disk states the terms
+for the binary `libmetalirconverter.dylib`**; those were in the installer's license screen, which
+is not kept. Until we have that text, plan **not to bundle the dylib**: the runtime loads it
+from `/usr/local/lib` and the user installs MSC themselves (like Protium's mtld3d download).
+
+**Facts from the manual / headers (verified):**
+- Requires Argument Buffers Tier 2 (M1 Pro: yes). Supports SM 6.0–6.4 and 6.6 partially
+  (64-bit atomics limited); SV_ViewID (6.1) and Sampler Feedback (6.5) unsupported; pre-6.0 limited.
+- Fixed bind points: descriptor heap 0, sampler heap 1, **top-level argument buffer 2**,
+  hull/domain 3, draw arguments 4, uniforms 5.
+- `IRDescriptorTableEntry` = `{gpuVA, textureViewID, metadata}`, 24 bytes → our CBV/SRV/UAV heap
+  entry format for M1/M2.
+- Root signature structs (`IRRootParameter1`, `IRDescriptorRange1`, …) mirror D3D12's 1:1.
+- **Metal 4 support:** runtime header has `mtl4argumenttable_t` / `mtl4renderencoder_t` and
+  `IRRuntime4Draw*GeometryEmulation`, `IRRuntime4Draw*TessellationEmulation`,
+  `IRRuntime4BindScratchBuffer` — Metal 4 paths for GS/tessellation emulation exist.
+- `IRGPUFamily` includes Apple7 (M1) → `IRCompilerSetMinimumGPUFamily(…, IRGPUFamilyApple7)`.
+
+**Smoke test** `tools/m0/msc_smoke.c` (links `-lmetalirconverter`, CLT only) — passed:
+root signature {4 root constants b0, root CBV b1, SRV table t0–t3} →
+top-level AB offsets 0 (16 B inline constants), 16 (8 B CBV address), 24 (8 B table pointer).
+
+**Blocker for draws: no DXC on macOS.** Latest DXC release v1.9.2609 (2026-09-29) ships only a
+Windows zip and a Linux x86-64 tarball; not in Homebrew. Options: build DXC from source
+(needs `brew install cmake ninja`, user approval) — recommended; or wait for Wine and run the
+Windows dxc.exe.
+
+## 2026-11-26 — Packaging as a Steam Play tool; NotProton (researched, nothing built)
+
+- **Mac Steam already contains Steam Play** (Linux's), switched off. Protium switches it on with one
+  line in `steam_dev.cfg` (`@sSteamCmdForcePlatformType linux`) and installs tools into
+  `/usr/local/share/steam/compatibilitytools.d/<tool>/` — `compatibilitytool.vdf`
+  (`from_oslist windows`, `to_oslist linux`), `toolmanifest.vdf` (`commandline "/run %verb%"`-style),
+  and a `run` script that gets `waitforexitandrun <game.exe>` from Steam. Each game picks its
+  tool in Steam → Properties → Compatibility. (Read in `refs/protium/compatibilitytool.vdf.template`,
+  `macos/steamplay-tools/`, `macos/steamplay`.)
+- Protium puts D3D12 in by copying `d3d12.dll`/`d3d12core.dll` over Wine's in its bundle
+  (`bundle-wine.sh`, `VKD3D_DIST`). Our `d3d12.dll` + `d3d12mtl.so` would go in the same way.
+- **NotProton** (github.com/NotProtonNot/NotProton, public README read 2026-11-26; the repo could not be
+  cloned non-interactively): installed with `brew install --cask notprotonnot/notproton/notproton`;
+  requires paid **CrossOver** (26.3 or Preview 20260821/20261006/20261015); turns Steam Play on by
+  injecting its own dylib; copies CrossOver into `~/Library/Application Support/notproton/runners/`
+  and patches its ntdll. README: support for alternatives to CrossOver is "not planned"; custom
+  DXMT/D3DMetal builds are only "a future update". GPL-3.0 plus other licenses.
+- ⇒ "Sharing" with NotProton realistically means **side by side in Steam's tool list, chosen per
+  game**, not our DLL inside NotProton's CrossOver runner (different Wine build/ABI, unsupported,
+  and possibly blocked by code-signing library validation — unverified).
+- Unverified: whether Protium's `steam_dev.cfg` switch and NotProton's injected dylib conflict
+  when both are installed.
+
+## 2026-11-26 — M1a part 1: no-shader D3D12 path runs on Metal 4 (native macOS)
+
+**Decisions approved by user:** own D3D12 front end on Metal 4 (DXMT's d3d12 is reference
+only), project license **LGPL-2.1-or-later** (`LICENSE`).
+
+**Built** (`make`, CLT only): `build/libd3d12mtl.dylib` exporting `D3D12CreateDevice`.
+
+| Piece | File |
+|---|---|
+| PE↔unix ABI: call codes, param structs, command stream records | `include/d3d12mtl_abi.h` |
+| Metal 4 backend: device + residency set, MTL4 queue with allocator pool, stream replayer, shared events | `src/backend/backend.mm` |
+| D3D12 front end: Device, CommandQueue, CommandAllocator, GraphicsCommandList, Resource, DescriptorHeap (RTV), Fence | `src/frontend/*.cpp` |
+| Stub bases for every unimplemented method, generated from `d3d12.h` | `tools/gen_stubs.py` → `src/frontend/d3d12_stubs.hpp` |
+| MTLPixelFormat / MTLStages numbers for the PE side, `static_assert`ed against the SDK in the backend | `src/common/*.hpp` |
+| D3D12 headers for native builds | `third_party/DirectX-Headers` (Microsoft, MIT, commit `61c77189`) |
+
+**Test** `tests/m1a_clear_readback.cpp` (`make test`, runs with `MTL_DEBUG_LAYER=1`), all passed,
+validation layer silent, 0 compiler warnings:
+- clear RTV → barrier → CopyTextureRegion to a GetCopyableFootprints layout → map readback: exact colour, all 64×64 pixels, two frames with allocator/list reuse;
+- UPLOAD → DEFAULT → READBACK buffer copies: 4096/4096 bytes;
+- **0 backend calls while recording a command list; exactly 1 per ExecuteCommandLists** (the transition-budget rule, now enforced by a test).
+
+**Implementation notes / known simplifications (to revisit):**
+- Barriers: every barrier ends the current encoder and the next encoder begins with
+  `barrierAfterQueueStages:beforeStages:visibilityOptions:`; each command list starts with a full
+  barrier (D3D12 state decay at ECL boundaries). Correct but coarse — refine in M5.
+- Copies use `MTL4ComputeCommandEncoder` (Metal 4 has no separate blit encoder).
+- One `MTL4CommandBuffer` per ExecuteCommandLists; `MTL4CommandAllocator`s recycled from a
+  per-queue pool keyed on an internal `MTLSharedEvent` timeline.
+- All resources use `MTLHazardTrackingModeUntracked` and live in one device residency set,
+  committed lazily once per submit.
+- `ID3D12Fence::GetCompletedValue` still crosses (1 call per poll) — TODO before games.
+- `SetEventOnCompletion` with a Win32 event handle is not implemented (M1b needs it).
+- Textures in CPU-visible heaps stay private (no texture Map); D24S8 → Depth32Float_Stencil8.
+- Feature level capped at 11_1 / SM 6.0 until M2 proves bindless.
+
+**Next (M1a part 2):** root signatures, PSOs and draws — needs Metal Shader Converter installed,
+plus precompiled DXIL test shaders (DXC).
+
+## 2026-11-26 — Decision: Metal Shader Converter for M1
+
+- **Chosen by user:** Apple Metal Shader Converter (MSC, `libmetalirconverter`) is the DXIL → metallib
+  backend for M1–M3, behind a `ShaderBackend` interface. DXMT airconv stays the fallback.
+- State: **not installed yet** (checked: no `metal-shaderconverter` on PATH, no
+  `/opt/metal-shaderconverter`, no pkg receipt, nothing in `~/Downloads`).
+- Waiting on the user to download it (Apple ID). After install, verify before coding against it:
+  1. License text in the package: may the dylib be redistributed in our bundle?
+  2. Version, supported shader models / stages, minimum macOS.
+  3. Header names for the root-signature API and the top-level argument buffer bind point,
+     and whether its runtime header (`metal_irconverter_runtime.h`) has Metal 4 helpers or
+     only Metal 3 (`useResource`) ones.
+  4. Whether it links from CLT-only builds (it should: plain C API + dylib).
+
+- Still open from ARCHITECTURE.md §8: project license, own front end vs. DXMT fork, toolchain
+  installs (Xcode, `brew install meson ninja`, llvm-mingw).
+
+---
+
+## 2026-11-26 — M0 done, reference repos studied
+
+### M0: environment (verified)
+
+| Item | State |
+|---|---|
+| Machine | Apple M1 Pro, macOS 27.3 (build 26C5047e) |
+| Developer tools | **Command Line Tools only**, `xcode-select -p` = `/Library/Developer/CommandLineTools` (CLT 26.2) |
+| SDKs | `MacOSX26.2.sdk` (default), 26, 15.4, 15. **No macOS 27 SDK** — the OS is newer than the SDK; fine for Metal 4 (API_AVAILABLE macos 26.0) |
+| Swift / clang | Swift 6.2.3, Apple clang 17 (clang-1700.6.3.2) |
+| `metal` / `metallib` offline shader compiler | **missing** (`xcrun: unable to find utility "metal"`) — comes with Xcode + its Metal toolchain component |
+| Metal Shader Converter | **not installed** (no `metal-shaderconverter`, no `/opt/metal-shaderconverter`) |
+| Homebrew | present (`/opt/homebrew/bin/brew`); no meson/ninja/llvm-mingw/wine yet |
+| Wine | none |
+| Metal 4 headers | present in CLT SDK 26.2: `MTL4CommandQueue.h`, `MTL4CommandBuffer.h`, `MTL4ArgumentTable.h`, `MTL4Compiler.h`, `MTL4RenderPass.h`, `MTL4MeshRenderPipeline.h`, `MTL4Counters.h`, ... |
+
+`probe_metal4.swift` (build output in `build/probe_metal4.out`):
+
+```
+name: Apple M1 Pro, unified memory yes, recommended working set 12124 MiB,
+max buffer 9093 MiB, max threadgroup memory 32768 B
+apple7 yes | apple8 no | apple9 no | mac2 yes | metal3 yes | metal4 yes
+argument buffers tier 1 (= Tier 2) | raytracing yes | function pointers yes | dynamic libraries yes
+newMTL4CommandQueue / newCommandAllocator / newArgumentTableWithDescriptor:error: /
+newResidencySetWithDescriptor:error: / newCompilerWithDescriptor:error:   all yes
+```
+
+Note: `supportsRaytracing = yes` on M1 — the Metal RT API exists on Apple7 but is not
+hardware accelerated. DXR stays out of scope as decided; it would be possible but slow.
+
+**Extra M0 check, `tools/m0/mtl4_smoke.m`** (ObjC, CLT only) — exercises the exact Metal 4
+path the D3D12 backend will use. All passed:
+
+```
+MSL runtime compile via MTL4Compiler: ok (42.4 ms)
+MTL4 queue submit + shared-event wait: ok (1.63 ms)
+compute via argument table: ok (65536/65536 correct)
+render triangle: ok (center rgba=124,62,70,255 corner=0,0,0)
+```
+
+Conclusion: **Metal 4 runtime is fully usable without Xcode.** Xcode is only needed for
+(a) the offline `metal` compiler (we can avoid it: runtime compile or Metal Shader Converter
+emit metallibs directly), (b) building DXMT/Protium as their scripts expect, (c) Instruments /
+GPU frame capture, which we will want for M4 benchmarking.
+
+Metal 4 API names used in the smoke test, checked against the SDK headers (not memory):
+`-[MTLDevice newMTL4CommandQueue]`, `newCommandAllocator`, `newCommandBuffer`,
+`newArgumentTableWithDescriptor:error:`, `newCompilerWithDescriptor:error:`,
+`newResidencySetWithDescriptor:error:`; `-[MTL4Compiler newLibraryWithDescriptor:error:]`,
+`newComputePipelineStateWithDescriptor:compilerTaskOptions:error:`,
+`newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:`;
+`-[MTL4CommandBuffer beginCommandBufferWithAllocator:]`, `computeCommandEncoder`,
+`renderCommandEncoderWithDescriptor:`, `endCommandBuffer`, `useResidencySet:`;
+`-[MTL4CommandQueue commit:count:]`, `signalEvent:value:`, `addResidencySet:`;
+`-[MTL4ArgumentTable setAddress:atIndex:]`, `setTexture:atIndex:` (takes `MTLResourceID`);
+encoder barriers `barrierAfterQueueStages:beforeStages:visibilityOptions:`,
+`barrierAfterStages:...`, `barrierAfterEncoderStages:...` with `MTLStages` and
+`MTL4VisibilityOptions {None, Device, ResourceAlias}`.
+
+### Reference repos (in `refs/`, shallow clones)
+
+| Repo | Commit | Date |
+|---|---|---|
+| 0xLeathery/protium | `84dd384a` | 2026-11-25 (Protium 0.4.2) |
+| 3Shain/dxmt | `faa73e4a` | 2026-11-24 |
+
+#### Protium — the baseline (verified by reading README, `.github/README.md`, `macos/`)
+
+- Proton 11 Wine built as **native arm64 Mach-O**; game x86 code runs through **FEX as Wine's
+  ARM64EC emulator** (x86-64) and WoW64 (32-bit). No Rosetta.
+- D3D9 → mtld3d (Metal), D3D10/11 → **DXMT** (Metal), **D3D12 → vkd3d-proton → winevulkan →
+  KosmicKrisp (Mesa Vulkan on Metal 4)**. That last chain is what we replace.
+- All translation DLLs are built **ARM64X** with llvm-mingw: an x86-64 game is an ARM64EC
+  process, so the DLL's ARM64EC half runs natively; only game code is emulated. Our d3d12.dll
+  must be built the same way.
+- D3D12 status in Protium: **partial** — one game (IRON NEST) runs; heavy titles untested/slow
+  to load (`macos/PARITY.md`). This is a realistic benchmark target for M4 (it runs on both).
+- `macos/tests/d3d12_test.c` (offscreen triangle + readback) and `d3d12_window_test.c` are
+  ready-made M1 acceptance tests we can reuse (GPL-3.0, Protium's own files).
+- `macos/tests/cpu_tax.c` measured transition costs (2026-11-24): FEX toggles hardware TSO
+  around every syscall — `QueryPerformanceCounter` 220 ns from x86-64 vs 16 ns native. Protium's
+  FEX patch 0002 lets the host exempt calls. ⇒ Every PE→unix transition is costly from an x86
+  thread; our design must make **no unix call per D3D12 API call**, only per submit/present.
+- **Signing constraint:** x86-64 and 32-bit programs need the loader signed with
+  `com.apple.developer.cross-architecture-support` (4K pages, memory below 4 GB, HW TSO). That
+  needs a **paid Apple Developer Program** membership + provisioning profile. Ad-hoc signing
+  works only for native **aarch64 Windows** programs ("without it ... x86-64 ones crash",
+  `bundle-wine.sh`). ⇒ M1/M2 test programs will be built as **aarch64 Windows PE** so they run
+  under an ad-hoc Wine with no FEX.
+- Build stack: Xcode + Metal toolchain, Homebrew, llvm-mingw 20261020 (ucrt-macos-universal),
+  meson, ninja, LLVM 15 (for DXMT). Builds go to `~/projects/proton-macos-build`.
+
+#### DXMT — studied for bridge and shaders (details in `ARCHITECTURE.md`)
+
+- **DXMT already has an experimental D3D12 front end** (`src/d3d12`, ~11k lines, built only with
+  `-Denable_d3d12=true`; Protium builds it with `false`). It reports FL 11_1, SM 6.0, binding
+  tier 2, heap tier 2. It is on **Metal 3** (no `MTL4` symbol anywhere in the tree).
+- **DXMT forbids AI-generated contributions** (`AGENTS.md`, `CONTRIBUTING.md`). So this project
+  cannot be developed as patches to send upstream to DXMT; we may study it and report findings.
+- License LGPL-2.1+. Reusing DXMT code makes that code LGPL in our tree (fine if we choose a
+  compatible license — see open decisions).
+- Shader path: own converter **airconv** (DXBC and DXIL → AIR/LLVM bitcode via LLVM 15 →
+  metallib written by `metallib_writer.cpp`), no Apple Metal Shader Converter.
+
+### Metal Shader Converter (MSC) — status: **unverified**
+
+- Not installed. Download needs an Apple ID at developer.apple.com/metal/shader-converter.
+- Its redistribution license is **not published on the web**; the terms ship in the package.
+  A developer-forum thread asking exactly this is unanswered. Must read the license in the
+  download before deciding to bundle `libmetalirconverter.dylib`.
+- Version / SM coverage / Metal 4 argument-table support also to be checked from its headers
+  after download, not assumed.
+
+### Decisions so far
+
+1. **Write our own D3D12 front end with a Metal 4 backend, not a fork of DXMT's d3d12.**
+   Reasons: DXMT's d3d12 targets Metal 3, cannot accept our changes upstream, and would diverge.
+   We reuse DXMT's **dxgi.dll** (swap chain / present, already shipped by Protium) and treat its
+   d3d12 as a design reference. (Pending your confirmation — see ARCHITECTURE.md §7.)
+2. M1 test programs are **aarch64 Windows** binaries, to avoid the FEX signing requirement until M3.
+3. Command recording in PE (ARM64EC/ARM64) user mode into a flat command stream; **one unix call
+   per `ExecuteCommandLists` / `Present`**, where the unix side encodes Metal 4.
+
+### Open questions / to verify
+
+- [ ] MSC license, version, supported shader models, how its root-signature layout maps to a
+      Metal 4 argument table (needs download).
+- [ ] Whether a hardened-runtime, team-signed loader (Protium's notarized release) will load
+      our ad-hoc-signed `*.so` (library validation). Determines whether we can test x86 games
+      by dropping DLLs into a Protium release instead of building our own signed Wine.
+- [ ] DXC (to compile HLSL test shaders to DXIL) on macOS: official release binaries or build.
+- [ ] How DXMT's dxgi expects a D3D12 device/queue for swap chain creation (interface it
+      queries) — needed for M1 windowed present.

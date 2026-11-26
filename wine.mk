@@ -1,0 +1,86 @@
+# d3d12mtl under Wine (M1b): d3d12.dll (PE, aarch64-windows, llvm-mingw) + d3d12.so (unixlib,
+# arm64 Mach-O), installed over Wine's own d3d12 in a Wine install made by Protium's
+# macos/build-wine.sh.
+#
+#   make -f wine.mk            build build/wine/{aarch64-windows/d3d12.dll,aarch64-unix/d3d12.so}
+#                              and the aarch64 Windows test programs
+#   make -f wine.mk install    make Wine's install tree (once) and put our d3d12 into it
+#   make -f wine.mk test       run the tests under that Wine, in a prefix of their own
+#
+# Wine searches its own lib/wine before WINEDLLPATH, so ours has to replace Wine's d3d12 there
+# (as Protium's bundle-wine.sh does for vkd3d-proton). Wine's originals are kept as *.dll.wine.
+# Our dxgi.dll replaces Wine's too (D3D12 swap chains); Wine's d3d11 does not work with it.
+
+WINE_BUILD ?= $(HOME)/projects/proton-macos-build/wine-aarch64
+WINE_INSTALL ?= $(HOME)/projects/proton-macos-build/install-aarch64
+TOOLCHAIN ?= $(HOME)/projects/proton-macos-toolchain/llvm-mingw-20261020-ucrt-macos-universal
+DXH := third_party/DirectX-Headers
+B := build/wine
+
+PE_CXX := $(TOOLCHAIN)/bin/aarch64-w64-mingw32-clang++
+PE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+               -Iinclude -Isrc/frontend -I$(DXH)/include -I$(DXH)/include/directx -DWIN32_LEAN_AND_MEAN
+WINEBUILD := $(WINE_BUILD)/tools/winebuild/winebuild
+WINELIBS := -L$(WINE_BUILD)/dlls/winecrt0/aarch64-windows -L$(WINE_BUILD)/dlls/ntdll/aarch64-windows -lwinecrt0 -lntdll
+
+UNIX_CXX := clang++
+UNIX_FLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Iinclude -I/usr/local/include \
+              -fvisibility=hidden -mmacosx-version-min=27.0
+
+FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
+                src/frontend/swapchain.cpp src/wine/pe_main.cpp
+BACKEND_SRC := src/backend/backend.mm src/backend/shader.mm src/backend/present.mm src/wine/unixlib.cpp
+HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/dxgi/*.hpp)
+
+DLL := $(B)/aarch64-windows/d3d12.dll
+SO := $(B)/aarch64-unix/d3d12.so
+DXGI := $(B)/aarch64-windows/dxgi.dll
+TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe
+
+all: $(DLL) $(SO) $(DXGI) $(TESTS)
+
+$(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
+	@mkdir -p $(dir $@)
+	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(FRONTEND_SRC) src/wine/d3d12.def $(WINELIBS) \
+	  -Wl,--out-implib,$(B)/libd3d12.a
+	$(WINEBUILD) --builtin $@
+
+$(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
+	@mkdir -p $(dir $@)
+	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/dxgi/dxgi.cpp src/dxgi/dxgi.def
+	$(WINEBUILD) --builtin $@
+
+$(SO): $(BACKEND_SRC) $(HEADERS)
+	@mkdir -p $(dir $@)
+	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_SRC) \
+	  -framework Metal -framework Foundation -framework QuartzCore
+
+$(B)/tests/%.exe: tests/%.cpp $(DLL) build/shaders/triangle_vs.h build/shaders/triangle_ps.h
+	@mkdir -p $(dir $@)
+	$(PE_CXX) $(PE_CXXFLAGS) -Ibuild/shaders -static -o $@ $< -L$(B) -ld3d12 -ldxgi
+
+build/shaders/%.h:
+	$(MAKE) $@
+
+install: $(DLL) $(SO) $(DXGI)
+	@test -f $(WINE_INSTALL)/lib/wine/aarch64-unix/ntdll.so || PATH="$(TOOLCHAIN)/bin:$$PATH" $(MAKE) -C $(WINE_BUILD) install
+	@lib=$(WINE_INSTALL)/lib/wine; \
+	  test -f $$lib/aarch64-windows/d3d12.dll.wine || cp $$lib/aarch64-windows/d3d12.dll $$lib/aarch64-windows/d3d12.dll.wine; \
+	  test -f $$lib/aarch64-windows/dxgi.dll.wine || cp $$lib/aarch64-windows/dxgi.dll $$lib/aarch64-windows/dxgi.dll.wine; \
+	  cp $(DLL) $$lib/aarch64-windows/d3d12.dll && cp $(SO) $$lib/aarch64-unix/d3d12.so && \
+	  cp $(DXGI) $$lib/aarch64-windows/dxgi.dll && \
+	  echo "installed d3d12mtl into $$lib"
+
+# Mono and Gecko are off: their install prompt cannot show here and stalls wineboot for minutes.
+PREFIX := $(abspath $(B)/prefix)
+test: install $(TESTS)
+	@for t in $(TESTS); do \
+	  echo "== $$t"; \
+	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_PRESENT_PROBE=1 \
+	    MTL_DEBUG_LAYER=1 $(WINE_INSTALL)/bin/wine $$t || exit 1; \
+	done
+
+clean:
+	rm -rf $(B)
+
+.PHONY: all install test clean

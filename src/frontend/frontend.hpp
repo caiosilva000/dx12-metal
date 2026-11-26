@@ -1,0 +1,485 @@
+// d3d12mtl front end: D3D12 COM objects (PE side under Wine). No Metal here: everything that
+// touches the GPU goes through backend_call() as described in include/d3d12mtl_abi.h.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#pragma once
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <wsl/winadapter.h>
+#endif
+#include <directx/d3d12.h>
+// __uuidof() specializations: needed for the native (WSL-stub) build and for mingw alike.
+#include <dxguids/dxguids.h>
+// dxguids.h has no ID3D10Blob (ID3DBlob); GUID from directx/d3dcommon.idl.
+__CRT_UUID_DECL(ID3D10Blob, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02)
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+#include "d3d12mtl_abi.h"
+#include "d3d12mtl_log.hpp"
+#include "d3d12_stubs.hpp"
+
+#ifdef _WIN32
+#define D3D12MTL_EXPORT // exports come from the .def file
+#else
+#define D3D12MTL_EXPORT __attribute__((visibility("default")))
+#endif
+
+namespace d3d12mtl {
+
+// ---- backend boundary ----
+// Every call to the backend goes through here, so the number of PE->unix transitions can be
+// counted (exported as d3d12mtl_debug_backend_calls for tests and benchmarks).
+extern std::atomic<uint64_t> g_backend_calls;
+#ifdef _WIN32
+uint32_t wine_unix_call(uint32_t code, void *params); // src/wine/pe_main.cpp: Wine unix call
+#endif
+inline uint32_t backend_call(uint32_t code, void *params) {
+  g_backend_calls.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+  return wine_unix_call(code, params);
+#else
+  return d3d12mtl_backend_call(code, params);
+#endif
+}
+
+// ---- formats ----
+struct FormatInfo {
+  uint32_t mtl;        // MTLPixelFormat raw value, 0 = unsupported
+  uint32_t bytes;      // bytes per pixel (uncompressed formats only)
+};
+FormatInfo format_info(DXGI_FORMAT f);
+
+// ---- COM plumbing ----
+
+template <class Impl, class... Ifaces> class ComObject : public Impl {
+public:
+  using Impl::Impl;
+  virtual ~ComObject() = default;
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (riid == __uuidof(IUnknown) || ((riid == __uuidof(Ifaces)) || ...)) {
+      AddRef();
+      // Every implemented interface is on one single-inheritance chain, so they share `this`.
+      *ppv = static_cast<IUnknown *>(this);
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = --refs_;
+    if (r == 0) delete this;
+    return r;
+  }
+
+private:
+  std::atomic<ULONG> refs_{1};
+};
+
+// ID3D12Object: private data and names.
+template <class Stub> class ObjectBase : public Stub {
+public:
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize, void *pData) override {
+    std::lock_guard<std::mutex> g(pd_lock_);
+    if (!pDataSize) return E_INVALIDARG;
+    for (auto &e : pd_) {
+      if (e.first == guid) {
+        if (!pData) { *pDataSize = (UINT)e.second.size(); return S_OK; }
+        if (*pDataSize < e.second.size()) { *pDataSize = (UINT)e.second.size(); return DXGI_ERROR_MORE_DATA; }
+        *pDataSize = (UINT)e.second.size();
+        memcpy(pData, e.second.data(), e.second.size());
+        return S_OK;
+      }
+    }
+    *pDataSize = 0;
+    return DXGI_ERROR_NOT_FOUND;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void *pData) override {
+    std::lock_guard<std::mutex> g(pd_lock_);
+    for (size_t i = 0; i < pd_.size(); i++)
+      if (pd_[i].first == guid) { pd_.erase(pd_.begin() + i); break; }
+    if (pData && DataSize)
+      pd_.emplace_back(guid, std::vector<uint8_t>((const uint8_t *)pData, (const uint8_t *)pData + DataSize));
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *pData) override {
+    D3D12MTL_STUB(); // interface lifetime tracking not needed yet
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetName(LPCWSTR Name) override { return S_OK; }
+
+private:
+  std::mutex pd_lock_;
+  std::vector<std::pair<GUID, std::vector<uint8_t>>> pd_;
+};
+
+class Device;
+
+// Private IID: QueryInterface on a d3d12mtl ID3D12CommandQueue for it returns the CommandQueue.
+// {5d8c1e47-3a0b-4d6e-9f21-7c4b8e2a6d13}
+inline constexpr GUID kCommandQueueIID = {0x5d8c1e47, 0x3a0b, 0x4d6e, {0x9f, 0x21, 0x7c, 0x4b, 0x8e, 0x2a, 0x6d, 0x13}};
+
+// ID3D12DeviceChild: holds a reference on the device, as D3D12 does.
+template <class Stub> class DeviceChildBase : public ObjectBase<Stub> {
+public:
+  explicit DeviceChildBase(Device *device);
+  ~DeviceChildBase();
+  HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **ppvDevice) override;
+  Device *device() const { return device_; }
+
+private:
+  Device *device_;
+};
+
+// ---- objects ----
+
+class Resource final
+    : public ComObject<DeviceChildBase<Stub_ID3D12Resource<ID3D12Resource>>, ID3D12Resource, ID3D12Pageable,
+                       ID3D12DeviceChild, ID3D12Object> {
+public:
+  Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC &desc);
+  ~Resource();
+  HRESULT init();
+
+  HRESULT STDMETHODCALLTYPE Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) override;
+  void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) override {}
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
+#else
+  D3D12_RESOURCE_DESC *STDMETHODCALLTYPE GetDesc(D3D12_RESOURCE_DESC *RetVal) override { *RetVal = desc_; return RetVal; }
+#endif
+  D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() override { return gpu_va_; }
+  HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS *pHeapFlags) override;
+
+  bool is_buffer() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER; }
+  d3dmtl_handle handle() const { return handle_; }
+  const D3D12_RESOURCE_DESC &desc() const { return desc_; }
+  uint32_t mtl_format() const { return mtl_format_; }
+  // D3D12 subresource index -> (mip level, array slice). Planes are not supported yet.
+  void subresource(UINT index, uint32_t *level, uint32_t *slice) const {
+    *level = index % desc_.MipLevels;
+    *slice = index / desc_.MipLevels;
+  }
+
+private:
+  D3D12_HEAP_PROPERTIES heap_;
+  D3D12_HEAP_FLAGS heap_flags_;
+  D3D12_RESOURCE_DESC desc_;
+  d3dmtl_handle handle_ = 0;
+  uint64_t gpu_va_ = 0;
+  uint8_t *cpu_ = nullptr;
+  uint32_t mtl_format_ = 0;
+};
+
+// What a CPU descriptor handle of an RTV heap points at.
+struct RtvDescriptor {
+  d3dmtl_handle texture;
+  uint32_t level;
+  uint32_t slice;
+  uint32_t mtl_format;
+  uint32_t pad;
+};
+
+class DescriptorHeap final
+    : public ComObject<DeviceChildBase<Stub_ID3D12DescriptorHeap<ID3D12DescriptorHeap>>, ID3D12DescriptorHeap,
+                       ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
+public:
+  DescriptorHeap(Device *device, const D3D12_DESCRIPTOR_HEAP_DESC &desc);
+  ~DescriptorHeap();
+  HRESULT init();
+  static UINT increment(D3D12_DESCRIPTOR_HEAP_TYPE type);
+
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_DESCRIPTOR_HEAP_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
+  D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetCPUDescriptorHandleForHeapStart() override { return {(SIZE_T)cpu_}; }
+  D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart() override { return {gpu_}; }
+#else
+  D3D12_DESCRIPTOR_HEAP_DESC *STDMETHODCALLTYPE GetDesc(D3D12_DESCRIPTOR_HEAP_DESC *r) override { *r = desc_; return r; }
+  D3D12_CPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE *r) override { r->ptr = (SIZE_T)cpu_; return r; }
+  D3D12_GPU_DESCRIPTOR_HANDLE *STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart(D3D12_GPU_DESCRIPTOR_HANDLE *r) override { r->ptr = gpu_; return r; }
+#endif
+
+private:
+  D3D12_DESCRIPTOR_HEAP_DESC desc_;
+  uint8_t *cpu_ = nullptr;
+  uint64_t gpu_ = 0; // shader-visible heaps get an MTLBuffer in M2
+};
+
+class CommandAllocator final
+    : public ComObject<DeviceChildBase<Stub_ID3D12CommandAllocator<ID3D12CommandAllocator>>, ID3D12CommandAllocator,
+                       ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
+public:
+  CommandAllocator(Device *device, D3D12_COMMAND_LIST_TYPE type) : ComObject(device), type_(type) {}
+  // Streams are copied into Metal command buffers during ExecuteCommandLists, so nothing
+  // here outlives a submit yet. When encoding moves to worker threads (after M1), the
+  // allocator will own the stream memory and Reset will have to respect GPU completion.
+  HRESULT STDMETHODCALLTYPE Reset() override { return S_OK; }
+  D3D12_COMMAND_LIST_TYPE type() const { return type_; }
+
+private:
+  D3D12_COMMAND_LIST_TYPE type_;
+};
+
+class CommandList final
+    : public ComObject<DeviceChildBase<Stub_ID3D12GraphicsCommandList<ID3D12GraphicsCommandList>>,
+                       ID3D12GraphicsCommandList, ID3D12CommandList, ID3D12DeviceChild, ID3D12Object> {
+public:
+  CommandList(Device *device, D3D12_COMMAND_LIST_TYPE type) : ComObject(device), type_(type) {}
+
+  D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override { return type_; }
+  HRESULT STDMETHODCALLTYPE Close() override;
+  HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) override;
+  void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT ColorRGBA[4],
+                                               UINT NumRects, const D3D12_RECT *pRects) override;
+  void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override;
+  void STDMETHODCALLTYPE CopyBufferRegion(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer,
+                                          UINT64 SrcOffset, UINT64 NumBytes) override;
+  void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ,
+                                           const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox) override;
+  void STDMETHODCALLTYPE CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) override;
+
+  // Graphics state and draws
+  void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState *pPipelineState) override;
+  void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *pRootSignature) override;
+  void STDMETHODCALLTYPE SetGraphicsRoot32BitConstant(UINT RootParameterIndex, UINT SrcData,
+                                                      UINT DestOffsetIn32BitValues) override;
+  void STDMETHODCALLTYPE SetGraphicsRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
+                                                       const void *pSrcData, UINT DestOffsetIn32BitValues) override;
+  void STDMETHODCALLTYPE SetGraphicsRootConstantBufferView(UINT RootParameterIndex,
+                                                           D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override;
+  void STDMETHODCALLTYPE SetGraphicsRootShaderResourceView(UINT RootParameterIndex,
+                                                           D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override;
+  void STDMETHODCALLTYPE SetGraphicsRootUnorderedAccessView(UINT RootParameterIndex,
+                                                            D3D12_GPU_VIRTUAL_ADDRESS BufferLocation) override;
+  void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(UINT RootParameterIndex,
+                                                        D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) override;
+  void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY PrimitiveTopology) override;
+  void STDMETHODCALLTYPE RSSetViewports(UINT NumViewports, const D3D12_VIEWPORT *pViewports) override;
+  void STDMETHODCALLTYPE RSSetScissorRects(UINT NumRects, const D3D12_RECT *pRects) override;
+  void STDMETHODCALLTYPE OMSetRenderTargets(UINT NumRenderTargetDescriptors,
+                                            const D3D12_CPU_DESCRIPTOR_HANDLE *pRenderTargetDescriptors,
+                                            BOOL RTsSingleHandleToDescriptorRange,
+                                            const D3D12_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor) override;
+  void STDMETHODCALLTYPE DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
+                                       UINT StartInstanceLocation) override;
+
+  bool closed() const { return closed_; }
+  d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
+
+private:
+  template <class T> T *emit(uint16_t op, size_t extra = 0) {
+    static_assert(sizeof(T) % 8 == 0);
+    size_t bytes = sizeof(T) + ((extra + 7) & ~size_t(7));
+    size_t at = words_.size();
+    words_.resize(at + bytes / 8);
+    T *cmd = reinterpret_cast<T *>(&words_[at]);
+    memset(cmd, 0, bytes);
+    cmd->h.op = op;
+    cmd->h.size = (uint32_t)bytes;
+    last_ = at;
+    return cmd;
+  }
+  void write_root(UINT index, const void *data, size_t bytes, size_t offset = 0);
+  void flush_root_args();
+
+  D3D12_COMMAND_LIST_TYPE type_;
+  bool closed_ = false;
+  std::vector<uint64_t> words_; // 8-byte aligned command stream
+  size_t last_ = SIZE_MAX;      // word index of the last record (to merge barriers)
+
+  // Graphics root arguments: a CPU copy of the top-level argument buffer (MSC layout), sent as
+  // one SET_ROOT_ARGS record before a draw when it changed.
+  class RootSignature *gfx_root_ = nullptr;
+  std::vector<uint8_t> gfx_root_bytes_;
+  bool gfx_root_dirty_ = false;
+  uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
+};
+
+// ---- root signatures and pipelines (pipeline.cpp) ----
+
+class RootSignature final
+    : public ComObject<DeviceChildBase<Stub_ID3D12RootSignature<ID3D12RootSignature>>, ID3D12RootSignature,
+                       ID3D12DeviceChild, ID3D12Object> {
+public:
+  RootSignature(Device *device, const void *blob, size_t size);
+  ~RootSignature();
+  HRESULT init();
+
+  d3dmtl_handle handle() const { return handle_; }
+  uint32_t top_level_size() const { return top_level_size_; }
+  uint32_t num_params() const { return (uint32_t)offsets_.size(); }
+  uint32_t param_offset(UINT i) const { return offsets_[i]; }
+  uint32_t param_type(UINT i) const { return types_[i]; }
+
+private:
+  std::vector<uint8_t> blob_;
+  d3dmtl_handle handle_ = 0;
+  uint32_t top_level_size_ = 0;
+  std::vector<uint32_t> offsets_, types_;
+};
+
+class PipelineState final
+    : public ComObject<DeviceChildBase<Stub_ID3D12PipelineState<ID3D12PipelineState>>, ID3D12PipelineState,
+                       ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
+public:
+  PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc);
+  ~PipelineState();
+  HRESULT init();
+  // The SET_PSO record for this pipeline, including encoder-side raster state.
+  void fill(d3dmtl_cmd_set_pso *c) const;
+
+private:
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_;
+  RootSignature *root_ = nullptr;
+  d3dmtl_handle handle_ = 0;
+  uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
+};
+
+// ID3DBlob holding a copy of some bytes.
+class Blob final : public ComObject<ID3DBlob, ID3DBlob> {
+public:
+  Blob(const void *data, size_t size) : data_((const uint8_t *)data, (const uint8_t *)data + size) {}
+  LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return data_.data(); }
+  SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return data_.size(); }
+
+private:
+  std::vector<uint8_t> data_;
+};
+
+class Fence final
+    : public ComObject<DeviceChildBase<Stub_ID3D12Fence<ID3D12Fence>>, ID3D12Fence, ID3D12Pageable, ID3D12DeviceChild,
+                       ID3D12Object> {
+public:
+  Fence(Device *device, UINT64 initial) : ComObject(device), initial_(initial) {}
+  ~Fence();
+  HRESULT init();
+  UINT64 STDMETHODCALLTYPE GetCompletedValue() override;
+  HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 Value, HANDLE hEvent) override;
+  HRESULT STDMETHODCALLTYPE Signal(UINT64 Value) override;
+  d3dmtl_handle handle() const { return event_; }
+
+private:
+  UINT64 initial_;
+  d3dmtl_handle event_ = 0;
+};
+
+class CommandQueue final
+    : public ComObject<DeviceChildBase<Stub_ID3D12CommandQueue<ID3D12CommandQueue>>, ID3D12CommandQueue,
+                       ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
+public:
+  CommandQueue(Device *device, const D3D12_COMMAND_QUEUE_DESC &desc) : ComObject(device), desc_(desc) {}
+  ~CommandQueue();
+  HRESULT init();
+  d3dmtl_handle handle() const { return queue_; }
+
+  // Also answers kCommandQueueIID with itself, so dxgi.dll can tell our queues from others.
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (ppv && riid == kCommandQueueIID) {
+      AddRef();
+      *ppv = this;
+      return S_OK;
+    }
+    return ComObject::QueryInterface(riid, ppv);
+  }
+
+  void STDMETHODCALLTYPE ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists) override;
+  HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *pFence, UINT64 Value) override;
+  HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence *pFence, UINT64 Value) override;
+  HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *pFrequency) override;
+#if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
+#else
+  D3D12_COMMAND_QUEUE_DESC *STDMETHODCALLTYPE GetDesc(D3D12_COMMAND_QUEUE_DESC *r) override { *r = desc_; return r; }
+#endif
+
+private:
+  D3D12_COMMAND_QUEUE_DESC desc_;
+  d3dmtl_handle queue_ = 0;
+};
+
+class Device final : public ComObject<ObjectBase<Stub_ID3D12Device<ID3D12Device>>, ID3D12Device, ID3D12Object> {
+public:
+  Device() = default;
+  ~Device();
+  HRESULT init();
+
+  d3dmtl_handle handle() const { return handle_; }
+  const char *adapter_name() const { return name_; }
+
+  UINT STDMETHODCALLTYPE GetNodeCount() override { return 1; }
+  HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid,
+                                               void **ppCommandQueue) override;
+  HRESULT STDMETHODCALLTYPE CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type, REFIID riid,
+                                                   void **ppCommandAllocator) override;
+  HRESULT STDMETHODCALLTYPE CreateCommandList(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type,
+                                              ID3D12CommandAllocator *pCommandAllocator,
+                                              ID3D12PipelineState *pInitialState, REFIID riid,
+                                              void **ppCommandList) override;
+  HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D12_FEATURE Feature, void *pFeatureSupportData,
+                                                UINT FeatureSupportDataSize) override;
+  HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC *pDescriptorHeapDesc, REFIID riid,
+                                                 void **ppvHeap) override;
+  UINT STDMETHODCALLTYPE GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapType) override;
+  void STDMETHODCALLTYPE CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc,
+                                                D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) override;
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES *pHeapProperties,
+                                                    D3D12_HEAP_FLAGS HeapFlags, const D3D12_RESOURCE_DESC *pDesc,
+                                                    D3D12_RESOURCE_STATES InitialResourceState,
+                                                    const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riidResource,
+                                                    void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreateFence(UINT64 InitialValue, D3D12_FENCE_FLAGS Flags, REFIID riid,
+                                        void **ppFence) override;
+  HRESULT STDMETHODCALLTYPE CreateRootSignature(UINT nodeMask, const void *pBlobWithRootSignature,
+                                                SIZE_T blobLengthInBytes, REFIID riid,
+                                                void **ppvRootSignature) override;
+  HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid,
+                                                        void **ppPipelineState) override;
+  HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return S_OK; }
+  void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC *pResourceDesc, UINT FirstSubresource,
+                                               UINT NumSubresources, UINT64 BaseOffset,
+                                               D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows,
+                                               UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes) override;
+#if defined(_MSC_VER) || !defined(_WIN32)
+  LUID STDMETHODCALLTYPE GetAdapterLuid() override { return luid_; }
+#else
+  LUID *STDMETHODCALLTYPE GetAdapterLuid(LUID *r) override { *r = luid_; return r; }
+#endif
+
+private:
+  d3dmtl_handle handle_ = 0;
+  char name_[128] = {};
+  LUID luid_ = {};
+  uint32_t argument_buffers_tier_ = 0;
+};
+
+// Fill in D3D12 defaults (MipLevels 0 = full chain, Alignment 0, ...).
+D3D12_RESOURCE_DESC normalize_desc(const D3D12_RESOURCE_DESC &in);
+
+template <class Stub> DeviceChildBase<Stub>::DeviceChildBase(Device *device) : device_(device) { device_->AddRef(); }
+template <class Stub> DeviceChildBase<Stub>::~DeviceChildBase() { device_->Release(); }
+template <class Stub> HRESULT STDMETHODCALLTYPE DeviceChildBase<Stub>::GetDevice(REFIID riid, void **ppvDevice) {
+  return device_->QueryInterface(riid, ppvDevice);
+}
+
+// Create a ComObject, run init(), hand out the requested interface.
+template <class T, class... Args> HRESULT create_object(REFIID riid, void **ppv, Args &&...args) {
+  if (ppv) *ppv = nullptr;
+  T *obj = new T(std::forward<Args>(args)...);
+  HRESULT hr = obj->init();
+  if (FAILED(hr)) { obj->Release(); return hr; }
+  if (!ppv) { obj->Release(); return S_FALSE; }
+  hr = obj->QueryInterface(riid, ppv);
+  obj->Release();
+  return hr;
+}
+
+} // namespace d3d12mtl

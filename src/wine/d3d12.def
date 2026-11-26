@@ -1,0 +1,9 @@
+LIBRARY d3d12.dll
+EXPORTS
+    D3D12CreateDevice
+    D3D12GetDebugInterface
+    D3D12SerializeRootSignature
+    D3D12SerializeVersionedRootSignature
+    d3d12mtl_debug_backend_calls
+    d3d12mtl_create_swapchain
+    d3d12mtl_adapter_info

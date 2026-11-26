@@ -1,0 +1,125 @@
+// d3d12mtl Metal 4 backend — shared internals. SPDX-License-Identifier: LGPL-2.1-or-later
+#pragma once
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "d3d12mtl_abi.h"
+
+namespace d3d12mtl::backend {
+
+inline bool g_log = getenv("D3D12MTL_LOG") != nullptr;
+#define BLOG(...) do { if (::d3d12mtl::backend::g_log) { fprintf(stderr, "d3d12mtl[backend]: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#define BERR(...) do { fprintf(stderr, "d3d12mtl[backend] error: " __VA_ARGS__); fputc('\n', stderr); } while (0)
+
+template <class T> d3dmtl_handle retain(T obj) { return (d3dmtl_handle)(uintptr_t)(__bridge_retained void *)obj; }
+template <class T> T borrow(d3dmtl_handle h) { return (__bridge T)(void *)(uintptr_t)h; }
+inline void release(d3dmtl_handle h) { if (h) (void)(__bridge_transfer id)(void *)(uintptr_t)h; }
+
+struct Device {
+  id<MTLDevice> mtl;
+  id<MTL4Compiler> compiler;
+  uint32_t apple_family = 0;
+  // One residency set holds every resource of the device; it is attached to every queue.
+  // Metal 4 has no per-encoder useResource, so this is what keeps resources resident.
+  // Changes are committed lazily, once per submit.
+  id<MTLResidencySet> residency;
+  std::mutex residency_lock;
+  bool residency_dirty = false;
+
+  void add(id<MTLAllocation> a) {
+    std::lock_guard<std::mutex> g(residency_lock);
+    [residency addAllocation:a];
+    residency_dirty = true;
+  }
+  void remove(id<MTLAllocation> a) {
+    std::lock_guard<std::mutex> g(residency_lock);
+    [residency removeAllocation:a];
+    residency_dirty = true;
+  }
+  void commit_residency() {
+    std::lock_guard<std::mutex> g(residency_lock);
+    if (residency_dirty) {
+      [residency commit];
+      residency_dirty = false;
+    }
+  }
+};
+
+inline Device *dev(d3dmtl_handle h) { return reinterpret_cast<Device *>((uintptr_t)h); }
+
+constexpr uint64_t kUploadChunk = 1 << 20;
+
+struct Queue {
+  Device *device;
+  id<MTL4CommandQueue> mtl;
+  // Internal timeline: value N is signalled after the N-th submit. Allocators and upload
+  // chunks are recycled once the submit that used them has completed.
+  id<MTLSharedEvent> timeline;
+  uint64_t submits = 0;
+  struct Pooled { id<MTL4CommandAllocator> alloc; uint64_t done_at; };
+  std::vector<Pooled> allocators;
+  struct Chunk { id<MTLBuffer> buf; uint64_t done_at; };
+  std::vector<Chunk> chunks;
+  // Encoders snapshot argument table bindings when a draw is encoded, so one table per queue
+  // serves every draw (verified by tests/m1_triangle: two draws, two root constant values).
+  id<MTL4ArgumentTable> args;
+  std::mutex lock;
+
+  id<MTL4CommandAllocator> acquire_allocator() {
+    uint64_t completed = timeline.signaledValue;
+    for (size_t i = 0; i < allocators.size(); i++) {
+      if (allocators[i].done_at <= completed) {
+        id<MTL4CommandAllocator> a = allocators[i].alloc;
+        allocators.erase(allocators.begin() + i);
+        [a reset];
+        return a;
+      }
+    }
+    return [device->mtl newCommandAllocator];
+  }
+
+  id<MTLBuffer> acquire_chunk(uint64_t min_size) {
+    uint64_t completed = timeline.signaledValue;
+    for (size_t i = 0; i < chunks.size(); i++) {
+      if (chunks[i].done_at <= completed && chunks[i].buf.length >= min_size) {
+        id<MTLBuffer> b = chunks[i].buf;
+        chunks.erase(chunks.begin() + i);
+        return b;
+      }
+    }
+    id<MTLBuffer> b = [device->mtl newBufferWithLength:std::max(min_size, kUploadChunk)
+                                               options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    b.label = @"d3d12mtl upload";
+    device->add(b);
+    return b;
+  }
+};
+
+inline Queue *que(d3dmtl_handle h) { return reinterpret_cast<Queue *>((uintptr_t)h); }
+
+// Converted shaders (shader.mm).
+struct RootSignature;   // wraps IRRootSignature*
+struct GraphicsPipeline {
+  id<MTLRenderPipelineState> pso;
+};
+
+uint32_t rootsig_create(d3dmtl_rootsig_create *a);
+uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
+uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);
+uint32_t pso_destroy(d3dmtl_handle_arg *a);
+
+// present.mm
+uint32_t adapter_info(d3dmtl_device_create *a);
+uint32_t swapchain_create(d3dmtl_swapchain_create *a);
+uint32_t swapchain_destroy(d3dmtl_handle_arg *a);
+uint32_t swapchain_resize(d3dmtl_swapchain_resize *a);
+uint32_t swapchain_present(d3dmtl_swapchain_present *a);
+
+} // namespace d3d12mtl::backend

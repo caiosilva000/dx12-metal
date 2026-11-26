@@ -1,0 +1,209 @@
+// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
+// Resources, descriptor heaps, fences, command queues.
+#include "frontend.hpp"
+
+#include <algorithm>
+
+namespace d3d12mtl {
+
+// ---- Resource ----
+
+Resource::Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags,
+                   const D3D12_RESOURCE_DESC &desc)
+    : ComObject(device), heap_(heap), heap_flags_(flags), desc_(normalize_desc(desc)) {}
+
+HRESULT Resource::init() {
+  // On Apple silicon all memory is unified. UPLOAD/READBACK (and CPU-visible custom heaps)
+  // become shared storage, DEFAULT becomes private.
+  bool cpu_visible = heap_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_.Type == D3D12_HEAP_TYPE_READBACK ||
+                     (heap_.Type == D3D12_HEAP_TYPE_CUSTOM && heap_.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+  uint32_t storage = cpu_visible ? D3DMTL_STORAGE_SHARED : D3DMTL_STORAGE_PRIVATE;
+
+  if (is_buffer()) {
+    d3dmtl_buffer_create a = {};
+    a.device = device()->handle();
+    a.size = std::max<UINT64>(desc_.Width, 1);
+    a.storage = storage;
+    if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
+    handle_ = a.buffer;
+    gpu_va_ = a.gpu_address;
+    cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
+    return S_OK;
+  }
+
+  FormatInfo fi = format_info(desc_.Format);
+  if (!fi.mtl) {
+    D3D12MTL_ERR("CreateCommittedResource: unsupported format %u", desc_.Format);
+    return E_INVALIDARG;
+  }
+  mtl_format_ = fi.mtl;
+  d3dmtl_texture_create a = {};
+  a.device = device()->handle();
+  a.pixel_format = fi.mtl;
+  a.width = (uint32_t)desc_.Width;
+  a.height = desc_.Height;
+  a.depth_or_array = desc_.DepthOrArraySize;
+  a.mip_levels = desc_.MipLevels;
+  a.sample_count = desc_.SampleDesc.Count;
+  bool array = desc_.DepthOrArraySize > 1;
+  switch (desc_.Dimension) {
+  case D3D12_RESOURCE_DIMENSION_TEXTURE1D: a.kind = array ? D3DMTL_TEX_1D_ARRAY : D3DMTL_TEX_1D; break;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+    if (desc_.SampleDesc.Count > 1) a.kind = array ? D3DMTL_TEX_2D_MS_ARRAY : D3DMTL_TEX_2D_MS;
+    else a.kind = array ? D3DMTL_TEX_2D_ARRAY : D3DMTL_TEX_2D;
+    break;
+  case D3D12_RESOURCE_DIMENSION_TEXTURE3D: a.kind = D3DMTL_TEX_3D; break;
+  default: return E_INVALIDARG;
+  }
+  if (!(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) a.usage |= D3DMTL_TEX_USAGE_SHADER_READ;
+  if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) a.usage |= D3DMTL_TEX_USAGE_SHADER_WRITE;
+  if (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+    a.usage |= D3DMTL_TEX_USAGE_RENDER_TARGET;
+  // Textures stay private even in CPU-visible heaps: D3D12 maps those only for
+  // WriteToSubresource/ReadFromSubresource, which go through copies here.
+  a.storage = D3DMTL_STORAGE_PRIVATE;
+  if (backend_call(D3DMTL_CALL_TEXTURE_CREATE, &a) != D3DMTL_OK) return E_OUTOFMEMORY;
+  handle_ = a.texture;
+  return S_OK;
+}
+
+Resource::~Resource() {
+  if (handle_) {
+    d3dmtl_resource_destroy a = {device()->handle(), handle_};
+    backend_call(D3DMTL_CALL_RESOURCE_DESTROY, &a);
+  }
+}
+
+HRESULT STDMETHODCALLTYPE Resource::Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) {
+  if (!is_buffer() || !cpu_) {
+    if (ppData) *ppData = nullptr;
+    D3D12MTL_ERR("Map of a %s resource is not supported", is_buffer() ? "GPU-only" : "texture");
+    return E_INVALIDARG;
+  }
+  if (ppData) *ppData = cpu_; // shared storage on unified memory: coherent, nothing to flush
+  return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Resource::GetHeapProperties(D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS *pHeapFlags) {
+  if (pHeapProperties) *pHeapProperties = heap_;
+  if (pHeapFlags) *pHeapFlags = heap_flags_;
+  return S_OK;
+}
+
+// ---- DescriptorHeap ----
+
+DescriptorHeap::DescriptorHeap(Device *device, const D3D12_DESCRIPTOR_HEAP_DESC &desc) : ComObject(device), desc_(desc) {}
+
+UINT DescriptorHeap::increment(D3D12_DESCRIPTOR_HEAP_TYPE type) {
+  switch (type) {
+  case D3D12_DESCRIPTOR_HEAP_TYPE_RTV:
+  case D3D12_DESCRIPTOR_HEAP_TYPE_DSV: return sizeof(RtvDescriptor);
+  default: return 32; // CBV/SRV/UAV and samplers: final layout is decided in M2
+  }
+}
+
+HRESULT DescriptorHeap::init() {
+  if (desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+    D3D12MTL_LOG("shader-visible descriptor heaps are CPU memory until M2");
+  cpu_ = static_cast<uint8_t *>(calloc(std::max<UINT>(desc_.NumDescriptors, 1), increment(desc_.Type)));
+  return cpu_ ? S_OK : E_OUTOFMEMORY;
+}
+
+DescriptorHeap::~DescriptorHeap() { free(cpu_); }
+
+// ---- Fence ----
+
+HRESULT Fence::init() {
+  d3dmtl_event_create a = {device()->handle(), initial_, 0};
+  if (backend_call(D3DMTL_CALL_EVENT_CREATE, &a) != D3DMTL_OK) return E_FAIL;
+  event_ = a.event;
+  return S_OK;
+}
+
+Fence::~Fence() {
+  if (event_) {
+    d3dmtl_handle_arg a = {event_};
+    backend_call(D3DMTL_CALL_EVENT_DESTROY, &a);
+  }
+}
+
+UINT64 STDMETHODCALLTYPE Fence::GetCompletedValue() {
+  // TODO(M2): one unix call per poll. Games spin on this; mirror the value into shared
+  // memory from a backend listener so the PE side reads it without crossing.
+  d3dmtl_event_op a = {event_, 0, 0};
+  backend_call(D3DMTL_CALL_EVENT_VALUE, &a);
+  return a.value;
+}
+
+HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEvent) {
+  if (hEvent) {
+    // Under Wine this needs a waiter that sets the Win32 event (M1b).
+    D3D12MTL_ERR("SetEventOnCompletion with an event handle is not implemented yet");
+    return E_NOTIMPL;
+  }
+  d3dmtl_event_op a = {event_, Value, UINT64_MAX};
+  return backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &a) == D3DMTL_OK ? S_OK : E_FAIL;
+}
+
+HRESULT STDMETHODCALLTYPE Fence::Signal(UINT64 Value) {
+  d3dmtl_event_op a = {event_, Value, 0};
+  return backend_call(D3DMTL_CALL_EVENT_SIGNAL_CPU, &a) == D3DMTL_OK ? S_OK : E_FAIL;
+}
+
+// ---- CommandQueue ----
+
+HRESULT CommandQueue::init() {
+  d3dmtl_queue_create a = {};
+  a.device = device()->handle();
+  a.type = desc_.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3DMTL_QUEUE_COMPUTE
+           : desc_.Type == D3D12_COMMAND_LIST_TYPE_COPY  ? D3DMTL_QUEUE_COPY
+                                                         : D3DMTL_QUEUE_DIRECT;
+  if (backend_call(D3DMTL_CALL_QUEUE_CREATE, &a) != D3DMTL_OK) return E_FAIL;
+  queue_ = a.queue;
+  return S_OK;
+}
+
+CommandQueue::~CommandQueue() {
+  if (queue_) {
+    d3dmtl_handle_arg a = {queue_};
+    backend_call(D3DMTL_CALL_QUEUE_DESTROY, &a);
+  }
+}
+
+void STDMETHODCALLTYPE CommandQueue::ExecuteCommandLists(UINT n, ID3D12CommandList *const *lists) {
+  if (!n) return;
+  d3dmtl_stream small[8];
+  std::vector<d3dmtl_stream> big;
+  d3dmtl_stream *streams = small;
+  if (n > 8) { big.resize(n); streams = big.data(); }
+  for (UINT i = 0; i < n; i++) {
+    auto *l = static_cast<CommandList *>(lists[i]);
+    if (!l->closed()) {
+      D3D12MTL_ERR("ExecuteCommandLists: list %u is not closed; dropping the whole call", i);
+      return;
+    }
+    streams[i] = l->stream();
+  }
+  d3dmtl_queue_submit a = {queue_, (uint64_t)(uintptr_t)streams, n, 0};
+  backend_call(D3DMTL_CALL_QUEUE_SUBMIT, &a); // the ONE crossing for the whole batch
+}
+
+HRESULT STDMETHODCALLTYPE CommandQueue::Signal(ID3D12Fence *pFence, UINT64 Value) {
+  if (!pFence) return E_INVALIDARG;
+  d3dmtl_queue_event a = {queue_, static_cast<Fence *>(pFence)->handle(), Value};
+  return backend_call(D3DMTL_CALL_QUEUE_SIGNAL, &a) == D3DMTL_OK ? S_OK : E_FAIL;
+}
+
+HRESULT STDMETHODCALLTYPE CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Value) {
+  if (!pFence) return E_INVALIDARG;
+  d3dmtl_queue_event a = {queue_, static_cast<Fence *>(pFence)->handle(), Value};
+  return backend_call(D3DMTL_CALL_QUEUE_WAIT, &a) == D3DMTL_OK ? S_OK : E_FAIL;
+}
+
+HRESULT STDMETHODCALLTYPE CommandQueue::GetTimestampFrequency(UINT64 *pFrequency) {
+  if (!pFrequency) return E_INVALIDARG;
+  *pFrequency = 1000000000ull; // timestamps arrive in M4 (MTL4CounterHeap); nanoseconds by then
+  return S_OK;
+}
+
+} // namespace d3d12mtl

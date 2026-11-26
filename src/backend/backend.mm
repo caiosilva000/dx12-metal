@@ -1,0 +1,605 @@
+// d3d12mtl Metal 4 backend (the unix side under Wine).
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Owns every Metal object. Entered only through d3d12mtl_backend_call() (include/d3d12mtl_abi.h).
+// Built with ARC.
+#include "backend.hpp"
+#include "../common/formats.hpp"
+#include "../common/stages.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+using namespace d3d12mtl::backend;
+
+// ---- the PE side's Metal numbers must equal the SDK's ----
+namespace f = d3d12mtl::mtlfmt;
+static_assert(f::R8Unorm == MTLPixelFormatR8Unorm);
+static_assert(f::R8Uint == MTLPixelFormatR8Uint);
+static_assert(f::R16Float == MTLPixelFormatR16Float);
+static_assert(f::RG8Unorm == MTLPixelFormatRG8Unorm);
+static_assert(f::R32Uint == MTLPixelFormatR32Uint);
+static_assert(f::R32Float == MTLPixelFormatR32Float);
+static_assert(f::RG16Float == MTLPixelFormatRG16Float);
+static_assert(f::RGBA8Unorm == MTLPixelFormatRGBA8Unorm);
+static_assert(f::RGBA8Unorm_sRGB == MTLPixelFormatRGBA8Unorm_sRGB);
+static_assert(f::RGBA8Uint == MTLPixelFormatRGBA8Uint);
+static_assert(f::BGRA8Unorm == MTLPixelFormatBGRA8Unorm);
+static_assert(f::BGRA8Unorm_sRGB == MTLPixelFormatBGRA8Unorm_sRGB);
+static_assert(f::RGB10A2Unorm == MTLPixelFormatRGB10A2Unorm);
+static_assert(f::RG11B10Float == MTLPixelFormatRG11B10Float);
+static_assert(f::RG32Float == MTLPixelFormatRG32Float);
+static_assert(f::RGBA16Float == MTLPixelFormatRGBA16Float);
+static_assert(f::RGBA32Float == MTLPixelFormatRGBA32Float);
+static_assert(f::Depth16Unorm == MTLPixelFormatDepth16Unorm);
+static_assert(f::Depth32Float == MTLPixelFormatDepth32Float);
+static_assert(f::Depth32Float_Stencil8 == MTLPixelFormatDepth32Float_Stencil8);
+
+namespace s = d3d12mtl::mtlstage;
+static_assert(s::Vertex == MTLStageVertex && s::Fragment == MTLStageFragment && s::Tile == MTLStageTile);
+static_assert(s::Object == MTLStageObject && s::Mesh == MTLStageMesh && s::ResourceState == MTLStageResourceState);
+static_assert(s::Dispatch == MTLStageDispatch && s::Blit == MTLStageBlit);
+static_assert(s::AccelerationStructure == MTLStageAccelerationStructure && s::MachineLearning == MTLStageMachineLearning);
+static_assert(s::All == (uint64_t)MTLStageAll);
+static_assert(s::VisibilityNone == MTL4VisibilityOptionNone && s::VisibilityDevice == MTL4VisibilityOptionDevice);
+static_assert(s::VisibilityResourceAlias == MTL4VisibilityOptionResourceAlias);
+
+// Metal enums the PE side writes into commands (documented in d3d12mtl_abi.h).
+static_assert(MTLCullModeNone == 0 && MTLCullModeFront == 1 && MTLCullModeBack == 2);
+static_assert(MTLWindingClockwise == 0 && MTLWindingCounterClockwise == 1);
+static_assert(MTLTriangleFillModeFill == 0 && MTLTriangleFillModeLines == 1);
+static_assert(MTLDepthClipModeClip == 0 && MTLDepthClipModeClamp == 1);
+static_assert(MTLPrimitiveTypePoint == 0 && MTLPrimitiveTypeLine == 1 && MTLPrimitiveTypeLineStrip == 2 &&
+              MTLPrimitiveTypeTriangle == 3 && MTLPrimitiveTypeTriangleStrip == 4);
+static_assert(MTLPrimitiveTopologyClassUnspecified == 0 && MTLPrimitiveTopologyClassPoint == 1 &&
+              MTLPrimitiveTopologyClassLine == 2 && MTLPrimitiveTopologyClassTriangle == 3);
+
+// The command stream layout is shared with 32-bit PE code: pin the sizes.
+static_assert(sizeof(d3dmtl_cmd_header) == 8);
+static_assert(sizeof(d3dmtl_cmd_barrier) % 8 == 0 && sizeof(d3dmtl_cmd_clear_rtv) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_copy_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_copy_tex_buf) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_copy_tex_tex) % 8 == 0 && sizeof(d3dmtl_cmd_set_pso) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_set_render_targets) % 8 == 0 && sizeof(d3dmtl_cmd_set_viewports) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_set_scissors) % 8 == 0 && sizeof(d3dmtl_cmd_set_root_args) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0);
+
+namespace {
+
+// Metal Shader Converter's fixed bind points (metal_irconverter_runtime.h, 4.0.3).
+constexpr NSUInteger kIRArgumentBufferBindPoint = 2;
+constexpr NSUInteger kIRArgumentBufferDrawArgumentsBindPoint = 4;
+constexpr NSUInteger kIRArgumentBufferUniformsBindPoint = 5;
+
+// Bump allocator over the queue's upload chunks for one submit.
+class Uploader {
+public:
+  explicit Uploader(Queue *q) : q_(q) {}
+  ~Uploader() {
+    for (id<MTLBuffer> b : used_) q_->chunks.push_back({b, q_->submits + 1}); // the submit in progress
+  }
+  // Returns the GPU address; *cpu receives the CPU pointer.
+  uint64_t alloc(uint64_t size, uint64_t align, void **cpu) {
+    offset_ = (offset_ + align - 1) & ~(align - 1);
+    if (!cur_ || offset_ + size > cur_.length) {
+      cur_ = q_->acquire_chunk(size);
+      used_.push_back(cur_);
+      offset_ = 0;
+    }
+    *cpu = (uint8_t *)cur_.contents + offset_;
+    uint64_t gpu = cur_.gpuAddress + offset_;
+    offset_ += size;
+    return gpu;
+  }
+
+private:
+  Queue *q_;
+  id<MTLBuffer> cur_ = nil;
+  uint64_t offset_ = 0;
+  std::vector<id<MTLBuffer>> used_;
+};
+
+// ---- command stream replay ----
+
+class Replayer {
+public:
+  Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up) : queue_(q), cb_(cb), up_(up) {}
+
+  void stream(const uint8_t *p, uint64_t size) {
+    // D3D12 makes resource states decay/promote at ExecuteCommandLists boundaries; every
+    // command list starts with a full barrier against earlier work on the queue. Coarse but
+    // correct; refined in M5. Graphics state does not carry over between command lists.
+    pending_after_ = MTLStageAll;
+    pending_before_ = MTLStageAll;
+    pending_vis_ = MTL4VisibilityOptionDevice;
+    gfx_ = {};
+
+    const uint8_t *end = p + size;
+    while (p < end) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(*h) || p + h->size > end) {
+        BERR("corrupt command stream (op %u size %u)", h->op, h->size);
+        break;
+      }
+      dispatch(h);
+      p += h->size;
+    }
+    end_encoder();
+  }
+
+private:
+  enum class Kind { None, Compute, Render };
+
+  struct GfxState {
+    GraphicsPipeline *pso = nullptr;
+    d3dmtl_cmd_set_pso pso_cmd = {};
+    d3dmtl_cmd_set_render_targets rts = {};
+    d3dmtl_cmd_set_viewports vps = {};
+    d3dmtl_cmd_set_scissors scs = {};
+    uint64_t root_args = 0;     // GPU address of the current top-level argument buffer copy
+    bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
+  };
+
+  void dispatch(const d3dmtl_cmd_header *h) {
+    switch (h->op) {
+    case D3DMTL_CMD_BARRIER: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
+      // M1: a barrier ends the encoder; the next encoder begins with a queue barrier.
+      end_encoder();
+      pending_after_ |= (MTLStages)c->after_stages;
+      pending_before_ |= (MTLStages)c->before_stages;
+      pending_vis_ |= (MTL4VisibilityOptions)c->visibility;
+      break;
+    }
+    case D3DMTL_CMD_CLEAR_RTV: clear_rtv(reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)); break;
+    case D3DMTL_CMD_COPY_BUFFER: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_copy_buffer *>(h);
+      [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->src) sourceOffset:c->src_offset
+                       toBuffer:borrow<id<MTLBuffer>>(c->dst) destinationOffset:c->dst_offset size:c->size];
+      break;
+    }
+    case D3DMTL_CMD_COPY_TEX_TO_BUF: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
+      [compute() copyFromTexture:borrow<id<MTLTexture>>(c->texture) sourceSlice:c->slice sourceLevel:c->level
+                    sourceOrigin:MTLOriginMake(c->x, c->y, c->z) sourceSize:MTLSizeMake(c->width, c->height, c->depth)
+                        toBuffer:borrow<id<MTLBuffer>>(c->buffer) destinationOffset:c->buffer_offset
+          destinationBytesPerRow:c->bytes_per_row destinationBytesPerImage:c->bytes_per_image];
+      break;
+    }
+    case D3DMTL_CMD_COPY_BUF_TO_TEX: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
+      [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->buffer) sourceOffset:c->buffer_offset
+              sourceBytesPerRow:c->bytes_per_row sourceBytesPerImage:c->bytes_per_image
+                     sourceSize:MTLSizeMake(c->width, c->height, c->depth)
+                      toTexture:borrow<id<MTLTexture>>(c->texture) destinationSlice:c->slice
+               destinationLevel:c->level destinationOrigin:MTLOriginMake(c->x, c->y, c->z)];
+      break;
+    }
+    case D3DMTL_CMD_COPY_TEX_TO_TEX: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_tex *>(h);
+      [compute() copyFromTexture:borrow<id<MTLTexture>>(c->src) sourceSlice:c->src_slice sourceLevel:c->src_level
+                    sourceOrigin:MTLOriginMake(c->src_x, c->src_y, c->src_z)
+                      sourceSize:MTLSizeMake(c->width, c->height, c->depth)
+                       toTexture:borrow<id<MTLTexture>>(c->dst) destinationSlice:c->dst_slice
+                destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, c->dst_z)];
+      break;
+    }
+    case D3DMTL_CMD_SET_PSO: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
+      gfx_.pso = reinterpret_cast<GraphicsPipeline *>((uintptr_t)c->pso);
+      gfx_.pso_cmd = *c;
+      gfx_.pso_dirty = true;
+      break;
+    }
+    case D3DMTL_CMD_SET_RENDER_TARGETS:
+      gfx_.rts = *reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
+      gfx_.rts_dirty = true;
+      break;
+    case D3DMTL_CMD_SET_VIEWPORTS:
+      gfx_.vps = *reinterpret_cast<const d3dmtl_cmd_set_viewports *>(h);
+      gfx_.vps_dirty = true;
+      break;
+    case D3DMTL_CMD_SET_SCISSORS:
+      gfx_.scs = *reinterpret_cast<const d3dmtl_cmd_set_scissors *>(h);
+      gfx_.scs_dirty = true;
+      break;
+    case D3DMTL_CMD_SET_ROOT_ARGS: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+      void *cpu = nullptr;
+      gfx_.root_args = up_.alloc(std::max<uint32_t>(c->size, 16), 16, &cpu);
+      memset(cpu, 0, std::max<uint32_t>(c->size, 16));
+      memcpy(cpu, c + 1, c->size);
+      break;
+    }
+    case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h)); break;
+    default:
+      BERR("unknown command op %u", h->op);
+      break;
+    }
+  }
+
+  void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
+    end_encoder();
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    id<MTLTexture> tex = borrow<id<MTLTexture>>(c->texture);
+    pass.colorAttachments[0].texture = tex;
+    pass.colorAttachments[0].level = c->level;
+    if (tex.textureType == MTLTextureType3D)
+      pass.colorAttachments[0].depthPlane = c->slice;
+    else
+      pass.colorAttachments[0].slice = c->slice;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(c->color[0], c->color[1], c->color[2], c->color[3]);
+    if (c->num_rects)
+      BERR("ClearRenderTargetView with rects is not implemented; clearing the whole view");
+    id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+    apply_pending_barrier(enc);
+    [enc endEncoding];
+  }
+
+  // Size of the first bound render target, for default viewports and scissor clamping.
+  bool rt_size(uint32_t *w, uint32_t *h) {
+    for (uint32_t i = 0; i < gfx_.rts.num_rts; i++) {
+      if (gfx_.rts.rt[i].texture) {
+        id<MTLTexture> t = borrow<id<MTLTexture>>(gfx_.rts.rt[i].texture);
+        *w = std::max<uint32_t>(1, (uint32_t)t.width >> gfx_.rts.rt[i].level);
+        *h = std::max<uint32_t>(1, (uint32_t)t.height >> gfx_.rts.rt[i].level);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool begin_render_pass() {
+    end_encoder();
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    bool any = false;
+    for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++) {
+      const d3dmtl_rt_binding &b = gfx_.rts.rt[i];
+      if (!b.texture) continue;
+      id<MTLTexture> t = borrow<id<MTLTexture>>(b.texture);
+      pass.colorAttachments[i].texture = t;
+      pass.colorAttachments[i].level = b.level;
+      if (t.textureType == MTLTextureType3D) pass.colorAttachments[i].depthPlane = b.slice;
+      else pass.colorAttachments[i].slice = b.slice;
+      pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
+      pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+      any = true;
+    }
+    if (!any) {
+      BERR("draw without a render target (depth-only passes come with DSV support)");
+      return false;
+    }
+    render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
+    kind_ = Kind::Render;
+    apply_pending_barrier(render_);
+    [render_ setArgumentTable:queue_->args atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    gfx_.rts_dirty = false;
+    gfx_.pso_dirty = gfx_.vps_dirty = gfx_.scs_dirty = true; // state does not survive encoders
+    return true;
+  }
+
+  void draw(const d3dmtl_cmd_draw *c) {
+    if (!gfx_.pso) { BERR("draw without a pipeline state"); return; }
+    if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return;
+    uint32_t w = 1, h = 1;
+    rt_size(&w, &h);
+
+    if (gfx_.pso_dirty) {
+      [render_ setRenderPipelineState:gfx_.pso->pso];
+      [render_ setCullMode:(MTLCullMode)gfx_.pso_cmd.cull_mode];
+      [render_ setFrontFacingWinding:(MTLWinding)gfx_.pso_cmd.winding];
+      [render_ setTriangleFillMode:(MTLTriangleFillMode)gfx_.pso_cmd.fill_mode];
+      [render_ setDepthClipMode:(MTLDepthClipMode)gfx_.pso_cmd.depth_clip_mode];
+      gfx_.pso_dirty = false;
+    }
+    if (gfx_.vps_dirty) {
+      MTLViewport vp[D3DMTL_MAX_VIEWPORTS];
+      uint32_t n = std::min<uint32_t>(gfx_.vps.count, D3DMTL_MAX_VIEWPORTS);
+      for (uint32_t i = 0; i < n; i++) {
+        const float *v = gfx_.vps.vp[i];
+        vp[i] = (MTLViewport){v[0], v[1], v[2], v[3], v[4], v[5]};
+      }
+      if (!n) { vp[0] = (MTLViewport){0, 0, (double)w, (double)h, 0, 1}; n = 1; }
+      [render_ setViewports:vp count:n];
+      gfx_.vps_dirty = false;
+    }
+    if (gfx_.scs_dirty) {
+      // D3D12 rects may exceed the target; Metal requires them inside it.
+      MTLScissorRect sr[D3DMTL_MAX_VIEWPORTS];
+      uint32_t n = std::min<uint32_t>(gfx_.scs.count, D3DMTL_MAX_VIEWPORTS);
+      for (uint32_t i = 0; i < n; i++) {
+        const int32_t *r = gfx_.scs.rect[i];
+        int32_t l = std::clamp<int32_t>(r[0], 0, w), t = std::clamp<int32_t>(r[1], 0, h);
+        int32_t rr = std::clamp<int32_t>(r[2], l, w), b = std::clamp<int32_t>(r[3], t, h);
+        sr[i] = (MTLScissorRect){(NSUInteger)l, (NSUInteger)t, (NSUInteger)(rr - l), (NSUInteger)(b - t)};
+      }
+      if (!n) { sr[0] = (MTLScissorRect){0, 0, w, h}; n = 1; }
+      [render_ setScissorRects:sr count:n];
+      gfx_.scs_dirty = false;
+    }
+
+    // Root arguments and MSC's draw parameters. Metal 4 has no setVertexBytes: both live in
+    // upload memory and are bound by address; the encoder snapshots the table at the draw.
+    if (!gfx_.root_args) {
+      void *cpu = nullptr;
+      gfx_.root_args = up_.alloc(16, 16, &cpu);
+      memset(cpu, 0, 16);
+    }
+    void *cpu = nullptr;
+    uint64_t params = up_.alloc(32, 16, &cpu);
+    uint32_t *dp = static_cast<uint32_t *>(cpu);
+    dp[0] = c->vertex_count;   // IRRuntimeDrawArgument
+    dp[1] = c->instance_count;
+    dp[2] = c->start_vertex;
+    dp[3] = c->start_instance;
+    *reinterpret_cast<uint16_t *>(dp + 4) = 0; // kIRNonIndexedDraw
+    [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint];
+    [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+    [queue_->args setAddress:params + 16 atIndex:kIRArgumentBufferUniformsBindPoint];
+    [render_ drawPrimitives:(MTLPrimitiveType)c->primitive vertexStart:c->start_vertex vertexCount:c->vertex_count
+              instanceCount:c->instance_count baseInstance:c->start_instance];
+  }
+
+  id<MTL4ComputeCommandEncoder> compute() {
+    if (kind_ != Kind::Compute) {
+      end_encoder();
+      compute_ = [cb_ computeCommandEncoder];
+      kind_ = Kind::Compute;
+      apply_pending_barrier(compute_);
+    }
+    return compute_;
+  }
+
+  void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
+    if (pending_after_) {
+      [enc barrierAfterQueueStages:pending_after_ beforeStages:pending_before_ visibilityOptions:pending_vis_];
+      pending_after_ = 0;
+      pending_before_ = 0;
+      pending_vis_ = MTL4VisibilityOptionNone;
+    }
+  }
+
+  void end_encoder() {
+    if (kind_ == Kind::Compute) [compute_ endEncoding];
+    if (kind_ == Kind::Render) [render_ endEncoding];
+    compute_ = nil;
+    render_ = nil;
+    kind_ = Kind::None;
+  }
+
+  Queue *queue_;
+  id<MTL4CommandBuffer> cb_;
+  Uploader &up_;
+  Kind kind_ = Kind::None;
+  id<MTL4ComputeCommandEncoder> compute_ = nil;
+  id<MTL4RenderCommandEncoder> render_ = nil;
+  GfxState gfx_;
+  MTLStages pending_after_ = 0, pending_before_ = 0;
+  MTL4VisibilityOptions pending_vis_ = MTL4VisibilityOptionNone;
+};
+
+// ---- calls ----
+
+uint32_t device_create(d3dmtl_device_create *a) {
+  if (a->abi_version != D3DMTL_ABI_VERSION) return D3DMTL_E_INVALIDARG;
+  id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
+  if (!mtl) return D3DMTL_E_FAIL;
+  if (![mtl supportsFamily:MTLGPUFamilyMetal4]) {
+    BERR("device %s does not support MTLGPUFamilyMetal4", mtl.name.UTF8String);
+    return D3DMTL_E_FAIL;
+  }
+  NSError *err = nil;
+  MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+  rsd.label = @"d3d12mtl device residency";
+  rsd.initialCapacity = 1024;
+  id<MTLResidencySet> rs = [mtl newResidencySetWithDescriptor:rsd error:&err];
+  if (!rs) {
+    BERR("newResidencySet: %s", err.localizedDescription.UTF8String);
+    return D3DMTL_E_FAIL;
+  }
+  id<MTL4Compiler> compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+  if (!compiler) {
+    BERR("newCompiler: %s", err.localizedDescription.UTF8String);
+    return D3DMTL_E_FAIL;
+  }
+  auto *d = new Device{};
+  d->mtl = mtl;
+  d->residency = rs;
+  d->compiler = compiler;
+  a->device = (d3dmtl_handle)(uintptr_t)d;
+  snprintf(a->name, sizeof(a->name), "%s", mtl.name.UTF8String);
+  a->recommended_working_set = mtl.recommendedMaxWorkingSetSize;
+  a->max_buffer_length = mtl.maxBufferLength;
+  a->supports_metal4 = 1;
+  a->argument_buffers_tier = (uint32_t)mtl.argumentBuffersSupport;
+  a->gpu_family_apple = 0;
+  for (int n = 10; n >= 1; n--)
+    if ([mtl supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) { a->gpu_family_apple = n; break; }
+  d->apple_family = a->gpu_family_apple;
+  BLOG("device %s, apple%u, Metal 4", a->name, a->gpu_family_apple);
+  return D3DMTL_OK;
+}
+
+uint32_t queue_create(d3dmtl_queue_create *a) {
+  Device *d = dev(a->device);
+  id<MTL4CommandQueue> q = [d->mtl newMTL4CommandQueue];
+  if (!q) return D3DMTL_E_FAIL;
+  [q addResidencySet:d->residency];
+  MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+  atd.maxBufferBindCount = 16;
+  NSError *err = nil;
+  id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
+  if (!args) {
+    BERR("newArgumentTable: %s", err.localizedDescription.UTF8String);
+    return D3DMTL_E_FAIL;
+  }
+  auto *Q = new Queue{};
+  Q->device = d;
+  Q->mtl = q;
+  Q->args = args;
+  Q->timeline = [d->mtl newSharedEvent];
+  Q->timeline.signaledValue = 0;
+  a->queue = (d3dmtl_handle)(uintptr_t)Q;
+  return D3DMTL_OK;
+}
+
+uint32_t queue_destroy(d3dmtl_handle_arg *a) {
+  Queue *q = que(a->handle);
+  if (!q) return D3DMTL_OK;
+  // Wait for the queue to drain so allocators and upload memory are not freed under the GPU.
+  [q->timeline waitUntilSignaledValue:q->submits timeoutMS:10000];
+  for (auto &c : q->chunks) q->device->remove(c.buf);
+  delete q;
+  return D3DMTL_OK;
+}
+
+uint32_t queue_submit(d3dmtl_queue_submit *a) {
+  Queue *q = que(a->queue);
+  std::lock_guard<std::mutex> g(q->lock);
+  id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+  id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
+  [cb beginCommandBufferWithAllocator:alloc];
+  {
+    Uploader up(q);
+    auto *streams = reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams);
+    for (uint32_t i = 0; i < a->count; i++) {
+      Replayer r(q, cb, up);
+      r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size);
+    }
+  } // Uploader returns its chunks tagged with this submit's timeline value
+  [cb endCommandBuffer];
+  q->device->commit_residency(); // after replay: upload chunks may have been created
+  id<MTL4CommandBuffer> cbs[] = {cb};
+  [q->mtl commit:cbs count:1];
+  q->submits++;
+  [q->mtl signalEvent:q->timeline value:q->submits];
+  q->allocators.push_back({alloc, q->submits});
+  return D3DMTL_OK;
+}
+
+uint32_t queue_signal(d3dmtl_queue_event *a) {
+  Queue *q = que(a->queue);
+  std::lock_guard<std::mutex> g(q->lock);
+  [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  return D3DMTL_OK;
+}
+
+uint32_t queue_wait(d3dmtl_queue_event *a) {
+  Queue *q = que(a->queue);
+  std::lock_guard<std::mutex> g(q->lock);
+  [q->mtl waitForEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  return D3DMTL_OK;
+}
+
+uint32_t buffer_create(d3dmtl_buffer_create *a) {
+  Device *d = dev(a->device);
+  MTLResourceOptions opts = MTLResourceHazardTrackingModeUntracked |
+      (a->storage == D3DMTL_STORAGE_SHARED ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate);
+  id<MTLBuffer> b = [d->mtl newBufferWithLength:a->size options:opts];
+  if (!b) return D3DMTL_E_OUTOFMEMORY;
+  d->add(b);
+  a->gpu_address = b.gpuAddress;
+  a->cpu_address = a->storage == D3DMTL_STORAGE_SHARED ? (uint64_t)(uintptr_t)b.contents : 0;
+  a->buffer = retain(b);
+  return D3DMTL_OK;
+}
+
+uint32_t texture_create(d3dmtl_texture_create *a) {
+  Device *d = dev(a->device);
+  MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+  static const MTLTextureType kinds[] = {MTLTextureType1D, MTLTextureType1DArray, MTLTextureType2D,
+                                         MTLTextureType2DArray, MTLTextureType2DMultisample,
+                                         MTLTextureType2DMultisampleArray, MTLTextureType3D};
+  if (a->kind >= sizeof(kinds) / sizeof(kinds[0])) return D3DMTL_E_INVALIDARG;
+  td.textureType = kinds[a->kind];
+  td.pixelFormat = (MTLPixelFormat)a->pixel_format;
+  td.width = a->width;
+  td.height = a->height;
+  if (a->kind == D3DMTL_TEX_3D) td.depth = a->depth_or_array;
+  else td.arrayLength = a->depth_or_array;
+  td.mipmapLevelCount = a->mip_levels;
+  td.sampleCount = a->sample_count ? a->sample_count : 1;
+  MTLTextureUsage usage = 0;
+  if (a->usage & D3DMTL_TEX_USAGE_SHADER_READ) usage |= MTLTextureUsageShaderRead;
+  if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
+  if (a->usage & D3DMTL_TEX_USAGE_RENDER_TARGET) usage |= MTLTextureUsageRenderTarget;
+  td.usage = usage;
+  td.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
+  td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+  if (!t) return D3DMTL_E_OUTOFMEMORY;
+  d->add(t);
+  a->resource_id = t.gpuResourceID._impl;
+  a->texture = retain(t);
+  return D3DMTL_OK;
+}
+
+uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
+  if (!a->resource) return D3DMTL_OK;
+  dev(a->device)->remove(borrow<id<MTLAllocation>>(a->resource));
+  release(a->resource);
+  return D3DMTL_OK;
+}
+
+uint32_t event_create(d3dmtl_event_create *a) {
+  id<MTLSharedEvent> e = [dev(a->device)->mtl newSharedEvent];
+  if (!e) return D3DMTL_E_FAIL;
+  e.signaledValue = a->initial_value;
+  a->event = retain(e);
+  return D3DMTL_OK;
+}
+
+uint32_t event_value(d3dmtl_event_op *a) {
+  a->value = borrow<id<MTLSharedEvent>>(a->event).signaledValue;
+  return D3DMTL_OK;
+}
+
+uint32_t event_signal_cpu(d3dmtl_event_op *a) {
+  borrow<id<MTLSharedEvent>>(a->event).signaledValue = a->value;
+  return D3DMTL_OK;
+}
+
+uint32_t event_wait_cpu(d3dmtl_event_op *a) {
+  id<MTLSharedEvent> e = borrow<id<MTLSharedEvent>>(a->event);
+  uint64_t timeout = a->timeout_ms;
+  if (timeout == UINT64_MAX) {
+    while (![e waitUntilSignaledValue:a->value timeoutMS:1000]) {}
+    return D3DMTL_OK;
+  }
+  return [e waitUntilSignaledValue:a->value timeoutMS:timeout] ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
+}
+
+} // namespace
+
+extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
+  @autoreleasepool {
+    switch (code) {
+    case D3DMTL_CALL_DEVICE_CREATE: return device_create((d3dmtl_device_create *)params);
+    case D3DMTL_CALL_DEVICE_DESTROY: delete dev(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
+    case D3DMTL_CALL_QUEUE_CREATE: return queue_create((d3dmtl_queue_create *)params);
+    case D3DMTL_CALL_QUEUE_DESTROY: return queue_destroy((d3dmtl_handle_arg *)params);
+    case D3DMTL_CALL_QUEUE_SUBMIT: return queue_submit((d3dmtl_queue_submit *)params);
+    case D3DMTL_CALL_QUEUE_SIGNAL: return queue_signal((d3dmtl_queue_event *)params);
+    case D3DMTL_CALL_QUEUE_WAIT: return queue_wait((d3dmtl_queue_event *)params);
+    case D3DMTL_CALL_BUFFER_CREATE: return buffer_create((d3dmtl_buffer_create *)params);
+    case D3DMTL_CALL_TEXTURE_CREATE: return texture_create((d3dmtl_texture_create *)params);
+    case D3DMTL_CALL_RESOURCE_DESTROY: return resource_destroy((d3dmtl_resource_destroy *)params);
+    case D3DMTL_CALL_EVENT_CREATE: return event_create((d3dmtl_event_create *)params);
+    case D3DMTL_CALL_EVENT_DESTROY: release(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
+    case D3DMTL_CALL_EVENT_VALUE: return event_value((d3dmtl_event_op *)params);
+    case D3DMTL_CALL_EVENT_SIGNAL_CPU: return event_signal_cpu((d3dmtl_event_op *)params);
+    case D3DMTL_CALL_EVENT_WAIT_CPU: return event_wait_cpu((d3dmtl_event_op *)params);
+    case D3DMTL_CALL_ROOTSIG_CREATE: return rootsig_create((d3dmtl_rootsig_create *)params);
+    case D3DMTL_CALL_ROOTSIG_DESTROY: return rootsig_destroy((d3dmtl_handle_arg *)params);
+    case D3DMTL_CALL_PSO_CREATE_GRAPHICS: return pso_create_graphics((d3dmtl_graphics_pso_create *)params);
+    case D3DMTL_CALL_PSO_DESTROY: return pso_destroy((d3dmtl_handle_arg *)params);
+    case D3DMTL_CALL_ADAPTER_INFO: return adapter_info((d3dmtl_device_create *)params);
+    case D3DMTL_CALL_SWAPCHAIN_CREATE: return swapchain_create((d3dmtl_swapchain_create *)params);
+    case D3DMTL_CALL_SWAPCHAIN_DESTROY: return swapchain_destroy((d3dmtl_handle_arg *)params);
+    case D3DMTL_CALL_SWAPCHAIN_RESIZE: return swapchain_resize((d3dmtl_swapchain_resize *)params);
+    case D3DMTL_CALL_SWAPCHAIN_PRESENT: return swapchain_present((d3dmtl_swapchain_present *)params);
+    default: BERR("unknown call %u", code); return D3DMTL_E_INVALIDARG;
+    }
+  }
+}
