@@ -60,6 +60,7 @@ struct SwapChain {
   // the last one when the swap chain goes away. Proves what reached the window (tests only).
   id<MTLBuffer> probe;
   uint64_t probe_done_at = 0;
+  uint64_t presents = 0;
   Queue *probe_queue = nullptr;
 };
 
@@ -246,6 +247,7 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   q->allocators.push_back({alloc, q->submits});
   S->probe_queue = q;
   S->probe_done_at = q->submits;
+  if (++S->presents % 600 == 1) BLOG("present #%llu (%ux%u)", (unsigned long long)S->presents, S->width, S->height);
   return D3DMTL_OK;
 }
 

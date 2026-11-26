@@ -136,6 +136,15 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   return v.id;
 }
 
+d3dmtl_handle Resource::view_handle(uint32_t fmt, uint32_t type, uint32_t level, uint32_t slice) {
+  if (!view_id(fmt, type, level, 1, slice, 1)) return 0;
+  std::lock_guard<std::mutex> g(views_lock_);
+  uint32_t key[6] = {fmt, type, level, 1, slice, 1};
+  for (auto &v : views_)
+    if (!memcmp(v.key, key, sizeof(key))) return v.handle;
+  return 0;
+}
+
 bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t count, bool writable, uint64_t *id,
                           uint32_t *elem_off) {
   // Cached like texture views; the key marks buffer views with type 0xffffffff.

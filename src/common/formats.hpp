@@ -90,7 +90,10 @@ constexpr uint32_t Invalid = 0, UChar4 = 3, UChar2Normalized = 7, UChar4Normaliz
                    UShort4Normalized = 21, Short2Normalized = 22, Short4Normalized = 24, Half2 = 25, Half4 = 27,
                    Float = 28, Float2 = 29, Float3 = 30, Float4 = 31, Int = 32, Int2 = 33, Int3 = 34, Int4 = 35,
                    UInt = 36, UInt2 = 37, UInt3 = 38, UInt4 = 39, UInt1010102Normalized = 41,
-                   UChar4Normalized_BGRA = 42, Half = 53, FloatRG11B10 = 54;
+                   UChar4Normalized_BGRA = 42, Half = 53, FloatRG11B10 = 54, UChar2 = 1, Char2 = 4, Char4 = 6,
+                   Char2Normalized = 10, Char4Normalized = 12, UShort2 = 13, UShort4 = 15, Short2 = 16, Short4 = 18,
+                   UChar = 45, Char = 46, UCharNormalized = 47, CharNormalized = 48, UShort = 49, Short = 50,
+                   UShortNormalized = 51, ShortNormalized = 52;
 } // namespace d3d12mtl::mtlvtx
 
 // MTLTextureType raw values (asserted in backend.mm).

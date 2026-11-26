@@ -188,6 +188,8 @@ public:
   uint64_t view_id(uint32_t pixel_format, uint32_t texture_type, uint32_t level_start, uint32_t level_count,
                    uint32_t slice_start, uint32_t slice_count);
   uint32_t texture_type() const { return texture_type_; }
+  // Handle of a texture view (for RTVs/DSVs in another format); 0 when the texture itself fits.
+  d3dmtl_handle view_handle(uint32_t pixel_format, uint32_t texture_type, uint32_t level, uint32_t slice);
   // Typed buffer view: MTLResourceID of a texture-buffer view and the element offset MSC adds.
   bool typed_view(uint32_t pixel_format, uint32_t element_size, uint64_t first, uint32_t count, bool writable,
                   uint64_t *resource_id, uint32_t *element_offset);

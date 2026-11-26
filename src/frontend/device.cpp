@@ -123,6 +123,23 @@ uint32_t vertex_format(DXGI_FORMAT f) {
   case DXGI_FORMAT_B8G8R8A8_UNORM: return v::UChar4Normalized_BGRA;
   case DXGI_FORMAT_R10G10B10A2_UNORM: return v::UInt1010102Normalized;
   case DXGI_FORMAT_R11G11B10_FLOAT: return v::FloatRG11B10;
+  case DXGI_FORMAT_R8G8B8A8_SNORM: return v::Char4Normalized;
+  case DXGI_FORMAT_R8G8B8A8_SINT: return v::Char4;
+  case DXGI_FORMAT_R8G8_UINT: return v::UChar2;
+  case DXGI_FORMAT_R8G8_SINT: return v::Char2;
+  case DXGI_FORMAT_R8G8_SNORM: return v::Char2Normalized;
+  case DXGI_FORMAT_R16G16_UINT: return v::UShort2;
+  case DXGI_FORMAT_R16G16B16A16_UINT: return v::UShort4;
+  case DXGI_FORMAT_R16G16_SINT: return v::Short2;
+  case DXGI_FORMAT_R16G16B16A16_SINT: return v::Short4;
+  case DXGI_FORMAT_R8_UINT: return v::UChar;
+  case DXGI_FORMAT_R8_SINT: return v::Char;
+  case DXGI_FORMAT_R8_UNORM: return v::UCharNormalized;
+  case DXGI_FORMAT_R8_SNORM: return v::CharNormalized;
+  case DXGI_FORMAT_R16_UINT: return v::UShort;
+  case DXGI_FORMAT_R16_SINT: return v::Short;
+  case DXGI_FORMAT_R16_UNORM: return v::UShortNormalized;
+  case DXGI_FORMAT_R16_SNORM: return v::ShortNormalized;
   default: return 0;
   }
 }
@@ -252,8 +269,18 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource,
       d->level = pDesc->Texture3D.MipSlice; d->slice = pDesc->Texture3D.FirstWSlice; break;
     default: break;
     }
-    if (pDesc->Format != DXGI_FORMAT_UNKNOWN && format_info(pDesc->Format).mtl != r->mtl_format())
-      D3D12MTL_ERR("RTV with a format that differs from its resource needs a texture view (not yet)");
+    // A render target view in another format (typically the sRGB twin): render into a texture
+    // view of that one level and slice instead.
+    uint32_t fmt = pDesc->Format != DXGI_FORMAT_UNKNOWN ? format_info(pDesc->Format).mtl : r->mtl_format();
+    if (fmt && fmt != r->mtl_format()) {
+      uint32_t type = r->texture_type() == mtltex::Type3D ? mtltex::Type3D : mtltex::Type2D;
+      if (d3dmtl_handle v = r->view_handle(fmt, type, d->level, type == mtltex::Type3D ? 0 : d->slice)) {
+        d->texture = v;
+        d->level = 0;
+        if (type != mtltex::Type3D) d->slice = 0;
+        d->mtl_format = fmt;
+      }
+    }
   }
 }
 

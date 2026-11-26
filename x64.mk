@@ -58,8 +58,10 @@ $(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
 	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/dxgi/dxgi.cpp src/dxgi/dxgi.def
 	$(WINEBUILD) --builtin $@
 
-$(SO):
+# The unix library comes from wine.mk; always ask it (it rebuilds only what changed).
+$(SO): FORCE
 	$(MAKE) -f wine.mk $@
+FORCE:
 
 # x86-64 test programs: they link mingw's own d3d12/dxgi import libraries, like a game would.
 $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)

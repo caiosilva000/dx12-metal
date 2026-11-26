@@ -65,6 +65,13 @@ static_assert(vx::UInt == MTLVertexFormatUInt && vx::UInt2 == MTLVertexFormatUIn
 static_assert(vx::UInt4 == MTLVertexFormatUInt4 && vx::UInt1010102Normalized == MTLVertexFormatUInt1010102Normalized);
 static_assert(vx::UChar4Normalized_BGRA == MTLVertexFormatUChar4Normalized_BGRA && vx::Half == MTLVertexFormatHalf);
 static_assert(vx::FloatRG11B10 == MTLVertexFormatFloatRG11B10);
+static_assert(vx::UChar2 == MTLVertexFormatUChar2 && vx::Char2 == MTLVertexFormatChar2 && vx::Char4 == MTLVertexFormatChar4);
+static_assert(vx::Char2Normalized == MTLVertexFormatChar2Normalized && vx::Char4Normalized == MTLVertexFormatChar4Normalized);
+static_assert(vx::UShort2 == MTLVertexFormatUShort2 && vx::UShort4 == MTLVertexFormatUShort4 && vx::Short2 == MTLVertexFormatShort2);
+static_assert(vx::Short4 == MTLVertexFormatShort4 && vx::UChar == MTLVertexFormatUChar && vx::Char == MTLVertexFormatChar);
+static_assert(vx::UCharNormalized == MTLVertexFormatUCharNormalized && vx::CharNormalized == MTLVertexFormatCharNormalized);
+static_assert(vx::UShort == MTLVertexFormatUShort && vx::Short == MTLVertexFormatShort);
+static_assert(vx::UShortNormalized == MTLVertexFormatUShortNormalized && vx::ShortNormalized == MTLVertexFormatShortNormalized);
 static_assert(MTLIndexTypeUInt16 == 0 && MTLIndexTypeUInt32 == 1);
 namespace tx = d3d12mtl::mtltex;
 static_assert(tx::Type1D == MTLTextureType1D && tx::Type1DArray == MTLTextureType1DArray && tx::Type2D == MTLTextureType2D);
