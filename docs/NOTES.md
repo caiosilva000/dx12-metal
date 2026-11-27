@@ -4,6 +4,46 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — UAV clears without CPU fills: frame generation's CPU cost gone (16.1 → 1.7 ms per present)
+
+**Symptom.** Lies of P with FSR 3 frame generation showed 45.1 fps, but only ~22.5 of those
+frames were rendered (29.0 with FG off). The replay thread spent 3.5 s of every 5 s encoding.
+
+**Cause** (`sample` of the game process): 208 of 300 samples in the submit thread were in
+`clear_uav_impl` → `pattern_block`. The function filled the clear pattern into upload memory
+4-16 bytes at a time, one `memcpy` each, per depth plane. FSR 3's frame interpolation clears
+full-screen RGBA32 textures every frame: 1920x1200x16 bytes is 2.3 M `memcpy` calls and a 36 MB
+upload per clear.
+
+**Fix** (`backend.mm`):
+- **Zero clears of textures** (most clears) copy from a device-wide all-zero buffer
+  (`Device::zeros`). It only grows, and old copies stay alive. There is no upload and no CPU fill.
+- **Other patterns** are written once and then doubled (log2 n `memcpy` calls).
+- Buffers keep `fillBuffer` (one-byte patterns) or the copy loop.
+- Tried and dropped: clearing RT-capable textures with a render pass (`MTLLoadActionClear`). It
+  passed the new unit test, but with frame generation on, every displayed frame lost its
+  textures (flat, blurry walls, a green cast). The cause was not found. The code is kept behind
+  `D3D12MTL_PASS_CLEAR=1`.
+
+**Measured** (Lies of P, same save and spot, 1920x1200, FSR 3 Quality, watchdog on, 0 GPU errors):
+
+| | presented fps | CPU in submits per present | replay CPU per 5 s |
+|---|---|---|---|
+| FG on, before | 45.1 | 16.1 ms | 3546 ms |
+| FG on, after | 45.3 | 1.7 ms | 347 ms |
+| FG off, after | 28.9 | 3.4 ms (was 9.3) | — |
+
+- Frame generation is now limited by the GPU. Its interpolation and optical flow cost about 8 ms
+  per rendered frame on the M1 Pro (rendered rate 28.9 → ~22.6), so 45 fps are shown.
+- The CPU saving also helps without FG: 9.3 → 3.4 ms of submit CPU per frame, which leaves room
+  for the game thread.
+- New test: `m3_formats` part 3b, a zero UAV clear of a 2-slice RGBA32F texture after a
+  non-zero clear.
+- Also: the per-call "typed buffer view" log line is now limited to the first 50 (UE creates
+  ~110 per second).
+
+---
+
 ## 2026-11-28 — Geometry shaders run (MSC emulation on mesh pipelines): Lies of P's lights cast shadows
 
 **Why some objects looked too bright in Lies of P.** It was not shader precision. About 380 of its
@@ -47,7 +87,7 @@ blocked the light.
   - 0 placeholders (was at least 20 logged) and 0 GPU errors.
   - The lantern now shadows the character and the pillar.
   - Light shafts and haze appear around the lantern.
-  - 31.7 → 29.0 fps at 1728x1117, for the shadows and fog D3DMetal also renders.
+  - 31.7 → 29.0 fps at 1920x1200 (the game's full-screen setting), for the shadows and fog D3DMetal also renders.
 - Run under a watchdog: the game is killed at the first GPU error, or after 45 s with no present.
 - Expedition 33 (FSR Quality + SSGI, same save): 9 GS pipelines, 0 GPU errors, 33.0-33.2 fps
   (33.2 before).

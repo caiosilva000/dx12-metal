@@ -579,32 +579,75 @@ private:
   }
 
   // Upload memory holding `bytes` bytes of the repeated pattern.
+  // The pattern is written once and then doubled (log2(bytes) copies): a per-element loop cost
+  // ~30 ms of CPU per frame for the 1920x1200 RGBA32 clears of FSR 3 frame generation.
   void pattern_block(const d3dmtl_cmd_clear_uav *c, uint64_t bytes, id<MTLBuffer> *buf, uint64_t *off) {
     void *cpu = nullptr;
     up_.alloc_in(bytes, 16, &cpu, buf, off);
     auto *p = static_cast<uint8_t *>(cpu);
     uint32_t ps = std::max<uint32_t>(1, std::min<uint32_t>(c->pattern_size, 16));
-    for (uint64_t i = 0; i < bytes; i += ps) memcpy(p + i, c->pattern, (size_t)std::min<uint64_t>(ps, bytes - i));
+    uint64_t have = std::min<uint64_t>(ps, bytes);
+    memcpy(p, c->pattern, (size_t)have);
+    while (have < bytes) {
+      uint64_t n = std::min(have, bytes - have);
+      memcpy(p + have, p, (size_t)n);
+      have += n;
+    }
+  }
+
+  // A zero UAV clear of a texture that can be a render target (d3d12mtl gives every writable
+  // colour texture that usage): a render pass that clears it, no upload at all.
+  bool clear_texture_by_pass(const d3dmtl_cmd_clear_uav *c, id<MTLTexture> tex) {
+    if (!(tex.usage & MTLTextureUsageRenderTarget)) return false;
+    for (uint32_t i = 0; i < std::min<uint32_t>(c->pattern_size, 16); i++)
+      if (c->pattern[i]) return false;
+    switch (tex.pixelFormat) {
+    case MTLPixelFormatDepth16Unorm: case MTLPixelFormatDepth32Float: case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth24Unorm_Stencil8: case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8: case MTLPixelFormatX24_Stencil8:
+      return false;
+    default: break;
+    }
+    end_encoder();
+    bool is3d = tex.textureType == MTLTextureType3D;
+    uint32_t layers = is3d ? c->depth : std::max<uint32_t>(1, c->num_slices);
+    for (uint32_t l = 0; l < layers; l++) {
+      MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+      pass.colorAttachments[0].texture = tex;
+      pass.colorAttachments[0].level = c->level;
+      if (is3d)
+        pass.colorAttachments[0].depthPlane = l;
+      else
+        pass.colorAttachments[0].slice = c->first_slice + l;
+      pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+      pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+      pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+      id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+      apply_pending_barrier(enc);
+      [enc endEncoding];
+    }
+    return true;
   }
 
   void clear_uav(const d3dmtl_cmd_clear_uav *c) {
-    clear_uav_impl(c);
+    if (!clear_uav_impl(c)) return; // cleared by a render pass: the next encoder's queue barrier orders it
     // Commands of one Metal 4 encoder run unordered; a clear must land before what follows it
     // (D3D12 orders back-to-back clears and the work after them on the same queue in practice).
     const MTLStages st = MTLStageDispatch | MTLStageBlit;
     [compute() barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
   }
 
-  void clear_uav_impl(const d3dmtl_cmd_clear_uav *c) {
+  // Returns whether the clear went into the compute encoder.
+  bool clear_uav_impl(const d3dmtl_cmd_clear_uav *c) {
     uint32_t ps = std::max<uint32_t>(1, std::min<uint32_t>(c->pattern_size, 16));
     if (!c->is_texture) {
-      if (!c->size) return;
+      if (!c->size) return false;
       id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
       bool same = true;
       for (uint32_t i = 1; i < ps; i++) same &= c->pattern[i] == c->pattern[0];
       if (same) {
         [compute() fillBuffer:dst range:NSMakeRange(c->offset, c->size) value:c->pattern[0]];
-        return;
+        return true;
       }
       uint64_t block = std::min<uint64_t>(c->size, (1u << 20) / ps * ps);
       id<MTLBuffer> src = nil;
@@ -613,19 +656,28 @@ private:
       for (uint64_t done = 0; done < c->size; done += block)
         [compute() copyFromBuffer:src sourceOffset:off toBuffer:dst destinationOffset:c->offset + done
                              size:std::min<uint64_t>(block, c->size - done)];
-      return;
+      return true;
     }
     id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dst);
+    static const bool pass_clear = getenv("D3D12MTL_PASS_CLEAR") != nullptr; // wrong frames with FSR 3 frame generation
+    if (pass_clear && clear_texture_by_pass(c, tex)) return false;
     uint64_t row = (uint64_t)c->width * ps, plane = row * c->height;
-    // One depth plane at a time keeps the upload small for 3D textures.
+    // One depth plane at a time keeps the upload small for 3D textures. Zero clears (most of
+    // them) copy from the device's zero buffer instead: no upload and no CPU fill.
     id<MTLBuffer> src = nil;
     uint64_t off = 0;
-    pattern_block(c, plane, &src, &off);
+    bool zero = true;
+    for (uint32_t i = 0; i < ps; i++) zero &= c->pattern[i] == 0;
+    if (zero)
+      src = queue_->device->zeros(plane);
+    else
+      pattern_block(c, plane, &src, &off);
     for (uint32_t s = 0; s < std::max<uint32_t>(1, c->num_slices); s++)
       for (uint32_t z = 0; z < c->depth; z++)
         [compute() copyFromBuffer:src sourceOffset:off sourceBytesPerRow:row sourceBytesPerImage:plane
                        sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:tex
                  destinationSlice:c->first_slice + s destinationLevel:c->level destinationOrigin:MTLOriginMake(0, 0, z)];
+    return true;
   }
 
   void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
@@ -2090,8 +2142,10 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
          (unsigned long long)a->offset);
     return D3DMTL_E_INVALIDARG;
   }
-  BLOG("typed buffer view: format %u, offset %llu, alignment %lu -> view at %llu + %u elements", a->pixel_format,
-       (unsigned long long)a->offset, (unsigned long)align, (unsigned long long)base, elem_off);
+  static std::atomic<int> logged{0};
+  if (logged++ < 50) // UE creates these every frame
+    BLOG("typed buffer view: format %u, offset %llu, alignment %lu -> view at %llu + %u elements", a->pixel_format,
+         (unsigned long long)a->offset, (unsigned long)align, (unsigned long long)base, elem_off);
   a->resource_id = t.gpuResourceID._impl;
   a->element_offset = elem_off;
   a->view = retain(t);

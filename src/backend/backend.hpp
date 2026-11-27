@@ -47,6 +47,24 @@ struct Device {
   id<MTLSharedEvent> zero_event;
   uint64_t zero_serial = 0;
 
+  // All-zero buffer, the source of zero UAV clears of textures (copies, no upload). It only
+  // grows; replaced buffers stay alive (in-flight copies may read them).
+  std::mutex zero_buf_lock;
+  id<MTLBuffer> zero_buf;
+  std::vector<id<MTLBuffer>> zero_bufs_old;
+  id<MTLBuffer> zeros(uint64_t bytes) {
+    std::lock_guard<std::mutex> g(zero_buf_lock);
+    if (!zero_buf || zero_buf.length < bytes) {
+      if (zero_buf) zero_bufs_old.push_back(zero_buf);
+      uint64_t size = std::max<uint64_t>(bytes, 1u << 20);
+      size = (size + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
+      zero_buf = [mtl newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+      memset(zero_buf.contents, 0, size);
+      add(zero_buf);
+    }
+    return zero_buf;
+  }
+
   void add(id<MTLAllocation> a) {
     std::lock_guard<std::mutex> g(residency_lock);
     [residency addAllocation:a];

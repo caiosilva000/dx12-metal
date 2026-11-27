@@ -256,6 +256,49 @@ int main() {
     buf->Release();
   }
 
+  // ---- 3b. zero UAV clear of a texture after a non-zero one (the render-pass clear path) ----
+  {
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 32, 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    ID3D12Resource *tex = nullptr;
+    HR(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&tex));
+    D3D12_DESCRIPTOR_HEAP_DESC chd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    ID3D12DescriptorHeap *cpu_heap = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&chd, __uuidof(ID3D12DescriptorHeap), (void **)&cpu_heap));
+    g.dev->CreateUnorderedAccessView(tex, nullptr, nullptr, cpu_start(cpu_heap));
+    g.begin();
+    const FLOAT one[4] = {1, 2, 3, 4}, zero[4] = {};
+    D3D12_GPU_DESCRIPTOR_HANDLE none = {};
+    g.list->ClearUnorderedAccessViewFloat(none, cpu_start(cpu_heap), tex, one, 0, nullptr);
+    g.list->ClearUnorderedAccessViewFloat(none, cpu_start(cpu_heap), tex, zero, 0, nullptr);
+    D3D12_RESOURCE_BARRIER tb = transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &tb);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[2] = {};
+    g.dev->GetCopyableFootprints(&td, 0, 2, 0, fp, nullptr, nullptr, nullptr);
+    for (UINT sl = 0; sl < 2; sl++) {
+      D3D12_TEXTURE_COPY_LOCATION tdst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      tdst.PlacedFootprint = fp[sl];
+      D3D12_TEXTURE_COPY_LOCATION tsrc = {tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      tsrc.SubresourceIndex = sl;
+      g.list->CopyTextureRegion(&tdst, 0, 0, 0, &tsrc, nullptr);
+    }
+    g.submit_and_wait();
+    uint8_t *mm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&mm));
+    UINT bad = 0;
+    for (UINT sl = 0; sl < 2; sl++)
+      for (UINT y = 0; y < 32; y++) {
+        const float *row = reinterpret_cast<const float *>(mm + fp[sl].Offset + y * fp[sl].Footprint.RowPitch);
+        for (UINT x = 0; x < 64 * 4; x++) bad += row[x] != 0.0f;
+      }
+    CHECK(bad == 0, "zero UAV clear of a 2-slice RGBA32F texture after a non-zero clear: %u non-zero values", bad);
+    readback->Unmap(0, nullptr);
+    cpu_heap->Release();
+    tex->Release();
+  }
+
   // ---- 4. video-frame upload: B8G8R8A8_TYPELESS texture, YUY2 bytes, round trip ----
   {
     const UINT W = 960, H = 16;
