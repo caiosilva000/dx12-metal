@@ -1,0 +1,156 @@
+// M4 deferred clears (a clear becomes the next render pass's load action).
+//  1. ClearRenderTargetView red, then a draw into the left half only (viewport): left = tint,
+//     right = red (the clear must survive where nothing is drawn).
+//  2. ClearRenderTargetView blue, then CopyTextureRegion (no draw): blue (pending clear flushed).
+//  3. ClearDepthStencilView 0 then a draw at z = 0 with LESS: nothing passes, colour stays the
+//     red clear; ClearDepthStencilView 1: the draw passes.
+//  4. Two clears of the same target before a draw: the second wins.
+#include "test_common.hpp"
+#include "triangle_ps.h"
+#include "triangle_vs.h"
+
+int main() {
+  Gpu g;
+  HR(g.init());
+  D3D12_ROOT_PARAMETER rp = {};
+  rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  rp.Constants = {0, 0, 4};
+  ID3D12RootSignature *root = make_root_signature(g.dev, {1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = root;
+  pd.VS = {triangle_vs, triangle_vs_len};
+  pd.PS = {triangle_ps, triangle_ps_len};
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pd.SampleMask = ~0u;
+  pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pd.NumRenderTargets = 1;
+  pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  pd.SampleDesc.Count = 1;
+  ID3D12PipelineState *pso = nullptr;
+  HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso));
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC dpd = pd;
+  dpd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+  dpd.DepthStencilState.DepthEnable = TRUE;
+  dpd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+  dpd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+  ID3D12PipelineState *dpso = nullptr;
+  HR(g.dev->CreateGraphicsPipelineState(&dpd, __uuidof(ID3D12PipelineState), (void **)&dpso));
+
+  const UINT W = 32, H = 16;
+  D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  ID3D12Resource *rt = nullptr;
+  HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&rt));
+  D3D12_RESOURCE_DESC dd = td;
+  dd.Format = DXGI_FORMAT_D32_FLOAT;
+  dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  ID3D12Resource *ds = nullptr;
+  HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&ds));
+  D3D12_DESCRIPTOR_HEAP_DESC rh = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  ID3D12DescriptorHeap *rheap = nullptr, *dheap = nullptr;
+  HR(g.dev->CreateDescriptorHeap(&rh, __uuidof(ID3D12DescriptorHeap), (void **)&rheap));
+  D3D12_DESCRIPTOR_HEAP_DESC dh = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+  HR(g.dev->CreateDescriptorHeap(&dh, __uuidof(ID3D12DescriptorHeap), (void **)&dheap));
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rheap), dsv = cpu_start(dheap);
+  g.dev->CreateRenderTargetView(rt, nullptr, rtv);
+  g.dev->CreateDepthStencilView(ds, nullptr, dsv);
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+  UINT64 total = 0;
+  g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
+  ID3D12Resource *readback = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+
+  auto read = [&](UINT x, UINT y, uint8_t out[4]) {
+    uint8_t *m = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&m));
+    memcpy(out, m + fp.Offset + y * fp.Footprint.RowPitch + x * 4, 4);
+    readback->Unmap(0, nullptr);
+  };
+  auto copy_out = [&]() {
+    D3D12_RESOURCE_BARRIER b = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION src = {rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    b = transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    g.list->ResourceBarrier(1, &b);
+  };
+  const float red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1}, green_tint[4] = {0, 1, 0, 1};
+  auto draw_left = [&](ID3D12PipelineState *p, bool depth) {
+    g.list->SetPipelineState(p);
+    g.list->SetGraphicsRootSignature(root);
+    g.list->SetGraphicsRoot32BitConstants(0, 4, green_tint, 0);
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, depth ? &dsv : nullptr);
+    D3D12_VIEWPORT vp = {0, 0, W / 2.0f, (float)H, 0, 1};
+    D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
+    g.list->RSSetViewports(1, &vp);
+    g.list->RSSetScissorRects(1, &sc);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->DrawInstanced(3, 1, 0, 0);
+  };
+  uint8_t l[4], r[4];
+
+  // 1.
+  g.begin();
+  g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
+  draw_left(pso, false);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  read(28, 8, r);
+  CHECK(l[0] == 0 && l[1] == 255 && r[0] == 255 && r[1] == 0,
+        "clear then a draw into the left half: left %u,%u,%u right %u,%u,%u (want green, red)", l[0], l[1], l[2], r[0], r[1],
+        r[2]);
+
+  // 2.
+  g.begin();
+  g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+  copy_out();
+  g.submit_and_wait();
+  read(28, 8, r);
+  CHECK(r[2] == 255 && r[0] == 0, "clear then a copy, no draw: %u,%u,%u (want blue)", r[0], r[1], r[2]);
+
+  // 3.
+  g.begin();
+  g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
+  g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
+  draw_left(dpso, true);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  CHECK(l[0] == 255 && l[1] == 0, "depth cleared to 0, draw at z 0 with LESS: %u,%u,%u (want red: nothing drawn)", l[0], l[1],
+        l[2]);
+  g.begin();
+  g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+  draw_left(dpso, true);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  CHECK(l[1] == 255 && l[0] == 0, "depth cleared to 1, draw at z 0 with LESS: %u,%u,%u (want green)", l[0], l[1], l[2]);
+
+  // 4.
+  g.begin();
+  g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
+  g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+  draw_left(pso, false);
+  copy_out();
+  g.submit_and_wait();
+  read(28, 8, r);
+  CHECK(r[2] == 255 && r[0] == 0, "two clears before a draw: right half %u,%u,%u (want blue)", r[0], r[1], r[2]);
+
+  readback->Release();
+  rheap->Release();
+  dheap->Release();
+  ds->Release();
+  rt->Release();
+  dpso->Release();
+  pso->Release();
+  root->Release();
+  g.release();
+  return finish("m4_clears");
+}

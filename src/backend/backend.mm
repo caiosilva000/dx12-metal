@@ -139,6 +139,7 @@ private:
 struct SubmitSummary {
   uint32_t draws = 0, dispatches = 0, indirect = 0;
   uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0, merged_barriers = 0;
+  uint32_t deferred_clears = 0; // clears that became a render pass's load action
   std::vector<const Pipeline *> psos;
   void use(const Pipeline *p) {
     if (!p || psos.size() >= 64) return;
@@ -383,6 +384,7 @@ public:
       dispatch(h);
       p += h->size;
     }
+    flush_clears();
     end_encoder();
   }
 
@@ -412,6 +414,7 @@ private:
   };
 
   void dispatch(const d3dmtl_cmd_header *h) {
+    if (!pclears_.empty() && !keeps_pending_clears(h)) flush_clears();
     switch (h->op) {
     case D3DMTL_CMD_BARRIER: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
@@ -680,7 +683,87 @@ private:
     return true;
   }
 
+  // Deferred clears. On a tile-based GPU a clear as its own render pass writes the whole target
+  // to memory, and the pass that draws next reads it all back. A whole-view, single-slice clear
+  // is kept pending instead: the next render pass that binds that exact attachment clears it as
+  // its load action (in tile memory). Anything else that could touch the target first (copies,
+  // dispatches, a pass that does not bind it, the end of the command list) encodes the pending
+  // clears as before. D3D12MTL_NO_DEFER_CLEAR=1 turns it off.
+  struct PendingClear {
+    bool depth;
+    d3dmtl_cmd_clear_rtv rtv;
+    d3dmtl_cmd_clear_dsv dsv;
+  };
+  std::vector<PendingClear> pclears_;
+
+  static bool defer_clears() {
+    static const bool on = getenv("D3D12MTL_NO_DEFER_CLEAR") == nullptr;
+    return on;
+  }
+
+  // Commands that cannot read or write a render target before the next pass begins.
+  bool keeps_pending_clears(const d3dmtl_cmd_header *h) const {
+    switch (h->op) {
+    case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_CLEAR_RTV: case D3DMTL_CMD_CLEAR_DSV: case D3DMTL_CMD_SET_PSO:
+    case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
+    case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
+    case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
+    case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: // begin_render_pass takes or flushes them
+      return true;
+    case D3DMTL_CMD_EXECUTE_INDIRECT:
+      return reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind != D3DMTL_EI_DISPATCH;
+    default:
+      return false;
+    }
+  }
+
+  void flush_clears() {
+    std::vector<PendingClear> list;
+    list.swap(pclears_);
+    for (auto &pc : list) {
+      if (pc.depth) clear_dsv_slice(&pc.dsv);
+      else clear_rtv_slice(&pc.rtv, pc.rtv.slice);
+    }
+  }
+
+  void defer(const PendingClear &pc) {
+    // A later clear of the same attachment replaces an earlier pending one.
+    for (auto it = pclears_.begin(); it != pclears_.end(); ++it) {
+      bool same = it->depth == pc.depth &&
+                  (pc.depth ? it->dsv.dsv.texture == pc.dsv.dsv.texture && it->dsv.dsv.level == pc.dsv.dsv.level &&
+                                  it->dsv.dsv.slice == pc.dsv.dsv.slice
+                            : it->rtv.texture == pc.rtv.texture && it->rtv.level == pc.rtv.level && it->rtv.slice == pc.rtv.slice);
+      if (same) {
+        if (pc.depth) { // depth-only then stencil-only clears combine
+          PendingClear m = pc;
+          if (!(pc.dsv.flags & D3DMTL_CLEAR_DEPTH) && (it->dsv.flags & D3DMTL_CLEAR_DEPTH)) {
+            m.dsv.flags |= D3DMTL_CLEAR_DEPTH;
+            m.dsv.depth = it->dsv.depth;
+          }
+          if (!(pc.dsv.flags & D3DMTL_CLEAR_STENCIL) && (it->dsv.flags & D3DMTL_CLEAR_STENCIL)) {
+            m.dsv.flags |= D3DMTL_CLEAR_STENCIL;
+            m.dsv.stencil = it->dsv.stencil;
+          }
+          pclears_.erase(it);
+          pclears_.push_back(m);
+          return;
+        }
+        pclears_.erase(it);
+        break;
+      }
+    }
+    pclears_.push_back(pc);
+  }
+
   void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
+    if (defer_clears() && !c->num_rects && c->layers <= 1) {
+      if (kind_ == Kind::Render) end_encoder(); // the next draw starts a new pass that clears
+      PendingClear pc = {};
+      pc.rtv = *c;
+      defer(pc);
+      return;
+    }
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->layers); l++) clear_rtv_slice(c, c->slice + l);
   }
 
@@ -705,6 +788,14 @@ private:
   }
 
   void clear_dsv(const d3dmtl_cmd_clear_dsv *c) {
+    if (defer_clears() && c->dsv.layers <= 1) {
+      if (kind_ == Kind::Render) end_encoder();
+      PendingClear pc = {};
+      pc.depth = true;
+      pc.dsv = *c;
+      defer(pc);
+      return;
+    }
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->dsv.layers); l++) {
       d3dmtl_cmd_clear_dsv one = *c;
       one.dsv.slice = c->dsv.slice + l;
@@ -784,6 +875,40 @@ private:
   bool begin_render_pass() {
     end_encoder();
     pass_uav_ = false;
+    // Pending clears of this pass's attachments become its load actions; the others are
+    // encoded now, before anything in the pass can sample them.
+    const PendingClear *rt_clear[D3DMTL_MAX_RTS] = {};
+    const PendingClear *ds_clear = nullptr;
+    std::vector<PendingClear> taken;
+    if (!pclears_.empty()) {
+      taken.reserve(pclears_.size());
+      std::vector<PendingClear> rest;
+      for (auto &pc : pclears_) {
+        bool used = false;
+        if (pc.depth) {
+          const d3dmtl_rt_binding &b = gfx_.rts.dsv;
+          used = b.texture && b.texture == pc.dsv.dsv.texture && b.level == pc.dsv.dsv.level &&
+                 b.slice == pc.dsv.dsv.slice && b.layers <= 1;
+        } else {
+          for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS && !used; i++) {
+            const d3dmtl_rt_binding &b = gfx_.rts.rt[i];
+            used = b.texture && b.texture == pc.rtv.texture && b.level == pc.rtv.level && b.slice == pc.rtv.slice &&
+                   b.layers <= 1;
+          }
+        }
+        (used ? taken : rest).push_back(pc);
+      }
+      pclears_.swap(rest);
+      flush_clears();
+      for (auto &pc : taken) {
+        if (pc.depth) { ds_clear = &pc; continue; }
+        for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
+          if (gfx_.rts.rt[i].texture == pc.rtv.texture && gfx_.rts.rt[i].level == pc.rtv.level &&
+              gfx_.rts.rt[i].slice == pc.rtv.slice)
+            rt_clear[i] = &pc;
+      }
+      sum_->deferred_clears += (uint32_t)taken.size();
+    }
     hoist_ei_prepass();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     bool any = false;
@@ -797,6 +922,11 @@ private:
       else pass.colorAttachments[i].slice = b.slice;
       pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
       pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+      if (rt_clear[i]) {
+        const float *col = rt_clear[i]->rtv.color;
+        pass.colorAttachments[i].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[i].clearColor = MTLClearColorMake(col[0], col[1], col[2], col[3]);
+      }
       any = true;
     }
     if (gfx_.rts.dsv.texture) {
@@ -806,12 +936,20 @@ private:
       pass.depthAttachment.slice = gfx_.rts.dsv.slice;
       pass.depthAttachment.loadAction = MTLLoadActionLoad;
       pass.depthAttachment.storeAction = MTLStoreActionStore;
+      if (ds_clear && (ds_clear->dsv.flags & D3DMTL_CLEAR_DEPTH)) {
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.clearDepth = ds_clear->dsv.depth;
+      }
       if (gfx_.rts.dsv_has_stencil) {
         pass.stencilAttachment.texture = t;
         pass.stencilAttachment.level = gfx_.rts.dsv.level;
         pass.stencilAttachment.slice = gfx_.rts.dsv.slice;
         pass.stencilAttachment.loadAction = MTLLoadActionLoad;
         pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        if (ds_clear && (ds_clear->dsv.flags & D3DMTL_CLEAR_STENCIL) && ds_clear->dsv.has_stencil) {
+          pass.stencilAttachment.loadAction = MTLLoadActionClear;
+          pass.stencilAttachment.clearStencil = ds_clear->dsv.stencil;
+        }
       }
       any = true;
     }
@@ -1672,12 +1810,12 @@ bool profile_on() {
 void profile_record(double gpu_s, const SubmitSummary &s) {
   static std::mutex m;
   static double total = 0, worst = 0, t0 = 0;
-  static uint64_t n = 0, enc = 0, renc = 0, bar = 0, draws = 0, disp = 0, ei = 0, eic = 0;
+  static uint64_t n = 0, enc = 0, renc = 0, bar = 0, draws = 0, disp = 0, ei = 0, eic = 0, dclr = 0;
   static std::string worst_what;
   std::lock_guard<std::mutex> g(m);
   if (gpu_s < 0 || gpu_s > 100) gpu_s = 0;
   total += gpu_s; n++; enc += s.encoders; renc += s.render_encoders; bar += s.barriers; draws += s.draws;
-  disp += s.dispatches; ei += s.indirect; eic += s.ei_commands;
+  disp += s.dispatches; ei += s.indirect; eic += s.ei_commands; dclr += s.deferred_clears;
   // D3D12MTL_PROFILE_MS=<ms>: also log every submit slower than that (what the GPU time goes to).
   static const double slow_ms = getenv("D3D12MTL_PROFILE_MS") ? atof(getenv("D3D12MTL_PROFILE_MS")) : 0;
   if (slow_ms > 0 && gpu_s * 1000 >= slow_ms) {
@@ -1707,11 +1845,11 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
     BLOG("profile: render passes ended by%s", why.c_str());
   }
   BLOG("profile %.1fs: %llu submits, GPU %.1f ms busy (%.0f%%), %llu encoders (%llu render), %llu barriers, %llu draws, "
-       "%llu dispatches, %llu ExecuteIndirect (%llu commands); slowest submit %.1f ms: %s",
+       "%llu dispatches, %llu ExecuteIndirect (%llu commands), %llu clears as load actions; slowest submit %.1f ms: %s",
        now - t0, (unsigned long long)n, total * 1000, 100 * total / (now - t0), (unsigned long long)enc,
        (unsigned long long)renc, (unsigned long long)bar, (unsigned long long)draws, (unsigned long long)disp,
-       (unsigned long long)ei, (unsigned long long)eic, worst * 1000, worst_what.c_str());
-  total = worst = 0; n = enc = renc = bar = draws = disp = ei = eic = 0; t0 = now;
+       (unsigned long long)ei, (unsigned long long)eic, (unsigned long long)dclr, worst * 1000, worst_what.c_str());
+  total = worst = 0; n = enc = renc = bar = draws = disp = ei = eic = dclr = 0; t0 = now;
 }
 
 std::mutex summaries_lock;
