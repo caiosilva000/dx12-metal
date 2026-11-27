@@ -30,6 +30,13 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   read indirect arguments before they were written. Any future barrier work must give internal
   encoders explicit pending barriers first.
 - The indirect-argument filter now also drops draws whose vertex x instance count exceeds 2^28.
+- FSR: `CurrentSelectedUpscaler=FSR` gave 13.9 fps with a green cast and tiled pattern; the game
+  then rewrote the value as `FFXFSR4TemporalUpscaling` (QualityMode 2), and starting with that the
+  game quits right after its first frame (twice, no crash report). The 13.9 fps run may not have
+  used FSR at all. Back to TSR. XeSS not tried.
+- Official minimum spec (GTX 1660 / RX 5600 XT) is 1080p Low 30 fps; recommended RTX 3070 for
+  1080p High 60. The M1 Pro's 16-core GPU is about a GTX 1660 in raw compute, so 1080p native
+  Medium-High 30-40 fps is beyond the hardware even with zero translation cost.
 - **msync: not used (decision with the user: keep fsync).** marzent/wine-msync targets Wine 9 /
   CrossOver 22-23 and does not apply to the runtime's Wine 11 (66-98 rejected hunks; Wine 11
   reworked synchronisation). The runtime's fsync already waits in user space through macOS's
