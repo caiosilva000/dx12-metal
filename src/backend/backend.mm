@@ -15,6 +15,8 @@
 #include <map>
 #include <cstring>
 #include <unistd.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <atomic>
 
 using namespace d3d12mtl::backend;
@@ -1711,7 +1713,22 @@ void zero_new_textures(Device *d) {
   if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
 }
 
+// The game's render (RHI) thread submits; if macOS gives it a low QoS it can land on efficiency
+// cores and every submit costs ~2x CPU. D3D12MTL_QOS=0 leaves the thread alone; otherwise the
+// submitting thread asks for user-interactive QoS once (logged with what it had before).
+static void raise_submit_thread_qos() {
+  static thread_local bool done = false;
+  if (done) return;
+  done = true;
+  qos_class_t before = qos_class_self();
+  static const bool off = getenv("D3D12MTL_QOS") && atoi(getenv("D3D12MTL_QOS")) == 0;
+  int rc = off ? -1 : pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+  BLOG("submit thread %p: QoS was %#x, %s", (void *)pthread_self(), (unsigned)before,
+       off ? "left alone" : rc == 0 ? "now user-interactive" : "raise failed");
+}
+
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
+  raise_submit_thread_qos();
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
