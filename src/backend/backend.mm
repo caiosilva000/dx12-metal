@@ -327,6 +327,20 @@ void peek_present_impl() {
 
 bool sync_all();
 std::atomic<uint32_t> g_pass_end_by[64];
+// D3D12MTL_SKIP=<name>|<name>... (debugging): draws and dispatches of pipelines whose names contain
+// one of them are skipped, to find which one keeps the GPU busy until a timeout.
+bool skipped(const Pipeline *p) {
+  static const char *env = getenv("D3D12MTL_SKIP");
+  if (!env || !p) return false;
+  for (const char *q = env; *q;) {
+    const char *e = strchr(q, '|');
+    std::string tok(q, e ? (size_t)(e - q) : strlen(q));
+    if (!tok.empty() && p->name.find(tok) != std::string::npos) return true;
+    if (!e) break;
+    q = e + 1;
+  }
+  return false;
+}
 // D3D12MTL_PASS_MERGE=1 (experiment, off by default): render passes go on across barriers that
 // cannot touch their output. Measured: no gain in Expedition 33 (its splits are real target changes).
 bool pass_merge() {
@@ -791,7 +805,7 @@ private:
   // a draw needs except its parameters.
   bool prepare_draw() {
     if (!gfx_.pso) { BERR("draw without a pipeline state"); return false; }
-    if (gfx_.pso->placeholder) return false;
+    if (gfx_.pso->placeholder || skipped(gfx_.pso)) return false;
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
     uint32_t w = 1, h = 1;
     rt_size(&w, &h);
@@ -1087,7 +1101,7 @@ private:
     }
 
     if (dispatch) {
-      if (cmp_.pso && cmp_.pso->placeholder) return;
+      if (cmp_.pso && (cmp_.pso->placeholder || skipped(cmp_.pso))) return;
       if (!cmp_.pso || !cmp_.pso->compute) { BERR("ExecuteIndirect dispatch without a compute pipeline"); return; }
       id<MTL4ComputeCommandEncoder> enc = compute();
       if (cmp_.pso_dirty) {
@@ -1141,7 +1155,7 @@ private:
 
   void dispatch_compute(const d3dmtl_cmd_dispatch *c) {
     peek_after_draw_ = false;
-    if (cmp_.pso && cmp_.pso->placeholder) return;
+    if (cmp_.pso && (cmp_.pso->placeholder || skipped(cmp_.pso))) return;
     sum_->dispatches++;
     sum_->use(cmp_.pso);
     if (!cmp_.pso || !cmp_.pso->compute) { BERR("dispatch without a compute pipeline state"); return; }
@@ -1193,11 +1207,15 @@ private:
   }
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
-    // Metal 4 runs encoders of one command buffer concurrently unless a barrier orders them.
-    // D3D12 orders some work without an application barrier (a clear and the draws that follow
-    // on the same render target, render-target writes between passes), so every encoder after
-    // the first of a command list waits for the earlier ones. Coarse; refined in M5.
-    if (encoders_ > 0) {
+    // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
+    // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
+    // draws that follow on the same render target, render-target writes between passes), and work
+    // of an earlier ExecuteCommandLists (or an earlier list of the same call) is complete before the
+    // next one starts: resources decay to COMMON and are promoted again without barriers, which
+    // Unreal relies on. So every encoder waits for all earlier work of the queue, the first of a
+    // command list included (it did not until 2026-11-27: intermittent GPU timeouts and garbage
+    // in Expedition 33 that went away whenever the GPU ran slower). Coarse; refined in M5.
+    {
       pending_after_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
       pending_before_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
       pending_vis_ |= MTL4VisibilityOptionDevice;
@@ -1458,6 +1476,8 @@ id<MTLComputePipelineState> ei_prepare_pipeline(Device *d) {
   return pso;
 }
 
+void reap_graves(Device *d);
+
 uint32_t queue_create(d3dmtl_queue_create *a) {
   Device *d = dev(a->device);
   id<MTL4CommandQueue> q = [d->mtl newMTL4CommandQueue];
@@ -1485,6 +1505,10 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   d->add(Q->ei_stats);
   Q->timeline = [d->mtl newSharedEvent];
   Q->timeline.signaledValue = 0;
+  {
+    std::lock_guard<std::mutex> g(d->grave_lock);
+    d->queues.push_back(Q);
+  }
   a->queue = (d3dmtl_handle)(uintptr_t)Q;
   return D3DMTL_OK;
 }
@@ -1495,6 +1519,12 @@ uint32_t queue_destroy(d3dmtl_handle_arg *a) {
   // Wait for the queue to drain so allocators and upload memory are not freed under the GPU.
   [q->timeline waitUntilSignaledValue:q->submits timeoutMS:10000];
   for (auto &c : q->chunks) q->device->remove(c.buf);
+  {
+    std::lock_guard<std::mutex> g(q->device->grave_lock);
+    auto &v = q->device->queues;
+    v.erase(std::remove(v.begin(), v.end(), q), v.end());
+  }
+  reap_graves(q->device);
   delete q;
   return D3DMTL_OK;
 }
@@ -1568,6 +1598,8 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
 std::mutex summaries_lock;
 std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 
+void dump_ei(Queue *q, uint64_t first, uint64_t last);
+void dump_notes(Queue *q, uint64_t submit);
 MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
   MTL4CommitOptions *o = [MTL4CommitOptions new];
   uint64_t submit = q->submits + 1;
@@ -1589,6 +1621,8 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     }
     BERR("GPU error on queue %p submit %llu: %s (code %ld), GPU time %.3f s; %s", (void *)q, (unsigned long long)submit,
          fb.error.localizedDescription.UTF8String, (long)fb.error.code, fb.GPUEndTime - fb.GPUStartTime, what.c_str());
+    dump_ei(q, submit, submit);
+    dump_notes(q, submit);
   }];
   return o;
 }
@@ -1692,6 +1726,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   [q->mtl signalEvent:q->timeline value:q->submits];
   q->allocators.push_back({alloc, q->submits});
   q->trim_chunks();
+  reap_graves(q->device);
   if (sync_all()) [q->timeline waitUntilSignaledValue:q->submits timeoutMS:20000];
   if (trace_sync_impl()) BLOG("queue %p submit %llu (%u lists)", (void *)q, (unsigned long long)q->submits, a->count);
   return D3DMTL_OK;
@@ -1710,6 +1745,32 @@ void note_sync(Queue *q, uint64_t event, uint64_t value, bool wait) {
 }
 extern std::mutex summaries_lock;
 extern std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
+// The biggest ExecuteIndirect workloads of submits [first, last] (as the GPU pre-pass saw them).
+void dump_ei(Queue *q, uint64_t first, uint64_t last) {
+  if (!q->ei_stats) return;
+  const uint32_t *st = (const uint32_t *)q->ei_stats.contents;
+  std::vector<std::pair<uint32_t, uint32_t>> big;
+  for (uint32_t i = 0; i < Queue::kEiSlots; i++)
+    if (q->ei_info[i].submit >= first && q->ei_info[i].submit <= last) big.push_back({st[i * 4], i});
+  std::sort(big.rbegin(), big.rend());
+  for (size_t j = 0; j < big.size() && j < 8; j++) {
+    uint32_t i = big[j].second;
+    const auto &e = q->ei_info[i];
+    BERR("    indirect in submit %llu: pso #%u kind %u, max work %u (%s), active %u of %u, dropped %u",
+         (unsigned long long)e.submit, e.pso, e.kind, st[i * 4], e.kind == 2 ? "thread groups" : "vertices x instances",
+         st[i * 4 + 1], e.max_count, st[i * 4 + 2]);
+  }
+}
+
+// The queue's recorded signals and waits just before one of its submits.
+void dump_notes(Queue *q, uint64_t submit) {
+  std::lock_guard<std::mutex> g(g_sync_lock);
+  for (auto &n : g_sync_notes)
+    if (n.q == q && n.submits_then + 3 >= submit && n.submits_then < submit)
+      BERR("    before it: queue %s event %llx %s %llu (after submit %llu)", n.wait ? "waits for" : "signals",
+           (unsigned long long)n.event, n.wait ? ">=" : "=", (unsigned long long)n.value, (unsigned long long)n.submits_then);
+}
+
 void dump_sync(uint64_t event) {
   std::lock_guard<std::mutex> g(g_sync_lock);
   for (Queue *q : g_queues) {
@@ -1720,21 +1781,7 @@ void dump_sync(uint64_t event) {
       auto it = summaries.find({q, k});
       if (it != summaries.end()) BERR("    stuck submit %llu: %s", (unsigned long long)k, it->second.substr(0, 900).c_str());
     }
-    // The biggest ExecuteIndirect workloads of the stuck submits (as the GPU pre-pass saw them).
-    if (q->ei_stats) {
-      const uint32_t *st = (const uint32_t *)q->ei_stats.contents;
-      std::vector<std::pair<uint32_t, uint32_t>> big;
-      for (uint32_t i = 0; i < Queue::kEiSlots; i++)
-        if (q->ei_info[i].submit > done && q->ei_info[i].submit <= done + 2) big.push_back({st[i * 4], i});
-      std::sort(big.rbegin(), big.rend());
-      for (size_t j = 0; j < big.size() && j < 8; j++) {
-        uint32_t i = big[j].second;
-        const auto &e = q->ei_info[i];
-        BERR("    indirect in submit %llu: pso #%u kind %u, max work %u (%s), active %u of %u, dropped %u",
-             (unsigned long long)e.submit, e.pso, e.kind, st[i * 4], e.kind == 2 ? "thread groups" : "vertices x instances",
-             st[i * 4 + 1], e.max_count, st[i * 4 + 2]);
-      }
-    }
+    dump_ei(q, done + 1, done + 2);
   }
   for (auto &n : g_sync_notes)
     if (n.event == event || n.wait)
@@ -1756,7 +1803,17 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   note_sync(q, a->event, a->value, true);
-  [q->mtl waitForEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  id<MTLSharedEvent> ev = borrow<id<MTLSharedEvent>>(a->event);
+  // A GPU wait for a value nothing has signalled yet: if the signal comes late (from the CPU after
+  // seconds of pipeline compiles), Metal fails the waiting command buffers with a timeout.
+  if (ev.signaledValue < a->value) {
+    static std::atomic<int> n{0};
+    if (n++ < 50)
+      BLOG("queue %p waits (GPU) for event %llx >= %llu, now %llu, before its submit %llu", (void *)q,
+           (unsigned long long)a->event, (unsigned long long)a->value, (unsigned long long)ev.signaledValue,
+           (unsigned long long)q->submits + 1);
+  }
+  [q->mtl waitForEvent:ev value:a->value];
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
                          (unsigned long long)borrow<id<MTLSharedEvent>>(a->event).signaledValue);
   return D3DMTL_OK;
@@ -1837,10 +1894,36 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   return D3DMTL_OK;
 }
 
+// Frees the graves whose queues have finished the work submitted before the destroy.
+// Snapshots grow monotonically per queue, so the oldest graves finish first.
+void reap_graves(Device *d) {
+  std::lock_guard<std::mutex> g(d->grave_lock);
+  while (!d->graves.empty()) {
+    const Device::Grave &gr = d->graves.front();
+    bool done = true;
+    for (auto &w : gr.wait) {
+      if (std::find(d->queues.begin(), d->queues.end(), w.first) == d->queues.end()) continue; // queue gone
+      uint64_t target = std::min<uint64_t>(w.second, w.first->submits);
+      if (w.first->timeline.signaledValue < target) { done = false; break; }
+    }
+    if (!done) break;
+    d->remove(borrow<id<MTLAllocation>>(gr.h));
+    release(gr.h);
+    d->graves.pop_front();
+  }
+}
+
 uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
   if (!a->resource) return D3DMTL_OK;
-  dev(a->device)->remove(borrow<id<MTLAllocation>>(a->resource));
-  release(a->resource);
+  Device *d = dev(a->device);
+  {
+    std::lock_guard<std::mutex> g(d->grave_lock);
+    Device::Grave gr{a->resource, {}};
+    // +1: a submit may be encoding on another thread right now
+    for (Queue *q : d->queues) gr.wait.push_back({q, q->submits + 1});
+    d->graves.push_back(std::move(gr));
+  }
+  reap_graves(d);
   return D3DMTL_OK;
 }
 

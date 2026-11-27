@@ -4,6 +4,52 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — GPU timeouts fixed: deferred resource destruction (FSR now works)
+
+**Symptoms:**
+- With FSR selected, every run failed submit 22 at startup with `MTL4CommandQueueErrorTimeout`.
+  That submit held the first FSR upscale, and its GPU start time was 0, so it never ran.
+- Later frames then hit cascading timeouts: the Virtual Shadow Map / water submit took 1-7 s and
+  the skin cache took 229 ms per frame.
+- The picture was garbage: dark sky, noise, green dots.
+- Some TSR runs showed the same stalls while loading.
+- All of it went away under Metal shader validation, which slows the GPU and keeps things alive.
+
+**What it was not:**
+- Not indirect arguments. A new per-command workload record, printed on GPU errors and stalls,
+  showed the largest at 35k vertices.
+- Not null descriptors. The new test `tests/m3_null` checks that they read 0 without a fault.
+- Not long GPU waits on fences. A new log of unsatisfied waits showed none.
+
+**Cause:** `resource_destroy` removed the allocation from the residency set and released it at
+once. Windows (WDDM) keeps an allocation alive until the GPU has finished the work submitted
+before the release. Games and middleware rely on that: here, FidelityFX released resources right
+after ExecuteCommandLists. The GPU then touched memory that was gone.
+
+**Fix:** a destroyed resource goes to `Device::graves`, along with each queue's submit count at
+that moment (+1 for a submit being encoded on another thread). It is freed once every queue's
+timeline passes that point. The check runs on every destroy and every submit.
+
+**Result:**
+- FSR startup errors: 0 of 3 runs (they had been in every run).
+- FSR gameplay: 0 GPU errors, 33 fps, correct picture.
+
+**Also changed:**
+- The first encoder of every command list now waits for earlier queue work as well. Metal 4 does
+  not order command buffers, while D3D12 finishes one ExecuteCommandLists before the next.
+- `D3D12MTL_SKIP=<names>` skips pipelines by name, for bisecting.
+- GPU error reports list the queue's recent signals and waits.
+
+**Upscalers in Expedition 33** (Low, output 1920x1080, same save):
+
+| upscaler | mode | fps |
+|---|---|---|
+| TSR | native 100% | 21.1 |
+| TSR | Quality (the game uses 85%) | 23.7 |
+| FSR 3.1 | Quality (`CurrentSelectedUpscaler=FFXFSR4TemporalUpscaling`, mode 2, renders 1130x636) | 33-35 |
+
+XeSS was not tested, as the user asked. DLSS needs NVIDIA.
+
 ## 2026-11-27 — On-disk cache of Metal Shader Converter output
 
 Other ports point to the same fix:

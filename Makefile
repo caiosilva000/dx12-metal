@@ -21,7 +21,7 @@ FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pip
 BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -56,7 +56,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/texture_vs.h $(B)/shaders/texture_ps.h \
                   $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h \
                   $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h \
-                  $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h $(B)/shaders/stencilread_cs.h $(B)/shaders/vsread_vs.h $(B)/shaders/vsread_ps.h
+                  $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h $(B)/shaders/stencilread_cs.h $(B)/shaders/vsread_vs.h $(B)/shaders/vsread_ps.h $(B)/shaders/nullread_cs.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
 $(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
@@ -89,6 +89,7 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m3_compat
 	MTL_DEBUG_LAYER=1 $(B)/m3_indirect
 	MTL_DEBUG_LAYER=1 $(B)/m3_formats
+	MTL_DEBUG_LAYER=1 $(B)/m3_null
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp

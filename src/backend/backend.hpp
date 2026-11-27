@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ template <class T> d3dmtl_handle retain(T obj) { return (d3dmtl_handle)(uintptr_
 template <class T> T borrow(d3dmtl_handle h) { return (__bridge T)(void *)(uintptr_t)h; }
 inline void release(d3dmtl_handle h) { if (h) (void)(__bridge_transfer id)(void *)(uintptr_t)h; }
 
+struct Queue;
 struct Device {
   id<MTLDevice> mtl;
   id<MTL4Compiler> compiler;
@@ -51,6 +53,12 @@ struct Device {
     [residency removeAllocation:a];
     residency_dirty = true;
   }
+  // Destroyed resources stay alive (and resident) until every queue has finished the work submitted
+  // before the destroy, as Windows does: games release resources right after ExecuteCommandLists.
+  std::mutex grave_lock;
+  std::vector<Queue *> queues;
+  struct Grave { d3dmtl_handle h; std::vector<std::pair<Queue *, uint64_t>> wait; };
+  std::deque<Grave> graves;
   void commit_residency() {
     std::lock_guard<std::mutex> g(residency_lock);
     if (residency_dirty) {
