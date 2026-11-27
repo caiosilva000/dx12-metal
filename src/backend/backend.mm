@@ -1466,6 +1466,14 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
   if (gpu_s < 0 || gpu_s > 100) gpu_s = 0;
   total += gpu_s; n++; enc += s.encoders; renc += s.render_encoders; bar += s.barriers; draws += s.draws;
   disp += s.dispatches; ei += s.indirect; eic += s.ei_commands;
+  // D3D12MTL_PROFILE_MS=<ms>: also log every submit slower than that (what the GPU time goes to).
+  static const double slow_ms = getenv("D3D12MTL_PROFILE_MS") ? atof(getenv("D3D12MTL_PROFILE_MS")) : 0;
+  if (slow_ms > 0 && gpu_s * 1000 >= slow_ms) {
+    std::string w = s.str();
+    if (w.size() > 400) w.resize(400);
+    BLOG("profile: submit %.1f ms: %u enc (%u render), %u barriers, %s", gpu_s * 1000, s.encoders, s.render_encoders,
+         s.barriers, w.c_str());
+  }
   if (gpu_s > worst) {
     worst = gpu_s;
     worst_what = std::to_string(s.encoders) + " enc (" + std::to_string(s.render_encoders) + " render), " +

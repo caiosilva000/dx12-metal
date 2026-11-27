@@ -14,6 +14,15 @@ replayer scans ahead to the first command that would end the pass and runs the p
 indirect draws in it in one compute encoder before the pass (root arguments set in between are
 uploaded during the scan). Same image; 10.6 fps (95 ms frames), GPU 78% busy.
 
+Where the rest goes (`D3D12MTL_PROFILE_MS=3` logs every submit slower than 3 ms): Lumen screen
+probes ~22 ms, DOF/translucency/post ~16 ms, base pass ~14 ms, shadows ~7 ms per frame. In busier
+views (~9,400 indirect + 4,000 direct draws a frame, from Nanite's fallback meshes) the game is
+CPU-bound at ~3.6 fps with the GPU 41% busy; `sample` shows the time in the game's own x86 code
+under FEX, not in d3d12mtl. `sg.*` in Engine.ini has no effect (the game applies its own settings);
+`r.ViewDistanceScale=0.6` did not reduce draws; cheaper Lumen probes saved ~4 ms GPU but no fps.
+With UE's async compute on, 2 of 4 runs showed a tiled pattern and colour cast (Lumen); with
+`r.RDG.AsyncCompute=0` (now set by the Steam tool) none did, same fps.
+
 ## 2026-11-27 — Speckled characters: stencil SRVs read depth
 
 Characters were black/white noise. Pass-by-pass peeks showed scene colour, TSR and the tonemapper
