@@ -4,6 +4,59 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — What D3DMetal does by default; GPTK docs; WWDC26 session 357
+
+**D3DMetal** (`.../apple_gptk/external/D3DMetal.framework`, x86_64, symbols not stripped;
+`otool -tV`):
+- `D3DMDetectApplication()` matches the exe name against `ApplicationOverrides`, a per-game table:
+  Cyberpunk2077, HorizonZeroDawn, the TLOU games, Starfield, MonsterHunterWorld and others.
+  It also checks `re_chunk_000.pak`, `UnityPlayer.dll` and `ShaderDataDX12.bin`.
+- Every `*Win64-Shipping.exe`, i.e. every Unreal game, gets vendor 0x106B "Apple" plus a few
+  flags. We already report 0x106B.
+- Its option parser defaults are `D3DM_BOUNDS_CHECK=1`, `D3DM_FLUSH_POS_INF_TO_NAN=1`,
+  `D3DM_MIN_LOD_CLAMP=1`, `D3DM_LOD_BIAS=1`, `D3DM_POSITION_INVARIANCE=1` and
+  `D3DM_SAMPLE_NAN_TO_ZERO=1`. These are the MSC compatibility flags of the same names.
+
+**We now set the same MSC flags** (BoundsCheck, VertexPositionInfToNan, TextureMinLODClamp,
+SamplerLODBias, PositionInvariance, SampleNanToZero) plus ForceTextureArray:
+- Shader cache version 3. `D3D12MTL_COMPAT=<hex>` overrides the set.
+- The descriptors already carried min LOD and LOD bias in their metadata. The SRV min-LOD clamp
+  is now taken relative to the view's first mip.
+
+Results, FSR Quality, 4 runs:
+- 0 GPU errors.
+- No skin-cache "3.9 fps" state (it had shown in 2 of 5 runs before).
+- Slowest submit 11-18 ms.
+- 33-34 fps, or 21-22 fps when the game had rewritten `sg.ResolutionQuality=85`.
+- Correct picture.
+
+Warm launch: all 7650 shaders come from the cache.
+
+**apple/game-porting-toolkit** (docs and agent skills):
+- MSC `performance.md`: use the minimum compatibility flags a shader needs. Root signature
+  validation can be switched off after bring-up (compile time). Newer minimum GPU family and OS
+  give better code.
+- `managing-metal4-synchronization`:
+  - It carries a D3D12 state to producer/consumer stage table and the deferred-barrier pattern.
+  - "Metal 4 has no hazard tracking; encoders in one command buffer need barriers." We had
+    missed the first encoder of each list, now fixed.
+  - Performance ideas: pipeline reflection, to skip barriers for resources a PSO does not
+    touch, and **logical-to-physical colour attachment mapping**, to merge render passes that
+    write different subsets of the same attachments. Those are the base-pass splits we
+    measured; a candidate for later.
+- `residency.md`: a resource that is not in the residency set reads wrong with no error.
+
+**WWDC26 session 357, "Speedrun your game port with agentic coding":**
+- It covers the GPTK 4 Claude Code plugin
+  (`/plugin marketplace add apple/game-porting-toolkit`,
+  `/plugin install game-porting-skills@game-porting-toolkit`).
+- Metal Shader Converter: take argument-buffer offsets from
+  `IRRootSignatureGetResourceLocations`, which we do.
+- MetalFX: jitter in pixels, motion vector scale and sign, a starting mip bias.
+- macOS 27 has command-line GPU tools: `/usr/bin/gpucapture` (start/stop a capture of a
+  process) and `/usr/bin/gpudebug` (inspect a .gputrace: bindings, constants, resources,
+  dispatch sizes). Both are present on this Mac. They are the next tool for frame-level bugs.
+
 ## 2026-11-27 — Robust buffer access (MSC bounds checks) and wider zero-init
 
 Deferred destruction did not end the FSR-only trouble. Later runs still showed:

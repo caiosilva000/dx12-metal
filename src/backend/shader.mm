@@ -292,7 +292,7 @@ namespace {
 // D3D12MTL_CACHE_DIR), keyed by SHA-256 of everything that affects the output. Metal's own shader
 // cache then skips the GPU back-end compile for the same metallib. D3D12MTL_NO_SHADER_CACHE=1 turns
 // it off. Bump kCacheVersion when convert() changes what it asks MSC for.
-constexpr uint32_t kCacheVersion = 2; // 2: bounds checks
+constexpr uint32_t kCacheVersion = 3; // 2: bounds checks, 3: D3DMetal default flags
 
 const std::string &cache_dir() {
   static const std::string dir = [] {
@@ -391,7 +391,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   std::string cpath;
   if (!cache_dir().empty()) {
     std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
-                       "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) + "|stage " + std::to_string(want) + "|vin " +
+                       "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) +
+                       "|compat " + std::string(getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-") + "|stage " + std::to_string(want) + "|vin " +
                        std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
@@ -418,14 +419,22 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   // match the shader. With this flag every 1D/2D texture is a 2D array in the shader (cubes are
   // cube arrays, MS textures MS arrays), and descriptors always hold array views
   // (descriptors.cpp, array_view_type).
-  // Bounds checks: D3D12 buffer views are robust (reads past the view return 0, writes are
-  // dropped) and games rely on it. Without them an out-of-range write lands in whatever
-  // allocation follows; in Expedition 33 with FSR that showed up as intermittent garbage (dark
-  // noisy sky, a 229 ms skin-cache pass, VSM timeouts) that differed from run to run.
-  // D3D12MTL_NO_BOUNDS_CHECK=1 turns them off (experiments only).
-  static const bool no_bounds = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
-  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)((no_bounds ? 0 : IRCompatibilityFlagBoundsCheck) |
-                                                                    IRCompatibilityFlagForceTextureArray |
+  // The compatibility flags Apple's D3DMetal turns on by default (D3DM_BOUNDS_CHECK,
+  // D3DM_FLUSH_POS_INF_TO_NAN, D3DM_MIN_LOD_CLAMP, D3DM_LOD_BIAS, D3DM_POSITION_INVARIANCE,
+  // D3DM_SAMPLE_NAN_TO_ZERO all default to 1 in its option parser), plus ForceTextureArray:
+  // - bounds checks: D3D12 buffer views are robust (reads past the view return 0, writes are
+  //   dropped); without them out-of-range writes land in the next allocation (intermittent garbage,
+  //   230 ms skin-cache passes and VSM timeouts in Expedition 33 with FSR);
+  // - min LOD clamp / LOD bias: the SRV's ResourceMinLODClamp and the sampler's MipLODBias, both
+  //   already in our descriptors' metadata (upscalers use a negative bias);
+  // - position invariance: a depth pre-pass and the base pass compute identical positions;
+  // - NaN to zero on sampling, +-Inf positions to NaN (D3D hardware behaviour).
+  // D3D12MTL_COMPAT=<hex mask> replaces the set (experiments).
+  static const uint32_t compat = getenv("D3D12MTL_COMPAT") ? (uint32_t)strtoul(getenv("D3D12MTL_COMPAT"), nullptr, 16)
+      : (getenv("D3D12MTL_NO_BOUNDS_CHECK") ? 0u : (uint32_t)IRCompatibilityFlagBoundsCheck) |
+        IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
+        IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagSampleNanToZero;
+  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(compat | IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);

@@ -147,7 +147,7 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     auto mips = [&](UINT most, UINT count, float clamp) {
       lvl0 = most;
       nlvl = count == UINT(-1) ? rd.MipLevels - most : count;
-      min_lod = clamp;
+      min_lod = std::max(0.0f, clamp - (float)most); // the clamp counts from the resource's mip 0, the view from lvl0
     };
     switch (desc->ViewDimension) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:
