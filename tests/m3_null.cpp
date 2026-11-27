@@ -3,6 +3,7 @@
 // fault or time out (Expedition 33's FSR pass timed out on its first frame).
 #include "test_common.hpp"
 #include "nullread_cs.h"
+#include "oob_cs.h"
 
 #include <cstring>
 #include <initializer_list>
@@ -92,7 +93,82 @@ int main() {
   }
   CHECK(bad == 0, "null descriptors read 0: t2d %x buf %x raw %x cube %x 3d %x struct %x uav2d %x uavbuf %x, ran %x",
         last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7], last[8]);
+
+  // ---- 2. robust buffer access ----
+  {
+    D3D12_DESCRIPTOR_RANGE r2[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
+    D3D12_ROOT_PARAMETER p2[2] = {};
+    p2[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    p2[0].DescriptorTable = {2, r2};
+    p2[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    p2[1].Descriptor = {1, 0};
+    ID3D12RootSignature *root2 = make_root_signature(g.dev, {2, p2, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC c2 = {};
+    c2.pRootSignature = root2;
+    c2.CS = {oob_cs, oob_cs_len};
+    ID3D12PipelineState *pso2 = nullptr;
+    HR(g.dev->CreateComputePipelineState(&c2, __uuidof(ID3D12PipelineState), (void **)&pso2));
+    // data: 64 uints 0x100 + i, uploaded into a UAV-capable default buffer
+    ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+    uint32_t *u = nullptr;
+    HR(up->Map(0, nullptr, (void **)&u));
+    for (int i = 0; i < 64; i++) u[i] = 0x100 + i;
+    up->Unmap(0, nullptr);
+    ID3D12Resource *data = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COPY_DEST,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *wr = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COPY_DEST,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    D3D12_CPU_DESCRIPTOR_HANDLE h2 = cpu_start(heap);
+    D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
+    v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Format = DXGI_FORMAT_R32_UINT;
+    v.Buffer.NumElements = 4;
+    g.dev->CreateShaderResourceView(data, &v, h2);
+    h2.ptr += inc;
+    v.Format = DXGI_FORMAT_R32_TYPELESS;
+    v.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    g.dev->CreateShaderResourceView(data, &v, h2);
+    h2.ptr += inc;
+    v.Format = DXGI_FORMAT_UNKNOWN;
+    v.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+    v.Buffer.StructureByteStride = 4;
+    g.dev->CreateShaderResourceView(data, &v, h2);
+    h2.ptr += inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv = {};
+    uv.Format = DXGI_FORMAT_R32_UINT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uv.Buffer.NumElements = 4;
+    g.dev->CreateUnorderedAccessView(wr, nullptr, &uv, h2);
+    g.begin();
+    g.list->CopyBufferRegion(data, 0, up, 0, 256);
+    g.list->CopyBufferRegion(wr, 0, up, 0, 256);
+    D3D12_RESOURCE_BARRIER bb[2] = {transition(data, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                                    transition(wr, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+    g.list->ResourceBarrier(2, bb);
+    g.list->SetDescriptorHeaps(1, &heap);
+    g.list->SetPipelineState(pso2);
+    g.list->SetComputeRootSignature(root2);
+    g.list->SetComputeRootDescriptorTable(0, gpu_start(heap));
+    g.list->SetComputeRootUnorderedAccessView(1, ob->GetGPUVirtualAddress());
+    g.list->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER b2[2] = {transition(ob, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    transition(wr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+    g.list->ResourceBarrier(2, b2);
+    g.list->CopyBufferRegion(rb, 0, ob, 0, 16);
+    g.list->CopyBufferRegion(rb, 64, wr, 0, 64);
+    g.submit_and_wait();
+    uint32_t *m = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&m));
+    CHECK(m[0] == 0x102 && m[1] == 0 && m[2] == 0 && m[3] == 0,
+          "reads past buffer views return 0: inside %#x, typed %#x, raw %#x, structured %#x", m[0], m[1], m[2], m[3]);
+    CHECK(m[16 + 1] == 0xbeef && m[16 + 12] == 0x100 + 12, "writes past a buffer view are dropped: inside %#x, past it %#x (want %#x)",
+          m[16 + 1], m[16 + 12], 0x100 + 12);
+    rb->Unmap(0, nullptr);
+    for (auto *o : {(IUnknown *)up, (IUnknown *)data, (IUnknown *)wr, (IUnknown *)pso2, (IUnknown *)root2}) o->Release();
+  }
+
   for (auto *o : {(IUnknown *)ob, (IUnknown *)rb, (IUnknown *)heap, (IUnknown *)pso, (IUnknown *)root}) o->Release();
   CHECK(g.release() == 0, "device released");
-  return finish("M3 null descriptors");
+  return finish("M3 null descriptors and robust buffers");
 }

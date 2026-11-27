@@ -4,6 +4,61 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Robust buffer access (MSC bounds checks) and wider zero-init
+
+Deferred destruction did not end the FSR-only trouble. Later runs still showed:
+- GPU timeouts in the VSM/water submit and the 635-draw shadow submit;
+- the dark, noisy sky in 1 of 3 runs, with no GPU error at all;
+- a "3.9 fps" state, where the GPU skin cache (SkinCacheUpdateBatchCS + 2 MainCS) takes 230 ms
+  every frame.
+
+Each run is either good or bad from the start.
+
+Fixes:
+1. **`IRCompatibilityFlagBoundsCheck` is now on.**
+   - D3D12 buffer views are robust: reads past the view return 0 and writes are dropped. Games
+     rely on that.
+   - Without the flag, `tests/m3_null` part 2 (new) reads 0x10a and 0x10c past raw and
+     structured views: neighbouring memory.
+   - With the flag, everything reads 0, and writes past a view are dropped.
+   - Shader cache version 2. `D3D12MTL_NO_BOUNDS_CHECK=1` turns the flag off, for experiments.
+   - D3DMetal has the same switch (`D3DM_BOUNDS_CHECK`).
+2. **UAV textures of every uncompressed format** (Metal format below 130) get render-target usage
+   and the zeroing clear, as D3D12 committed resources start zeroed.
+   - Before, only a list of ~25 common formats was cleared.
+   - If Metal refuses render-target usage for a format, the texture is created without it and is
+     not cleared.
+
+**Result with FSR Quality, 5 runs:**
+- 0 GPU errors in every run; before the fix, nearly every FSR run had them.
+- 3 runs at 33-35 fps with a correct picture (one at 20 fps after the game rewrote
+  `sg.ResolutionQuality=85`).
+- 2 runs still in the 3.9 fps skin-cache state: correct picture, no errors. **Open:** FSR-only,
+  intermittent, cause not found yet. Six TSR runs never showed it.
+
+## 2026-11-27 — Memory on unified RAM: where the 8.7 GB goes
+
+`footprint` of the game process in gameplay (FSR, Low):
+
+| category | size |
+|---|---|
+| Untagged (the game's and Wine's own CPU heap, 268k regions) | 3.9 GB |
+| Graphics, owned and unmapped (private textures and buffers) | 2.85 GB |
+| IOAccelerator, mapped (shared buffers: UE upload rings, our upload chunks, descriptor heaps) | 1.1 GB |
+| Page tables | 0.24 GB |
+
+On Apple silicon, "VRAM" is the same RAM. Private versus shared storage changes access and
+compression, not the footprint.
+
+There is no second copy to remove. An upload buffer feeds a private texture once and is then
+reused, and D3D12 default-heap memory is used directly.
+
+What remains under our control is small: upload chunk trimming and descriptor heaps. The big
+items are the game's own heap and its texture/render-target set: the streaming pool (1500 MB on
+16 GB Macs) and the VSM page pool (2048 pages).
+
+New Metal buffers are zero-filled. `bufzero` check: 0 of 200 reused allocations kept old data.
+
 ## 2026-11-27 — GPU timeouts fixed: deferred resource destruction (FSR now works)
 
 **Symptoms:**

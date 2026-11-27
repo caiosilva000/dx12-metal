@@ -292,7 +292,7 @@ namespace {
 // D3D12MTL_CACHE_DIR), keyed by SHA-256 of everything that affects the output. Metal's own shader
 // cache then skips the GPU back-end compile for the same metallib. D3D12MTL_NO_SHADER_CACHE=1 turns
 // it off. Bump kCacheVersion when convert() changes what it asks MSC for.
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2; // 2: bounds checks
 
 const std::string &cache_dir() {
   static const std::string dir = [] {
@@ -391,7 +391,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   std::string cpath;
   if (!cache_dir().empty()) {
     std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
-                       "|tg " + std::to_string(tg_coherency) + "|stage " + std::to_string(want) + "|vin " +
+                       "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) + "|stage " + std::to_string(want) + "|vin " +
                        std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
@@ -418,7 +418,14 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   // match the shader. With this flag every 1D/2D texture is a 2D array in the shader (cubes are
   // cube arrays, MS textures MS arrays), and descriptors always hold array views
   // (descriptors.cpp, array_view_type).
-  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(IRCompatibilityFlagForceTextureArray |
+  // Bounds checks: D3D12 buffer views are robust (reads past the view return 0, writes are
+  // dropped) and games rely on it. Without them an out-of-range write lands in whatever
+  // allocation follows; in Expedition 33 with FSR that showed up as intermittent garbage (dark
+  // noisy sky, a 229 ms skin-cache pass, VSM timeouts) that differed from run to run.
+  // D3D12MTL_NO_BOUNDS_CHECK=1 turns them off (experiments only).
+  static const bool no_bounds = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
+  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)((no_bounds ? 0 : IRCompatibilityFlagBoundsCheck) |
+                                                                    IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);

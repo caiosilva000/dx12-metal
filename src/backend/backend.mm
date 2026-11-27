@@ -1611,7 +1611,18 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
   SubmitSummary copy = sum ? *sum : SubmitSummary{};
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
     if (profile_on()) profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
-    static std::atomic<int> errors{0};
+    static std::atomic<int> errors{0}, slow{0};
+    if (!fb.error && fb.GPUEndTime - fb.GPUStartTime > 1.0 && slow++ < 20) {
+      std::string what;
+      {
+        std::lock_guard<std::mutex> g(summaries_lock);
+        auto it = summaries.find({q, submit});
+        if (it != summaries.end()) what = it->second.substr(0, 300);
+      }
+      BERR("slow submit %llu on queue %p: GPU time %.3f s; %s", (unsigned long long)submit, (void *)q,
+           fb.GPUEndTime - fb.GPUStartTime, what.c_str());
+      dump_ei(q, submit, submit);
+    }
     if (!fb.error || errors++ >= 20) return;
     std::string what;
     {
@@ -1856,18 +1867,13 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   // UAV-only textures are zero-initialised too (see zero_new_textures), which needs a render
   // pass: common colour formats get render-target usage for that.
   if ((usage & MTLTextureUsageShaderWrite) && !(usage & MTLTextureUsageRenderTarget) && a->storage != D3DMTL_STORAGE_SHARED) {
-    switch ((MTLPixelFormat)a->pixel_format) {
-    case MTLPixelFormatR8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR32Float: case MTLPixelFormatR32Uint:
-    case MTLPixelFormatR32Sint: case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Float: case MTLPixelFormatRG32Float:
-    case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatRGBA16Float:
-    case MTLPixelFormatRGBA32Float: case MTLPixelFormatRGBA32Uint: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB10A2Unorm:
-    case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Uint: case MTLPixelFormatR16Unorm:
-    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Uint: case MTLPixelFormatR8Uint:
+    // Every uncompressed colour format below 130 is colour-renderable on Apple GPUs (the list of
+    // a few common formats this replaced left e.g. RGBA8Uint and R16Sint UAVs holding old memory:
+    // garbage that history buffers then kept for the whole run).
+    const auto f = (MTLPixelFormat)a->pixel_format;
+    if (f != MTLPixelFormatInvalid && f < 130 && !has_depth(f) && !has_stencil(f)) {
       usage |= MTLTextureUsageRenderTarget;
       added_rt = true;
-      break;
-    default:
-      break;
     }
   }
   td.usage = usage;
@@ -1883,6 +1889,11 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if ((usage & MTLTextureUsageShaderWrite) && !gpu_opt && true) td.allowGPUOptimizedContents = NO;
   if (gpu_opt_mode == 2) td.allowGPUOptimizedContents = (usage & MTLTextureUsageShaderWrite) && added_rt ? NO : YES;
   id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+  if (!t && added_rt) { // a format Metal will not render to: no zeroing clear then
+    usage &= ~MTLTextureUsageRenderTarget;
+    td.usage = usage;
+    t = [d->mtl newTextureWithDescriptor:td];
+  }
   if (!t) return D3DMTL_E_OUTOFMEMORY;
   d->add(t);
   if ((usage & MTLTextureUsageRenderTarget) && td.storageMode == MTLStorageModePrivate) {
