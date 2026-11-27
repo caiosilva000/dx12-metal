@@ -63,6 +63,7 @@ Nếu bạn đã tự đặt cùng biến đó thì giá trị của bạn đư�
   vào game** (bảng màu LUT của UE cần geometry shader, lớp DX12 chưa hỗ trợ).
 - `r.Bloom.CacheKernel=0`, `r.Bloom.AsyncCompute=0`: tránh lỗi bloom loá trắng thỉnh thoảng gặp.
 - `r.RDG.AsyncCompute=0`: tránh lỗi Lumen phủ hoa văn ô vuông và ám màu.
+- `r.DynamicGlobalIlluminationMethod=0`, `r.ReflectionMethod=2` (chỉ trên chip M1): tắt Lumen (game vẫn bật Lumen kể cả ở Low); ở Low 1080p native tăng từ 13,9 lên 23,7 FPS.
 - `r.Nanite=0` (chỉ trên chip M1): M1 không vẽ được Nanite, nên tắt đi để hiện địa hình đang bị thiếu.
 - `r.Shadow.Virtual.MaxPhysicalPages=2048`, `r.Streaming.PoolSize=1500` (máy 16 GB RAM trở xuống):
   bớt khoảng 1,3 GB bộ nhớ đồ hoạ.
