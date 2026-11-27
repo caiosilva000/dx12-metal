@@ -41,6 +41,16 @@ upload per clear.
   non-zero clear.
 - Also: the per-call "typed buffer view" log line is now limited to the first 50 (UE creates
   ~110 per second).
+- Expedition 33 (FSR Quality + SSGI, same save): 32.4-32.7 fps, GPU-bound as before. CPU in
+  submits went from 10.1 to 6.4 ms per frame. One of the two runs fell into the known slow mode
+  (4.3 fps, GPU 233 ms per frame), which was already seen before this change.
+- Lies of P's own settings now say borderless (`FullscreenMode=1`) at 1728x1117: the size the user
+  wanted, which the game's list does not offer. A copy of the original file is in the session
+  scratchpad. Same spot:
+  - FG off: **30.8 fps**, with GS shadows and fog.
+  - FG on: **50.3 fps** presented.
+  - 0 GPU errors.
+  - D3DMetal (video, settings unknown): 32-40 fps.
 
 ---
 
