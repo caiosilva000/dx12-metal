@@ -354,6 +354,8 @@ public:
         BERR("corrupt command stream (op %u size %u)", h->op, h->size);
         break;
       }
+      next_ = p + h->size;
+      end_ = end;
       dispatch(h);
       p += h->size;
     }
@@ -683,6 +685,7 @@ private:
 
   bool begin_render_pass() {
     end_encoder();
+    hoist_ei_prepass();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     bool any = false;
     for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++) {
@@ -861,6 +864,101 @@ private:
                         baseVertex:ci->base_vertex baseInstance:ci->start_instance];
   }
 
+  // ExecuteIndirect pre-pass for command `c` (see execute_indirect), encoded into `enc`. Returns the
+  // packed action arguments and, with root patches, the per-command top-level argument buffers.
+  void encode_ei_prepass(id<MTL4ComputeCommandEncoder> enc, const d3dmtl_cmd_execute_indirect *c, uint64_t root_src,
+                         uint32_t root_size, uint64_t *act_out_ret, uint64_t *root_base_ret) {
+    bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
+    uint32_t act_size = c->kind == D3DMTL_EI_DRAW ? 16 : c->kind == D3DMTL_EI_DRAW_INDEXED ? 20 : 12;
+    if (!root_src) {
+      void *cpu = nullptr;
+      root_src = up_.alloc(16, 16, &cpu);
+      memset(cpu, 0, 16);
+    }
+    void *cpu = nullptr;
+    uint64_t act_out = up_.alloc((uint64_t)c->max_count * 32, 16, &cpu), root_base = 0;
+    if (c->num_patches) root_base = up_.alloc((uint64_t)c->max_count * root_size, 16, &cpu);
+    struct Params {
+      uint64_t src, count, act_out, root_src, root_out;
+      uint32_t stride, max, act_off, act_words, root_size, npatch;
+      uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
+      uint32_t kind; // 0 draw, 1 draw indexed, 2 dispatch
+    } *pp;
+    uint64_t params = up_.alloc(sizeof(Params), 16, (void **)&pp);
+    *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
+           act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {},
+           dispatch ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
+    for (uint32_t k = 0; k < pp->npatch; k++) {
+      pp->patch[k * 3 + 0] = c->patches[k].src_offset;
+      pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
+      pp->patch[k * 3 + 2] = c->patches[k].size;
+    }
+    [enc setComputePipelineState:queue_->ei_prepare];
+    [queue_->aux_args setAddress:params atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    *act_out_ret = act_out;
+    *root_base_ret = root_base;
+  }
+
+  // Before a render pass starts: the pre-passes of every indirect draw it will contain (up to the
+  // first command that ends the pass) run together in one compute encoder ahead of it. Running
+  // them at each draw split the pass every time: ~660 passes and as many full barriers per frame
+  // for UE's instance-culled shadow draws (a 520 ms submit).
+  struct HoistedEi { const void *cmd; uint64_t act, root_base; };
+  std::vector<HoistedEi> hoisted_;
+  const uint8_t *next_ = nullptr, *end_ = nullptr; // the command after the one being replayed
+
+  void hoist_ei_prepass() {
+    hoisted_.clear();
+    if (!next_ || !end_) return;
+    uint64_t root = gfx_.root_args;
+    uint32_t rsize = gfx_.root_size;
+    struct Item { const d3dmtl_cmd_execute_indirect *c; uint64_t root; uint32_t rsize; };
+    std::vector<Item> items;
+    bool stop = false;
+    for (const uint8_t *p = next_; p < end_ && !stop;) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(*h) || p + h->size > end_) break;
+      switch (h->op) {
+      case D3DMTL_CMD_SET_ROOT_ARGS: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+        void *cpu = nullptr;
+        rsize = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
+        root = up_.alloc(rsize, 16, &cpu);
+        memset(cpu, 0, rsize);
+        memcpy(cpu, c + 1, c->size);
+        break;
+      }
+      case D3DMTL_CMD_EXECUTE_INDIRECT: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
+        if (c->kind == D3DMTL_EI_DISPATCH) { stop = true; break; }
+        if (c->max_count && c->args_va) items.push_back({c, root, rsize});
+        break;
+      }
+      case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_SET_VIEWPORTS:
+      case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
+      case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
+      case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+        break; // do not end a render pass
+      default:
+        stop = true;
+        break;
+      }
+      p += h->size;
+    }
+    if (items.empty()) return;
+    id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    apply_pending_barrier(enc);
+    for (const Item &it : items) {
+      HoistedEi e{it.c, 0, 0};
+      encode_ei_prepass(enc, it.c, it.root, it.rsize, &e.act, &e.root_base);
+      hoisted_.push_back(e);
+    }
+    [enc endEncoding];
+    // the render encoder's apply_pending_barrier orders the pass after this encoder
+  }
+
   void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
     if (!c->max_count || !c->args_va) return;
     sum_->indirect++;
@@ -875,7 +973,15 @@ private:
     uint64_t act_base = c->args_va + c->action_offset, act_stride = c->stride;
     uint64_t root_base = 0;
 
-    {
+    const HoistedEi *pre = nullptr;
+    if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty)
+      for (const HoistedEi &e : hoisted_)
+        if (e.cmd == c) { pre = &e; break; }
+    if (pre) {
+      act_base = pre->act;
+      act_stride = 32;
+      root_base = pre->root_base;
+    } else {
       // GPU pre-pass: per command i, copy (or zero, past the count, or when out of D3D12's limits)
       // the action arguments into a packed array, and build its top-level argument buffer from
       // the current one + patches.

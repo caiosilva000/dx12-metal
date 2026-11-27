@@ -18,6 +18,7 @@
 #include <cmath>
 
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
 #include <cstring>
 #include <map>
@@ -66,6 +67,8 @@ struct SwapChain {
   id<MTLBuffer> probe;
   uint64_t probe_done_at = 0;
   uint64_t presents = 0;
+  double fps_t0 = 0, fps_last = 0, fps_worst = 0;
+  uint64_t fps_n = 0;
   Queue *probe_queue = nullptr;
 };
 
@@ -338,6 +341,21 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     S->device->remove(shot);
   }
   peek_present();
+  {
+    // Frame rate every 5 s (always logged with D3D12MTL_LOG): presents per second, worst frame.
+    double now = CACurrentMediaTime();
+    if (S->fps_t0 == 0) S->fps_t0 = S->fps_last = now;
+    S->fps_worst = std::max(S->fps_worst, now - S->fps_last);
+    S->fps_last = now;
+    S->fps_n++;
+    if (now - S->fps_t0 >= 5.0) {
+      BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms)", S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n,
+           1000 * S->fps_worst);
+      S->fps_t0 = now;
+      S->fps_n = 0;
+      S->fps_worst = 0;
+    }
+  }
   if (++S->presents % 300 == 1) {
     task_vm_info_data_t vm{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;

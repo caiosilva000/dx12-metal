@@ -4,6 +4,16 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — 1.5 -> 10.6 fps: ExecuteIndirect pre-passes hoisted out of render passes
+
+New `fps:` log line (every 5 s). Gameplay was 1.5 fps (660 ms frames); one submit took 520 ms:
+1327 encoders, 660 render passes, 666 indirect draws (UE's instance-culled shadow draws). Every
+indirect draw ended its render pass to run the argument pre-pass in a compute encoder, then
+reopened the pass, each step behind a full queue barrier. Now, when a render pass begins, the
+replayer scans ahead to the first command that would end the pass and runs the pre-passes of all
+indirect draws in it in one compute encoder before the pass (root arguments set in between are
+uploaded during the scan). Same image; 10.6 fps (95 ms frames), GPU 78% busy.
+
 ## 2026-11-27 — Speckled characters: stencil SRVs read depth
 
 Characters were black/white noise. Pass-by-pass peeks showed scene colour, TSR and the tonemapper
