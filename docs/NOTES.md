@@ -4,6 +4,35 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Open: FSR runs that slide to 3.9 fps; Lumen with FSR
+
+**Slowdown that builds up over time** (seen in about 1 run in 4 with FSR, even after the
+converter flags):
+- Gameplay starts at 34 fps, then falls over ~30 s: 31 → 28 → 26 → 12 → 3.9 fps, and stays there.
+- The slowest submit is then always the GPU skin cache: SkinCacheUpdateBatchCS ×5 plus 2 MainCS
+  (recompute tangents), about 229 ms of GPU time.
+- No GPU errors. The picture is correct.
+
+**What was checked:**
+- One-frame GPU capture: `D3D12MTL_CAPTURE_DIR` plus `MTL_CAPTURE_ENABLED=1`, then touch
+  `<dir>/capture`. External `gpucapture` cannot attach, because Wine's binary is not debuggable.
+  `gpudebug` opens the 2.9 GB trace.
+- The capture shows those dispatches are tiny: 22, 5, 2, 2, 2, 40 and 22 threadgroups of 64. So
+  the time is per-thread work or waiting, not dispatch size.
+- `gpudebug` profiling needs an M3 or later, so there is no per-dispatch timing on the M1 Pro.
+- Not a memory leak. The slow run's footprint stays at 8.9 GB like a fast run's. The 13.8 GB seen
+  in the capture run came from the capture itself.
+- Not thread growth: 76 threads, flat. Residency commits cost about 5 ms/s and the throttle never
+  waits (new `cpu:` log line).
+
+**Another slow mode:** 21-22 fps with the GPU only 60-63 % busy and CPU time in submits doubled
+(16.8 vs 8.1 ms/frame), while ~13 new textures per 5 s are created and zeroed. It shows with
+Lumen off and with Lumen on alike.
+
+So the three-way Lumen comparison (off 21.8 / lite 33.0 / full 21.7 fps) is not conclusive.
+Each fast run was ~33 fps whatever the Lumen setting, which suggests that Lumen with FSR costs
+little here. That needs repeated runs.
+
 ## 2026-11-27 — What D3DMetal does by default; GPTK docs; WWDC26 session 357
 
 **D3DMetal** (`.../apple_gptk/external/D3DMetal.framework`, x86_64, symbols not stripped;

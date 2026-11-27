@@ -12,6 +12,7 @@
 // (one full-screen triangle, texel-exact, also converts RGBA <-> BGRA) -> Metal 4's
 // waitForDrawable / commit / signalDrawable / present on the presenting queue, after the
 // application's own submissions to it.
+#include <unistd.h>
 #include "backend.hpp"
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -341,6 +342,33 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     S->device->remove(shot);
   }
   peek_present();
+  // D3D12MTL_CAPTURE_DIR=<dir> (debugging, needs MTL_CAPTURE_ENABLED=1): touch <dir>/capture
+  // while the game runs; the GPU work of the next frame (present to present) is written to
+  // <dir>/frame<N>.gputrace, for gpudebug / Xcode.
+  if (const char *cdir = getenv("D3D12MTL_CAPTURE_DIR")) {
+    static int state = 0; // 0 idle, 1 capturing
+    MTLCaptureManager *cm = [MTLCaptureManager sharedCaptureManager];
+    std::string trig = std::string(cdir) + "/capture";
+    if (state == 1) {
+      [cm stopCapture];
+      state = 0;
+      BLOG("capture stopped at present %llu", (unsigned long long)S->presents);
+    } else if (access(trig.c_str(), F_OK) == 0) {
+      unlink(trig.c_str());
+      MTLCaptureDescriptor *cd = [MTLCaptureDescriptor new];
+      cd.captureObject = S->device->mtl;
+      cd.destination = MTLCaptureDestinationGPUTraceDocument;
+      std::string out = std::string(cdir) + "/frame" + std::to_string(S->presents) + ".gputrace";
+      cd.outputURL = [NSURL fileURLWithPath:@(out.c_str())];
+      NSError *err = nil;
+      if ([cm startCaptureWithDescriptor:cd error:&err]) {
+        state = 1;
+        BLOG("capture started: %s", out.c_str());
+      } else {
+        BERR("capture failed: %s", err.localizedDescription.UTF8String);
+      }
+    }
+  }
   {
     // Frame rate every 5 s (always logged with D3D12MTL_LOG): presents per second, worst frame.
     double now = CACurrentMediaTime();
