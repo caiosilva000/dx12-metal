@@ -379,10 +379,11 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     if (now - S->fps_t0 >= 5.0) {
       uint64_t zf, zw, su, sn;
       cpu_stats(&zf, &zw, &su, &sn);
-      BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
-           S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, su / 1000.0 / S->fps_n,
+      BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms, sync %u); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
+           S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, a->sync_interval, su / 1000.0 / S->fps_n,
            (unsigned long long)sn, (unsigned long long)zf, zf ? zw / 1000.0 / zf : 0.0);
-      BLOG("cpu: residency commits %llu (%.1f ms), throttle waits %.1f ms over %.1f s",
+      BLOG("cpu: replay %.1f ms, end+commit %.1f ms, residency commits %llu (%.1f ms), throttle waits %.1f ms over %.1f s",
+           g_replay_us.exchange(0) / 1000.0, g_commit_us.exchange(0) / 1000.0,
            (unsigned long long)g_residency_commits.exchange(0), g_residency_us.exchange(0) / 1000.0, g_throttle_us.exchange(0) / 1000.0,
            now - S->fps_t0);
       uint64_t mh, mm, mu;

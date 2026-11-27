@@ -4,6 +4,63 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — GI without Lumen, morph targets, FEX, and the slow modes
+
+**Measurement bug (fixed):** the measure script wrote
+`r.DynamicGlobalIlluminationMethod=${DGI:-0}` literally (single quotes), so earlier "Lumen on/off"
+runs all used the game's own default. That default is Lumen *off* at Low with this Engine.ini
+set; the 33-34 fps runs had no Lumen.
+
+**Corrected GI comparison** (FSR Quality, Low, 1080p output). GPU ms/frame = GPU busy time over
+2 s divided by the frames in it, which is independent of CPU-side slowness:
+
+| GI | fps | GPU ms/frame |
+|---|---|---|
+| none (`r.DynamicGlobalIlluminationMethod=0`) | 34.2 | 28.7 |
+| SSGI (`=2`, `r.SSGI.Quality=3`) | 22.6 (a slow-mode run) | 31.5 |
+| Lumen (`=1`) | 17.9 / 18.4 | 55.7 / 35.2 |
+
+SSGI costs about 2.5 ms; Lumen 6-27 ms, and 18 fps either way. Screenshots are in `docs/img/`:
+with Lumen the scene is darker and has more depth; with none it is flatter. The user wants
+something nicer than no GI, so the **Steam tool now sets SSGI on M1** (`=2`, quality 3, SSR
+reflections). A player's own Engine.ini value still wins.
+
+**`r.MorphTarget.Mode=0`** (morph targets blended on the CPU), 4 runs each:
+- default: 30-31 fps;
+- CPU morph: 34.4 fps in 3 of 4 runs; CPU time in submits 7.4 ms vs 7.9.
+
+Now set on M1 by the Steam tool.
+
+**FEX:**
+- The runtime runs x86-64 code through `libarm64ecfex.dll` (ARM64EC FEX). Its unix side
+  (`libarm64ecfex.so`) enables **hardware TSO** through the private
+  `thread_set_x86_64_compat()`, after checking that the function is a syscall stub. That function
+  exists on this macOS 27.3. `FEX_HARDWARE_TSO=0` and `FEX_HARDWARE_TSO_OFF` control it.
+- The FEX code cache on disk is active (`AppData/Local/fex-emu/DiskCache`).
+- There is no `Config.json`, so FEX runs with its defaults.
+- The FEX wiki lists Expedition 33 as Playable with no special settings.
+- The game is GPU-bound in normal runs (GPU 93-98 % busy). FEX tuning only matters in CPU-bound
+  moments.
+- Building our own FEX means porting this macOS glue onto upstream (latest FEX-2611.1). The JIT's
+  output, not FEX's own compile flags, dominates run time. Not done.
+
+**The slow modes, still open:**
+- *25 fps, CPU-bound:* CPU time in submits doubles (17 vs 7.5 ms/frame) and the GPU is 60 % busy.
+  It is not CPU throttling: a single-core benchmark stayed at 610-630 ms throughout. It is not
+  vsync: the new `sync` field in the fps line is 0. It is not thread priority: the submit thread
+  now gets max sched priority, because Wine threads refuse a QoS change (EPERM).
+  - Replay (D3D12 commands to Metal) is ~7 ms/frame of the RHI thread in normal runs. The new
+    `cpu: replay … end+commit …` split will show which part doubles next time.
+- *30.0 fps exactly* in some runs, with sync 0: unexplained.
+- *3.9 fps, skin cache:* none in the last 10 runs (some with CPU morph). It may be GPU morph
+  related, which is now off on M1.
+- Third-party load: `xrdd` (X-Rite colour-calibration daemon, root) uses a full core all the
+  time. Disabling it needs sudo.
+
+**Other changes:**
+- `SetEventOnCompletion` uses one waiter thread per fence (was one thread per call).
+- The submit thread's QoS and priority are logged.
+
 ## 2026-11-27 — Survey: Cemu Metal, Nanite on macOS, FP64 emulation, NX2Apple, UE forum
 
 **Cemu** (Wii U emulator; its Metal backend by SamoZ256 is merged into `cemu-project/cemu`,

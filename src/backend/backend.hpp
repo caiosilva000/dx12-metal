@@ -26,7 +26,7 @@ template <class T> T borrow(d3dmtl_handle h) { return (__bridge T)(void *)(uintp
 inline void release(d3dmtl_handle h) { if (h) (void)(__bridge_transfer id)(void *)(uintptr_t)h; }
 
 // CPU time counters for the fps log (backend.mm, cpu_stats).
-extern std::atomic<uint64_t> g_residency_us, g_residency_commits, g_throttle_us;
+extern std::atomic<uint64_t> g_residency_us, g_residency_commits, g_throttle_us, g_replay_us, g_commit_us;
 struct Queue;
 struct Device {
   id<MTLDevice> mtl;

@@ -1723,8 +1723,19 @@ static void raise_submit_thread_qos() {
   qos_class_t before = qos_class_self();
   static const bool off = getenv("D3D12MTL_QOS") && atoi(getenv("D3D12MTL_QOS")) == 0;
   int rc = off ? -1 : pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-  BLOG("submit thread %p: QoS was %#x, %s", (void *)pthread_self(), (unsigned)before,
-       off ? "left alone" : rc == 0 ? "now user-interactive" : "raise failed");
+  // Wine threads have had their scheduling set, which makes the QoS call fail (EPERM); raise the
+  // scheduling priority instead.
+  int policy = 0, rc2 = -1;
+  sched_param sp = {};
+  pthread_getschedparam(pthread_self(), &policy, &sp);
+  int prio_before = sp.sched_priority;
+  if (!off && rc != 0) {
+    sp.sched_priority = sched_get_priority_max(policy);
+    rc2 = pthread_setschedparam(pthread_self(), policy, &sp);
+  }
+  BLOG("submit thread %p: QoS was %#x, %s (rc %d); sched policy %d priority %d -> %s (rc %d)", (void *)pthread_self(),
+       (unsigned)before, off ? "left alone" : rc == 0 ? "now user-interactive" : "raise failed", rc, policy, prio_before,
+       rc2 == 0 ? "max" : "unchanged", rc2);
 }
 
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
@@ -1741,15 +1752,19 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   {
     Uploader up(q);
     auto *streams = reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams);
+    double tr = CACurrentMediaTime();
     for (uint32_t i = 0; i < a->count; i++) {
       Replayer r(q, cb, up, &sum);
       r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size);
     }
+    g_replay_us += (uint64_t)((CACurrentMediaTime() - tr) * 1e6);
   } // Uploader returns its chunks tagged with this submit's timeline value
+  double tc = CACurrentMediaTime();
   [cb endCommandBuffer];
   q->device->commit_residency(); // after replay: upload chunks may have been created
   id<MTL4CommandBuffer> cbs[] = {cb};
   [q->mtl commit:cbs count:1 options:commit_options_impl(q, &sum)];
+  g_commit_us += (uint64_t)((CACurrentMediaTime() - tc) * 1e6);
   q->submits++;
   [q->mtl signalEvent:q->timeline value:q->submits];
   q->allocators.push_back({alloc, q->submits});
@@ -2045,7 +2060,7 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 } // namespace
 
 namespace d3d12mtl::backend {
-std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0};
+std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
 
 void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);

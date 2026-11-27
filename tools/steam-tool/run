@@ -51,9 +51,13 @@ case $verb in
             #    cached; a bad first computation left the frame washed out (or black) for good.
             #  - r.RDG.AsyncCompute=0: with UE's async compute, Lumen sometimes left a tiled pattern and a
             #    colour cast over the frame; without it the frames were clean (fps about the same).
-            #  - on M1, Lumen off (r.DynamicGlobalIlluminationMethod=0, r.ReflectionMethod=2 = SSR): the
-            #    game keeps Lumen even at its Low preset; without it Expedition 33 at Low, 1080p native
-            #    went from 13.9 to 23.7 fps.
+            #  - on M1, screen-space GI instead of Lumen (r.DynamicGlobalIlluminationMethod=2,
+            #    r.SSGI.Quality=3) and SSR reflections (r.ReflectionMethod=2): the game keeps Lumen even
+            #    at its Low preset; Lumen costs ~27 ms of GPU per frame on an M1 Pro (with FSR 18 fps),
+            #    SSGI ~2.5 ms, and the picture keeps indirect light (no GI at all looks flat).
+            #    Put r.DynamicGlobalIlluminationMethod=1 (Lumen) or 0 (none) in Engine.ini to override.
+            #  - on M1 r.MorphTarget.Mode=0: morph targets blended on the CPU; the GPU morph pass
+            #    cost ~3 ms/frame (Expedition 33 with FSR: 30-31 -> 34.4 fps), CPU unchanged.
             #  - on M1 (Apple7, no 64-bit atomics) r.Nanite=0: Nanite's rasteriser needs them, so its
             #    meshes were simply missing; the fallback meshes render.
             #  - with 16 GB of RAM or less: virtual shadow map pages 2048 (256 MB less) and a 1.5 GB
@@ -63,7 +67,7 @@ case $verb in
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
-                case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*) kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=0 r.ReflectionMethod=2" ;; esac
+                case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*) kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 r.MorphTarget.Mode=0" ;; esac
                 [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ] &&
                     kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048 r.Streaming.PoolSize=1500"
                 for kv in $kvs; do
