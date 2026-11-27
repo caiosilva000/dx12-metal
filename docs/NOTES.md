@@ -4,6 +4,40 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — On-disk cache of Metal Shader Converter output
+
+Other ports point to the same fix:
+- shadPS4 (Bloodborne) stutters while it compiles shaders at runtime.
+- UE's own [PSO cache article](https://www.unrealengine.com/en-US/tech-blog/game-engines-and-shader-stuttering-unreal-engines-solution-to-the-problem)
+  makes the same point.
+- The usual fix is to cache translated shaders and keep compiles off the frame.
+
+We converted every DXIL with MSC on every launch.
+
+`shader.mm` now stores MSC output under `~/Library/Caches/d3d12mtl/msc/<sha256>.bin`:
+- Each entry holds the metallib, the entry point name, the compute threadgroup size and the vertex
+  inputs.
+- The key covers the cache version, the MSC dylib (path, size and mtime), the GPU family, the TG
+  coherency flag, the stage, the root signature (parameters and static sampler registers) and the
+  DXIL bytes.
+- Writes go to a temp file and are then renamed, so a reader sees a whole file or none.
+- Metal's own shader cache then skips the back-end compile for the same metallib.
+- `D3D12MTL_NO_SHADER_CACHE=1` turns it off; `D3D12MTL_CACHE_DIR` moves it.
+- The fps log gains a `shaders:` line with the converted count, the MSC CPU time and the cache hits.
+
+Expedition 33, title screen to gameplay:
+
+| run | converted by MSC | from cache |
+|---|---|---|
+| cold | 4243 (32.6 s of MSC CPU time) | 3337, repeats within the run |
+| warm | 0 | 7598 |
+
+The cache takes 64 MB on disk. Gameplay fps is unchanged (21.1) and the picture is correct.
+
+The cold run hit a GPU stall during loading: a submit with water tile classification and 404
+indirect commands never finished, and the game quit. The warm run did not. A stall during heavy
+loading was seen before this change, so it is noted as an intermittent issue still to find.
+
 ## 2026-11-27 — Pass overlap through a fence: tried, no gain, removed
 
 Community layers point the same way:

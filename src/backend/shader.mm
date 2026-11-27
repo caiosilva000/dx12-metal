@@ -12,6 +12,10 @@
 #include <metal_irconverter/metal_irconverter.h>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <CommonCrypto/CommonDigest.h>
+#import <QuartzCore/QuartzCore.h>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -126,7 +130,7 @@ struct RootSignature {
   Device *device = nullptr;
   IRRootSignature *ir = nullptr;
   id<MTLBuffer> static_table; // static samplers (IRDescriptorTableEntry each)
-  std::string text; // its parameters, for D3D12MTL_TRACE_PS=h:<hash> logs
+  std::string text; // its parameters (and static sampler registers): logs and the shader cache key
   ~RootSignature() {
     if (ir) msc().IRRootSignatureDestroy(ir);
     if (static_table) device->remove(static_table);
@@ -176,6 +180,12 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
     else
       text += " reg " + std::to_string(p.shader_register) + " space " + std::to_string(p.register_space) + " n32 " +
               std::to_string(p.num_32bit_values);
+  }
+  {
+    auto *ss = reinterpret_cast<const d3dmtl_static_sampler *>((uintptr_t)a->static_samplers);
+    for (uint32_t i = 0; i < a->num_static_samplers; i++)
+      text += " {sampler reg " + std::to_string(ss[i].shader_register) + " space " + std::to_string(ss[i].register_space) +
+              " vis " + std::to_string(ss[i].visibility) + "}";
   }
   IRVersionedRootSignatureDescriptor desc;
   memset(&desc, 0, sizeof(desc));
@@ -261,6 +271,14 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   return D3DMTL_OK;
 }
 
+std::atomic<uint64_t> g_msc_hits{0}, g_msc_misses{0}, g_msc_us{0};
+// Shader cache counters (cumulative): served from the on-disk cache, converted by MSC, MSC time.
+void msc_stats(uint64_t *hits, uint64_t *misses, uint64_t *us) {
+  *hits = g_msc_hits;
+  *misses = g_msc_misses;
+  *us = g_msc_us;
+}
+
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a) {
   delete reinterpret_cast<RootSignature *>((uintptr_t)a->handle);
   return D3DMTL_OK;
@@ -268,11 +286,129 @@ uint32_t rootsig_destroy(d3dmtl_handle_arg *a) {
 
 namespace {
 
+// ---- On-disk cache of Metal Shader Converter output ----
+// MSC costs CPU time per shader (UE creates thousands of PSOs while loading); the converted
+// metallib, entry point name and reflection are stored under ~/Library/Caches/d3d12mtl/msc (or
+// D3D12MTL_CACHE_DIR), keyed by SHA-256 of everything that affects the output. Metal's own shader
+// cache then skips the GPU back-end compile for the same metallib. D3D12MTL_NO_SHADER_CACHE=1 turns
+// it off. Bump kCacheVersion when convert() changes what it asks MSC for.
+constexpr uint32_t kCacheVersion = 1;
+
+const std::string &cache_dir() {
+  static const std::string dir = [] {
+    if (getenv("D3D12MTL_NO_SHADER_CACHE")) return std::string();
+    std::string d;
+    if (const char *e = getenv("D3D12MTL_CACHE_DIR")) d = e;
+    else if (const char *h = getenv("HOME")) d = std::string(h) + "/Library/Caches/d3d12mtl";
+    else return std::string();
+    d += "/msc";
+    [[NSFileManager defaultManager] createDirectoryAtPath:@(d.c_str()) withIntermediateDirectories:YES attributes:nil error:nil];
+    return d;
+  }();
+  return dir;
+}
+
+// Identifies the converter build: path, size and modification time of the loaded dylib.
+const std::string &msc_identity() {
+  static const std::string id = [] {
+    const char *path = getenv("D3D12MTL_MSC_PATH");
+    if (!path) path = "/usr/local/lib/libmetalirconverter.dylib";
+    struct stat st = {};
+    stat(path, &st);
+    return std::string(path) + ":" + std::to_string((long long)st.st_size) + ":" + std::to_string((long long)st.st_mtime);
+  }();
+  return id;
+}
+
+std::string cache_key(const std::string &head, const void *dxil, size_t size) {
+  CC_SHA256_CTX c;
+  CC_SHA256_Init(&c);
+  CC_SHA256_Update(&c, head.data(), (CC_LONG)head.size());
+  CC_SHA256_Update(&c, dxil, (CC_LONG)size);
+  unsigned char md[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256_Final(md, &c);
+  char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+  for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", md[i]);
+  return hex;
+}
+
+// File: "D3MC", version, stage, threads[3], name, vertex inputs, metallib.
+struct CacheEntry {
+  uint32_t stage = 0, threads[3] = {1, 1, 1};
+  std::string fn;
+  std::vector<std::pair<std::string, uint32_t>> vin;
+  std::vector<uint8_t> lib;
+};
+
+bool cache_read(const std::string &path, CacheEntry &e) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  std::vector<uint8_t> b;
+  uint8_t buf[65536];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) b.insert(b.end(), buf, buf + n);
+  fclose(f);
+  size_t o = 0;
+  auto u32 = [&](uint32_t &v) { if (o + 4 > b.size()) return false; memcpy(&v, &b[o], 4); o += 4; return true; };
+  auto str = [&](std::string &v) { uint32_t l; if (!u32(l) || o + l > b.size()) return false; v.assign((const char *)&b[o], l); o += l; return true; };
+  uint32_t magic, ver, nvi, nlib;
+  if (!u32(magic) || magic != 0x434d3344 || !u32(ver) || ver != kCacheVersion) return false;
+  if (!u32(e.stage) || !u32(e.threads[0]) || !u32(e.threads[1]) || !u32(e.threads[2]) || !str(e.fn) || !u32(nvi)) return false;
+  for (uint32_t i = 0; i < nvi; i++) {
+    std::string nm; uint32_t at;
+    if (!str(nm) || !u32(at)) return false;
+    e.vin.emplace_back(nm, at);
+  }
+  if (!u32(nlib) || o + nlib != b.size()) return false;
+  e.lib.assign(b.begin() + o, b.end());
+  return true;
+}
+
+void cache_write(const std::string &path, const CacheEntry &e) {
+  std::vector<uint8_t> b;
+  auto u32 = [&](uint32_t v) { b.insert(b.end(), (uint8_t *)&v, (uint8_t *)&v + 4); };
+  auto str = [&](const std::string &v) { u32((uint32_t)v.size()); b.insert(b.end(), v.begin(), v.end()); };
+  u32(0x434d3344); u32(kCacheVersion); u32(e.stage); u32(e.threads[0]); u32(e.threads[1]); u32(e.threads[2]);
+  str(e.fn); u32((uint32_t)e.vin.size());
+  for (auto &v : e.vin) { str(v.first); u32(v.second); }
+  u32((uint32_t)e.lib.size());
+  b.insert(b.end(), e.lib.begin(), e.lib.end());
+  std::string tmp = path + ".tmp" + std::to_string(getpid()) + "_" + std::to_string((uintptr_t)&e);
+  FILE *f = fopen(tmp.c_str(), "wb");
+  if (!f) return;
+  bool ok = fwrite(b.data(), 1, b.size(), f) == b.size();
+  ok = fclose(f) == 0 && ok;
+  if (ok) rename(tmp.c_str(), path.c_str()); // atomic: readers see a whole file or none
+  else unlink(tmp.c_str());
+}
+
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr) {
   Msc &m = msc();
+  static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
+  std::string cpath;
+  if (!cache_dir().empty()) {
+    std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
+                       "|tg " + std::to_string(tg_coherency) + "|stage " + std::to_string(want) + "|vin " +
+                       std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
+    cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
+    CacheEntry e;
+    if (cache_read(cpath, e) && e.stage == (uint32_t)want) {
+      dispatch_data_t data = dispatch_data_create(e.lib.data(), e.lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+      NSError *nserr = nil;
+      *lib = [d->mtl newLibraryWithData:data error:&nserr];
+      if (*lib) {
+        *fn = @(e.fn.c_str());
+        if (threads) for (int i = 0; i < 3; i++) threads[i] = e.threads[i];
+        if (vertex_inputs) *vertex_inputs = e.vin;
+        g_msc_hits++;
+        return true;
+      }
+    }
+  }
+  struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
   std::unique_ptr<IRCompiler, void (*)(IRCompiler *)> c(m.IRCompilerCreate(), m.IRCompilerDestroy);
   m.IRCompilerSetMinimumGPUFamily(c.get(), (IRGPUFamily)(1000 + std::max<uint32_t>(d->apple_family, 7)));
   m.IRCompilerSetMinimumDeploymentTarget(c.get(), IROperatingSystem_macOS, "26.0.0");
@@ -282,7 +418,6 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   // match the shader. With this flag every 1D/2D texture is a 2D array in the shader (cubes are
   // cube arrays, MS textures MS arrays), and descriptors always hold array views
   // (descriptors.cpp, array_view_type).
-  static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
@@ -329,6 +464,19 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   }
   m.IRShaderReflectionDestroy(refl);
 
+  if (!cpath.empty()) {
+    CacheEntry e;
+    e.stage = (uint32_t)want;
+    e.fn = (*fn).UTF8String;
+    if (threads) for (int i = 0; i < 3; i++) e.threads[i] = threads[i];
+    if (vertex_inputs) e.vin = *vertex_inputs;
+    std::vector<uint8_t> *out = &e.lib;
+    dispatch_data_apply(data, ^bool(dispatch_data_t, size_t, const void *buf, size_t len) {
+      out->insert(out->end(), (const uint8_t *)buf, (const uint8_t *)buf + len);
+      return true;
+    });
+    cache_write(cpath, e);
+  }
   NSError *nserr = nil;
   *lib = [d->mtl newLibraryWithData:data error:&nserr];
   m.IRMetalLibBinaryDestroy(bin);
@@ -687,3 +835,4 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
 }
 
 } // namespace d3d12mtl::backend
+
