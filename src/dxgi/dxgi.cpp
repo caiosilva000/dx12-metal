@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <string>
 #include <vector>
 
 namespace d3d12mtl {
@@ -117,6 +118,14 @@ public:
       return a.Width != b.Width ? a.Width < b.Width : a.Height != b.Height ? a.Height < b.Height
                                                                            : a.RefreshRate.Numerator < b.RefreshRate.Numerator;
     });
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      std::string all;
+      for (auto &m : list) all += " " + std::to_string(m.Width) + "x" + std::to_string(m.Height) + "@" + std::to_string(m.RefreshRate.Numerator);
+      D3D12MTL_LOG("DXGI display modes (desktop %ldx%ld):%s", info_.rcMonitor.right - info_.rcMonitor.left,
+                   info_.rcMonitor.bottom - info_.rcMonitor.top, all.c_str());
+    }
     if (!modes) {
       *count = (UINT)list.size();
       return S_OK;

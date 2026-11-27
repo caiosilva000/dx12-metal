@@ -18,6 +18,7 @@ exe=$(find "$dir" -path "*Binaries/Win64/*.exe" -size +10M 2>/dev/null | head -1
 mkdir -p "$R/compatdata/$appid" "$R/logs"
 echo "app $appid: $exe"
 export WINE_INSTALL=${RUNTIME:-$R/runtime-d3d12mtl} PROTIUM_PYTHON=python3 STEAM_COMPAT_DATA_PATH=$R/compatdata/$appid
+export WINE_MAC_RETINA=${WINE_MAC_RETINA:-0} # points on Retina screens, as the Steam tool
 export SteamAppId=$appid SteamGameId=$appid STEAMPLAY_LOG=$R/logs/$appid.log D3D12MTL_LOG=${D3D12MTL_LOG:-1}
 if [ "$secs" -gt 0 ]; then
   "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$exe" ${game_args[@]+"${game_args[@]}"} > "$R/logs/$appid.launch.out" 2>&1 &

@@ -4,6 +4,34 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Retina: games now see the screen in points; Lies of P vs D3DMetal
+
+**Display size.** Protium's launcher sets `WINE_MAC_RETINA=1` on HiDPI screens, so Wine reports the
+pixels: 3456x2234 on this 16" MacBook Pro.
+- Borderless full screen therefore rendered 4× the pixels of the 1728x1117 the user expects.
+- The Steam tool (and `tools/run_game.sh`) now export `WINE_MAC_RETINA=0` unless
+  `D3D12METAL_RETINA=1` is in `d3d12-metal.conf`. Wine then reports a 1728x1117 desktop and
+  macOS scales the picture.
+- Wine's mode list with that setting (checked with a small `modes.exe` from llvm-mingw) runs from
+  640x480 up to 1728x1080 and **1728x1117**, at 60/120 Hz.
+- Lies of P never calls `IDXGIOutput::GetDisplayModeList`; its resolution menu is its own list,
+  where it picked 1920x1200. Its borderless mode follows the desktop.
+- DXGI logs the mode list the first time a game asks.
+- `IDXGISwapChain::ResizeTarget` is still a stub, and Lies of P calls it.
+
+**Performance, Lies of P gameplay** (from the user's save, a snowy indoor area):
+- Ours: 26.7 fps at 1920x1200. The GPU is 99-100 % busy (tiler and renderer). Replay costs
+  8.6 ms of CPU per frame.
+- D3DMetal on an M1 Pro (Ghostkwebb video, 2023 demo, settings unknown): 32-40 fps at 1728x1117,
+  GPU 23-31 ms. Per frame that is ~80 render encoders, 29 compute, 43 command buffers, about 2600
+  draws and 190 dispatches.
+- Scaled to the same pixel count, ours is about 32 fps, which is within the range. Most of the gap
+  the user saw came from rendering at 3456x2234 (Retina on) or at 1920x1200.
+- Same-scene, same-settings numbers are still to be taken.
+
+**Still open:** some objects look brighter than they should (a reference picture is needed), and
+frame generation costs too much.
+
 ## 2026-11-28 — Lies of P: shader model 5 (DXBC) through a macOS port of DXC's dxilconv
 
 **Lies of P (Steam 1627720, UE 4.27, `-dx12`):**

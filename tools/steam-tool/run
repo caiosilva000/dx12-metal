@@ -84,6 +84,11 @@ case $verb in
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
         [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1
+        # Retina screens: games are told the screen in points (1728x1117 on a 16-inch MacBook Pro)
+        # and macOS scales the picture up, as for a Mac app; borderless full screen then renders a
+        # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
+        # the real pixels instead (Protium's own default on HiDPI screens).
+        export WINE_MAC_RETINA=${WINE_MAC_RETINA:-${D3D12METAL_RETINA:-0}}
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
         export D3D12MTL_LOG=${D3D12MTL_LOG:-1}
         # Unreal Engine 5 needs 64-bit atomics for Direct3D 12 and has no other working path
