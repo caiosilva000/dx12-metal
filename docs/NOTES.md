@@ -4,6 +4,20 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Experiments that failed (do not repeat)
+
+- Big Unreal cvar set (r.ScreenPercentage=50, TSR history 100, Lumen off via
+  r.DynamicGlobalIlluminationMethod=2 / r.ReflectionMethod=2, r.Shadow.Virtual.Enable=0): no fps
+  gain (~9 fps, GPU 84%), the game apparently overrides some of them, and the CSM path produced
+  GPU timeouts. It also exposed a pipeline with dual-source blend factors whose pixel shader
+  writes no second output: Metal refused it and UE died. Fixed: such pipelines are rebuilt with
+  the Source0 factors (D3D12 leaves the result undefined anyway).
+- **Relaxing the implicit barrier between encoders** (only render->render ordered) hung the GPU
+  hard enough to restart WindowServer on the user's Mac. Removed. The coarse rule stays until there
+  is per-resource hazard tracking; never test barrier removal in a full game again without a
+  watchdog.
+- `sg.*` scalability cvars in Engine.ini are ignored by Expedition 33.
+
 ## 2026-11-27 — 1.5 -> 10.6 fps: ExecuteIndirect pre-passes hoisted out of render passes
 
 New `fps:` log line (every 5 s). Gameplay was 1.5 fps (660 ms frames); one submit took 520 ms:

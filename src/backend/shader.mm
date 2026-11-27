@@ -514,6 +514,30 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
     nserr = nil;
     pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
   }
+  // Dual-source blend factors with a pixel shader that writes no second output: D3D12 accepts
+  // the pipeline (the factor is undefined), Metal refuses it, and UE treats that as fatal (it
+  // happens with virtual shadow maps off). The Source1 factors become their Source0 twins.
+  if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "required for blending")) {
+    auto single = [](MTLBlendFactor f) {
+      switch (f) {
+      case MTLBlendFactorSource1Color: return MTLBlendFactorSourceColor;
+      case MTLBlendFactorOneMinusSource1Color: return MTLBlendFactorOneMinusSourceColor;
+      case MTLBlendFactorSource1Alpha: return MTLBlendFactorSourceAlpha;
+      case MTLBlendFactorOneMinusSource1Alpha: return MTLBlendFactorOneMinusSourceAlpha;
+      default: return f;
+      }
+    };
+    for (NSUInteger i = 0; i < 8; i++) {
+      MTL4RenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
+      ca.sourceRGBBlendFactor = single(ca.sourceRGBBlendFactor);
+      ca.destinationRGBBlendFactor = single(ca.destinationRGBBlendFactor);
+      ca.sourceAlphaBlendFactor = single(ca.sourceAlphaBlendFactor);
+      ca.destinationAlphaBlendFactor = single(ca.destinationAlphaBlendFactor);
+    }
+    nserr = nil;
+    pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
+    if (pso) BLOG("graphics pipeline: dual-source blend factors without a second output, using source 0");
+  }
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
     if (unsupported_feature(e) || a->skipped_stages) return placeholder_pso(&a->pso, e, "graphics");
