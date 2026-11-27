@@ -4,6 +4,22 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Speckled characters: stencil SRVs read depth
+
+Characters were black/white noise. Pass-by-pass peeks showed scene colour, TSR and the tonemapper
+right; the noise came from a post-process material after tonemapping that reads
+`SceneTexturesStruct_CustomStencilTexture` (Texture2D<uint>). `view_format` returned the depth
+texture's own format for every view of it, so the stencil SRV (`X24_TYPELESS_G8_UINT` /
+`X32_TYPELESS_G8X24_UINT`) read depth bits. Now it is an `X32_Stencil8` view swizzled (0, R, 0, 1)
+because D3D returns stencil in G; depth-stencil textures that shaders may read get
+pixel-format-view usage. Test: m3_formats part 12. Verified in game (Gustave renders normally).
+
+Bloom: the FFT kernel constants are computed once and cached; one run had a washed-out frame and
+another (0,0,NaN) apply factors. The Steam tool now also sets `r.Bloom.CacheKernel=0` and
+`r.Bloom.AsyncCompute=0` (constants then identical to good runs, GPU load unchanged).
+Note: the game rewrites its Engine.ini on exit and drops our lines; the tool re-adds them on
+every launch.
+
 ## 2026-11-27 — Expedition 33 gameplay: black frame fixed (five separate causes)
 
 The title screen was right but gameplay was black (before the zero-init fix: pink). Found with

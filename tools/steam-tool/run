@@ -47,6 +47,8 @@ case $verb in
             #    shader otherwise, which d3d12mtl cannot run yet: no LUT, a black frame.
             #  - r.LUT.UpdateEveryFrame=1: the LUT is built once and cached; rebuilt every frame
             #    (32x32x32, cheap) a bad first build cannot leave the game black for good.
+            #  - r.Bloom.CacheKernel=0, r.Bloom.AsyncCompute=0: the FFT bloom kernel is computed once and
+            #    cached; a bad first computation left the frame washed out (or black) for good.
             #  - on M1 (Apple7, no 64-bit atomics) r.Nanite=0: Nanite's rasteriser needs them, so its
             #    meshes were simply missing; the fallback meshes render.
             #  - with 16 GB of RAM or less: virtual shadow map pages 2048 (256 MB less) and a 1.5 GB
@@ -55,7 +57,7 @@ case $verb in
                 ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/Engine.ini"
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
-                kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1"
+                kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*) kvs="$kvs r.Nanite=0" ;; esac
                 [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ] &&
                     kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048 r.Streaming.PoolSize=1500"

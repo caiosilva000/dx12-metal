@@ -79,7 +79,13 @@ void write_buffer_view(d3dmtl_descriptor *d, Resource *r, DXGI_FORMAT fmt, UINT6
 }
 
 uint32_t view_format(Resource *r, DXGI_FORMAT f) {
-  // Depth textures are read as themselves (Metal cannot view them in a colour format).
+  // Stencil SRVs read the stencil plane: an X32_Stencil8 view (the backend swizzles the value
+  // into G, where D3D puts it). Without this, UE's CustomStencil read depth bits as stencil and
+  // post-process materials masked by it turned characters into black/white noise.
+  if ((f == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || f == DXGI_FORMAT_X24_TYPELESS_G8_UINT) &&
+      r->mtl_format() == mtlfmt::Depth32Float_Stencil8)
+    return mtlfmt::X32_Stencil8;
+  // Depth textures are otherwise read as themselves (Metal cannot view them in a colour format).
   if (f == DXGI_FORMAT_UNKNOWN || is_depth_format(r->mtl_format())) return r->mtl_format();
   uint32_t m = format_info(f).mtl;
   return m ? m : r->mtl_format();

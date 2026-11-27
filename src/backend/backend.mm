@@ -167,6 +167,12 @@ std::atomic<bool> peek_active{false};
 uint64_t peek_bytes = 0;
 uint32_t peek_seq = 0;
 
+// Memory the copies of one peeked frame may use (D3D12MTL_PEEK_MB, default 1536).
+uint64_t peek_budget() {
+  static const uint64_t mb = getenv("D3D12MTL_PEEK_MB") ? strtoull(getenv("D3D12MTL_PEEK_MB"), nullptr, 10) : 1536;
+  return mb << 20;
+}
+
 const char *peek_dir() {
   static const char *d = getenv("D3D12MTL_PEEK_DIR");
   return d;
@@ -1076,7 +1082,7 @@ private:
     uint32_t w = std::min<uint32_t>(fw, 1024), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
     {
       std::lock_guard<std::mutex> g(peek_lock);
-      if (peek_bytes + (uint64_t)bpr * h > (768ull << 20)) return;
+      if (peek_bytes + (uint64_t)bpr * h > peek_budget()) return;
       peek_bytes += (uint64_t)bpr * h;
     }
     id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
@@ -1118,7 +1124,7 @@ private:
     uint32_t w = std::min<uint32_t>(fw, 1440), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
     {
       std::lock_guard<std::mutex> g(peek_lock);
-      if (peek_bytes + (uint64_t)bpr * h > (1536ull << 20)) return;
+      if (peek_bytes + (uint64_t)bpr * h > peek_budget()) return;
       peek_bytes += (uint64_t)bpr * h;
     }
     id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
@@ -1653,10 +1659,18 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
 
 uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   id<MTLTexture> t = borrow<id<MTLTexture>>(a->texture);
-  id<MTLTexture> v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->pixel_format
-                                          textureType:(MTLTextureType)a->texture_type
-                                               levels:NSMakeRange(a->level_start, a->level_count)
-                                               slices:NSMakeRange(a->slice_start, a->slice_count)];
+  id<MTLTexture> v;
+  if (a->pixel_format == MTLPixelFormatX32_Stencil8) // D3D12 stencil SRVs return the value in G
+    v = [t newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:(MTLTextureType)a->texture_type
+                                  levels:NSMakeRange(a->level_start, a->level_count)
+                                  slices:NSMakeRange(a->slice_start, a->slice_count)
+                                 swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleRed,
+                                                                       MTLTextureSwizzleZero, MTLTextureSwizzleOne)];
+  else
+    v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->pixel_format
+                             textureType:(MTLTextureType)a->texture_type
+                                  levels:NSMakeRange(a->level_start, a->level_count)
+                                  slices:NSMakeRange(a->slice_start, a->slice_count)];
   if (!v) {
     BERR("texture view (format %u, type %u, levels %u+%u, slices %u+%u) failed", a->pixel_format, a->texture_type,
          a->level_start, a->level_count, a->slice_start, a->slice_count);

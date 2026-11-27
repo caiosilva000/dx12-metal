@@ -61,6 +61,7 @@ Nếu bạn đã tự đặt cùng biến đó thì giá trị của bạn đư�
 
 - `r.PostProcessing.PreferCompute=1` và `r.LUT.UpdateEveryFrame=1`: sửa lỗi **màn hình đen khi
   vào game** (bảng màu LUT của UE cần geometry shader, lớp DX12 chưa hỗ trợ).
+- `r.Bloom.CacheKernel=0`, `r.Bloom.AsyncCompute=0`: tránh lỗi bloom loá trắng thỉnh thoảng gặp.
 - `r.Nanite=0` (chỉ trên chip M1): M1 không vẽ được Nanite, nên tắt đi để hiện địa hình đang bị thiếu.
 - `r.Shadow.Virtual.MaxPhysicalPages=2048`, `r.Streaming.PoolSize=1500` (máy 16 GB RAM trở xuống):
   bớt khoảng 1,3 GB bộ nhớ đồ hoạ.

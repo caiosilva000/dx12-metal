@@ -102,6 +102,9 @@ HRESULT Resource::init() {
   // compression on Apple GPUs: only where D3D12 makes such views likely.
   if ((is_typeless(desc_.Format) || has_srgb_pair(desc_.Format)) && !is_depth_format(mtl_format_))
     a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
+  // Depth-stencil textures that shaders may read get stencil views (X32_Stencil8, swizzled).
+  if (mtl_format_ == mtlfmt::Depth32Float_Stencil8 && !(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+    a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
   if (!(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) a.usage |= D3DMTL_TEX_USAGE_SHADER_READ;
   if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) a.usage |= D3DMTL_TEX_USAGE_SHADER_WRITE;
   if (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))

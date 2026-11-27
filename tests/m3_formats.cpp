@@ -16,6 +16,7 @@
 #include "wave_cs66.h"
 #include "uavread_cs.h"
 #include "uav3d_cs.h"
+#include "stencilread_cs.h"
 
 #include <initializer_list>
 
@@ -768,6 +769,65 @@ int main() {
     h11->Release();
     p11->Release();
     r11->Release();
+  }
+
+  // ---- 12. stencil SRV read in a shader (value in G) ----
+  for (DXGI_FORMAT res_fmt : {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS}) {
+    bool d24 = res_fmt == DXGI_FORMAT_R24G8_TYPELESS;
+    D3D12_DESCRIPTOR_RANGE sr = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[0].DescriptorTable = {1, &sr};
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    ID3D12RootSignature *r12 = make_root_signature(g.dev, {2, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d12 = {};
+    d12.pRootSignature = r12;
+    d12.CS = {stencilread_cs, stencilread_cs_len};
+    ID3D12PipelineState *p12 = nullptr;
+    HR(g.dev->CreateComputePipelineState(&d12, __uuidof(ID3D12PipelineState), (void **)&p12));
+    D3D12_RESOURCE_DESC dd = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 1, res_fmt, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    ID3D12Resource *ds = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &dd, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&ds));
+    D3D12_DESCRIPTOR_HEAP_DESC dhd = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+    ID3D12DescriptorHeap *dh = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&dhd, __uuidof(ID3D12DescriptorHeap), (void **)&dh));
+    D3D12_DEPTH_STENCIL_VIEW_DESC dv = {};
+    dv.Format = d24 ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    g.dev->CreateDepthStencilView(ds, &dv, cpu_start(dh));
+    D3D12_DESCRIPTOR_HEAP_DESC shd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *sh = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&shd, __uuidof(ID3D12DescriptorHeap), (void **)&sh));
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = d24 ? DXGI_FORMAT_X24_TYPELESS_G8_UINT : DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    g.dev->CreateShaderResourceView(ds, &sv, cpu_start(sh));
+    ID3D12Resource *ob = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    g.begin();
+    g.list->ClearDepthStencilView(cpu_start(dh), D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5f, 0x5a, 0, nullptr);
+    D3D12_RESOURCE_BARRIER db = transition(ds, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g.list->ResourceBarrier(1, &db);
+    g.list->SetDescriptorHeaps(1, &sh);
+    g.list->SetPipelineState(p12);
+    g.list->SetComputeRootSignature(r12);
+    g.list->SetComputeRootDescriptorTable(0, gpu_start(sh));
+    g.list->SetComputeRootUnorderedAccessView(1, ob->GetGPUVirtualAddress());
+    g.list->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER obb = transition(ob, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &obb);
+    g.list->CopyBufferRegion(readback, 0, ob, 0, 8);
+    g.submit_and_wait();
+    uint32_t *sm = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&sm));
+    CHECK(sm[0] == 0x5a, "stencil SRV (%s) read in a shader: .g = %#x .r = %#x (want .g = 0x5a)", d24 ? "X24_G8" : "X32_G8X24",
+          sm[0], sm[1]);
+    readback->Unmap(0, nullptr);
+    ob->Release(); sh->Release(); dh->Release(); ds->Release(); p12->Release(); r12->Release();
   }
 
   for (auto *o : {(IUnknown *)rtv_heap, (IUnknown *)rt, (IUnknown *)upload, (IUnknown *)bc, (IUnknown *)gpso, (IUnknown *)groot,
