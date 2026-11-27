@@ -253,6 +253,7 @@ struct d3dmtl_input_element {
   uint32_t offset;
   uint32_t per_instance;
   uint32_t step_rate;
+  uint32_t dxgi_format;           /* DXGI_FORMAT (MSC's stage-in function for geometry shaders) */
 };
 
 /* D3D12_DEPTH_STENCIL_DESC, D3D12 values. face = {fail, depth_fail, pass, func}. */
@@ -263,8 +264,8 @@ struct d3dmtl_depth_stencil {
 };
 
 /* Graphics stages d3d12mtl does not translate yet (d3dmtl_graphics_pso_create.skipped_stages). With
- * hull/domain shaders the PSO is a placeholder (its draws are skipped); with a geometry shader the
- * VS -> PS pipeline is tried and becomes a placeholder if Metal refuses it. */
+ * hull/domain shaders the PSO is a placeholder (its draws are skipped). Geometry shaders run
+ * through MSC's emulation (a Metal mesh pipeline); D3DMTL_STAGE_GS is set only if that is off. */
 #define D3DMTL_STAGE_HS 1u
 #define D3DMTL_STAGE_DS 2u
 #define D3DMTL_STAGE_GS 4u
@@ -274,6 +275,7 @@ struct d3dmtl_graphics_pso_create {
   d3dmtl_handle rootsig;
   uint64_t vs, vs_size;           /* DXIL container */
   uint64_t ps, ps_size;           /* DXIL container, 0 = no pixel shader */
+  uint64_t gs, gs_size;           /* DXIL container, 0 = no geometry shader */
   uint32_t num_rts;
   uint32_t rt_format[D3DMTL_MAX_RTS];     /* MTLPixelFormat */
   uint32_t rt_write_mask[D3DMTL_MAX_RTS]; /* D3D12 mask: R=1 G=2 B=4 A=8 */

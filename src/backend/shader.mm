@@ -73,6 +73,11 @@ struct Msc {
   MSC_FN(IRRootSignatureDestroy)
   MSC_FN(IRRootSignatureGetResourceCount)
   MSC_FN(IRRootSignatureGetResourceLocations)
+  MSC_FN(IRCompilerEnableGeometryAndTessellationEmulation)
+  MSC_FN(IRCompilerSetStageInGenerationMode)
+  MSC_FN(IRMetalLibSynthesizeStageInFunction)
+  MSC_FN(IRShaderReflectionCopyGeometryInfo)
+  MSC_FN(IRShaderReflectionReleaseGeometryInfo)
 #undef MSC_FN
   bool ok = false;
   std::string error;
@@ -107,6 +112,9 @@ Msc &msc() {
     MSC_LOAD(IRShaderReflectionCopyVertexInfo) MSC_LOAD(IRShaderReflectionReleaseVertexInfo)
     MSC_LOAD(IRRootSignatureCreateFromDescriptor) MSC_LOAD(IRRootSignatureDestroy)
     MSC_LOAD(IRRootSignatureGetResourceCount) MSC_LOAD(IRRootSignatureGetResourceLocations)
+    MSC_LOAD(IRCompilerEnableGeometryAndTessellationEmulation) MSC_LOAD(IRCompilerSetStageInGenerationMode)
+    MSC_LOAD(IRMetalLibSynthesizeStageInFunction) MSC_LOAD(IRShaderReflectionCopyGeometryInfo)
+    MSC_LOAD(IRShaderReflectionReleaseGeometryInfo)
 #undef MSC_LOAD
     if (!all) {
       m.error = "Metal Shader Converter at " + std::string(path) + " lacks symbols:" + m.error;
@@ -476,36 +484,13 @@ bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std:
   return true;
 }
 
-// DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
-bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
-             NSString **fn, std::string &error, uint32_t *threads = nullptr,
-             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr) {
+using CompilerPtr = std::unique_ptr<IRCompiler, void (*)(IRCompiler *)>;
+
+// An MSC compiler set up the way every d3d12mtl shader is compiled.
+CompilerPtr new_compiler(Device *d, RootSignature *rs) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
-  std::string cpath;
-  std::vector<uint8_t> converted; // SM 5.x bytecode as DXIL (the cache key stays the original bytes)
-  if (!cache_dir().empty()) {
-    std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
-                       "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) +
-                       "|compat " + std::string(getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-") + "|stage " + std::to_string(want) + "|vin " +
-                       std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
-    cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
-    CacheEntry e;
-    if (cache_read(cpath, e) && e.stage == (uint32_t)want) {
-      dispatch_data_t data = dispatch_data_create(e.lib.data(), e.lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-      NSError *nserr = nil;
-      *lib = [d->mtl newLibraryWithData:data error:&nserr];
-      if (*lib) {
-        *fn = @(e.fn.c_str());
-        if (threads) for (int i = 0; i < 3; i++) threads[i] = e.threads[i];
-        if (vertex_inputs) *vertex_inputs = e.vin;
-        g_msc_hits++;
-        return true;
-      }
-    }
-  }
-  struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
-  std::unique_ptr<IRCompiler, void (*)(IRCompiler *)> c(m.IRCompilerCreate(), m.IRCompilerDestroy);
+  CompilerPtr c(m.IRCompilerCreate(), m.IRCompilerDestroy);
   m.IRCompilerSetMinimumGPUFamily(c.get(), (IRGPUFamily)(1000 + std::max<uint32_t>(d->apple_family, 7)));
   m.IRCompilerSetMinimumDeploymentTarget(c.get(), IROperatingSystem_macOS, "26.0.0");
   if (rs) m.IRCompilerSetGlobalRootSignature(c.get(), rs->ir);
@@ -531,6 +516,43 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
         IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagSampleNanToZero;
   m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(compat | IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
+
+  return c;
+}
+
+// DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
+bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
+             NSString **fn, std::string &error, uint32_t *threads = nullptr,
+             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr) {
+  Msc &m = msc();
+  static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
+  std::string cpath;
+  std::vector<uint8_t> converted; // SM 5.x bytecode as DXIL (the cache key stays the original bytes)
+  if (!cache_dir().empty()) {
+    std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
+                       "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) +
+                       "|compat " + std::string(getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-") + "|stage " + std::to_string(want) + "|vin " +
+                       std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
+    // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
+    if (is_dxbc_sm5(dxil, size))
+      head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
+    cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
+    CacheEntry e;
+    if (cache_read(cpath, e) && e.stage == (uint32_t)want) {
+      dispatch_data_t data = dispatch_data_create(e.lib.data(), e.lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+      NSError *nserr = nil;
+      *lib = [d->mtl newLibraryWithData:data error:&nserr];
+      if (*lib) {
+        *fn = @(e.fn.c_str());
+        if (threads) for (int i = 0; i < 3; i++) threads[i] = e.threads[i];
+        if (vertex_inputs) *vertex_inputs = e.vin;
+        g_msc_hits++;
+        return true;
+      }
+    }
+  }
+  struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
+  CompilerPtr c = new_compiler(d, rs);
 
   if (is_dxbc_sm5(dxil, size)) {
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
@@ -716,6 +738,152 @@ uint32_t placeholder_pso(d3dmtl_handle *out, const std::string &err, const char 
 
 bool dxil_declares_uav(const void *ptr, uint64_t size);
 
+// Depth/stencil state, id, name, log and dumps of a new graphics pipeline.
+void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSString *vsName, NSString *psName) {
+  const d3dmtl_depth_stencil &ds = a->depth_stencil;
+  if (ds.depth_enable || ds.stencil_enable) {
+    MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+    if (ds.depth_enable) {
+      dsd.depthCompareFunction = compare(ds.depth_func);
+      dsd.depthWriteEnabled = ds.depth_write != 0;
+    }
+    if (ds.stencil_enable) {
+      dsd.frontFaceStencil = stencil(ds.front, ds.stencil_read_mask, ds.stencil_write_mask);
+      dsd.backFaceStencil = stencil(ds.back, ds.stencil_read_mask, ds.stencil_write_mask);
+    }
+    P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
+  }
+  a->pso = (d3dmtl_handle)(uintptr_t)P;
+  P->id = ++pso_counter;
+  P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
+  if (psName) snprintf(a->error, sizeof(a->error), "%s #%u", psName.UTF8String, P->id); // on success: the PS entry name
+  else a->error[0] = 0;
+  // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
+  // matching pipelines (for disassembly with dxc -dumpbin).
+  if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
+    const char *match = getenv("D3D12MTL_DUMP_MATCH");
+    if (psName && (!match || strstr(psName.UTF8String, match))) {
+      auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
+        std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
+        if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)ptr, 1, size, f); fclose(f); }
+      };
+      dump("vs", a->vs, a->vs_size);
+      dump("ps", a->ps, a->ps_size);
+      if (a->gs) dump("gs", a->gs, a->gs_size);
+    }
+  }
+  BLOG("graphics PSO #%u: vs %s, ps %s%s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)", P->gs ? " (geometry shader emulated)" : "");
+}
+
+
+namespace {
+
+// Geometry shader emulation (MSC): the vertex shader becomes an object function that fetches
+// vertices through a linked "stage-in" function synthesized from the input layout, the geometry
+// shader a mesh function; draws are drawMeshThreadgroups (backend.mm, draw_gs). Compiled without
+// the disk cache: few pipelines, and the stage-in synthesis needs the live reflection.
+struct GsCompiled {
+  id<MTLLibrary> vs, gs, stage_in;
+  NSString *vs_fn = nil, *gs_fn = nil, *stage_in_fn = nil;
+  uint32_t vertex_size = 0, max_prims = 0;
+};
+
+bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error) {
+  Msc &m = msc();
+  CompilerPtr c = new_compiler(d, rs);
+  m.IRCompilerEnableGeometryAndTessellationEmulation(c.get(), true);
+  m.IRCompilerSetStageInGenerationMode(c.get(), IRStageInCodeGenerationModeUseSeparateStageInFunction);
+  auto compile = [&](uint64_t ptr, uint64_t size, IRShaderStage want, const char *what) -> IRObject * {
+    const void *code = (const void *)(uintptr_t)ptr;
+    std::vector<uint8_t> converted;
+    if (is_dxbc_sm5(code, size)) {
+      if (!dxbc_to_dxil(code, size, &converted, error)) return nullptr;
+      code = converted.data();
+      size = converted.size();
+    }
+    IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)code, size, IRBytecodeOwnershipNone);
+    if (!in) { error = std::string(what) + ": not a DXIL container"; return nullptr; }
+    IRError *err = nullptr;
+    IRObject *o = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &err);
+    m.IRObjectDestroy(in);
+    if (!o) {
+      error = std::string(what) + ": Metal Shader Converter failed (error code " + std::to_string(err ? m.IRErrorGetCode(err) : 0) + ")";
+      if (err) m.IRErrorDestroy(err);
+      return nullptr;
+    }
+    if (m.IRObjectGetMetalIRShaderStage(o) != want) {
+      error = std::string(what) + ": unexpected shader stage";
+      m.IRObjectDestroy(o);
+      return nullptr;
+    }
+    return o;
+  };
+  auto library = [&](IRMetalLibBinary *bin) -> id<MTLLibrary> {
+    NSError *nserr = nil;
+    id<MTLLibrary> lib = [d->mtl newLibraryWithData:m.IRMetalLibGetBytecodeData(bin) error:&nserr];
+    if (!lib) error = std::string("newLibraryWithData: ") + nserr.localizedDescription.UTF8String;
+    return lib;
+  };
+  bool ok = false;
+  IRObject *vso = nullptr, *gso = nullptr;
+  IRShaderReflection *vr = m.IRShaderReflectionCreate(), *gr = m.IRShaderReflectionCreate();
+  IRMetalLibBinary *vbin = m.IRMetalLibBinaryCreate(), *gbin = m.IRMetalLibBinaryCreate(), *sbin = m.IRMetalLibBinaryCreate();
+  do {
+    if (!(vso = compile(a->vs, a->vs_size, IRShaderStageVertex, "vertex shader"))) break;
+    if (!(gso = compile(a->gs, a->gs_size, IRShaderStageGeometry, "geometry shader"))) break;
+    m.IRObjectGetMetalLibBinary(vso, IRShaderStageVertex, vbin);
+    m.IRObjectGetReflection(vso, IRShaderStageVertex, vr);
+    m.IRObjectGetMetalLibBinary(gso, IRShaderStageGeometry, gbin);
+    m.IRObjectGetReflection(gso, IRShaderStageGeometry, gr);
+    out->vs_fn = [NSString stringWithFormat:@"%s.dxil_irconverter_object_shader", m.IRShaderReflectionGetEntryPointFunctionName(vr)];
+    out->gs_fn = @(m.IRShaderReflectionGetEntryPointFunctionName(gr));
+    IRVersionedVSInfo vi;
+    memset(&vi, 0, sizeof(vi));
+    if (m.IRShaderReflectionCopyVertexInfo(vr, IRReflectionVersion_1_0, &vi)) {
+      out->vertex_size = vi.info_1_0.vertex_output_size_in_bytes;
+      m.IRShaderReflectionReleaseVertexInfo(&vi);
+    }
+    IRVersionedGSInfo gi;
+    memset(&gi, 0, sizeof(gi));
+    if (m.IRShaderReflectionCopyGeometryInfo(gr, IRReflectionVersion_1_0, &gi)) {
+      out->max_prims = gi.info_1_0.max_input_primitives_per_mesh_threadgroup;
+      m.IRShaderReflectionReleaseGeometryInfo(&gi);
+    }
+    if (!out->vertex_size || !out->max_prims) { error = "geometry shader emulation: no stage sizes in the reflection"; break; }
+    IRVersionedInputLayoutDescriptor layout;
+    memset(&layout, 0, sizeof(layout));
+    layout.version = IRInputLayoutDescriptorVersion_1;
+    auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
+    for (uint32_t k = 0; k < a->num_elements && k < 31; k++) {
+      IRInputElementDescriptor1 &e = layout.desc_1_0.inputElementDescs[k];
+      layout.desc_1_0.semanticNames[k] = els[k].semantic;
+      e.semanticIndex = els[k].semantic_index;
+      e.format = (IRFormat)els[k].dxgi_format;
+      e.inputSlot = els[k].slot;
+      e.alignedByteOffset = els[k].offset;
+      e.instanceDataStepRate = els[k].step_rate;
+      e.inputSlotClass = els[k].per_instance ? IRInputClassificationPerInstanceData : IRInputClassificationPerVertexData;
+      layout.desc_1_0.numElements = k + 1;
+    }
+    if (!m.IRMetalLibSynthesizeStageInFunction(c.get(), vr, &layout, sbin)) { error = "stage-in function synthesis failed"; break; }
+    if (!(out->vs = library(vbin)) || !(out->gs = library(gbin)) || !(out->stage_in = library(sbin))) break;
+    out->stage_in_fn = out->stage_in.functionNames.firstObject;
+    ok = out->stage_in_fn != nil;
+    if (!ok) error = "stage-in library has no function";
+  } while (false);
+  if (vso) m.IRObjectDestroy(vso);
+  if (gso) m.IRObjectDestroy(gso);
+  m.IRShaderReflectionDestroy(vr);
+  m.IRShaderReflectionDestroy(gr);
+  m.IRMetalLibBinaryDestroy(vbin);
+  m.IRMetalLibBinaryDestroy(gbin);
+  m.IRMetalLibBinaryDestroy(sbin);
+  return ok;
+}
+
+} // namespace
+
+
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -728,8 +896,12 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   id<MTLLibrary> vsLib = nil, psLib = nil;
   NSString *vsName = nil, *psName = nil;
   std::vector<std::pair<std::string, uint32_t>> inputs;
-  if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
-               &inputs)) {
+  GsCompiled gsc;
+  if (a->gs) {
+    if (!compile_gs(d, rs, a, &gsc, error)) return placeholder_pso(&a->pso, error, "graphics (geometry shader)");
+    vsName = gsc.vs_fn;
+  } else if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
+                      &inputs)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -738,6 +910,71 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
+  }
+
+  NSError *nserr = nil;
+  id<MTLRenderPipelineState> pso = nil;
+  if (a->gs) {
+    // Object function = the vertex shader (MSC's ".dxil_irconverter_object_shader" variant, linked
+    // with the stage-in function), mesh function = the geometry shader; both specialized as
+    // IRRuntimeNewGeometryEmulationPipeline does.
+    MTL4MeshRenderPipelineDescriptor *mpd = [MTL4MeshRenderPipelineDescriptor new];
+    auto fn = [](id<MTLLibrary> lib, NSString *name) {
+      MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new];
+      f.library = lib;
+      f.name = name;
+      return f;
+    };
+    MTLFunctionConstantValues *oc = [MTLFunctionConstantValues new];
+    BOOL tess = NO;
+    [oc setConstantValue:&tess type:MTLDataTypeBool withName:@"tessellationEnabled"];
+    MTL4SpecializedFunctionDescriptor *of = [MTL4SpecializedFunctionDescriptor new];
+    of.functionDescriptor = fn(gsc.vs, gsc.vs_fn);
+    of.constantValues = oc;
+    mpd.objectFunctionDescriptor = of;
+    MTLFunctionConstantValues *mc = [MTLFunctionConstantValues new];
+    [mc setConstantValue:&tess type:MTLDataTypeBool withName:@"tessellationEnabled"];
+    int32_t vsize = (int32_t)gsc.vertex_size;
+    [mc setConstantValue:&vsize type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+    MTL4SpecializedFunctionDescriptor *mf = [MTL4SpecializedFunctionDescriptor new];
+    mf.functionDescriptor = fn(gsc.gs, gsc.gs_fn);
+    mf.constantValues = mc;
+    mpd.meshFunctionDescriptor = mf;
+    if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
+    MTL4StaticLinkingDescriptor *link = [MTL4StaticLinkingDescriptor new];
+    link.functionDescriptors = @[ fn(gsc.stage_in, gsc.stage_in_fn) ];
+    mpd.objectStaticLinkingDescriptor = link;
+    for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+      auto *ca = mpd.colorAttachments[i];
+      ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
+      ca.writeMask = write_mask(a->rt_write_mask[i]);
+      const d3dmtl_blend_rt &b = a->blend[i];
+      if (b.enable) {
+        ca.blendingState = MTL4BlendStateEnabled;
+        ca.sourceRGBBlendFactor = blend_factor(b.src);
+        ca.destinationRGBBlendFactor = blend_factor(b.dst);
+        ca.rgbBlendOperation = blend_op(b.op);
+        ca.sourceAlphaBlendFactor = blend_factor(b.src_alpha);
+        ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
+        ca.alphaBlendOperation = blend_op(b.op_alpha);
+      }
+    }
+    if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+    mpd.rasterSampleCount = a->sample_count ? a->sample_count : 1;
+    pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:nil error:&nserr]; });
+    if (!pso) {
+      std::string e = nserr ? nserr.localizedDescription.UTF8String : "unknown error";
+      return placeholder_pso(&a->pso, "geometry shader pipeline: " + e, "graphics");
+    }
+    auto *P = new GraphicsPipeline;
+    P->pso = pso;
+    P->gs = true;
+    P->gs_vertex_size = gsc.vertex_size;
+    P->gs_max_prims = gsc.max_prims;
+    P->writes_uav = true;
+    P->samples = mpd.rasterSampleCount;
+    finish_graphics(d, a, P, vsName, psName);
+    return D3DMTL_OK;
   }
 
   MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
@@ -795,8 +1032,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   rpd.rasterSampleCount = a->sample_count ? a->sample_count : 1;
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
 
-  NSError *nserr = nil;
-  id<MTLRenderPipelineState> pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
+  pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
   // A vertex shader with no outputs (it only writes UAVs): D3D12 just runs it, Metal wants
   // rasterization off for that.
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "return type is void")) {
@@ -839,38 +1075,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   P->writes_uav = dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size) ||
                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
   P->samples = rpd.rasterSampleCount;
-  const d3dmtl_depth_stencil &ds = a->depth_stencil;
-  if (ds.depth_enable || ds.stencil_enable) {
-    MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
-    if (ds.depth_enable) {
-      dsd.depthCompareFunction = compare(ds.depth_func);
-      dsd.depthWriteEnabled = ds.depth_write != 0;
-    }
-    if (ds.stencil_enable) {
-      dsd.frontFaceStencil = stencil(ds.front, ds.stencil_read_mask, ds.stencil_write_mask);
-      dsd.backFaceStencil = stencil(ds.back, ds.stencil_read_mask, ds.stencil_write_mask);
-    }
-    P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
-  }
-  a->pso = (d3dmtl_handle)(uintptr_t)P;
-  P->id = ++pso_counter;
-  P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
-  if (psName) snprintf(a->error, sizeof(a->error), "%s #%u", psName.UTF8String, P->id); // on success: the PS entry name
-  else a->error[0] = 0;
-  // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
-  // matching pipelines (for disassembly with dxc -dumpbin).
-  if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
-    const char *match = getenv("D3D12MTL_DUMP_MATCH");
-    if (psName && (!match || strstr(psName.UTF8String, match))) {
-      auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
-        std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
-        if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)ptr, 1, size, f); fclose(f); }
-      };
-      dump("vs", a->vs, a->vs_size);
-      dump("ps", a->ps, a->ps_size);
-    }
-  }
-  BLOG("graphics PSO #%u: vs %s, ps %s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)");
+  finish_graphics(d, a, P, vsName, psName);
   return D3DMTL_OK;
 }
 

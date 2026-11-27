@@ -32,13 +32,15 @@ case $verb in
             # passes its arguments on to <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe.
             exe_dir=$(dirname "${1:-.}")
             ue_project=""
+            ue_exe=""
             case ${1:-} in
                 */Binaries/Win64/*) extra=("-rdgtransientallocator=0")
+                    ue_exe=$1
                     ue_project=$(basename "$(dirname "$(dirname "$exe_dir")")") ;;
                 *) if [ -d "$exe_dir/Engine/Binaries" ]; then
                        extra=("-rdgtransientallocator=0")
-                       ue_project=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
-                       [ -n "$ue_project" ] && ue_project=$(basename "$(dirname "$(dirname "$(dirname "$ue_project")")")")
+                       ue_exe=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
+                       [ -n "$ue_exe" ] && ue_project=$(basename "$(dirname "$(dirname "$(dirname "$ue_exe")")")")
                    fi ;;
             esac
             # Unreal console variables d3d12mtl needs, merged into the game's own Engine.ini in our
@@ -67,9 +69,18 @@ case $verb in
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
-                case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*) kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 r.MorphTarget.Mode=0" ;; esac
-                [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ] &&
-                    kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048 r.Streaming.PoolSize=1500"
+                # UE5's executable names its UE5 archive versions; UE4 (Lies of P) has none of the
+                # UE5-only settings below (Nanite, Lumen/SSGI choice, virtual shadow maps).
+                ue5=0
+                LC_ALL=C grep -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
+                case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
+                    kvs="$kvs r.MorphTarget.Mode=0"
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2" ;;
+                esac
+                if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
+                    kvs="$kvs r.Streaming.PoolSize=1500"
+                    [ $ue5 = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
+                fi
                 for kv in $kvs; do
                     grep -qi "^${kv%%=*}=" "$ini" && continue
                     if grep -q '^\[SystemSettings\]' "$ini"; then

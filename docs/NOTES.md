@@ -4,6 +4,70 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Geometry shaders run (MSC emulation on mesh pipelines): Lies of P's lights cast shadows
+
+**Why some objects looked too bright in Lies of P.** It was not shader precision. About 380 of its
+pipelines use a geometry shader: UE4 renders one-pass point-light (cube) shadows, the
+translucency lighting volume and volumetric fog through one. All of them were placeholders, so
+no lantern or lamp cast a shadow. The pillar and floor next to a lantern were lit as if nothing
+blocked the light.
+
+**What we do now** (`compile_gs` in `shader.mm`, `draw_gs` in `backend.mm`):
+- The VS and GS are compiled with `IRCompilerEnableGeometryAndTessellationEmulation` and
+  `IRStageInCodeGenerationModeUseSeparateStageInFunction`.
+- The VS's `<entry>.dxil_irconverter_object_shader` becomes the **object** function, specialized
+  with `tessellationEnabled = false`. It is statically linked with a stage-in function made by
+  `IRMetalLibSynthesizeStageInFunction` from the input layout (DXGI formats now cross the ABI).
+- The GS becomes the **mesh** function, specialized with `vertex_shader_output_size_fc` = the
+  VS output size from the reflection. The PS is unchanged.
+- Everything goes into an `MTL4MeshRenderPipelineDescriptor`. This is the Metal 4 port of
+  `IRRuntimeNewGeometryEmulationPipeline`.
+- Draws are `drawMeshThreadgroups`, with the threadgroup math of
+  `IRRuntimeDrawPrimitivesGeometryEmulation` and its indexed variant. The draw bindings are:
+  - `IRRuntimeDrawParams` at index 4;
+  - `IRRuntimeDrawInfo` (24 bytes, index buffer by GPU address) at index 5;
+  - an `IRRuntimeVertexBuffers` table ({addr, length, stride} × 31) at index 6 (verified by the
+    test: index 6, not 0 as the runtime header's comment suggests).
+- The argument table is bound to the object and mesh stages too, and the queue barrier at the
+  start of each encoder now includes `MTLStageObject | MTLStageMesh`.
+- These pipelines skip the disk cache: the stage-in synthesis needs the live reflection, and there
+  are only a few hundred of them.
+- Not done yet:
+  - ExecuteIndirect draws with a GS pipeline are skipped (logged).
+  - Hull/domain shaders are still placeholders.
+  - `D3D12MTL_NO_GS=1` turns the emulation off.
+
+**Verified:**
+- New test `tests/m4_gs.cpp`. A vertex buffer (with an offset) feeds a VS. A GS copies each
+  triangle into slices 0 and 1 of a 2-slice target, with colours from root constants. Both
+  `DrawInstanced` and `DrawIndexedInstanced` (base vertex 4, start index 2) pass under
+  `MTL_DEBUG_LAYER=1`. All other tests still pass.
+- Lies of P, same save and spot (see `docs/img/lies_of_p_gs_shadows.png`; left before, right
+  after):
+  - 0 placeholders (was at least 20 logged) and 0 GPU errors.
+  - The lantern now shadows the character and the pillar.
+  - Light shafts and haze appear around the lantern.
+  - 31.7 → 29.0 fps at 1728x1117, for the shadows and fog D3DMetal also renders.
+- Run under a watchdog: the game is killed at the first GPU error, or after 45 s with no present.
+
+**Also in this change:**
+- dxilconv runs DXBC min-precision (`min16float`/`min16int`) at 32 bits. Desktop NVIDIA drivers
+  do the same, while real half precision on Apple GPUs can overflow HDR values.
+  `D3D12MTL_DXBC_MINPREC=1` keeps the 16-bit types.
+  - The change is in `ShaderBinary.cpp` (operand decode), the signatures in
+    `DxbcConverter.cpp`, and the LowPrecisionPresent flag (patch updated).
+  - The cache key of SM 5.x shaders now names the converter generation.
+  - No visible difference at the test spot: this was not the brightness cause, but it is kept as
+    the safer default.
+- The Steam tool applies its UE5-only settings only to UE5 games:
+  - UE5-only settings: `r.Nanite`, `r.DynamicGlobalIlluminationMethod`, `r.SSGI.Quality`,
+    `r.ReflectionMethod` and the virtual shadow map pages.
+  - A UE5 game is one whose shipping executable contains "ArchiveVersionUE5"; Lies of P (UE4)
+    does not.
+  - Those lines were removed from Lies of P's `Engine.ini`.
+
+---
+
 ## 2026-11-28 — Retina: games now see the screen in points; Lies of P vs D3DMetal
 
 **Display size.** Protium's launcher sets `WINE_MAC_RETINA=1` on HiDPI screens, so Wine reports the

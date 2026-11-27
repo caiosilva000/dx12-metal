@@ -345,11 +345,13 @@ HRESULT PipelineState::init() {
     return E_INVALIDARG;
   }
   desc_.pRootSignature = nullptr; // do not keep a dangling pointer around
+  // Geometry shaders: MSC's emulation (D3D12MTL_NO_GS=1 turns it off; their PSOs become placeholders).
+  static const bool no_gs = getenv_any("D3D12MTL_NO_GS") != nullptr;
   uint32_t skipped = (d.HS.BytecodeLength ? D3DMTL_STAGE_HS : 0) | (d.DS.BytecodeLength ? D3DMTL_STAGE_DS : 0) |
-                     (d.GS.BytecodeLength ? D3DMTL_STAGE_GS : 0);
+                     (d.GS.BytecodeLength && no_gs ? D3DMTL_STAGE_GS : 0);
   if (skipped) {
     static int n;
-    if (n++ < 10) D3D12MTL_ERR("PSO: hull/domain/geometry shaders are not implemented yet (stages %#x)", skipped);
+    if (n++ < 10) D3D12MTL_ERR("PSO: hull/domain shaders are not implemented yet (stages %#x)", skipped);
   }
   if (d.StreamOutput.NumEntries) D3D12MTL_ERR("PSO: stream output is not supported; ignored");
 
@@ -361,6 +363,10 @@ HRESULT PipelineState::init() {
   a.vs_size = d.VS.BytecodeLength;
   a.ps = (uint64_t)(uintptr_t)d.PS.pShaderBytecode;
   a.ps_size = d.PS.BytecodeLength;
+  if (!no_gs && d.GS.BytecodeLength && !d.HS.BytecodeLength) {
+    a.gs = (uint64_t)(uintptr_t)d.GS.pShaderBytecode;
+    a.gs_size = d.GS.BytecodeLength;
+  }
   a.num_rts = std::min<UINT>(d.NumRenderTargets, D3DMTL_MAX_RTS);
   for (UINT i = 0; i < a.num_rts; i++) {
     a.rt_format[i] = format_info(d.RTVFormats[i]).mtl;
@@ -405,6 +411,7 @@ HRESULT PipelineState::init() {
     slot_end[o.slot] = o.offset + bytes;
     o.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
     o.step_rate = e.InstanceDataStepRate;
+    o.dxgi_format = e.Format;
   }
   a.elements = (uint64_t)(uintptr_t)elems;
   const auto &dsd = d.DepthStencilState;

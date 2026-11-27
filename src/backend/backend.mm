@@ -797,7 +797,8 @@ private:
     sum_->render_encoders++;
     kind_ = Kind::Render;
     apply_pending_barrier(render_);
-    [render_ setArgumentTable:queue_->args atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [render_ setArgumentTable:queue_->args
+                     atStages:MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh];
     gfx_.rts_dirty = false;
     gfx_.pso_dirty = gfx_.vps_dirty = gfx_.scs_dirty = gfx_.dyn_dirty = true; // state does not survive encoders
     return true;
@@ -895,6 +896,7 @@ private:
       dp[4] = ci->start_instance;
       *reinterpret_cast<uint16_t *>(dp + 8) = (uint16_t)(gfx_.ib.index_type + 1);
     }
+    if (gfx_.pso->gs) { draw_gs(c, ci, params); return; }
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
     [queue_->args setAddress:params + 32 atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c) {
@@ -910,6 +912,63 @@ private:
                          indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:gfx_.ib.va + first
                  indexBufferLength:gfx_.ib.size - first instanceCount:ci->instance_count
                         baseVertex:ci->base_vertex baseInstance:ci->start_instance];
+  }
+
+  // A draw through an emulated geometry shader (MSC): IRRuntimeDrawPrimitivesGeometryEmulation /
+  // IRRuntimeDrawIndexedPrimitivesGeometryEmulation from metal_irconverter_runtime.h, for Metal 4.
+  // The object stage (vertex shader) runs one thread per input vertex and hands primitives to mesh
+  // threadgroups (geometry shader); vertex buffers are read through an IRRuntimeVertexBuffers
+  // table. `params` already holds the IRRuntimeDrawParams.
+  struct IRDrawInfo {
+    uint16_t indexType;
+    uint8_t primitiveTopology, threadsPerPatch;
+    uint16_t maxInputPrimitivesPerMeshThreadgroup, objectThreadgroupVertexStride, meshThreadgroupPrimitiveStride;
+    uint16_t gsInstanceCount, patchesPerObjectThreadgroup, inputControlPointsPerPatch;
+    uint64_t indexBuffer;
+  };
+  static_assert(sizeof(IRDrawInfo) == 24);
+  struct IRVertexBuffer { uint64_t addr; uint32_t length, stride; };
+
+  void draw_gs(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci, uint64_t params) {
+    const Pipeline *p = gfx_.pso;
+    // MTLPrimitiveType values equal IRRuntimePrimitiveType for point/line/strip/triangle/strip.
+    uint32_t prim = c ? c->primitive : ci->primitive;
+    uint32_t verts = prim == 0 ? 1 : prim <= 2 ? 2 : 3, overlap = prim == 2 ? 1 : prim == 4 ? 2 : 0;
+    uint32_t count = c ? c->vertex_count : ci->index_count, instances = c ? c->instance_count : ci->instance_count;
+    if (!count || !instances) return;
+    const uint32_t payload = 16384 - 32;
+    uint32_t max_verts = ((payload / std::max<uint32_t>(1, p->gs_vertex_size)) / verts) * verts;
+    uint32_t prims = std::min(max_verts / verts, 1024u * p->gs_max_prims);
+    prims = std::min(prims, 256u / verts);
+    IRDrawInfo info = {};
+    info.indexType = c ? 0 : (uint16_t)(gfx_.ib.index_type + 1);
+    info.primitiveTopology = (uint8_t)prim;
+    info.threadsPerPatch = (uint8_t)verts;
+    info.maxInputPrimitivesPerMeshThreadgroup = (uint16_t)p->gs_max_prims;
+    info.objectThreadgroupVertexStride = (uint16_t)(prims * verts);
+    info.meshThreadgroupPrimitiveStride = (uint16_t)p->gs_max_prims;
+    info.gsInstanceCount = (uint16_t)instances;
+    info.patchesPerObjectThreadgroup = (uint16_t)prims;
+    info.inputControlPointsPerPatch = (uint8_t)verts;
+    if (ci) {
+      if (!gfx_.ib.va) { BERR("DrawIndexedInstanced without an index buffer"); return; }
+      info.indexBuffer = gfx_.ib.va;
+    }
+    void *cpu = nullptr;
+    uint64_t at = up_.alloc(sizeof(IRDrawInfo) + 31 * sizeof(IRVertexBuffer), 16, &cpu);
+    memcpy(cpu, &info, sizeof(info));
+    auto *vbs = reinterpret_cast<IRVertexBuffer *>(static_cast<uint8_t *>(cpu) + sizeof(IRDrawInfo));
+    memset(vbs, 0, 31 * sizeof(IRVertexBuffer));
+    for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS && i < 31; i++)
+      vbs[i] = {gfx_.vbs[i].va, gfx_.vbs[i].size, gfx_.vbs[i].stride};
+    [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+    [queue_->args setAddress:at atIndex:kIRArgumentBufferUniformsBindPoint];
+    [queue_->args setAddress:at + sizeof(IRDrawInfo) atIndex:kIRVertexBufferBindPoint];
+    uint32_t tgs = (count - std::min(count, overlap) + prims * verts - 1) / (prims * verts);
+    if (!tgs) return;
+    [render_ drawMeshThreadgroups:MTLSizeMake(tgs, instances, 1)
+        threadsPerObjectThreadgroup:MTLSizeMake(prims * verts + overlap, 1, 1)
+          threadsPerMeshThreadgroup:MTLSizeMake(p->gs_max_prims, 1, 1)];
   }
 
   // ExecuteIndirect pre-pass for command `c` (see execute_indirect), encoded into `enc`. Returns the
@@ -1120,6 +1179,11 @@ private:
     }
 
     if (!prepare_draw()) return;
+    if (gfx_.pso->gs) { // TODO: indirect draws through an emulated geometry shader
+      static int n;
+      if (n++ < 5) BERR("ExecuteIndirect draw with a geometry shader pipeline (%s): skipped", gfx_.pso->name.c_str());
+      return;
+    }
     if (gfx_.pso->writes_uav) pass_uav_ = true;
     void *cpu = nullptr;
     uint64_t uniforms = up_.alloc(16, 16, &cpu);
@@ -1218,8 +1282,9 @@ private:
     // command list included (it did not until 2026-11-27: intermittent GPU timeouts and garbage
     // in Expedition 33 that went away whenever the GPU ran slower). Coarse; refined in M5.
     {
-      pending_after_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
-      pending_before_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+      const MTLStages all = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+      pending_after_ |= all;
+      pending_before_ |= all;
       pending_vis_ |= MTL4VisibilityOptionDevice;
     }
     encoders_++;

@@ -221,6 +221,59 @@ index 9da22af3..99cfcf55 100644
 +if(NOT WIN32)
 +  target_include_directories(DxbcConverter PRIVATE ${DXILCONV_PROJECT_SOURCE_DIR}/include/NonWinTracing)
 +endif()
+diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp b/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp
+index b668feb4..0e0b2a9a 100644
+--- a/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp
++++ b/projects/dxilconv/lib/DxbcConverter/DxbcConverter.cpp
+@@ -19,6 +19,8 @@
+ 
+ #define DXBCCONV_DBG 0
+ 
++bool DxbcKeepMinPrecision();
++
+ namespace hlsl {
+ 
+ __override HRESULT STDMETHODCALLTYPE
+@@ -450,8 +452,8 @@ void DxbcConverter::SetShaderGlobalFlags(unsigned GlobalFlags) {
+   m_pPR->m_ShaderFlags.SetForceEarlyDepthStencil(
+       DXBC::IsFlagForceEarlyDepthStencil(
+           GlobalFlags)); // D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL
+-  m_pPR->m_ShaderFlags.SetLowPrecisionPresent(DXBC::IsFlagEnableMinPrecision(
+-      GlobalFlags)); // D3D11_1_SB_GLOBAL_FLAG_ENABLE_MINIMUM_PRECISION
++  m_pPR->m_ShaderFlags.SetLowPrecisionPresent(
++      DxbcKeepMinPrecision() && DXBC::IsFlagEnableMinPrecision(GlobalFlags)); // D3D11_1_SB_GLOBAL_FLAG_ENABLE_MINIMUM_PRECISION
+   m_pPR->m_ShaderFlags.SetEnableDoubleExtensions(
+       DXBC::IsFlagEnableDoubleExtensions(
+           GlobalFlags)); // D3D11_1_SB_GLOBAL_FLAG_ENABLE_DOUBLE_EXTENSIONS
+@@ -599,7 +601,9 @@ void DxbcConverter::ExtractSignatureFromDXBC(
+     E.Cols = CMask(P.Mask).GetNumActiveRangeComps();
+     E.Stream = P.Stream;
+     E.ComponentType = DXBC::GetCompTypeWithMinPrec(
+-        P.ComponentType, (D3D11_SB_OPERAND_MIN_PRECISION)P.MinPrecision);
++        P.ComponentType, DxbcKeepMinPrecision()
++                             ? (D3D11_SB_OPERAND_MIN_PRECISION)P.MinPrecision
++                             : D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT);
+ 
+ #if TestDDISignature
+     D3D12DDIARG_SIGNATURE_ENTRY_0012 &D = TestDDI[iElement];
+@@ -749,7 +753,7 @@ void DxbcConverter::ExtractSignatureFromDDI(
+     if (P.SystemValue == D3D10_SB_NAME_UNDEFINED) {
+       E.ComponentType = DXBC::GetCompTypeWithMinPrec(
+           (D3D_REGISTER_COMPONENT_TYPE)P.RegisterComponentType,
+-          (D3D11_SB_OPERAND_MIN_PRECISION)P.MinPrecision);
++          DxbcKeepMinPrecision() ? (D3D11_SB_OPERAND_MIN_PRECISION)P.MinPrecision : D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT);
+ 
+       // For PS output, try to disambiguate semantic based on register index.
+       if (m_pSM->IsPS() && SigHelper.IsOutput()) {
+@@ -805,7 +809,7 @@ void DxbcConverter::ExtractSignatureFromDDI(
+       if (P.RegisterComponentType != D3D10_SB_REGISTER_COMPONENT_UNKNOWN) {
+         E.ComponentType = DXBC::GetCompTypeWithMinPrec(
+             (D3D_REGISTER_COMPONENT_TYPE)P.RegisterComponentType,
+-            (D3D11_SB_OPERAND_MIN_PRECISION)P.MinPrecision);
++            DxbcKeepMinPrecision() ? (D3D11_SB_OPERAND_MIN_PRECISION)P.MinPrecision : D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT);
+       } else {
+         E.ComponentType = DXBC::GetD3DRegCompType(P.SystemValue);
+       }
 diff --git a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h b/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
 index 7f19b875..f9437469 100644
 --- a/projects/dxilconv/lib/DxbcConverter/DxbcConverterImpl.h
@@ -252,6 +305,42 @@ index 386c3819..82f40325 100644
  
  add_dxilconv_project_library(ShaderBinary
    ShaderBinary.cpp
+diff --git a/projects/dxilconv/lib/ShaderBinary/ShaderBinary.cpp b/projects/dxilconv/lib/ShaderBinary/ShaderBinary.cpp
+index 7b7b8289..0acb7391 100644
+--- a/projects/dxilconv/lib/ShaderBinary/ShaderBinary.cpp
++++ b/projects/dxilconv/lib/ShaderBinary/ShaderBinary.cpp
+@@ -12,6 +12,19 @@
+ // HLSL change start
+ #include "ShaderBinaryIncludes.h"
+ #include "llvm/Support/Compiler.h" // for LLVM_FALLTHROUGH
++#include <cstdlib>
++
++// dx12-metal: min16float/min16int are hints. Desktop drivers that games are
++// tested on (NVIDIA) run them at 32 bits; Apple GPUs would run real half and
++// overflow HDR values. Run everything at full precision unless
++// D3D12MTL_DXBC_MINPREC=1.
++bool DxbcKeepMinPrecision() {
++  static const bool keep = [] {
++    const char *v = getenv("D3D12MTL_DXBC_MINPREC");
++    return v && *v == '1';
++  }();
++  return keep;
++}
+ // HLSL change end
+ 
+ /*==========================================================================;
+@@ -505,7 +518,10 @@ void CShaderCodeParser::ParseOperand(COperandBase *pOperand) {
+         DECODE_D3D10_SB_EXTENDED_OPERAND_TYPE(Token);
+     if (pOperand->m_ExtendedOperandType == D3D10_SB_EXTENDED_OPERAND_MODIFIER) {
+       pOperand->m_Modifier = DECODE_D3D10_SB_OPERAND_MODIFIER(Token);
+-      pOperand->m_MinPrecision = DECODE_D3D11_SB_OPERAND_MIN_PRECISION(Token);
++      pOperand->m_MinPrecision =
++          DxbcKeepMinPrecision()
++              ? DECODE_D3D11_SB_OPERAND_MIN_PRECISION(Token)
++              : D3D11_SB_OPERAND_MIN_PRECISION_DEFAULT;
+       pOperand->m_Nonuniform = DECODE_D3D12_SB_OPERAND_NON_UNIFORM(Token);
+     }
+   }
 diff --git a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h b/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
 index 360230b8..7317e588 100644
 --- a/projects/dxilconv/lib/ShaderBinary/ShaderBinaryIncludes.h
