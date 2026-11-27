@@ -23,6 +23,9 @@ __CRT_UUID_DECL(ID3D10Blob, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 
 #include <mutex>
 #include <utility>
 #include <vector>
+#include <condition_variable>
+#include <thread>
+#include <map>
 
 #include "d3d12mtl_abi.h"
 #include "d3d12mtl_log.hpp"
@@ -531,6 +534,16 @@ public:
 private:
   UINT64 initial_;
   d3dmtl_handle event_ = 0;
+#ifdef _WIN32
+  // SetEventOnCompletion: one waiter thread per fence serves every pending (value, event) pair,
+  // lowest value first (a thread per call cost a thread creation each time and could pile up).
+  void waiter_loop();
+  std::mutex wait_lock_;
+  std::condition_variable wait_cv_;
+  std::multimap<UINT64, HANDLE> waits_;
+  std::thread waiter_;
+  bool stop_ = false;
+#endif
 };
 
 // ID3D12CommandSignature: the argument layout of ExecuteIndirect, resolved against the root

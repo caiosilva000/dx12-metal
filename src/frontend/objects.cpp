@@ -274,6 +274,17 @@ HRESULT Fence::init() {
 }
 
 Fence::~Fence() {
+#ifdef _WIN32
+  if (waiter_.joinable()) {
+    {
+      std::lock_guard<std::mutex> g(wait_lock_);
+      stop_ = true;
+    }
+    wait_cv_.notify_all();
+    waiter_.join();
+  }
+  for (auto &w : waits_) CloseHandle(w.second);
+#endif
   if (event_) {
     d3dmtl_handle_arg a = {event_};
     backend_call(D3DMTL_CALL_EVENT_DESTROY, &a);
@@ -296,28 +307,50 @@ bool Fence::wait(UINT64 value, UINT64 timeout_ms) {
 HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEvent) {
   if (!hEvent) return wait(Value, UINT64_MAX) ? S_OK : E_FAIL;
 #ifdef _WIN32
-  // Games wait on a Win32 event. A waiter thread blocks in the backend (MTLSharedEvent) and sets
-  // the event; already-reached values set it at once. TODO: one waiter thread per fence instead
-  // of one per call.
+  // Games wait on a Win32 event: already-reached values set it at once, others go to the fence's
+  // waiter thread.
   if (GetCompletedValue() >= Value) {
     SetEvent(hEvent);
     return S_OK;
   }
   HANDLE ev = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), hEvent, GetCurrentProcess(), &ev, 0, FALSE, DUPLICATE_SAME_ACCESS)) return E_FAIL;
-  AddRef();
-  std::thread([this, Value, ev]() {
-    wait(Value, UINT64_MAX);
-    SetEvent(ev);
-    CloseHandle(ev);
-    Release();
-  }).detach();
+  {
+    std::lock_guard<std::mutex> g(wait_lock_);
+    waits_.emplace(Value, ev);
+    if (!waiter_.joinable()) waiter_ = std::thread([this] { waiter_loop(); });
+  }
+  wait_cv_.notify_one();
   return S_OK;
 #else
   D3D12MTL_ERR("SetEventOnCompletion with an event handle needs the Windows build");
   return E_NOTIMPL;
 #endif
 }
+
+#ifdef _WIN32
+void Fence::waiter_loop() {
+  std::unique_lock<std::mutex> lk(wait_lock_);
+  while (!stop_) {
+    if (waits_.empty()) {
+      wait_cv_.wait(lk);
+      continue;
+    }
+    UINT64 v = waits_.begin()->first;
+    lk.unlock();
+    // Short timeout: a request for a lower value may arrive meanwhile (requests are almost always
+    // increasing, so this rarely matters); reaching v wakes the wait at once.
+    wait(v, 4);
+    UINT64 done = GetCompletedValue();
+    lk.lock();
+    while (!waits_.empty() && waits_.begin()->first <= done) {
+      SetEvent(waits_.begin()->second);
+      CloseHandle(waits_.begin()->second);
+      waits_.erase(waits_.begin());
+    }
+  }
+}
+#endif
 
 HRESULT STDMETHODCALLTYPE Fence::Signal(UINT64 Value) {
   d3dmtl_event_op a = {event_, Value, 0};
