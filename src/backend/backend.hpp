@@ -205,6 +205,7 @@ uint32_t sampler_create(d3dmtl_sampler_create *a);
 void peek_present(); // backend.mm, D3D12MTL_PEEK_DIR
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);
+void pso_stats(uint64_t *pipelines, uint64_t *compile_us);
 // present.mm
 uint32_t adapter_info(d3dmtl_device_create *a);
 uint32_t swapchain_create(d3dmtl_swapchain_create *a);

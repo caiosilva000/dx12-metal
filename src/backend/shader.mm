@@ -271,8 +271,20 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   return D3DMTL_OK;
 }
 
-std::atomic<uint64_t> g_msc_hits{0}, g_msc_misses{0}, g_msc_us{0};
+std::atomic<uint64_t> g_msc_hits{0}, g_msc_misses{0}, g_msc_us{0}, g_pso_us{0}, g_pso_n{0};
+// Time spent in Metal's pipeline compiler (back-end GPU compile of the metallib).
+template <class F> auto timed_pso(F f) {
+  double t0 = CACurrentMediaTime();
+  auto r = f();
+  g_pso_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+  g_pso_n++;
+  return r;
+}
 // Shader cache counters (cumulative): served from the on-disk cache, converted by MSC, MSC time.
+void pso_stats(uint64_t *n, uint64_t *us) {
+  *n = g_pso_n;
+  *us = g_pso_us;
+}
 void msc_stats(uint64_t *hits, uint64_t *misses, uint64_t *us) {
   *hits = g_msc_hits;
   *misses = g_msc_misses;
@@ -672,13 +684,13 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
 
   NSError *nserr = nil;
-  id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
+  id<MTLRenderPipelineState> pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
   // A vertex shader with no outputs (it only writes UAVs): D3D12 just runs it, Metal wants
   // rasterization off for that.
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "return type is void")) {
     rpd.rasterizationEnabled = NO;
     nserr = nil;
-    pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
+    pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
   }
   // Dual-source blend factors with a pixel shader that writes no second output: D3D12 accepts
   // the pipeline (the factor is undefined), Metal refuses it, and UE treats that as fatal (it
@@ -701,7 +713,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
       ca.destinationAlphaBlendFactor = single(ca.destinationAlphaBlendFactor);
     }
     nserr = nil;
-    pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr];
+    pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
     if (pso) BLOG("graphics pipeline: dual-source blend factors without a second output, using source 0");
   }
   if (!pso) {
@@ -814,7 +826,7 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   cpd.computeFunctionDescriptor = fd;
   cpd.requiredThreadsPerThreadgroup = MTLSizeMake(threads[0], threads[1], threads[2]);
   NSError *nserr = nil;
-  id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&nserr];
+  id<MTLComputePipelineState> pso = timed_pso([&] { return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&nserr]; });
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
     if (unsupported_feature(e)) return placeholder_pso(&a->pso, e, "compute");

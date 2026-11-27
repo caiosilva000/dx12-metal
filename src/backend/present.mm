@@ -390,8 +390,12 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
       msc_stats(&mh, &mm, &mu);
       static uint64_t last_mh = 0, last_mm = 0;
       if (mh != last_mh || mm != last_mm)
-        BLOG("shaders: %llu converted by MSC (%.1f s CPU in all), %llu from the shader cache", (unsigned long long)mm,
-             mu / 1e6, (unsigned long long)mh);
+      {
+        uint64_t pn, pu;
+        pso_stats(&pn, &pu);
+        BLOG("shaders: %llu converted by MSC (%.1f s CPU in all), %llu from the shader cache; %llu pipelines compiled by Metal (%.1f s)",
+             (unsigned long long)mm, mu / 1e6, (unsigned long long)mh, (unsigned long long)pn, pu / 1e6);
+      }
       last_mh = mh;
       last_mm = mm;
       S->fps_t0 = now;

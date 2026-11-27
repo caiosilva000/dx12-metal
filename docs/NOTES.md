@@ -4,6 +4,32 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — steamac (SteamOS in a VM on Apple silicon) and Metal pipeline compile time
+
+`fxgl/steamac` runs Valve's ARM64 SteamOS in a libkrun VM. Graphics go Venus → KosmicKrisp
+(Mesa on Metal 4) or MoltenVK; D3D12 goes through vkd3d-proton.
+- Its DX12 path stops at SM 6.0 and feature level 12_0. vkd3d-proton needs FP32 denormal
+  preservation for SM 6.2+, which Metal lacks. Expedition 33 needs SM 6.6, so our direct
+  D3D12 → Metal 4 layer, using MSC, is the right route for it.
+- FEX runs inside the guest with **Apple TSO through kernel patches** (ACTLR_EL1 IMPDEF bit,
+  `PR_SET_MEM_MODEL`). Our runtime's FEX gets the same from the macOS side through
+  `thread_set_x86_64_compat`.
+- Robustness patterns worth keeping in mind:
+  - a descriptor the shader uses but the layout lacks reads zero and drops writes (we have bounds
+    checks now);
+  - float atomics on threadgroup memory are emulated;
+  - a damaged pipeline-cache entry is a miss, not a crash;
+  - pipelines that fail compile into placeholders whose draws are dropped (we do the same for
+    64-bit atomics).
+- It checks that Metal's runtime-compiler cache (`DARWIN_USER_CACHE_DIR/<id>/com.apple.metalfe`)
+  is writable and redirects it if not.
+- The steamac authors measure first-pass stutter at 50-100 ms per new pipeline and ~1 ms after.
+
+**Our numbers:** the fps log's `shaders:` line now includes Metal's pipeline compile time. A warm
+launch of Expedition 33 compiles 4703 pipelines in 3.8-4.4 s of total CPU, about 0.9 ms each:
+Metal's own cache of GPU binaries is working. An `MTL4Archive` of our own would save at most
+~4 s, so it is not worth it now.
+
 ## 2026-11-27 — GI without Lumen, morph targets, FEX, and the slow modes
 
 **Measurement bug (fixed):** the measure script wrote
