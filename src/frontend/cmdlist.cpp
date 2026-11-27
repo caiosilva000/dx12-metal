@@ -313,13 +313,16 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
   // D3D12 reads CPU descriptors at this call, so their contents are copied into the record.
   auto *c = emit<d3dmtl_cmd_set_render_targets>(D3DMTL_CMD_SET_RENDER_TARGETS);
   c->num_rts = std::min<UINT>(n, D3DMTL_MAX_RTS);
+  num_bound_ = 0;
   for (UINT i = 0; i < c->num_rts; i++) {
     SIZE_T ptr = single_range ? rtvs[0].ptr + i * sizeof(RtvDescriptor) : rtvs[i].ptr;
     auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
     c->rt[i] = {d->texture, d->level, d->slice, d->layers, 0};
+    bound_[num_bound_++] = d->resource;
   }
   if (dsv) {
     auto *d = reinterpret_cast<const RtvDescriptor *>(dsv->ptr);
+    bound_[num_bound_++] = d->resource;
     c->dsv = {d->texture, d->level, d->slice, d->layers, 0};
     c->dsv_has_stencil = has_stencil(d->mtl_format);
   }
@@ -474,22 +477,33 @@ void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_H
 
 void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER *b) {
   uint64_t after = 0, before = 0;
-  uint32_t vis = 0;
+  uint32_t vis = 0, flags = 0;
+  auto bound = [&](ID3D12Resource *r) {
+    if (!r) return true;
+    d3dmtl_handle h = static_cast<Resource *>(r)->handle();
+    for (UINT k = 0; k < num_bound_; k++)
+      if (bound_[k] == h) return true;
+    return false;
+  };
   for (UINT i = 0; i < n; i++) {
     switch (b[i].Type) {
     case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
       // END_ONLY halves carry the work; BEGIN_ONLY (split barriers) is a hint we can skip.
       if (b[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
+      if (bound(b[i].Transition.pResource) || (b[i].Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+        flags |= D3DMTL_BARRIER_PASS_HAZARD;
       after |= stages_for(b[i].Transition.StateBefore);
       before |= stages_for(b[i].Transition.StateAfter);
       vis |= kVisibilityDevice;
       break;
     case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+      flags |= D3DMTL_BARRIER_PASS_HAZARD;
       after |= kShaderStages;
       before |= kShaderStages;
       vis |= kVisibilityDevice;
       break;
     case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+      flags |= D3DMTL_BARRIER_PASS_HAZARD;
       after |= kStageAll;
       before |= kStageAll;
       vis |= kVisibilityDevice | kVisibilityResourceAlias;
@@ -504,6 +518,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       prev->after_stages |= after;
       prev->before_stages |= before;
       prev->visibility |= vis;
+      prev->flags |= flags;
       return;
     }
   }
@@ -511,6 +526,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
   c->after_stages = after;
   c->before_stages = before;
   c->visibility = vis;
+  c->flags = flags;
 }
 
 void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT64 dst_off, ID3D12Resource *pSrc,

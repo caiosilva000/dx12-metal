@@ -426,6 +426,8 @@ uint32_t placeholder_pso(d3dmtl_handle *out, const std::string &err, const char 
 
 } // namespace
 
+bool dxil_declares_uav(const void *ptr, uint64_t size);
+
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -546,6 +548,8 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   }
   auto *P = new GraphicsPipeline;
   P->pso = pso;
+  P->writes_uav = dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size) ||
+                  (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
   P->samples = rpd.rasterSampleCount;
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
   if (ds.depth_enable || ds.stencil_enable) {
@@ -585,6 +589,44 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
 uint32_t pso_destroy(d3dmtl_handle_arg *a) {
   delete reinterpret_cast<Pipeline *>((uintptr_t)a->handle);
   return D3DMTL_OK;
+}
+
+// Whether a DXIL container's PSV0 part lists a UAV binding (true when it cannot tell).
+bool dxil_declares_uav(const void *ptr, uint64_t size) {
+  const uint8_t *p = (const uint8_t *)ptr;
+  if (!p || size < 32 || memcmp(p, "DXBC", 4)) return true;
+  uint32_t parts;
+  memcpy(&parts, p + 28, 4);
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 8ull > size || memcmp(p + off, "PSV0", 4)) continue;
+    uint32_t psize;
+    memcpy(&psize, p + off + 4, 4);
+    const uint8_t *q = p + off + 8, *end = q + psize;
+    if (end > p + size || q + 4 > end) return true;
+    uint32_t info;
+    memcpy(&info, q, 4);
+    q += 4 + info;
+    if (q + 4 > end) return true;
+    uint32_t count;
+    memcpy(&count, q, 4);
+    q += 4;
+    if (!count) return false;
+    if (q + 4 > end) return true;
+    uint32_t esize;
+    memcpy(&esize, q, 4);
+    q += 4;
+    if (esize < 16) return true;
+    for (uint32_t k = 0; k < count; k++, q += esize) {
+      if (q + esize > end) return true;
+      uint32_t type;
+      memcpy(&type, q, 4);
+      if (type >= 6 && type <= 9) return true; // UAVTyped, UAVRaw, UAVStructured, ...WithCounter
+    }
+    return false;
+  }
+  return true;
 }
 
 uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {

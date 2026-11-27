@@ -233,6 +233,7 @@ void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource *pResource,
   if (!pResource) return;
   auto *r = static_cast<Resource *>(pResource);
   d->texture = r->handle();
+  d->resource = r->handle();
   d->mtl_format = r->mtl_format();
   d->layers = r->array_size();
   if (pDesc) {
@@ -264,6 +265,7 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource,
   if (!pResource) return; // null descriptor
   auto *r = static_cast<Resource *>(pResource);
   d->texture = r->handle();
+  d->resource = r->handle();
   d->mtl_format = r->mtl_format();
   const auto &rd = r->desc();
   auto depth_at = [&](uint32_t level) { return std::max<uint32_t>(1, rd.DepthOrArraySize >> level); };

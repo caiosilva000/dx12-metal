@@ -4,6 +4,24 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Low preset, 1080p native: 13.9 -> ~24 fps with Lumen off
+
+- The game ignores scalability values written to GameUserSettings.ini; set through its own menu
+  (driven with tools/keysend: Settings, tab E/Q, rows up/down, values left/right, Esc, confirm)
+  they stick: all sg.* = 0, ResolutionQuality 100, upscaler mode 3 (= 100%).
+- Low, 1080p native: 13.9 fps, GPU 76%; Lumen still runs at Low (screen probes ~14.5 ms).
+  + r.DynamicGlobalIlluminationMethod=0, r.ReflectionMethod=2: 23.7 fps, GPU 99% (~42 ms):
+  base pass ~14 ms, translucency/post ~10, shadows ~7, depth ~3. Now set on M1 by the Steam tool.
+- **r.AntiAliasingMethod (FXAA or off) hangs the GPU while loading** (5 of 5 runs; the stuck
+  submit holds the SSS chain, eye-adaptation histogram and FXAA). Never set it.
+- DOF/motion blur/volumetric fog/SSR off on top: no measurable gain (20.8 fps in that run).
+- Render-pass merging across barriers that cannot touch the pass's output (frontend flags
+  `D3DMTL_BARRIER_PASS_HAZARD`; backend `D3D12MTL_PASS_MERGE=1`, off by default): no gain, the
+  base pass splits are real render-target changes (new profile line: what ended each pass).
+- Submit throttle waits at most 100 ms (a 20 s wait could deadlock a queue waiting for a fence
+  the same CPU thread signals later). A CPU fence wait over 10 s now logs every queue's submitted
+  and completed counts, recent signals/waits and the stuck submits' pipelines.
+
 ## 2026-11-27 — Experiments that failed (do not repeat)
 
 - Big Unreal cvar set (r.ScreenPercentage=50, TSR history 100, Lumen off via

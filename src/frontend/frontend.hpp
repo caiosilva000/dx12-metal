@@ -258,6 +258,7 @@ private:
 // What a CPU descriptor handle of an RTV heap points at.
 struct RtvDescriptor {
   d3dmtl_handle texture;
+  d3dmtl_handle resource; // the resource's own texture (texture may be a view of it)
   uint32_t level;
   uint32_t slice;
   uint32_t mtl_format;
@@ -432,7 +433,9 @@ private:
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
   class PipelineState *traced_pso_ = nullptr, *traced_cs_ = nullptr;
-  bool peek_inputs_ = false; // D3D12MTL_PEEK_ONLY matches the compute pipeline: peek its SRVs too
+  bool peek_inputs_ = false;
+  d3dmtl_handle bound_[D3DMTL_MAX_RTS + 1] = {}; // resources bound as render targets / depth (barrier hazards)
+  UINT num_bound_ = 0; // D3D12MTL_PEEK_ONLY matches the compute pipeline: peek its SRVs too
   bool skip_draws_ = false; // D3D12MTL_SKIP_PS
   void trace_draw();
   void trace_args(RootState &st, const char *what, PipelineState *pso);

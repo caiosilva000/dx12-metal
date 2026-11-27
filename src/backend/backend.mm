@@ -136,7 +136,7 @@ private:
 // What a submit did, for the GPU error log: counts and the pipelines used (D3D12MTL_TRACE_SYNC).
 struct SubmitSummary {
   uint32_t draws = 0, dispatches = 0, indirect = 0;
-  uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0;
+  uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0, merged_barriers = 0;
   std::vector<const Pipeline *> psos;
   void use(const Pipeline *p) {
     if (!p || psos.size() >= 64) return;
@@ -326,6 +326,13 @@ void peek_present_impl() {
 }
 
 bool sync_all();
+std::atomic<uint32_t> g_pass_end_by[64];
+// D3D12MTL_PASS_MERGE=1 (experiment, off by default): render passes go on across barriers that
+// cannot touch their output. Measured: no gain in Expedition 33 (its splits are real target changes).
+bool pass_merge() {
+  static const bool on = getenv("D3D12MTL_PASS_MERGE") != nullptr;
+  return on;
+}
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 class Replayer {
@@ -356,6 +363,7 @@ public:
       }
       next_ = p + h->size;
       end_ = end;
+      cur_op_ = h->op;
       dispatch(h);
       p += h->size;
     }
@@ -395,6 +403,14 @@ private:
       // earlier encoders is already ordered by the queue barrier every encoder starts with.
       // Ending the encoder instead (as before) cost a render pass's tile load/store and a full
       // GPU drain per D3D12 barrier.
+      // Inside a render pass, a barrier that cannot touch the pass's own output (no bound
+      // attachment, no UAV, and no draw of this pass wrote a UAV) only orders work of earlier
+      // encoders, which the barrier the pass began with already waited for: the pass goes on
+      // instead of ending. Only with D3D12MTL_PASS_MERGE=1 (see pass_merge).
+      if (kind_ == Kind::Render && pass_merge() && !(c->flags & D3DMTL_BARRIER_PASS_HAZARD) && !pass_uav_) {
+        sum_->merged_barriers++;
+        break;
+      }
       if (kind_ == Kind::Compute) {
         const MTLStages st = MTLStageDispatch | MTLStageBlit;
         [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
@@ -455,10 +471,14 @@ private:
       gfx_.pso_dirty = true;
       break;
     }
-    case D3DMTL_CMD_SET_RENDER_TARGETS:
-      gfx_.rts = *reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
+    case D3DMTL_CMD_SET_RENDER_TARGETS: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
+      // The same targets again while their pass is open: nothing changes (see the barrier case)
+      if (kind_ == Kind::Render && !gfx_.rts_dirty && pass_merge() && same_targets(*c, gfx_.rts)) break;
+      gfx_.rts = *c;
       gfx_.rts_dirty = true;
       break;
+    }
     case D3DMTL_CMD_SET_VIEWPORTS:
       gfx_.vps = *reinterpret_cast<const d3dmtl_cmd_set_viewports *>(h);
       if (noattach_w_) {
@@ -683,8 +703,19 @@ private:
     return false;
   }
 
+  bool pass_uav_ = false; // a draw of the open render pass used a shader that declares a UAV
+
+  static bool same_targets(const d3dmtl_cmd_set_render_targets &a, const d3dmtl_cmd_set_render_targets &b) {
+    if (a.num_rts != b.num_rts || a.dsv_has_stencil != b.dsv_has_stencil) return false;
+    if (memcmp(&a.dsv, &b.dsv, sizeof(a.dsv))) return false;
+    for (uint32_t i = 0; i < a.num_rts && i < D3DMTL_MAX_RTS; i++)
+      if (memcmp(&a.rt[i], &b.rt[i], sizeof(a.rt[i]))) return false;
+    return true;
+  }
+
   bool begin_render_pass() {
     end_encoder();
+    pass_uav_ = false;
     hoist_ei_prepass();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     bool any = false;
@@ -826,6 +857,7 @@ private:
     sum_->draws++;
     sum_->use(gfx_.pso);
     peek_after_draw_ = true;
+    if (gfx_.pso->writes_uav) pass_uav_ = true;
     if (peek_tex_ && gfx_.pso && peek_names_.size() < 300 && peek_names_.find(gfx_.pso->name) == std::string::npos)
       peek_names_ += "#" + std::to_string(gfx_.pso->id) + " " + gfx_.pso->name + " ";
     // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
@@ -936,6 +968,12 @@ private:
         if (c->max_count && c->args_va) items.push_back({c, root, rsize});
         break;
       }
+      case D3DMTL_CMD_BARRIER:
+        if (!pass_merge() || (reinterpret_cast<const d3dmtl_cmd_barrier *>(h)->flags & D3DMTL_BARRIER_PASS_HAZARD)) stop = true;
+        break;
+      case D3DMTL_CMD_SET_RENDER_TARGETS:
+        if (!pass_merge() || !same_targets(*reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h), gfx_.rts)) stop = true;
+        break;
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_SET_VIEWPORTS:
       case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
@@ -1055,6 +1093,7 @@ private:
     }
 
     if (!prepare_draw()) return;
+    if (gfx_.pso->writes_uav) pass_uav_ = true;
     void *cpu = nullptr;
     uint64_t uniforms = up_.alloc(16, 16, &cpu);
     *static_cast<uint16_t *>(cpu) = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
@@ -1163,7 +1202,9 @@ private:
     }
   }
 
+  uint16_t cur_op_ = 0;
   void end_encoder() {
+    if (kind_ == Kind::Render) g_pass_end_by[cur_op_ < 63 ? cur_op_ : 63]++;
     if (kind_ != Kind::None && sync_all()) {
       pending_after_ = pending_before_ = MTLStageAll;
       pending_vis_ = MTL4VisibilityOptionDevice;
@@ -1484,6 +1525,17 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
   double now = CACurrentMediaTime();
   if (!t0) t0 = now;
   if (now - t0 < 2.0) return;
+  {
+    std::string why;
+    static const char *names[] = {"?", "barrier", "clear_rtv", "copy_buf", "copy_t2b", "copy_b2t", "copy_t2t", "set_pso", "set_rts",
+                                  "viewports", "scissors", "root_args", "draw", "heaps", "set_cpso", "croot_args", "dispatch", "ib",
+                                  "vbs", "draw_idx", "blend", "stencil", "clear_dsv", "exec_indirect", "fill", "clear_uav", "peek"};
+    for (int i = 0; i < 64; i++) {
+      uint32_t n = g_pass_end_by[i].exchange(0);
+      if (n) why += std::string(" ") + (i < 27 ? names[i] : "op" + std::to_string(i)) + "=" + std::to_string(n);
+    }
+    BLOG("profile: render passes ended by%s", why.c_str());
+  }
   BLOG("profile %.1fs: %llu submits, GPU %.1f ms busy (%.0f%%), %llu encoders (%llu render), %llu barriers, %llu draws, "
        "%llu dispatches, %llu ExecuteIndirect (%llu commands); slowest submit %.1f ms: %s",
        now - t0, (unsigned long long)n, total * 1000, 100 * total / (now - t0), (unsigned long long)enc,
@@ -1624,9 +1676,41 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   return D3DMTL_OK;
 }
 
+// What each queue last signalled and waited for, to explain a CPU wait that never ends.
+struct QueueSyncNote { Queue *q; uint64_t event, value, submits_then; bool wait; };
+std::mutex g_sync_lock;
+std::vector<QueueSyncNote> g_sync_notes; // the last 64
+std::vector<Queue *> g_queues;
+void note_sync(Queue *q, uint64_t event, uint64_t value, bool wait) {
+  std::lock_guard<std::mutex> g(g_sync_lock);
+  if (std::find(g_queues.begin(), g_queues.end(), q) == g_queues.end()) g_queues.push_back(q);
+  g_sync_notes.push_back({q, event, value, q->submits, wait});
+  if (g_sync_notes.size() > 64) g_sync_notes.erase(g_sync_notes.begin());
+}
+extern std::mutex summaries_lock;
+extern std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
+void dump_sync(uint64_t event) {
+  std::lock_guard<std::mutex> g(g_sync_lock);
+  for (Queue *q : g_queues) {
+    uint64_t done = q->timeline.signaledValue;
+    BERR("  queue %p: %llu submits, GPU done with %llu", (void *)q, (unsigned long long)q->submits, (unsigned long long)done);
+    std::lock_guard<std::mutex> g2(summaries_lock);
+    for (uint64_t k = done + 1; k <= done + 2 && k <= q->submits; k++) {
+      auto it = summaries.find({q, k});
+      if (it != summaries.end()) BERR("    stuck submit %llu: %s", (unsigned long long)k, it->second.substr(0, 900).c_str());
+    }
+  }
+  for (auto &n : g_sync_notes)
+    if (n.event == event || n.wait)
+      BERR("  queue %p %s event %llx %s %llu (after its submit %llu)%s", (void *)n.q, n.wait ? "waits for" : "signals",
+           (unsigned long long)n.event, n.wait ? ">=" : "=", (unsigned long long)n.value, (unsigned long long)n.submits_then,
+           n.event == event ? "  <- this event" : "");
+}
+
 uint32_t queue_signal(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
+  note_sync(q, a->event, a->value, false);
   [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
   if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
   return D3DMTL_OK;
@@ -1635,6 +1719,7 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
 uint32_t queue_wait(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
+  note_sync(q, a->event, a->value, true);
   [q->mtl waitForEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
                          (unsigned long long)borrow<id<MTLSharedEvent>>(a->event).signaledValue);
@@ -1749,8 +1834,11 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
     int seconds = 0;
     while (![e waitUntilSignaledValue:a->value timeoutMS:1000])
       if (++seconds == 10 || (trace_sync_impl() && seconds == 3))
+      {
         BERR("CPU wait for event %llx >= %llu has taken %d s (value is %llu)", (unsigned long long)a->event,
              (unsigned long long)a->value, seconds, (unsigned long long)e.signaledValue);
+        if (seconds == 10) dump_sync(a->event);
+      }
     return D3DMTL_OK;
   }
   return [e waitUntilSignaledValue:a->value timeoutMS:timeout] ? D3DMTL_OK : D3DMTL_E_TIMEOUT;

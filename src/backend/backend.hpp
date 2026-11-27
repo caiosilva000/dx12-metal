@@ -118,9 +118,15 @@ struct Queue {
 
   // Keeps the CPU at most `ahead` submits in front of the GPU, so a stalled GPU does not let
   // upload memory and command buffers pile up without bound.
+  // The wait is short: the GPU work it waits on may itself wait for a fence that this very CPU
+  // thread signals after it returns (a 20 s wait here deadlocked level loading in UE).
   void throttle(uint64_t ahead = 64) {
     if (submits <= ahead) return;
-    [timeline waitUntilSignaledValue:submits - ahead timeoutMS:20000];
+    if (![timeline waitUntilSignaledValue:submits - ahead timeoutMS:100]) {
+      static int n;
+      if (n++ < 20) fprintf(stderr, "d3d12mtl[backend]: queue %p is %llu submits ahead of the GPU; not waiting longer\n",
+                            (void *)this, (unsigned long long)(submits - timeline.signaledValue));
+    }
   }
 
   id<MTLBuffer> acquire_chunk(uint64_t min_size) {
@@ -156,6 +162,7 @@ struct Pipeline {
   std::string name;  // shader entry points, for GPU error reports
   uint32_t id = 0; // creation order, in the log ("PSO #id")
   bool probe = false; // D3D12MTL_PROBE_PSO=h:<DXIL hash> (debugging)
+  bool writes_uav = true; // a shader declares a UAV (render passes cannot merge across barriers)
 };
 using GraphicsPipeline = Pipeline;
 
