@@ -4,6 +4,65 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Reference run: Apple D3DMetal (GPTK) through NotProton/CrossOver 26.3
+
+Same save, same settings (Low, 100% resolution, Nanite 0, Lumen off, ReflectionMethod 2, VSM 2048,
+PoolSize 1500), forced to 1920x1080 windowed with `r.setres=1920x1080w`. Without that line the game
+picked the desktop size, 1920x1200.
+
+**How to launch it** (scratchpad `np_load.sh`):
+- Call the NotProton tool's `run waitforexitandrun` with `CX_GRAPHICS_BACKEND=d3dmetal`.
+- Set `STEAM_COMPAT_CLIENT_INSTALL_PATH` to `.../Steam.AppBundle/Steam/Contents/MacOS`. lsteamclient
+  looks for `steamclient.dylib` there; pointing it at the Steam root makes it assert and the game exits.
+- The prefix lives in `~/projects/np-test`. The user's own NotProton prefix was not touched.
+- `vmmap` confirms D3DMetal.framework and libmetalirconverter are loaded.
+
+**How it was measured:**
+- `MTL_HUD_LOG_ENABLED=1` writes one `metal-HUD:` line per second to the launcher's
+  `notproton-wine.log`. The line holds frame#, two memory figures, then a (frame interval ms,
+  GPU ms) pair for each frame.
+- `D3DM_SHOW_HUD_STATS=1` adds per-frame counters to the on-screen HUD only, not to the log. The
+  user read them off the screen.
+
+Results, at the spot where the save loads:
+
+| | ours (Metal 4 + MSC) | D3DMetal |
+|---|---|---|
+| fps | 21–24 | ~22 (stats run), 25–28 (other run); ~38 for the first minute while streaming |
+| GPU ms / frame | 42–48 | 41–43 (stats run), 33–41 (other run) |
+
+D3DMetal per-frame counters in gameplay:
+
+| counter | per frame |
+|---|---|
+| Draw | 2260–2300 |
+| Draw (GS) | 24 |
+| Dispatch | 250 |
+| ExecuteIndirect | 490–530 |
+| Clear resource | 43 |
+| Copy resource | 93 |
+
+Conclusions:
+- Apple's own layer is at most about 10–20% faster than ours here. It is not 2× faster. The M1 Pro
+  GPU really is the limit at Low 1080p native. The 30–40 fps target needs less GPU work (lower
+  resolution or upscaling), not translation tricks.
+- D3DMetal uses the same converter (libmetalirconverter).
+- D3DMetal is a Metal 3 design: encoders with `memoryBarrierWithScope`, MTLFence, `useResource`/`useHeap`.
+  It only touches `MTL4CommandQueue`.
+- It counts global barriers and *skipped* global barriers. So it drops some redundant UAV/global
+  barriers, which is the same lever we tried, but it can tell which ones are safe.
+- It reports `ID3D12GraphicsCommandList7::Barrier` (enhanced barriers) as unsupported.
+- It runs geometry shaders (24 GS draws per frame). We still do not, so a few effects may be missing.
+- Env knobs found in the binary, for future reference: D3DM_ENABLE_ASYNC_COMMIT,
+  D3DM_IGNORE_D3D11_RENDER_BARRIERS, D3DM_FLUSH_POS_INF_TO_NAN, D3DM_SAMPLE_NAN_TO_ZERO,
+  D3DM_FORCE_RTZ_TEXWRITE, D3DM_POSITION_INVARIANCE, D3DM_SUPPORT_DXR, D3DM_ENABLE_METALFX.
+
+Takeaway for us:
+- Next is a safe barrier skip that proves an image or buffer barrier is redundant, for example no
+  write since the last barrier. It must be validated in unit tests first.
+- GS emulation, for correctness.
+- MetalFX upscaling, since D3DMetal ships it as an option, for fps.
+
 ## 2026-11-27 — Low preset, 1080p native: 13.9 -> ~24 fps with Lumen off
 
 - The game ignores scalability values written to GameUserSettings.ini; set through its own menu
