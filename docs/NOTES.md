@@ -4,6 +4,57 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Lies of P: shader model 5 (DXBC) through a macOS port of DXC's dxilconv
+
+**Lies of P (Steam 1627720, UE 4.27, `-dx12`):**
+- First run: MSC failed with error 14 (`IRErrorCodeUnrecognizedDXILHeader`).
+  - The bytecode is DXBC from FXC (parts `ISGN OSGN SHEX`). D3D12 accepts it; MSC reads only
+    DXIL.
+  - **Nearly all of the game's ~21,700 shaders are SM 5.x.**
+- The engine treated the failed PSO as fatal. It then deadlocked while exiting: a msvcrt
+  lock-table critical section against one of the game's own.
+
+**Converter:**
+- DXC ships a DXBC → DXIL converter (`projects/dxilconv`, NCSA licence), but builds it on Windows
+  only, and the DXC release zip does not include it.
+- **Ported to macOS** in `third_party/dxc-src` (the changes are in
+  `patches/dxc-dxilconv-macos.patch`):
+  - the CMake `WIN32` guards are lifted;
+  - the DirectX-Headers copy stands in for the SDK, with `dxc/Support/D3DReflection.h` for
+    `d3dcommon`;
+  - `Support/NonWinCompat.h` supplies `INT64`, `CONST`, `min`/`max`, a few D3D10/11 limits,
+    `QueryPerformanceCounter`, `StringCchCopyA` and empty SAL macros;
+  - a no-op ETW header;
+  - `CROSS_PLATFORM_UUIDOF(IDxbcConverter)`;
+  - constructor/destructor hooks instead of `DllMain`;
+  - an exported `DxcCreateInstance`.
+- Build: `ninja -C build/dxc dxilconv` gives `build/dxc/lib/libdxilconv.dylib` (2 MB).
+  `make -f x64.mk install` copies it next to `d3d12.so`.
+
+**Layer (`shader.mm`):**
+- `is_dxbc_sm5()` spots SHEX/SHDR containers without a DXIL part.
+- `dxbc_to_dxil()` runs `IDxbcConverter::Convert` (one converter object, under a mutex) before
+  MSC.
+- The shader-cache key stays the original bytes.
+- Without the dylib, such pipelines become placeholders (logged) instead of failing.
+- MSC failures now log the container parts and, with `D3D12MTL_DUMP_DIR`, save the bytecode.
+
+**Result:**
+- 0 MSC failures. The title screen renders correctly: "Press any button", aurora, the heart
+  locket, AMD FidelityFX and UE logos.
+- The first launch converted 15,024 shaders (232 s of MSC CPU time). Metal compiled 23,185
+  pipelines (834 s CPU across threads). Later launches use the caches.
+
+**Open:**
+- 20 pipelines are placeholders because Metal reports "Fragment input(s) `user(texcoordN)`
+  mismatching vertex shader output type(s) or not written by vertex shader".
+  - D3D allows a pixel shader to read inputs the vertex shader does not write, and links SM 5
+    registers by component. Metal needs an exact match.
+  - The fix would patch the vertex shader's DXIL output signature, or turn the unmatched pixel
+    shader inputs into zeros.
+- No unit test for DXBC yet: there is no FXC on macOS to make a fixture, and game bytecode must
+  not be committed.
+
 ## 2026-11-27 — steamac (SteamOS in a VM on Apple silicon) and Metal pipeline compile time
 
 `fxgl/steamac` runs Valve's ARM64 SteamOS in a libkrun VM. Graphics go Venus → KosmicKrisp

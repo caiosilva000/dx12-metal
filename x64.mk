@@ -75,7 +75,8 @@ install: $(DLL) $(DXGI) $(SO)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
 	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
-	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"
+	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"; \
+	  if [ -f build/dxc/lib/libdxilconv.dylib ]; then cp build/dxc/lib/libdxilconv.dylib $$lib/aarch64-unix/ && echo "installed libdxilconv.dylib (DXBC -> DXIL)"; fi
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
 test: install $(TESTS)

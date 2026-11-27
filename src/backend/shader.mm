@@ -394,6 +394,88 @@ void cache_write(const std::string &path, const CacheEntry &e) {
   else unlink(tmp.c_str());
 }
 
+// ---- DXBC (shader model 5.x, FXC) -> DXIL ----
+// D3D12 accepts SM 5.x bytecode, MSC reads only DXIL. DXC's DXBC converter (projects/dxilconv,
+// ported to macOS in third_party/dxc-src, built as libdxilconv.dylib) translates it first. Looked
+// up next to this library, then D3D12MTL_DXILCONV_PATH, then /usr/local/lib.
+bool is_dxbc_sm5(const void *code, size_t size) {
+  const uint8_t *b = (const uint8_t *)code;
+  if (size < 32 || memcmp(b, "DXBC", 4)) return false;
+  uint32_t n;
+  memcpy(&n, b + 28, 4);
+  bool dxil = false, sm5 = false;
+  for (uint32_t i = 0; i < n && 32 + 4 * i + 4 <= size; i++) {
+    uint32_t off;
+    memcpy(&off, b + 32 + 4 * i, 4);
+    if (off + 4 > size) continue;
+    if (!memcmp(b + off, "DXIL", 4)) dxil = true;
+    if (!memcmp(b + off, "SHEX", 4) || !memcmp(b + off, "SHDR", 4)) sm5 = true;
+  }
+  return sm5 && !dxil;
+}
+
+struct DxbcConv {
+  struct GUIDx { uint32_t a; uint16_t b, c; uint8_t d[8]; };
+  typedef int32_t (*CreateFn)(const GUIDx &, const GUIDx &, void **);
+  typedef int32_t (*ConvertFn)(void *, const void *, uint32_t, const wchar_t *, void **, uint32_t *, wchar_t **);
+  void *conv = nullptr;
+  std::mutex lock; // one converter object, used from the PSO-creating threads in turn
+  std::atomic<uint64_t> converted{0}, us{0};
+};
+
+DxbcConv &dxbc_conv() {
+  static DxbcConv c;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::vector<std::string> paths;
+    if (const char *e = getenv("D3D12MTL_DXILCONV_PATH")) paths.push_back(e);
+    Dl_info info;
+    if (dladdr((const void *)&dxbc_conv, &info) && info.dli_fname) {
+      std::string self = info.dli_fname;
+      paths.push_back(self.substr(0, self.rfind('/') + 1) + "libdxilconv.dylib");
+    }
+    paths.push_back("/usr/local/lib/libdxilconv.dylib");
+    for (auto &p : paths) {
+      void *lib = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+      if (!lib) continue;
+      auto create = (DxbcConv::CreateFn)dlsym(lib, "DxcCreateInstance");
+      static const DxbcConv::GUIDx clsid = {0x4900391e, 0xb752, 0x4edd, {0xa8, 0x85, 0x6f, 0xb7, 0x6e, 0x25, 0xad, 0xdb}};
+      static const DxbcConv::GUIDx iid = {0x5f956ed5, 0x78d1, 0x4b15, {0x82, 0x47, 0xf7, 0x18, 0x76, 0x14, 0xa0, 0x41}};
+      if (create && create(clsid, iid, &c.conv) >= 0 && c.conv) {
+        BLOG("DXBC converter loaded from %s", p.c_str());
+        return;
+      }
+    }
+    BERR("DXBC converter (libdxilconv.dylib) not found: shader model 5 pipelines become placeholders");
+  });
+  return c;
+}
+
+// Returns the DXIL container for SM 5.x bytecode in *out, or false.
+bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std::string &error) {
+  DxbcConv &c = dxbc_conv();
+  if (!c.conv) { error = "Unsupported DXBC (shader model 5) bytecode: no converter"; return false; }
+  double t0 = CACurrentMediaTime();
+  void *dxil = nullptr;
+  uint32_t n = 0;
+  wchar_t *diag = nullptr;
+  int32_t hr;
+  {
+    std::lock_guard<std::mutex> g(c.lock);
+    void **vt = *(void ***)c.conv;
+    hr = ((DxbcConv::ConvertFn)vt[3])(c.conv, code, (uint32_t)size, nullptr, &dxil, &n, &diag);
+  }
+  c.us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+  if (hr < 0 || !dxil) {
+    error = "Unsupported DXBC (shader model 5) bytecode: conversion failed (hr " + std::to_string(hr) + ")";
+    return false;
+  }
+  out->assign((const uint8_t *)dxil, (const uint8_t *)dxil + n);
+  free(dxil); // CoTaskMemAlloc outside Windows is malloc (DXC's WinAdapter)
+  c.converted++;
+  return true;
+}
+
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
@@ -401,6 +483,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   std::string cpath;
+  std::vector<uint8_t> converted; // SM 5.x bytecode as DXIL (the cache key stays the original bytes)
   if (!cache_dir().empty()) {
     std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
                        "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) +
@@ -449,13 +532,42 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(compat | IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
+  if (is_dxbc_sm5(dxil, size)) {
+    if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
+    dxil = converted.data();
+    size = converted.size();
+  }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
   if (!in) { error = "not a DXIL container"; return false; }
   IRError *err = nullptr;
   IRObject *out = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &err);
   m.IRObjectDestroy(in);
   if (!out) {
+    // Name the container's parts (DXIL has "DXIL"; SM 5.x DXBC from FXC has "SHEX"/"SHDR", which
+    // MSC cannot read) and keep the bytecode for inspection.
+    std::string parts;
+    const uint8_t *b = (const uint8_t *)dxil;
+    if (size >= 32 && !memcmp(b, "DXBC", 4)) {
+      uint32_t n;
+      memcpy(&n, b + 28, 4);
+      for (uint32_t i = 0; i < n && 32 + 4 * i + 4 <= size; i++) {
+        uint32_t off;
+        memcpy(&off, b + 32 + 4 * i, 4);
+        if (off + 4 <= size) parts += std::string((const char *)b + off, 4) + " ";
+      }
+    }
+    BERR("MSC failed on a %zu-byte shader with parts: %s", size, parts.c_str());
+    if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
+      static std::atomic<int> nfail{0};
+      std::string path = std::string(dir) + "/failed_" + std::to_string(nfail++) + ".bin";
+      if (FILE *f = fopen(path.c_str(), "wb")) { fwrite(dxil, 1, size, f); fclose(f); }
+    }
     error = "Metal Shader Converter failed (error code " + std::to_string(err ? m.IRErrorGetCode(err) : 0) + ")";
+    // SM 5.x bytecode (FXC's DXBC) is valid in D3D12 but MSC reads only DXIL: such pipelines become
+    // placeholders (their draws are skipped) instead of a failure the engine treats as fatal.
+    // TODO: convert DXBC to DXIL (DXC's dxilconv) so they draw.
+    if (parts.find("SHEX") != std::string::npos || parts.find("SHDR") != std::string::npos)
+      error = "Unsupported DXBC (shader model 5) bytecode: " + error;
     if (err) m.IRErrorDestroy(err);
     return false;
   }
