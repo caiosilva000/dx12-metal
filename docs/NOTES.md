@@ -4,6 +4,57 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Survey: Cemu Metal, Nanite on macOS, FP64 emulation, NX2Apple, UE forum
+
+**Cemu** (Wii U emulator; its Metal backend by SamoZ256 is merged into `cemu-project/cemu`,
+`src/Cafe/HW/Latte/Renderer/Metal`):
+- **Render passes stay open across render-target changes.** A pipeline is built for the
+  attachments of the *last used* pass (`lastUsedAttachmentsInfo`) and gets write mask None on
+  the attachments the active framebuffer does not use. A draw to a subset of the open pass's
+  targets therefore needs no new encoder.
+  - GPTK's Metal 4 guide suggests the same thing with logical-to-physical colour attachment
+    mapping.
+  - Ours, per frame at 34 fps: about 45 render passes. About 18 are ended by a draw whose
+    targets differ (`draw_idx`), about 13 by barriers, about 4 by clears.
+  - **The best candidate for a GPU-side gain** (fewer tile stores and loads). It needs pipeline
+    variants per attachment superset.
+- Shaders compile on 2 background threads with an AIR cache. A binary archive for pipelines
+  exists but is commented out.
+- Buffer cache modes: private, device shared, host. Shared or host helps particle-heavy games on
+  unified memory.
+- Frame captures through `MTL_CAPTURE_ENABLED=1` and an in-app trigger. We now have the same
+  (`D3D12MTL_CAPTURE_DIR`).
+
+**Nanite on macOS** (philipturner/ue5-nanite-macos, gladhu/UE5NanitePort, UE forum thread
+508411):
+- Nanite needs 64-bit image atomics (`InterlockedMax` on the 64-bit visibility buffer).
+- Apple7 GPUs (M1 family) do not have them. Metal 2.4's 64-bit min/max exists from A15/M2.
+- A 32-bit lock-based workaround costs 2.5-5× on atomic-heavy passes, unbounded in the worst
+  case. While testing it, the author froze the iGPU and had to reboot.
+- The older UE5NanitePort used non-atomic writes: about 15 fps and depth glitches.
+- Epic since requires 64-bit atomics.
+- **Decision: Nanite stays off on M1** (`r.Nanite=0`, which the Steam tool already sets). Do not
+  try emulated 64-bit atomics in the game; that is the same GPU-hang risk as the barrier
+  experiment.
+
+**FP64** (philipturner/metal-float64, zapccu/Metal64): software doubles at 1/32-1/64 of FP32
+speed. Unreal's shaders do not need FP64 (Large World Coordinates use float pairs), so there is
+nothing to take.
+
+**Nano** (Vulkan Nanite-like virtual geometry): a teaching project. Not applicable.
+
+**NX2Apple** (Switch → iOS/macOS): static recompilation plus *offline* shader translation
+(Maxwell → SPIR-V → MSL through SPIRV-Cross), with build seeds reused across updates. It confirms
+the direction of our on-disk MSC cache.
+- Possible follow-up: convert every DXIL of a game once, ahead of play, from the cache of a
+  previous run.
+
+**UE forum on Lumen and Nanite on Mac** (users, 2022-2023):
+- Lumen runs with software ray tracing on M1. No fps numbers are given.
+- Reported: dark shadows and black spots in reflections (5.1).
+- One M1 Max user switched GI to Screen Space.
+- No Nanite on any M1.
+
 ## 2026-11-27 — Open: FSR runs that slide to 3.9 fps; Lumen with FSR
 
 **Slowdown that builds up over time** (seen in about 1 run in 4 with FSR, even after the
