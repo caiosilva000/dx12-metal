@@ -50,7 +50,20 @@ upload per clear.
   - FG off: **30.8 fps**, with GS shadows and fog.
   - FG on: **50.3 fps** presented.
   - 0 GPU errors.
-  - D3DMetal (video, settings unknown): 32-40 fps.
+  - D3DMetal: see the next item.
+- The D3DMetal video (Ghostkwebb, youtu.be/Zsv36cVxXo4, July 2023, CrossOver + GPTK 1.0 on
+  macOS Ventura, M1 Pro 16 GB):
+  - Settings, from its menu at 0:08-0:12:
+    - borderless, VSync on, no frame limit;
+    - FSR 2 Quality (sharpness 0.5), CACAO on, preset "Best".
+    - It is the **demo**: the night city streets, not our snowy save.
+  - Metal HUD at 0:45:
+    - 1728x1117, 120 Hz, composited;
+    - **31.9 fps** (range 24-40), GPU 31.2 ms (21.7-41.2);
+    - 5.02 GB memory;
+    - 87 render and 30 compute encoders, 38 command buffers per frame.
+  - Ours at 1728x1117 with FSR 3 Quality: 30.8 fps, in a different scene. We are now about level.
+    A same-scene comparison would need the demo's area.
 
 ---
 
