@@ -333,6 +333,17 @@ bool pass_merge() {
   static const bool on = getenv("D3D12MTL_PASS_MERGE") != nullptr;
   return on;
 }
+// D3D12MTL_OVERLAP=1 (experiment): the implicit barrier between encoders no longer makes the next
+// encoder's vertex stage wait for the previous encoders' fragment stage, so a pass's vertex work
+// (shadow depth passes, culling) can overlap the previous pass's fragment work, as Apple GPUs are
+// built to do. D3D12 never lets later vertex work read earlier fragment output without an
+// application barrier (render target -> SRV, UAV barrier), and those still carry their own stages.
+// Producers other than fragment (vertex, compute, copy: also our internal encoders) still order
+// all later stages. Comes with a watchdog: any GPU error or a submit over 2.5 s GPU time exits.
+bool overlap_vf() {
+  static const bool on = getenv("D3D12MTL_OVERLAP") && atoi(getenv("D3D12MTL_OVERLAP")) != 0;
+  return on;
+}
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 class Replayer {
@@ -633,6 +644,7 @@ private:
       BERR("ClearRenderTargetView with rects is not implemented; clearing the whole view");
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     apply_pending_barrier(enc);
+    fence_fragment(enc);
     [enc endEncoding];
   }
 
@@ -664,6 +676,7 @@ private:
     }
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     apply_pending_barrier(enc);
+    fence_fragment(enc);
     [enc endEncoding];
   }
 
@@ -1181,12 +1194,32 @@ private:
     peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, out, MTLPixelFormatInvalid, 0, 0, 0, 0, 0, names});
   }
 
+  // D3D12MTL_OVERLAP=1: every render encoder signals queue_->frag_fence after its fragment stage.
+  void fence_fragment(id<MTL4RenderCommandEncoder> enc) {
+    if (!queue_->frag_fence) return;
+    [enc updateFence:queue_->frag_fence afterEncoderStages:MTLStageFragment];
+    frag_fenced_ = true;
+  }
+
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
     // Metal 4 runs encoders of one command buffer concurrently unless a barrier orders them.
     // D3D12 orders some work without an application barrier (a clear and the draws that follow
     // on the same render target, render-target writes between passes), so every encoder after
     // the first of a command list waits for the earlier ones. Coarse; refined in M5.
-    if (encoders_ > 0) {
+    if (encoders_ > 0 && overlap_vf()) {
+      // Non-fragment producers through a queue barrier; fragment -> fragment/compute/copy through
+      // queue_->frag_fence. A queue barrier naming Fragment holds back the whole next encoder on
+      // M1 (vertex stage too); the fence wait applies to the named stages only (measured in
+      // tests/m3_formats part 13: two independent passes 30.5 -> 22.7 ms).
+      const MTLStages all = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+      [enc barrierAfterQueueStages:MTLStageVertex | MTLStageDispatch | MTLStageBlit beforeStages:all
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+      if (frag_fenced_)
+        [enc waitForFence:queue_->frag_fence
+            beforeEncoderStages:[enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)] ? MTLStageFragment
+                                                                                              : MTLStageDispatch | MTLStageBlit];
+      sum_->barriers++;
+    } else if (encoders_ > 0) {
       pending_after_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
       pending_before_ |= MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
       pending_vis_ |= MTL4VisibilityOptionDevice;
@@ -1210,6 +1243,7 @@ private:
       pending_vis_ = MTL4VisibilityOptionDevice;
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
+    if (kind_ == Kind::Render) fence_fragment(render_);
     if (kind_ == Kind::Render) [render_ endEncoding];
     if (kind_ == Kind::Render && peek_tex_) peek_copy();
     compute_ = nil;
@@ -1303,6 +1337,7 @@ private:
   ComputeState cmp_;
   d3dmtl_cmd_set_descriptor_heaps heaps_ = {};
   uint32_t encoders_ = 0; // encoders begun in this command list
+  bool frag_fenced_ = false; // a render pass of this command list updated queue_->frag_fence
   MTLStages pending_after_ = 0, pending_before_ = 0;
   MTL4VisibilityOptions pending_vis_ = MTL4VisibilityOptionNone;
 };
@@ -1459,6 +1494,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->mtl = q;
   Q->args = args;
   if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
+  if (overlap_vf()) Q->frag_fence = [d->mtl newFence];
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 1;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
@@ -1558,6 +1594,11 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
   SubmitSummary copy = sum ? *sum : SubmitSummary{};
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
     if (profile_on()) profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
+    if (overlap_vf() && (fb.error || fb.GPUEndTime - fb.GPUStartTime > 2.5)) {
+      BERR("D3D12MTL_OVERLAP watchdog: %s, GPU time %.3f s; exiting so the GPU is released",
+           fb.error ? fb.error.localizedDescription.UTF8String : "slow submit", fb.GPUEndTime - fb.GPUStartTime);
+      _exit(3);
+    }
     static std::atomic<int> errors{0};
     if (!fb.error || errors++ >= 20) return;
     std::string what;

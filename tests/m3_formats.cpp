@@ -17,7 +17,10 @@
 #include "uavread_cs.h"
 #include "uav3d_cs.h"
 #include "stencilread_cs.h"
+#include "vsread_vs.h"
+#include "vsread_ps.h"
 
+#include <chrono>
 #include <initializer_list>
 
 int main() {
@@ -828,6 +831,111 @@ int main() {
           sm[0], sm[1]);
     readback->Unmap(0, nullptr);
     ob->Release(); sh->Release(); dh->Release(); ds->Release(); p12->Release(); r12->Release();
+  }
+
+  // ---- 13. a vertex shader reads the render target the previous pass drew ----
+  // Pass A blends red 1500 times over a 1024x1024 target (slow on purpose), a barrier moves it to
+  // NON_PIXEL_SHADER_RESOURCE, pass B's vertex shader loads texel (700,700) and outputs it as colour.
+  {
+    ID3D12RootSignature *lroot = make_root_signature(g.dev, {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC lp = pd;
+    lp.pRootSignature = lroot;
+    lp.VS = {layered_vs, layered_vs_len};
+    lp.PS = {layered_ps, layered_ps_len};
+    // Additive blending keeps hidden-surface removal from skipping the overdraw.
+    lp.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    lp.BlendState.RenderTarget[0].SrcBlend = lp.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+    lp.BlendState.RenderTarget[0].SrcBlendAlpha = lp.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+    lp.BlendState.RenderTarget[0].BlendOp = lp.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    ID3D12PipelineState *apso = nullptr;
+    HR(g.dev->CreateGraphicsPipelineState(&lp, __uuidof(ID3D12PipelineState), (void **)&apso));
+    D3D12_DESCRIPTOR_RANGE r13 = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER rp13 = {};
+    rp13.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp13.DescriptorTable = {1, &r13};
+    rp13.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    ID3D12RootSignature *broot = make_root_signature(g.dev, {1, &rp13, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC bp = pd;
+    bp.pRootSignature = broot;
+    bp.VS = {vsread_vs, vsread_vs_len};
+    bp.PS = {vsread_ps, vsread_ps_len};
+    ID3D12PipelineState *bpso = nullptr;
+    HR(g.dev->CreateGraphicsPipelineState(&bp, __uuidof(ID3D12PipelineState), (void **)&bpso));
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 1024, 1024, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ID3D12Resource *ta = nullptr, *tb = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&ta));
+    td.Width = td.Height = 16;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&tb));
+    D3D12_DESCRIPTOR_HEAP_DESC rh13 = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+    ID3D12DescriptorHeap *rheap = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&rh13, __uuidof(ID3D12DescriptorHeap), (void **)&rheap));
+    D3D12_CPU_DESCRIPTOR_HANDLE ra = cpu_start(rheap), rb = ra;
+    rb.ptr += g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    g.dev->CreateRenderTargetView(ta, nullptr, ra);
+    g.dev->CreateRenderTargetView(tb, nullptr, rb);
+    D3D12_DESCRIPTOR_HEAP_DESC sh13 = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *sheap = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&sh13, __uuidof(ID3D12DescriptorHeap), (void **)&sheap));
+    g.dev->CreateShaderResourceView(ta, nullptr, cpu_start(sheap));
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT bf;
+    g.dev->GetCopyableFootprints(&td, 0, 1, 0, &bf, nullptr, nullptr, nullptr);
+    int bad = 0;
+    for (int round = 0; round < 5; round++) {
+      g.begin();
+      const float black[4] = {0, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+      g.list->ClearRenderTargetView(ra, black, 0, nullptr);
+      g.list->SetPipelineState(apso);
+      g.list->SetGraphicsRootSignature(lroot);
+      g.list->OMSetRenderTargets(1, &ra, FALSE, nullptr);
+      D3D12_VIEWPORT va = {0, 0, 1024, 1024, 0, 1};
+      D3D12_RECT sa = {0, 0, 1024, 1024};
+      g.list->RSSetViewports(1, &va);
+      g.list->RSSetScissorRects(1, &sa);
+      g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      for (int k = 0; k < (getenv("A13") ? atoi(getenv("A13")) : 1500); k++) g.list->DrawInstanced(3, 1, 0, 0);
+      D3D12_RESOURCE_BARRIER b13 = transition(ta, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      if (!getenv("NO_B13")) g.list->ResourceBarrier(1, &b13);
+      if (!getenv("NO_CLEARB")) g.list->ClearRenderTargetView(rb, blue, 0, nullptr);
+      g.list->SetPipelineState(bpso);
+      g.list->SetGraphicsRootSignature(broot);
+      g.list->SetDescriptorHeaps(1, &sheap);
+      g.list->SetGraphicsRootDescriptorTable(0, gpu_start(sheap));
+      g.list->OMSetRenderTargets(1, &rb, FALSE, nullptr);
+      D3D12_VIEWPORT vb = {0, 0, 16, 16, 0, 1};
+      D3D12_RECT sb = {0, 0, 16, 16};
+      g.list->RSSetViewports(1, &vb);
+      g.list->RSSetScissorRects(1, &sb);
+      g.list->DrawInstanced(3, getenv("B13") ? atoi(getenv("B13")) : 1, 0, 0);
+      D3D12_RESOURCE_BARRIER back[2] = {
+          transition(ta, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+          transition(tb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+      g.list->ResourceBarrier(2, back);
+      D3D12_TEXTURE_COPY_LOCATION ld = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      ld.PlacedFootprint = bf;
+      D3D12_TEXTURE_COPY_LOCATION ls = {tb, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      g.list->CopyTextureRegion(&ld, 0, 0, 0, &ls, nullptr);
+      D3D12_RESOURCE_BARRIER rt13 = transition(tb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      g.list->ResourceBarrier(1, &rt13);
+      static int timing = getenv("TIME13") ? atoi(getenv("TIME13")) : 0;
+      auto t0 = std::chrono::steady_clock::now();
+      g.submit_and_wait();
+      if (timing) printf("round %d: %.2f ms\n", round, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      uint8_t *m13 = nullptr;
+      HR(readback->Map(0, nullptr, (void **)&m13));
+      const uint8_t *px = m13 + bf.Offset + 8 * bf.Footprint.RowPitch + 8 * 4;
+      if (!(px[0] == 255 && px[1] == 0 && px[2] == 0)) bad++;
+      if (round == 4 || bad)
+        CHECK(bad == 0, "vertex shader reads the previous pass's target: pixel = %u,%u,%u (want red), %d of %d rounds wrong",
+              px[0], px[1], px[2], bad, round + 1);
+      readback->Unmap(0, nullptr);
+      if (bad) break;
+    }
+    for (auto *o : {(IUnknown *)ta, (IUnknown *)tb, (IUnknown *)rheap, (IUnknown *)sheap, (IUnknown *)apso, (IUnknown *)bpso,
+                    (IUnknown *)lroot, (IUnknown *)broot})
+      o->Release();
   }
 
   for (auto *o : {(IUnknown *)rtv_heap, (IUnknown *)rt, (IUnknown *)upload, (IUnknown *)bc, (IUnknown *)gpso, (IUnknown *)groot,

@@ -82,6 +82,7 @@ struct Queue {
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
   id<MTLComputePipelineState> ei_prepare;
   id<MTL4ArgumentTable> aux_args;
+  id<MTLFence> frag_fence; // D3D12MTL_OVERLAP=1: render passes signal it after their fragment stage
 
   id<MTL4CommandAllocator> acquire_allocator() {
     uint64_t completed = timeline.signaledValue;

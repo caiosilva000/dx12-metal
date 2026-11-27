@@ -4,6 +4,52 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-27 — Pass overlap through a fence (D3D12MTL_OVERLAP=1, off by default)
+
+Community layers point the same way:
+- DXMT [#51](https://github.com/3Shain/dxmt/pull/51) and [#73](https://github.com/3Shain/dxmt/pull/73)
+  track hazards per resource and use one fence per encoder.
+- apple-silicon-port-factory [#41](https://github.com/mweinbach/apple-silicon-port-factory/pull/41)
+  narrows barrier stages and drops full barriers around occlusion queries (about 9 fewer passes per
+  frame in Alan Wake 2).
+- Apple's TBDR guidance (WWDC20 10632): the next pass's vertex stage should overlap the current
+  pass's fragment stage.
+
+Our implicit barrier between encoders (after and before V|F|D|B) prevents that overlap.
+
+Measured on the M1 Pro (tests/m3_formats part 13 with `TIME13=1 A13=1500 B13=400000 NO_CLEARB=1
+NO_B13=1`): pass A is fragment-heavy, about 12.5 ms alone; pass B is vertex-heavy, about 18.5 ms
+alone. They do not depend on each other.
+
+| implicit barrier between them | A + B |
+|---|---|
+| current (one queue barrier, all stages) | 30.5 ms |
+| two queue barriers, V\|D\|B -> all and F -> F\|D\|B | 30.5 ms |
+| none (probe only, unsafe) | 21 ms |
+| V\|D\|B queue barrier + **fence** F -> F (render) / D\|B (compute) | **22.7 ms** |
+
+On M1 a queue barrier that names Fragment in `beforeStages` holds back the whole next encoder,
+vertex stage included. A `waitForFence:beforeEncoderStages:Fragment` waits only in the named stage.
+
+`D3D12MTL_OVERLAP=1` implements the fence version:
+- Every render encoder signals `Queue::frag_fence` after its fragment stage. This includes the
+  clear-only passes.
+- Later encoders wait for it before Fragment (render) or Dispatch|Blit (compute).
+- Non-fragment producers still order everything through a queue barrier, so the internal encoders
+  (ExecuteIndirect pre-pass and others) keep their ordering.
+- Application barriers are unchanged.
+
+Safety: a watchdog exits the process on any GPU error or a submit over 2.5 s of GPU time.
+
+Test results:
+- All unit tests pass with it on and off, under the Metal debug layer.
+- Part 13 (a vertex shader reads the previous pass's target after a RENDER_TARGET ->
+  NON_PIXEL_SHADER_RESOURCE barrier) stays correct.
+- With every barrier removed, the same test reads black, so it does detect a missing barrier.
+
+In-game baseline at the save point: 20.8 fps (48 ms). The in-game run with the flag on was **not
+done yet**. It is waiting for the user's OK, because of the earlier barrier-experiment hang.
+
 ## 2026-11-27 — Reference run: Apple D3DMetal (GPTK) through NotProton/CrossOver 26.3
 
 Same save, same settings (Low, 100% resolution, Nanite 0, Lumen off, ReflectionMethod 2, VSM 2048,
