@@ -4,6 +4,55 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Expedition 33: where the GPU time goes now; deferred clears; what did not help
+
+All runs use the same save and spot, FSR Quality + SSGI, a watchdog, and had 0 GPU errors.
+Baseline: 33.1-33.3 fps. The GPU is 98 % busy, so the game is GPU-bound. CPU in submits is
+6.5 ms per frame.
+
+**Per frame** (`D3D12MTL_PROFILE=1`, 2 s windows):
+- ~145 encoders (45 render passes), ~290 barriers;
+- ~950 draws, ~190 dispatches;
+- ~5400 ExecuteIndirect draws. Each is one real draw: UE5's GPU-culled mesh draws, 1 command
+  per ExecuteIndirect.
+
+**Slowest submits** (`D3D12MTL_PROFILE_MS=1.5`), per frame:
+- base pass ~11.5 ms (8 render passes, ~1700 indirect draws);
+- depth pre-pass ~3.5 ms;
+- translucency / scene-colour copies ~3.8 ms;
+- translucency lighting volume (now with its GS) ~3 ms;
+- lighting channels / stencil copies ~2.5 ms;
+- the rest is small submits.
+- The time is shading work, not translation overhead.
+
+**Changes and experiments:**
+
+| | fps |
+|---|---|
+| Baseline | 33.1-33.3 |
+| Deferred clears (new, on by default) | 33.2 |
+| `D3D12MTL_PASS_MERGE=1` | 33.3 |
+| `D3D12MTL_COMPAT=d` | 33.7-33.9 |
+| `r.EarlyZPass=0` | 33.3 |
+
+- **Deferred clears** (new, on): ~6 clears per frame became the load action of the next pass, and
+  encoders went 9566 → 9168 per 2 s. The fps change is within noise. Off with
+  `D3D12MTL_NO_DEFER_CLEAR=1`. New test `m4_clears`: clear then partial draw, clear then copy,
+  depth clear then depth test, double clear.
+- **`D3D12MTL_PASS_MERGE=1`**: render passes 3005 → 2894 per 2 s. Not enabled. The passes "ended by
+  ExecuteIndirect" are mostly natural pass changes: the first EI of a new pass ends the old one.
+- **`D3D12MTL_COMPAT=d`** keeps only bounds checks, min-LOD clamp and LOD bias, and drops
+  position invariance, NaN-to-zero sampling and Inf-to-NaN positions. That is +1.5 %, not
+  enabled: position invariance keeps UE's depth pre-pass and base pass identical (EQUAL depth
+  test), and the NaN rule matters for TSR/FSR history.
+- **`r.EarlyZPass=0`**: no effect; the game seems to keep its own value.
+- Next real step, not started:
+  - finer barriers, so encoders can overlap. That needs per-resource hazard tracking: the earlier
+    loose-barrier attempt hung the GPU.
+  - Or game settings (FSR Balanced, lower shadow or effects quality).
+
+---
+
 ## 2026-11-28 — UAV clears without CPU fills: frame generation's CPU cost gone (16.1 → 1.7 ms per present)
 
 **Symptom.** Lies of P with FSR 3 frame generation showed 45.1 fps, but only ~22.5 of those
