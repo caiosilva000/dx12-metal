@@ -17,6 +17,11 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   is per-resource hazard tracking; never test barrier removal in a full game again without a
   watchdog.
 - `sg.*` scalability cvars in Engine.ini are ignored by Expedition 33.
+- **msync: not used (decision with the user: keep fsync).** marzent/wine-msync targets Wine 9 /
+  CrossOver 22-23 and does not apply to the runtime's Wine 11 (66-98 rejected hunks; Wine 11
+  reworked synchronisation). The runtime's fsync already waits in user space through macOS's
+  `os_sync_wait_on_address` (the API msync worked around before macOS 14.4), and samples show the
+  game's threads idle-waiting, not spending time in synchronisation.
 
 ## 2026-11-27 — 1.5 -> 10.6 fps: ExecuteIndirect pre-passes hoisted out of render passes
 
