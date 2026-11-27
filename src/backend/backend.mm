@@ -915,11 +915,22 @@ private:
       uint32_t stride, max, act_off, act_words, root_size, npatch;
       uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
       uint32_t kind; // 0 draw, 1 draw indexed, 2 dispatch
+      uint32_t pad;
+      uint64_t stats; // Queue::ei_stats, or 0
+      uint32_t slot;
     } *pp;
     uint64_t params = up_.alloc(sizeof(Params), 16, (void **)&pp);
     *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
            act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {},
            dispatch ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
+    if (queue_->ei_stats) {
+      uint32_t slot = queue_->ei_next++ % Queue::kEiSlots;
+      memset((uint8_t *)queue_->ei_stats.contents + slot * 16, 0, 16);
+      const Pipeline *ps = dispatch ? cmp_.pso : gfx_.pso;
+      queue_->ei_info[slot] = {queue_->submits + 1, ps ? ps->id : 0, (uint32_t)c->kind, c->max_count};
+      pp->stats = queue_->ei_stats.gpuAddress;
+      pp->slot = slot;
+    }
     for (uint32_t k = 0; k < pp->npatch; k++) {
       pp->patch[k * 3 + 0] = c->patches[k].src_offset;
       pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
@@ -1401,7 +1412,7 @@ NSString *const kEiPrepareSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "struct Params { ulong src, count, act_out, root_src, root_out; uint stride, max, act_off, act_words, root_size, npatch;\n"
-"  uint patch[48]; uint kind; };\n"
+"  uint patch[48]; uint kind; uint pad; ulong stats; uint slot; };\n"
 "kernel void ei_prepare(constant Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
 "  if (i >= p.max) return;\n"
 "  uint n = p.count ? min(*(device const uint *)p.count, p.max) : p.max;\n"
@@ -1414,6 +1425,13 @@ NSString *const kEiPrepareSource = @
 "  bool bad = p.kind == 2u ? (act[0] > 65535u || act[1] > 65535u || act[2] > 65535u ||\n"
 "                             (ulong)act[0] * act[1] * act[2] > (1ul << 22))\n"
 "                          : (act[0] > (1u << 26) || act[1] > (1u << 24) || (ulong)act[0] * act[1] > (1ul << 28));\n"
+"  if (p.stats && i < n) {\n"
+"    ulong w = p.kind == 2u ? (ulong)act[0] * act[1] * act[2] : (ulong)act[0] * act[1];\n"
+"    device atomic_uint *st = (device atomic_uint *)(p.stats + (ulong)p.slot * 16);\n"
+"    atomic_fetch_max_explicit(&st[0], (uint)min(w, (ulong)0xffffffffu), memory_order_relaxed);\n"
+"    atomic_fetch_max_explicit(&st[1], n, memory_order_relaxed);\n"
+"    if (bad) atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed);\n"
+"  }\n"
 "  if (bad) for (uint k = 0; k < p.act_words; k++) act[k] = 0u;\n"
 "  if (p.root_size) {\n"
 "    device uchar *r = (device uchar *)(p.root_out + (ulong)i * p.root_size);\n"
@@ -1462,6 +1480,9 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 1;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
+  Q->ei_stats = [d->mtl newBufferWithLength:Queue::kEiSlots * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+  memset(Q->ei_stats.contents, 0, Queue::kEiSlots * 16);
+  d->add(Q->ei_stats);
   Q->timeline = [d->mtl newSharedEvent];
   Q->timeline.signaledValue = 0;
   a->queue = (d3dmtl_handle)(uintptr_t)Q;
@@ -1698,6 +1719,21 @@ void dump_sync(uint64_t event) {
     for (uint64_t k = done + 1; k <= done + 2 && k <= q->submits; k++) {
       auto it = summaries.find({q, k});
       if (it != summaries.end()) BERR("    stuck submit %llu: %s", (unsigned long long)k, it->second.substr(0, 900).c_str());
+    }
+    // The biggest ExecuteIndirect workloads of the stuck submits (as the GPU pre-pass saw them).
+    if (q->ei_stats) {
+      const uint32_t *st = (const uint32_t *)q->ei_stats.contents;
+      std::vector<std::pair<uint32_t, uint32_t>> big;
+      for (uint32_t i = 0; i < Queue::kEiSlots; i++)
+        if (q->ei_info[i].submit > done && q->ei_info[i].submit <= done + 2) big.push_back({st[i * 4], i});
+      std::sort(big.rbegin(), big.rend());
+      for (size_t j = 0; j < big.size() && j < 8; j++) {
+        uint32_t i = big[j].second;
+        const auto &e = q->ei_info[i];
+        BERR("    indirect in submit %llu: pso #%u kind %u, max work %u (%s), active %u of %u, dropped %u",
+             (unsigned long long)e.submit, e.pso, e.kind, st[i * 4], e.kind == 2 ? "thread groups" : "vertices x instances",
+             st[i * 4 + 1], e.max_count, st[i * 4 + 2]);
+      }
     }
   }
   for (auto &n : g_sync_notes)

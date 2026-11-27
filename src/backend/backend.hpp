@@ -82,6 +82,13 @@ struct Queue {
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
   id<MTLComputePipelineState> ei_prepare;
   id<MTL4ArgumentTable> aux_args;
+  // ExecuteIndirect statistics (see encode_ei_prepass): per command, the largest work its arguments
+  // asked for and the active count, written by the pre-pass kernel; read when the GPU stalls.
+  static constexpr uint32_t kEiSlots = 4096;
+  id<MTLBuffer> ei_stats;
+  struct EiSlot { uint64_t submit; uint32_t pso, kind, max_count; };
+  EiSlot ei_info[kEiSlots] = {};
+  uint32_t ei_next = 0;
 
   id<MTL4CommandAllocator> acquire_allocator() {
     uint64_t completed = timeline.signaledValue;
