@@ -49,6 +49,8 @@ blocked the light.
   - Light shafts and haze appear around the lantern.
   - 31.7 → 29.0 fps at 1728x1117, for the shadows and fog D3DMetal also renders.
 - Run under a watchdog: the game is killed at the first GPU error, or after 45 s with no present.
+- Expedition 33 (FSR Quality + SSGI, same save): 9 GS pipelines, 0 GPU errors, 33.0-33.2 fps
+  (33.2 before).
 
 **Also in this change:**
 - dxilconv runs DXBC min-precision (`min16float`/`min16int`) at 32 bits. Desktop NVIDIA drivers
@@ -65,6 +67,13 @@ blocked the light.
   - A UE5 game is one whose shipping executable contains "ArchiveVersionUE5"; Lies of P (UE4)
     does not.
   - Those lines were removed from Lies of P's `Engine.ini`.
+- UE4 reads `Saved/Config/WindowsNoEditor`, not `.../Windows`. Lies of P also keeps `Saved/` in
+  its install folder (`LiesofP/Saved/Config/WindowsNoEditor/GameUserSettings.ini`). So the Steam
+  tool's Engine.ini settings never reached it. The tool now writes there for UE4 games.
+- Lies of P's own settings (that file):
+  - `FSR3Mode=Quality`, `FSR3FrameInterpolation=False`;
+  - full screen (`FullscreenMode=0`) at `ResolutionSizeX/Y=1920x1200`. The measurements above are
+    at that size, not 1728x1117.
 
 ---
 

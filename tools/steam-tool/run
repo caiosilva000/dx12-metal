@@ -65,14 +65,22 @@ case $verb in
             #  - with 16 GB of RAM or less: virtual shadow map pages 2048 (256 MB less) and a 1.5 GB
             #    texture streaming pool (measured: Metal memory 6.5 -> 5.2 GB in Expedition 33).
             if [ -n "$ue_project" ]; then
-                ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/Engine.ini"
-                mkdir -p "$(dirname "$ini")"
-                touch "$ini"
-                kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
                 # UE5's executable names its UE5 archive versions; UE4 (Lies of P) has none of the
                 # UE5-only settings below (Nanite, Lumen/SSGI choice, virtual shadow maps).
                 ue5=0
                 LC_ALL=C grep -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
+                # UE5 reads <AppData>/Local/<Project>/Saved/Config/Windows; UE4 reads .../WindowsNoEditor,
+                # and some UE4 games (Lies of P) keep Saved/ in the install folder instead.
+                if [ $ue5 = 1 ]; then
+                    ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/Engine.ini"
+                else
+                    ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/WindowsNoEditor/Engine.ini"
+                    local_cfg="$(dirname "$(dirname "$(dirname "$ue_exe")")")/Saved/Config/WindowsNoEditor"
+                    [ -d "$local_cfg" ] && ini="$local_cfg/Engine.ini"
+                fi
+                mkdir -p "$(dirname "$ini")"
+                touch "$ini"
+                kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
                     [ $ue5 = 1 ] && kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2" ;;
