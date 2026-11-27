@@ -17,6 +17,19 @@ Newest first. Each entry says what was verified (and how) versus what is still a
   is per-resource hazard tracking; never test barrier removal in a full game again without a
   watchdog.
 - `sg.*` scalability cvars in Engine.ini are ignored by Expedition 33.
+- Upscaler "Performance" + sg.ResolutionQuality=50 in GameUserSettings.ini: the scene colour got
+  *bigger* (1920x1080) and fps fell to ~8; `r.TSR.History.ScreenPercentage=100` does apply (history
+  1920x1080x4 instead of 3840x2160x4). That run hit GPU timeouts and the tiled pattern: the tiled
+  pattern follows GPU errors (aborted command buffers), not only async compute.
+- Baseline after all fixes: 11.3 fps, GPU 81% busy (~72 ms GPU per frame); d3d12mtl's CPU time in
+  submits ~4.9 ms per frame on the RHI thread; no zero-init waits in gameplay (new `fps:` line
+  fields). Lossless compression back on for all but render-target-for-clear UAV textures
+  (`D3D12MTL_GPU_OPT=2`): 11.5 fps, i.e. noise; not enabled.
+- Why the loose-barrier experiment hung the GPU: the hoisted ExecuteIndirect pre-pass encoder (and
+  the other internal encoders) relied on the implicit encoder barrier; without it a render pass
+  read indirect arguments before they were written. Any future barrier work must give internal
+  encoders explicit pending barriers first.
+- The indirect-argument filter now also drops draws whose vertex x instance count exceeds 2^28.
 - **msync: not used (decision with the user: keep fsync).** marzent/wine-msync targets Wine 9 /
   CrossOver 22-23 and does not apply to the runtime's Wine 11 (66-98 rejected hunks; Wine 11
   reworked synchronisation). The runtime's fsync already waits in user space through macOS's

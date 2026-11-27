@@ -1371,7 +1371,7 @@ NSString *const kEiPrepareSource = @
 "  // Arguments past D3D12's limits (garbage from a skipped producer pass) would keep the GPU\n"
 "  // busy until the system kills the work: such commands are dropped.\n"
 "  bool bad = p.kind == 2u ? (act[0] > 65535u || act[1] > 65535u || act[2] > 65535u)\n"
-"                          : (act[0] > (1u << 26) || act[1] > (1u << 24));\n"
+"                          : (act[0] > (1u << 26) || act[1] > (1u << 24) || (ulong)act[0] * act[1] > (1ul << 28));\n"
 "  if (bad) for (uint k = 0; k < p.act_words; k++) act[k] = 0u;\n"
 "  if (p.root_size) {\n"
 "    device uchar *r = (device uchar *)(p.root_out + (ulong)i * p.root_size);\n"
@@ -1534,9 +1534,13 @@ bool has_stencil(MTLPixelFormat f) {
 // when an async-compute submit picked the list up, its clears could land after the graphics queue
 // had already drawn into the texture. UE draws its colour-grading LUT once, so the LUT stayed
 // black and so did every frame.
+std::atomic<uint64_t> g_zero_flushes{0}, g_zero_wait_us{0}, g_submit_us{0}, g_submits{0};
+
 void zero_new_textures(Device *d) {
   std::lock_guard<std::mutex> g(d->zero_lock);
   if (d->zero_pending.empty()) return;
+  double t0 = CACurrentMediaTime();
+  struct Timer { double t0; ~Timer() { g_zero_wait_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_zero_flushes++; } } timer{t0};
   std::vector<id<MTLTexture>> list;
   list.swap(d->zero_pending);
   if (!d->zero_queue) {
@@ -1591,6 +1595,7 @@ void zero_new_textures(Device *d) {
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
+  struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
   q->throttle();
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
@@ -1668,6 +1673,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
   if (a->usage & D3DMTL_TEX_USAGE_RENDER_TARGET) usage |= MTLTextureUsageRenderTarget;
   if (a->usage & D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW) usage |= MTLTextureUsagePixelFormatView;
+  bool added_rt = false; // render-target usage only for the zero-initialising clear
   // UAV-only textures are zero-initialised too (see zero_new_textures), which needs a render
   // pass: common colour formats get render-target usage for that.
   if ((usage & MTLTextureUsageShaderWrite) && !(usage & MTLTextureUsageRenderTarget) && a->storage != D3DMTL_STORAGE_SHARED) {
@@ -1679,6 +1685,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
     case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Uint: case MTLPixelFormatR16Unorm:
     case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Uint: case MTLPixelFormatR8Uint:
       usage |= MTLTextureUsageRenderTarget;
+      added_rt = true;
       break;
     default:
       break;
@@ -1691,7 +1698,11 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   // through a descriptor returned stale contents (a constant colour) while a blit of it saw the
   // written data — UE's TSR output was a flat colour and the frame black (D3D12MTL_GPU_OPT=1: off).
   static const bool gpu_opt = getenv("D3D12MTL_GPU_OPT") != nullptr;
-  if ((usage & MTLTextureUsageShaderWrite) && !gpu_opt) td.allowGPUOptimizedContents = NO;
+  // D3D12MTL_GPU_OPT=2 (experiment): compression off only for UAV textures given render-target
+  // usage just for the clear.
+  static const int gpu_opt_mode = getenv("D3D12MTL_GPU_OPT") ? atoi(getenv("D3D12MTL_GPU_OPT")) : 0;
+  if ((usage & MTLTextureUsageShaderWrite) && !gpu_opt && true) td.allowGPUOptimizedContents = NO;
+  if (gpu_opt_mode == 2) td.allowGPUOptimizedContents = (usage & MTLTextureUsageShaderWrite) && added_rt ? NO : YES;
   id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
   if (!t) return D3DMTL_E_OUTOFMEMORY;
   d->add(t);
@@ -1798,6 +1809,10 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 } // namespace
 
 namespace d3d12mtl::backend {
+
+void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
+  *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
+}
 
 void peek_present() { peek_present_impl(); }
 MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q); }

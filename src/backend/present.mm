@@ -349,8 +349,11 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     S->fps_last = now;
     S->fps_n++;
     if (now - S->fps_t0 >= 5.0) {
-      BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms)", S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n,
-           1000 * S->fps_worst);
+      uint64_t zf, zw, su, sn;
+      cpu_stats(&zf, &zw, &su, &sn);
+      BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
+           S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, su / 1000.0 / S->fps_n,
+           (unsigned long long)sn, (unsigned long long)zf, zf ? zw / 1000.0 / zf : 0.0);
       S->fps_t0 = now;
       S->fps_n = 0;
       S->fps_worst = 0;
