@@ -4,7 +4,7 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
-## 2026-11-27 — Pass overlap through a fence (D3D12MTL_OVERLAP=1, off by default)
+## 2026-11-27 — Pass overlap through a fence: tried, no gain, removed
 
 Community layers point the same way:
 - DXMT [#51](https://github.com/3Shain/dxmt/pull/51) and [#73](https://github.com/3Shain/dxmt/pull/73)
@@ -47,8 +47,20 @@ Test results:
   NON_PIXEL_SHADER_RESOURCE barrier) stays correct.
 - With every barrier removed, the same test reads black, so it does detect a missing barrier.
 
-In-game baseline at the save point: 20.8 fps (48 ms). The in-game run with the flag on was **not
-done yet**. It is waiting for the user's OK, because of the earlier barrier-experiment hang.
+In the game (same save point, measured back to back):
+- **Variant 1** (compute and copy encoders also wait on the fence) **hung the GPU** on the first
+  gameplay frame: a submit with 635 draws and 142 indirect, which never completed and raised no
+  GPU error. The CPU watchdog (fence wait over 5 s exits) caught it, and the Mac was unaffected.
+  Ping-ponging two fences, since one encoder must never wait on and update the same fence, did not
+  help.
+- **Variant 2** (only render passes wait on the fence): no hang, but 21.2 fps against 21.1 fps
+  baseline. No gain.
+
+The game's own barriers (render target -> SRV, UAV) separate almost every pass, so there is
+nothing left to overlap. **The code was removed.** Part 13 of the test stays.
+
+Measure script: scratchpad `measure.sh`. It retries the load keys until "Metal allocated" goes over
+2.5 GB, then samples fps for 60 s.
 
 ## 2026-11-27 — Reference run: Apple D3DMetal (GPTK) through NotProton/CrossOver 26.3
 
