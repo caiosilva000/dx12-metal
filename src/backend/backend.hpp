@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "d3d12mtl_abi.h"
+#import <QuartzCore/QuartzCore.h>
 
 namespace d3d12mtl::backend {
 
@@ -23,6 +25,8 @@ template <class T> d3dmtl_handle retain(T obj) { return (d3dmtl_handle)(uintptr_
 template <class T> T borrow(d3dmtl_handle h) { return (__bridge T)(void *)(uintptr_t)h; }
 inline void release(d3dmtl_handle h) { if (h) (void)(__bridge_transfer id)(void *)(uintptr_t)h; }
 
+// CPU time counters for the fps log (backend.mm, cpu_stats).
+extern std::atomic<uint64_t> g_residency_us, g_residency_commits, g_throttle_us;
 struct Queue;
 struct Device {
   id<MTLDevice> mtl;
@@ -62,8 +66,11 @@ struct Device {
   void commit_residency() {
     std::lock_guard<std::mutex> g(residency_lock);
     if (residency_dirty) {
+      double t0 = CACurrentMediaTime();
       [residency commit];
       residency_dirty = false;
+      g_residency_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+      g_residency_commits++;
     }
   }
 };
@@ -137,7 +144,11 @@ struct Queue {
   // thread signals after it returns (a 20 s wait here deadlocked level loading in UE).
   void throttle(uint64_t ahead = 64) {
     if (submits <= ahead) return;
-    if (![timeline waitUntilSignaledValue:submits - ahead timeoutMS:100]) {
+    if (timeline.signaledValue >= submits - ahead) return;
+    double t0 = CACurrentMediaTime();
+    bool ok = [timeline waitUntilSignaledValue:submits - ahead timeoutMS:100];
+    g_throttle_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+    if (!ok) {
       static int n;
       if (n++ < 20) fprintf(stderr, "d3d12mtl[backend]: queue %p is %llu submits ahead of the GPU; not waiting longer\n",
                             (void *)this, (unsigned long long)(submits - timeline.signaledValue));

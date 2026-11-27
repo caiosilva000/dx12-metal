@@ -2028,6 +2028,7 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 } // namespace
 
 namespace d3d12mtl::backend {
+std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0};
 
 void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
