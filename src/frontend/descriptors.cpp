@@ -71,10 +71,8 @@ void write_buffer_view(d3dmtl_descriptor *d, Resource *r, DXGI_FORMAT fmt, UINT6
   // As metal_irconverter_runtime.h's IRDescriptorTableGetBufferMetadata encodes it. MSC 4.0.3
   // does not seem to apply the element offset (tests/m3_formats saw reads from the aligned
   // start), so views whose first element is not 16-byte aligned read shifted data: logged.
-  if (elem_off) {
-    static bool once;
-    if (!once) { once = true; D3D12MTL_ERR("typed buffer view not 16-byte aligned (offset %u elements): known issue", elem_off); }
-  }
+  // The backend encodes the offset in the view's width instead and rewritten shaders add it
+  // (D3D12MTL_TYPED_OFFSET=0: off, and such views read shifted data).
   d->metadata = ((uint64_t)num * fi.bytes & 0xffffffffull) | ((uint64_t)(elem_off & 0xff) << 32) | (1ull << 63);
 }
 

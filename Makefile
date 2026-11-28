@@ -95,7 +95,8 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m2_mesh
 	MTL_DEBUG_LAYER=1 $(B)/m3_compat
 	MTL_DEBUG_LAYER=1 $(B)/m3_indirect
-	MTL_DEBUG_LAYER=1 $(B)/m3_formats
+	MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_formats
+	FORMATS_FIRST=3 MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_formats
 	MTL_DEBUG_LAYER=1 $(B)/m3_null
 	MTL_DEBUG_LAYER=1 $(B)/m4_gs
 	MTL_DEBUG_LAYER=1 $(B)/m4_clears

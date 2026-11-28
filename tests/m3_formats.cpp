@@ -24,7 +24,7 @@
 #include <initializer_list>
 
 int main() {
-  const UINT N = 256, FIRST = 4; // 16-byte aligned start (unaligned starts: see docs/NOTES.md)
+  const UINT N = 256, FIRST = getenv("FORMATS_FIRST") ? (UINT)atoi(getenv("FORMATS_FIRST")) : 4; // 16-byte aligned start by default
   Gpu g;
   HR(g.init());
 

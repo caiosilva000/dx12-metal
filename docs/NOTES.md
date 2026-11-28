@@ -1902,3 +1902,59 @@ a replacement for UE5's screen-space GI pass. It is off by default; the Steam to
 - Not a visible win yet. Possible next steps: a stronger bounce (scale, more cones), keeping
   off-screen surfaces longer, or using the grid for shadows (bitmask_shadow) where the real
   savings are (virtual shadow maps).
+
+## 2026-11-28 — Fixed: the "slow mode" (3.5-4 fps) was typed buffer views not 16-byte aligned
+
+**Symptom** (since 2026-11-27, about 1 run in 4): Expedition 33 slides to 3.5-4 fps. The slowest
+submit is always the GPU skin cache, ~206-217 ms: SkinCacheUpdateBatchCS plus 2 MainCS
+(recompute tangents).
+
+**Cause:**
+- Recompute tangents loops `for (j < count)`, with the count read from the typed buffer
+  `DuplicatedIndicesIndices`.
+- Metal texture-buffer views must start 16-byte aligned (`minimumTextureBufferAlignmentForPixelFormat`
+  is 16 for every format on the M1 Pro). The backend created unaligned views at the aligned start
+  and stored the element offset in the descriptor metadata (`IRDescriptorTableGetBufferMetadata`),
+  but MSC never applies it.
+- So the shader read shifted data. UE sub-allocates these buffers, so the pair (count, start)
+  shifted and the count became a start index: thousands of iterations per thread.
+- `tests/m3_formats` with `FORMATS_FIRST=1, 2, 3 or 5` reproduced it: 256 of 256 values wrong.
+
+**Fix** (on by default; `D3D12MTL_TYPED_OFFSET=0` turns it off; needs libdxcompiler.dylib):
+- `buffer_view_create`: the view starts aligned, and its width is `16 k + offset` (the smallest
+  k that covers the view and stays inside the buffer). The offset is thus stored in the width's
+  low 4 bits.
+- `dxil_patch.cpp rewrite_typed`: every bufferLoad, bufferStore, atomicBinOp and
+  atomicCompareExchange on a TypedBuffer handle adds `getDimensions().width & 15` to its index.
+  - Handles come from annotateHandle (SM 6.6) or from createHandle plus `!dx.resources`.
+  - Only containers whose PSV0 lists a typed buffer are rewritten (SM 5.x: after conversion).
+  - Shader cache key "tbo 4".
+- Side effects:
+  - Reads up to 15 elements past the view's end return neighbouring data instead of 0.
+  - GetDimensions on a typed buffer returns the encoded width.
+- Tests: `make test` now runs m3_formats with FIRST=4 and FIRST=3 (unaligned); all pass.
+- Game: the config that hit slow mode before (`r.ViewDistanceScale=0.5`, run vdB: 3.5 fps)
+  now runs at 31.8 / 12.1 / 35.1 / 12.2 fps, with no submit over 40 ms in the skin cache,
+  0 GPU errors and a correct picture.
+
+**Also found:**
+- `r.SkinCache.Mode=0` / `RecomputeTangents=0` were workarounds, no longer needed.
+- `sg.ResolutionQuality` has no effect (Expedition 33 ignores `sg.*`). The render scale comes
+  from `CurrentSelectedUpscaler` / `CurrentSelectedUpscalerQualityMode` in
+  GameUserSettings.ini (FFXFSR4TemporalUpscaling, mode 2).
+- `CurrentSelectedFrameGenerationMode=1` loads amd_fidelityfx_framegeneration_dx12.dll, but fps
+  is unchanged (FG not active). With `r.FidelityFX.FI.Enabled=1` forced, that run hit the slow
+  mode (before this fix). Still open.
+- The heavy view (looking into the greenhouse, 12 fps) is GPU-bound on the number of draws:
+  ~16,600 ExecuteIndirect plus direct draws per frame, against ~5,400 in the light view. The
+  base-pass submits take 17.5 + 10.9 + 8.3 + 9.7 ms.
+
+**fsr4-native-macos** (github.com/UzenUPoZiTiV4ik/fsr4-native-macos):
+- It runs FSR 4.1.2 INT8 Lite in Metal and replaces the MetalFX temporal scaler that D3DMetal
+  (CrossOver/GPTK) uses for DLSS. It also has an "ANR" frame-generation runtime.
+- The model weights must be imported from AMD's `amdvkffx64.dll`.
+- On M1-M4 it runs a SIMD half path. Measured only on an M5 forced to SIMD: Lite ~5 ms at
+  1080p. An M1 Pro is several times slower, so expect well over 10 ms per frame: more than it
+  saves.
+- It hooks D3DMetal's MetalFX, not D3D12, so it does not apply to d3d12-metal as is.
+- Not pursued.

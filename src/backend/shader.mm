@@ -558,6 +558,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
     if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
               (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") + "|"; // 2: raw buffer, 3: branch
+    if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
     if (cache_read(cpath, e) && e.stage == (uint32_t)want) {
@@ -593,6 +594,23 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       if (logged++ < 20) BLOG("64-bit atomic emulation: %d atomics rewritten in a %zu-byte shader", replaced, size);
       dxil = emulated.data();
       size = emulated.size();
+    }
+  }
+  // Typed buffer views not 16-byte aligned: index + (width & 15), see dxil_patch.cpp.
+  std::vector<uint8_t> tbo;
+  if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_fix_typed_offsets(dxil, size, &tbo, &replaced, why)) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BERR("typed buffer offsets: %s", why.c_str());
+    } else if (!replaced) {
+      BLOG("typed buffer offsets: nothing to rewrite in a %zu-byte shader", size);
+    } else if (replaced) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 10) BLOG("typed buffer offsets: %d accesses rewritten in a %zu-byte shader", replaced, size);
+      dxil = tbo.data();
+      size = tbo.size();
     }
   }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);

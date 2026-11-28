@@ -28,6 +28,8 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <map>
 #include <vector>
 
 namespace d3d12mtl::backend {
@@ -303,6 +305,106 @@ int rewrite(std::string &ir, std::string &err) {
   return atomics;
 }
 
+
+// ---- Typed buffer views that do not start on a 16-byte boundary ----
+// Metal texture-buffer views must start 16-byte aligned. MSC ignores the element offset that
+// IRDescriptorTableGetBufferMetadata stores for the rest, so a Buffer<T> view whose first element
+// is not aligned reads (and writes) shifted data. UE's skin cache sub-allocates such views; its
+// recompute-tangents pass then loops over a garbage count (200+ ms per frame, the "slow mode").
+// Fix: the backend creates the view at the aligned start with a width of 16 * k + offset, and
+// every typed-buffer access here adds (GetDimensions().width & 15) to its index.
+int rewrite_typed(std::string &ir, std::string &err) {
+  std::vector<std::string> lines = split_lines(ir);
+  std::unordered_map<std::string, int> kind; // handle value -> DXIL resource kind
+  // SM < 6.6: createHandle(class, range ID) -> kind from !dx.resources.
+  std::unordered_map<std::string, size_t> node;
+  for (size_t i = 0; i < lines.size(); i++)
+    if (lines[i].size() > 1 && lines[i][0] == '!' && isdigit((unsigned char)lines[i][1])) node[lines[i].substr(0, lines[i].find(' '))] = i;
+  std::map<std::pair<int, int>, int> range_kind; // (class, range id) -> kind
+  std::smatch m;
+  const std::regex ref_re(R"(!\d+|null)");
+  for (const std::string &l : lines) {
+    if (l.rfind("!dx.resources = ", 0) != 0) continue;
+    std::string body = l.substr(l.find('{'));
+    // !dx.resources = !{!N}, !N = !{SRVs, UAVs, CBVs, samplers}
+    std::smatch one;
+    if (std::regex_match(body, one, std::regex(R"(\{(!\d+)\})"))) {
+      auto it = node.find(one[1]);
+      if (it == node.end()) break;
+      body = lines[it->second].substr(lines[it->second].find('{'));
+    }
+    int cls = 0;
+    for (auto it = std::sregex_iterator(body.begin(), body.end(), ref_re); it != std::sregex_iterator(); ++it, ++cls) {
+      if (it->str() == "null" || cls > 1) continue; // SRVs (0) and UAVs (1) only
+      auto list = node.find(it->str());
+      if (list == node.end()) continue;
+      const std::string &ll = lines[list->second];
+      std::string lb = ll.substr(ll.find('{'));
+      for (auto jt = std::sregex_iterator(lb.begin(), lb.end(), ref_re); jt != std::sregex_iterator(); ++jt) {
+        auto rec = node.find(jt->str());
+        if (rec == node.end()) continue;
+        // !{i32 ID, type, name, i32 space, i32 lower, i32 size, i32 kind, ...}
+        static const std::regex rec_re(R"(!\{i32 (\d+), .*?\* undef, !"[^"]*", i32 -?\d+, i32 -?\d+, i32 -?\d+, i32 (\d+))");
+        std::smatch rm2;
+        if (std::regex_search(lines[rec->second], rm2, rec_re)) range_kind[{cls, std::stoi(rm2[1])}] = std::stoi(rm2[2]);
+      }
+    }
+  }
+  static const std::regex annot_re(R"(^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle [^,]+, %dx\.types\.ResourceProperties \{ i32 (-?\d+), i32 -?\d+ \}\))");
+  static const std::regex create_re(R"(^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 (\d+), i32 (\d+),)");
+  static const std::regex op_re(R"(@dx\.op\.(bufferLoad|bufferStore|atomicBinOp|atomicCompareExchange)\.\w+\(i32 (?:68|69|78|79), %dx\.types\.Handle (%[\w.]+), )");
+  std::vector<std::string> out;
+  out.reserve(lines.size() + 64);
+  int n = 0;
+  for (const std::string &l : lines) {
+    if (std::regex_search(l, m, annot_re)) kind[m[1]] = std::stoi(m[2]) & 0xff;
+    else if (std::regex_search(l, m, create_re)) {
+      auto it = range_kind.find({std::stoi(m[2]), std::stoi(m[3])});
+      if (it != range_kind.end()) kind[m[1]] = it->second;
+    }
+    if (!std::regex_search(l, m, op_re)) { out.push_back(l); continue; }
+    auto k = kind.find(m[2]);
+    if (k == kind.end() || k->second != 10) { out.push_back(l); continue; } // 10: TypedBuffer
+    // The index operand: after the handle (atomicBinOp: after the atomic op too).
+    size_t at = m.position(0) + m.length(0);
+    if (m[1] == "atomicBinOp") at = l.find(", ", at) + 2;
+    if (l.compare(at, 4, "i32 ") != 0) { err = "unexpected typed buffer access: " + l.substr(0, 200); return -1; }
+    size_t end = l.find_first_of(",)", at);
+    std::string idx = l.substr(at + 4, end - at - 4);
+    std::string p = "%tbo" + std::to_string(n);
+    out.push_back("  " + p + "d = call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle " + m[2].str() + ", i32 undef)");
+    out.push_back("  " + p + "w = extractvalue %dx.types.Dimensions " + p + "d, 0");
+    out.push_back("  " + p + "o = and i32 " + p + "w, 15");
+    out.push_back("  " + p + "i = add i32 " + idx + ", " + p + "o");
+    out.push_back(l.substr(0, at + 4) + p + "i" + l.substr(end));
+    n++;
+  }
+  if (getenv("D3D12MTL_TBO_DEBUG")) {
+    fprintf(stderr, "tbo: %zu lines, %zu range kinds, %zu handle kinds, %d rewritten\n", lines.size(), range_kind.size(), kind.size(), n);
+    for (auto &k : kind) fprintf(stderr, "tbo:   %s kind %d\n", k.first.c_str(), k.second);
+  }
+  if (!n) return 0;
+  std::string attr_ro;
+  for (const std::string &l : out) {
+    std::smatch rm;
+    if (std::regex_match(l, rm, std::regex(R"(^declare [^@]*@dx\.op\.(?:bufferLoad|getDimensions|textureLoad)\.?\w*\(.*\) (#\d+))"))) { attr_ro = rm[1]; break; }
+  }
+  std::string text;
+  for (const std::string &l : out) text += l + "\n";
+  if (text.find("%dx.types.Dimensions = type") == std::string::npos) {
+    size_t t = text.find("%dx.types.Handle = type");
+    if (t == std::string::npos) { err = "no %dx.types.Handle type"; return -1; }
+    text.insert(t, "%dx.types.Dimensions = type { i32, i32, i32, i32 }\n");
+  }
+  if (text.find("declare %dx.types.Dimensions @dx.op.getDimensions(") == std::string::npos) {
+    size_t d = text.find("\ndeclare ");
+    if (d == std::string::npos) { err = "no declarations in the module"; return -1; }
+    text.insert(d + 1, "declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32) " + attr_ro + "\n");
+  }
+  ir.swap(text);
+  return n;
+}
+
 } // namespace
 
 // True when the container's feature flags (SFI0) ask for 64-bit atomics on typed resources,
@@ -325,7 +427,64 @@ bool dxil_uses_i64_atomics(const void *code, size_t size) {
 
 // D3D12MTL_ATOMIC64_EMU=1: see the top of this file. Returns false with `err` when the shader
 // cannot be rewritten; *replaced = number of atomics emulated (0: nothing to do, out untouched).
+static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err,
+                      int (*rw)(std::string &, std::string &), const char *dump_env);
+
 bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  return transform(code, size, out, replaced, err, rewrite, "D3D12MTL_DUMP_A64_IR");
+}
+
+bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  return transform(code, size, out, replaced, err, rewrite_typed, "D3D12MTL_DUMP_TBO_IR");
+}
+
+// D3D12MTL_TYPED_OFFSET=0 turns the fix off; it also needs libdxcompiler.dylib (without it the
+// shaders cannot be rewritten, and the shader cache must not record them as rewritten).
+bool typed_offset_fix() {
+  static const bool on = !(getenv("D3D12MTL_TYPED_OFFSET") && *getenv("D3D12MTL_TYPED_OFFSET") == '0') && dxc().library;
+  return on;
+}
+
+// True when the container may access a typed buffer (PSV0 resource kinds; conservative when the
+// container does not record kinds, and for SM 5.x bytecode).
+bool dxil_uses_typed_buffers(const void *code, size_t size) {
+  const uint8_t *b = (const uint8_t *)code;
+  if (size < 32 || memcmp(b, "DXBC", 4)) return false;
+  uint32_t n;
+  memcpy(&n, b + 28, 4);
+  bool has_dxil = false;
+  for (uint32_t i = 0; i < n && 32 + 4 * i + 4 <= size; i++) {
+    uint32_t off, psize;
+    memcpy(&off, b + 32 + 4 * i, 4);
+    if (off + 8 > size) continue;
+    memcpy(&psize, b + off + 4, 4);
+    if (!memcmp(b + off, "DXIL", 4)) has_dxil = true;
+    if (memcmp(b + off, "PSV0", 4) || off + 8 + psize > size) continue;
+    const uint8_t *p = b + off + 8, *e = p + psize;
+    uint32_t info, count, rec;
+    if (p + 4 > e) return true;
+    memcpy(&info, p, 4);
+    p += 4 + info;
+    if (p + 4 > e) return true;
+    memcpy(&count, p, 4);
+    p += 4;
+    if (!count) return false;
+    if (p + 4 > e) return true;
+    memcpy(&rec, p, 4);
+    p += 4;
+    for (uint32_t r = 0; r < count && p + rec <= e; r++, p += rec) {
+      uint32_t type, kind = 0;
+      memcpy(&type, p, 4);
+      if (rec >= 24) memcpy(&kind, p + 16, 4);
+      if (rec >= 24 ? kind == 10 : (type == 3 || type == 6)) return true; // TypedBuffer / SRV or UAV typed
+    }
+    return false;
+  }
+  return !has_dxil; // SM 5.x: decided after conversion
+}
+
+static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err,
+                      int (*rw)(std::string &, std::string &), const char *dump_env) {
   *replaced = 0;
   Dxc &d = dxc();
   if (!d.library) { err = d.error; return false; }
@@ -345,10 +504,10 @@ bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t
     }
     std::string ir((const char *)blob_ptr(text), blob_size(text));
     while (!ir.empty() && ir.back() == 0) ir.pop_back();
-    int n = rewrite(ir, err);
+    int n = rw(ir, err);
     if (n < 0) break;
     if (n == 0) { ok = true; break; }
-    if (const char *dump = getenv("D3D12MTL_DUMP_A64_IR")) { // debugging: the rewritten IR text
+    if (const char *dump = getenv(dump_env)) { // debugging: the rewritten IR text
       if (FILE *f = fopen(dump, "w")) { fwrite(ir.data(), 1, ir.size(), f); fclose(f); }
     }
     if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, ir.data(), (uint32_t)ir.size(), 65001, &src_text) < 0) {

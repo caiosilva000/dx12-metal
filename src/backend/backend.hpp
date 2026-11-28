@@ -227,6 +227,9 @@ bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 inline bool emulate_atomic64(const struct Device *d);
 bool dxil_uses_i64_atomics(const void *code, size_t size);
 bool dxil_disassemble(const void *code, size_t size, std::string *out);
+bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte aligned (on unless D3D12MTL_TYPED_OFFSET=0)
+bool dxil_uses_typed_buffers(const void *code, size_t size);
+bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);

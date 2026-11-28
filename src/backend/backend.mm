@@ -2535,6 +2535,15 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
   uint64_t base = a->offset & ~(uint64_t)(align - 1);
   uint32_t elem_off = (uint32_t)((a->offset - base) / a->element_size);
   NSUInteger width = (NSUInteger)a->elements + elem_off;
+  if (typed_offset_fix()) {
+    // The shaders add (width & 15) to every index (dxil_patch.cpp): width = 16 k + offset, k as
+    // small as covers the view, within the buffer (a view cut short loses up to 15 elements).
+    const NSUInteger max_w = (buf.length - base) / a->element_size;
+    NSUInteger k = ((NSUInteger)a->elements + 15) / 16;
+    if (16 * k + elem_off > max_w) k = max_w >= elem_off ? (max_w - elem_off) / 16 : 0;
+    if (k) width = 16 * k + elem_off;
+    else if (elem_off) BERR("typed buffer view: offset %u elements cannot be encoded (%u elements)", elem_off, a->elements);
+  }
   MTLTextureDescriptor *td = [MTLTextureDescriptor
       textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->pixel_format
                                        width:width
