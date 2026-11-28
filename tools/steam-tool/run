@@ -16,6 +16,7 @@ verb=${1:-}; shift || true
 #   -dxm-metalfx / -dxm-no-metalfx       MetalFX upscaler (FFX API games) on / off
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
+#   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
 #   -dxm-ssgi-voxel                      experimental voxel GI in place of UE5's SSGI
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
@@ -40,6 +41,8 @@ for a in "$@"; do
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
         -dxm-no-fast-shadows) D3D12METAL_FAST_SHADOWS=0 ;;
+        -dxm-lumen) D3D12METAL_LUMEN=1 ;;
+        -dxm-no-lumen) D3D12METAL_LUMEN=0 ;;
         -dxm-ssgi-voxel) D3D12METAL_SSGI_VOXEL=1 ;;
         -dxm-no-ssgi-voxel) D3D12METAL_SSGI_VOXEL=0 ;;
         -dxm-hud) D3D12METAL_HUD=1 ;;
@@ -143,8 +146,13 @@ case $verb in
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
-                    nanite=0; [ "${D3D12METAL_NANITE:-0}" = 1 ] && nanite=1
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
+                    nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
+                    # GI: screen-space GI by default; D3D12METAL_LUMEN=1 (-dxm-lumen) gives Lumen in light
+                    # settings (global distance field only, sparser probes, SSR reflections): softer light
+                    # for about 10 % fps in Expedition 33 (full Lumen fell to 8 fps in busy views).
+                    gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
+                    [ "${D3D12METAL_LUMEN:-0}" = 1 ] && gi="r.DynamicGlobalIlluminationMethod=1 r.Lumen.TraceMeshSDFs=0 r.Lumen.ScreenProbeGather.DownsampleFactor=32 r.Lumen.ScreenProbeGather.TracingOctahedronResolution=4 r.Lumen.Reflections.Allow=0 r.Lumen.ScreenProbeGather.ShortRangeAO=0"
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
                 esac
                 # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
@@ -162,14 +170,14 @@ case $verb in
                 # Nanite's streaming pool (576 MB in Expedition 33) is allocated even with r.Nanite=0:
                 # 64 MB then, 256 MB with Nanite on (same picture and fps, Metal 4.1 -> 3.2 GB).
                 if [ $ue5 = 1 ]; then
-                    if [ "${D3D12METAL_NANITE:-0}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256"
+                    if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256"
                     else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
                 fi
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
                 # option off undoes it); the rest are only added once.
                 if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
                 for kv in $kvs; do
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize)
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue
@@ -195,7 +203,7 @@ case $verb in
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
             for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
                 ffx="$(dirname "$ue_exe")/$name"
-                if [ "${D3D12METAL_METALFX:-0}" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
+                if [ "${D3D12METAL_METALFX:-1}" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
                     LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
                     cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
                 elif [ -f "$ffx.orig" ]; then
@@ -207,9 +215,9 @@ case $verb in
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
         [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1
-        # Nanite on M1 (no 64-bit atomics): D3D12METAL_NANITE=1 in d3d12-metal.conf emulates them
+        # Nanite (on by default; D3D12METAL_NANITE=0 or -dxm-no-nanite turns it off). On M1 (no 64-bit atomics) it is emulated
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
-        [ "${D3D12METAL_NANITE:-0}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
+        [ "${D3D12METAL_NANITE:-1}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
         # Experimental: UE5's screen-space GI pass replaced by a voxel-cone GI (D3D12METAL_SSGI_VOXEL=1)
         [ "${D3D12METAL_SSGI_VOXEL:-0}" = 1 ] && export D3D12MTL_SSGI_VOXEL=1
         # Retina screens: games are told the screen in points (1728x1117 on a 16-inch MacBook Pro)
@@ -224,7 +232,7 @@ case $verb in
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
-            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-0} nanite=${D3D12METAL_NANITE:-0}" \
+            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} ssgi_voxel=${D3D12METAL_SSGI_VOXEL:-0} hud=${D3D12METAL_HUD:-0}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null

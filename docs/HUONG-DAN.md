@@ -3,25 +3,52 @@
 dx12-metal thay `d3d12.dll`/`dxgi.dll` của Wine: game Windows dùng Direct3D 12 sẽ chạy thẳng
 trên **Metal 4** của Mac. Tài liệu kỹ thuật đầy đủ (tiếng Anh): [README.md](../README.md).
 
-## Cài đặt (làm một lần)
+## ① Cài vào Steam (làm một lần)
 
-1. Build và cài layer vào bản sao runtime của Protium (xem phần *Building* trong README):
-   ```bash
-   cd ~/dx12-metal && make -f x64.mk install
-   ```
-2. Cài hai "công cụ tương thích" (Steam Play tool) vào Steam, không cần quyền admin:
-   ```bash
-   ~/dx12-metal/tools/install_steam_tool.sh
-   ```
-   - **D3D12 -> Metal 4 (dx12-metal, experimental)**: lớp D3D12 → Metal 4 của dự án này. Đây
-     là lựa chọn nên dùng.
-   - **Metal via Direct3D 11 (DXMT, stable)**: runtime của Protium, game chạy bằng Direct3D 11.
-     Chỉ dùng dự phòng cho game nào không chạy được bằng D3D12.
-3. **Thoát Steam hoàn toàn rồi mở lại.**
-4. Trong Thư viện: chuột phải vào game → **Properties** → **Compatibility** → tích **Force the
-   use of a specific Steam Play compatibility tool** → chọn **D3D12 -> Metal 4**.
-5. Bấm **Play**. Lần đầu rất lâu (vài phút, CPU chạy hết công suất) vì phải dịch hàng chục nghìn
-   shader. Những lần sau shader được lấy từ cache nên vào game nhanh.
+Mở **Terminal** và chạy lần lượt (cần có sẵn Protium, Metal Shader Converter và llvm-mingw, xem
+mục *Requirements* trong [README](../README.md)):
+
+```bash
+git clone https://github.com/<tài-khoản-của-bạn>/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
+tools/fetch_deps.sh                 # tải mã nguồn DirectX-Headers và DXC
+# build DXC một lần (khoảng 4 phút): xem bước 2 mục "Building" trong README
+make -f x64.mk install              # build dx12-metal, cài vào bản sao runtime của Protium
+tools/install_steam_tool.sh         # thêm công cụ vào Steam (không cần quyền admin)
+```
+
+Sau đó trong **Steam**:
+
+1. **Thoát Steam hẳn** rồi mở lại để Steam nhận công cụ mới.
+2. Chuột phải vào game → **Properties…** → **Compatibility**.
+3. Tích **Force the use of a specific Steam Play compatibility tool**.
+4. Chọn **`D3D12 -> Metal 4 (dx12-metal, experimental)`**.
+5. Bấm **Play**. Lần đầu tải lâu (vài phút) vì phải dịch shader; các lần sau nhanh.
+
+Công cụ thứ hai **Metal via Direct3D 11 (DXMT, stable)** là runtime của Protium chạy game bằng
+Direct3D 11. Chỉ dùng dự phòng cho game nào không chạy được bằng D3D12.
+
+## ② Dán vào ô Launch Options của Steam
+
+Vào **Properties… → General → Launch Options**. Steam trên Mac không nhận kiểu
+`TÊN=giá_trị %command%`, nên dùng các flag `-dxm-…` đặt **sau** `%command%`:
+
+| Bạn muốn… | Dán vào Launch Options |
+|---|---|
+| **Mặc định:** Nanite bật (giả lập trên M1), upscale MetalFX bật | *(để trống)* |
+| Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
+| **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
+| Hiện fps và tải GPU trên màn hình | `%command% -dxm-hud` |
+| Dùng FSR gốc của game thay MetalFX | `%command% -dxm-no-metalfx` |
+| Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
+| GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
+| Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
+| Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
+
+**Frame generation:** bật **FSR / AMD Frame Generation** trong menu đồ hoạ của game.
+dx12-metal sẽ thực hiện nó bằng MetalFX.
+
+Có thể kết hợp nhiều flag, ví dụ `%command% -dxm-fast-shadows -dxm-hud -dxm-lumen`. Muốn quay về
+mặc định thì xoá trống ô Launch Options.
 
 ## Game đã thử (MacBook Pro M1 Pro 16 GB)
 
@@ -37,9 +64,10 @@ Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ ngu
 
 | Tuỳ chọn | Tác dụng |
 |---|---|
-| `D3D12METAL_METALFX=1` | **Đang bật.** Thay bộ upscale FSR của game (game dùng AMD FidelityFX như Expedition 33) bằng **MetalFX** của Apple. Nhanh hơn khoảng 10%, hình nét. File gốc của game được giữ thành `.orig` và được trả lại khi bạn tắt tuỳ chọn. |
-| `D3D12METAL_NANITE=1` | Bật Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), nhưng **chưa ổn định**: khoảng một nửa số lần bị treo hoặc thoát khi đang tải. |
+| `D3D12METAL_METALFX=1` | **Bật mặc định.** Thay bộ upscale FSR của game (game dùng AMD FidelityFX như Expedition 33) bằng **MetalFX** của Apple. Nhanh hơn khoảng 10%, hình nét. File gốc của game được giữ thành `.orig` và được trả lại khi bạn tắt tuỳ chọn. |
+| `D3D12METAL_NANITE=1` | **Bật mặc định.** Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), nhưng **chưa ổn định**: khoảng một nửa số lần bị treo hoặc thoát khi đang tải. Khi đó dùng `-dxm-no-nanite`. |
 | `D3D12METAL_FAST_SHADOWS=1` | Bóng đổ CSM nhẹ hơn. Nên đi kèm Nanite. Không có Nanite thì chỉ nhanh hơn ~6% và mất một số bóng. |
+| `D3D12METAL_LUMEN=1` | Lumen bản nhẹ thay GI màn hình: ánh sáng mềm hơn, chậm hơn khoảng 10%. |
 | `D3D12METAL_SSGI_VOXEL=1` | Thử nghiệm: thay GI màn hình của UE5 bằng GI voxel. Tốc độ và hình gần như như cũ. |
 | `D3D12METAL_HUD=1` | Hiện HUD hiệu năng của Metal (fps, thời gian GPU, bộ nhớ). |
 | `D3D12METAL_RETINA=1` | Cho game độ phân giải Retina thật (nhiều gấp 4 lần pixel, chậm hơn nhiều). |
@@ -62,6 +90,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
+| `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | GI voxel thử nghiệm thay GI màn hình của UE5 |
 | `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal |
 | `-dxm-retina` | Độ phân giải Retina thật |

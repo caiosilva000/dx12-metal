@@ -17,6 +17,7 @@ optimised for. 🇻🇳 Hướng dẫn tiếng Việt: [docs/HUONG-DAN.md](docs/
 
 ## Contents
 
+- [Quick start: install into Steam, launch options](#quick-start)
 - [How it works, in one minute](#how-it-works-in-one-minute)
 - [Why an M1 needs special care](#why-an-m1-needs-special-care)
 - [What we built](#what-we-built)
@@ -28,6 +29,54 @@ optimised for. 🇻🇳 Hướng dẫn tiếng Việt: [docs/HUONG-DAN.md](docs/
 - [Tests](#tests) · [Debugging](#debugging-and-measuring) · [Layout](#repository-layout) · [Known problems](#known-problems)
 - [For experts: architecture in detail](#for-experts-architecture-in-detail)
 - [Origins and references](#origins-and-references) · [Licence](#licence-and-credits)
+
+---
+
+## Quick start
+
+### ① Install into Steam (once)
+
+> You need the build prerequisites first: Protium, Apple's Metal Shader Converter and llvm-mingw
+> (see [Requirements](#requirements)). Then, in Terminal:
+
+```bash
+git clone https://github.com/<your-account>/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
+tools/fetch_deps.sh                 # DirectX-Headers + DirectXShaderCompiler sources
+# build DXC once (about 4 minutes): see "Building" below, step 2
+make -f x64.mk install              # build dx12-metal and put it into a copy of Protium's runtime
+tools/install_steam_tool.sh         # add the tool to Steam (no admin rights needed)
+```
+
+Then in **Steam**:
+
+1. **Quit Steam completely** and open it again, so it sees the new tool.
+2. In your Library, right-click the game → **Properties…** → **Compatibility**.
+3. Tick **Force the use of a specific Steam Play compatibility tool**.
+4. Choose **`D3D12 -> Metal 4 (dx12-metal, experimental)`**.
+5. Press **Play**. The first launch converts the game's shaders: expect several minutes of loading.
+
+### ② Steam Launch Options (copy and paste)
+
+In the game's **Properties… → General → Launch Options** box. Steam on macOS rejects
+`NAME=value %command%`, so dx12-metal uses its own `-dxm-…` flags after `%command%`:
+
+| You want… | Paste this into Launch Options |
+|---|---|
+| **The defaults:** Nanite on (emulated on M1) and MetalFX upscaling on | *(leave empty)* |
+| More fps with Nanite (cascaded shadows) | `%command% -dxm-fast-shadows` |
+| **The game freezes while loading** (the Nanite emulation is still experimental) | `%command% -dxm-no-nanite` |
+| An fps / GPU overlay | `%command% -dxm-hud` |
+| The game's own FSR instead of MetalFX | `%command% -dxm-no-metalfx` |
+| Softer, more natural light (Lumen in light settings: about −10 % fps) | `%command% -dxm-lumen` |
+| Experimental voxel GI | `%command% -dxm-ssgi-voxel` |
+| Performance log for bug reports | `%command% -dxm-hud -dxm-profile` |
+| Check what a set of flags does, without starting the game | `%command% -dxm-nanite -dxm-print` → see `~/projects/protium-release/logs/steam-tool.log` |
+
+**Frame generation:** turn on the game's own **FSR / AMD frame generation** in its graphics menu.
+dx12-metal performs it with MetalFX.
+
+The full flag list is in [Launch flags](#launch-flags-steam-launch-options). Flags can be combined
+in any order, and the game's own arguments (such as `-windowed`) can be mixed in.
 
 ---
 
@@ -69,7 +118,7 @@ flowchart TB
 
 | The M1 Pro has… | …which means for games | What dx12-metal does |
 |---|---|---|
-| **No 64-bit GPU atomics** (Apple7 GPU family; M2 and later have them) | Unreal Engine 5's **Nanite** cannot run as is. Games fall back to heavy "fallback meshes". | Rewrites Nanite's shaders to use **three 32-bit atomics** instead of one 64-bit one (option `D3D12METAL_NANITE=1`). |
+| **No 64-bit GPU atomics** (Apple7 GPU family; M2 and later have them) | Unreal Engine 5's **Nanite** cannot run as is. Games fall back to heavy "fallback meshes". | Rewrites Nanite's shaders to use **three 32-bit atomics** instead of one 64-bit one. **On by default**; `-dxm-no-nanite` turns it off. |
 | **No ray-tracing hardware** (from M3 on) | No DirectX Raytracing. Lumen only in software. | Screen-space GI by default; **Lumen in light settings** works (~10 % slower); an experimental **voxel GI** of our own. |
 | **A tile-based GPU (TBDR)** with fast on-chip tile memory | Every render pass loads and stores its targets; full barriers and many encoders waste it | Clears become free *load actions*, ExecuteIndirect work is batched per pass, and narrower barriers are next. |
 | **A 16-core GPU** shared with the display | Games are GPU-bound (GPU busy 100 %, CPU ~3.4 of 10 cores). | Render fewer pixels and let **MetalFX** rebuild them; **MetalFX frame generation** doubles the frames shown. |
@@ -399,9 +448,10 @@ It holds one `NAME=value` per line and is kept when the tools are reinstalled.
 
 | Option | Default | Effect |
 |---|---|---|
-| `D3D12METAL_METALFX=1` | on (set by the installer for this setup) | Puts dx12-metal's `amd_fidelityfx_upscaler_dx12.dll` into the game folder, for games on AMD's FidelityFX API such as Expedition 33. The game's "FSR" then upscales with **MetalFX's temporal scaler**, which is faster on Apple GPUs. The original file is kept as `.orig` and restored when the option is off. |
-| `D3D12METAL_NANITE=1` | off | UE5: Nanite on, with 64-bit atomics emulated by a DXIL rewrite (M1 has none). Better picture in Nanite-heavy scenes, but unstable (see Known problems). |
+| `D3D12METAL_METALFX=1` | **on** (`=0` or `-dxm-no-metalfx`: off) | Puts dx12-metal's `amd_fidelityfx_upscaler_dx12.dll` into the game folder, for games on AMD's FidelityFX API such as Expedition 33. The game's "FSR" then upscales with **MetalFX's temporal scaler**, which is faster on Apple GPUs. The original file is kept as `.orig` and restored when the option is off. |
+| `D3D12METAL_NANITE=1` | **on** (`=0` or `-dxm-no-nanite`: off) | UE5: Nanite on, with 64-bit atomics emulated by a DXIL rewrite on M1 (M2 and later use their own). Fuller picture and faster busy scenes, but it can freeze while loading (see Known problems). |
 | `D3D12METAL_FAST_SHADOWS=1` | off | UE5: cascaded shadow maps with PCF instead of virtual shadow maps. Pairs with Nanite; a small gain without it, but some shadows are lost. |
+| `D3D12METAL_LUMEN=1` | off | UE5: Lumen in light settings (global distance field, sparser probes, SSR) instead of screen-space GI. Softer light for ~10 % fps. |
 | `D3D12METAL_SSGI_VOXEL=1` | off | Experimental: UE5's screen-space GI pass is replaced by a voxel-cone GI computed by dx12-metal. Same cost, similar picture. |
 | `D3D12METAL_HUD=1` | off | Metal performance HUD (fps, GPU time, memory). |
 | `D3D12METAL_RETINA=1` | off | Gives the game real Retina pixels (for example 3456×2234) instead of points. Four times the pixels. |
@@ -439,6 +489,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-metalfx` / `-dxm-no-metalfx` | MetalFX upscaler on or off (FFX API games such as Expedition 33) |
 | `-dxm-nanite` / `-dxm-no-nanite` | UE5 Nanite through 64-bit atomic emulation |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
+| `-dxm-lumen` / `-dxm-no-lumen` | UE5 Lumen in light settings instead of screen-space GI (about −10 % fps) |
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
 | `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
 | `-dxm-retina` | real Retina pixels |
@@ -548,8 +599,8 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
 
 ## Known problems
 
-- **Nanite on M1 is unstable.** With `D3D12METAL_NANITE=1`, about half the runs freeze or quit
-  while loading. Some runs also show garbage triangles in the sky. Nanite's streaming reads bad
+- **Nanite on M1 is unstable.** Nanite is on by default; about half the runs freeze or quit while
+  loading. Use `-dxm-no-nanite` if that happens. Some runs also show garbage triangles in the sky. Nanite's streaming reads bad
   page data from the GPU; the root cause is still open.
 - **Busy scenes are geometry-bound.** In Expedition 33, with Nanite off, the fallback meshes and
   thousands of draws keep the GPU busy whatever the resolution.
