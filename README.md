@@ -40,7 +40,7 @@ optimised for. 🇻🇳 Hướng dẫn tiếng Việt: [docs/HUONG-DAN.md](docs/
 > (see [Requirements](#requirements)). Then, in Terminal:
 
 ```bash
-git clone https://github.com/<your-account>/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
+git clone https://github.com/suservu123/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
 tools/fetch_deps.sh                 # DirectX-Headers + DirectXShaderCompiler sources
 # build DXC once (about 4 minutes): see "Building" below, step 2
 make -f x64.mk install              # build dx12-metal and put it into a copy of Protium's runtime

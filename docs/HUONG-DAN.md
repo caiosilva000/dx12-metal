@@ -9,7 +9,7 @@ Mở **Terminal** và chạy lần lượt (cần có sẵn Protium, Metal Shade
 mục *Requirements* trong [README](../README.md)):
 
 ```bash
-git clone https://github.com/<tài-khoản-của-bạn>/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
+git clone https://github.com/suservu123/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
 tools/fetch_deps.sh                 # tải mã nguồn DirectX-Headers và DXC
 # build DXC một lần (khoảng 4 phút): xem bước 2 mục "Building" trong README
 make -f x64.mk install              # build dx12-metal, cài vào bản sao runtime của Protium
