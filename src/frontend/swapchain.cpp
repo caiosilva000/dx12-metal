@@ -24,6 +24,7 @@ public:
   }
 
   ~SwapChain() {
+    if (fullscreen_) leave_fullscreen();
     // D3D12 requires the application to have flushed its work; wait for ours on the queue.
     release_buffers();
     if (handle_) {
@@ -112,7 +113,7 @@ public:
     d->BufferUsage = desc_.BufferUsage;
     d->BufferCount = desc_.BufferCount;
     d->OutputWindow = hwnd_;
-    d->Windowed = TRUE;
+    d->Windowed = !fullscreen_;
     d->SwapEffect = desc_.SwapEffect;
     d->Flags = desc_.Flags;
     return S_OK;
@@ -126,7 +127,7 @@ public:
     if (!d) return E_POINTER;
     memset(d, 0, sizeof(*d));
     d->RefreshRate = {60, 1};
-    d->Windowed = TRUE;
+    d->Windowed = !fullscreen_;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetHwnd(HWND *h) override {
@@ -134,11 +135,32 @@ public:
     *h = hwnd_;
     return S_OK;
   }
-  // Exclusive fullscreen is not a thing on macOS; games run borderless in their window.
-  HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fullscreen, IDXGIOutput *) override { return S_OK; }
+  // Exclusive fullscreen as on Windows: the display switches to the mode the game asked for (Wine's
+  // Mac driver changes the Mac's display mode) and the window covers it without borders, so the
+  // picture, the window and the mouse coordinates agree. Leaving fullscreen, or releasing the swap
+  // chain, restores the desktop mode. (Doing nothing left Unreal games at 1280x800 in a window of
+  // 1728x1117: the mouse could not reach the menus.)
+  HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fullscreen, IDXGIOutput *) override {
+    if (!!fullscreen == fullscreen_) return S_OK;
+    if (fullscreen) return enter_fullscreen(target_w_ ? target_w_ : desc_.Width, target_h_ ? target_h_ : desc_.Height);
+    leave_fullscreen();
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL *fullscreen, IDXGIOutput **target) override {
-    if (fullscreen) *fullscreen = FALSE;
+    if (fullscreen) *fullscreen = fullscreen_;
     if (target) *target = nullptr;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *mode) override {
+    if (!mode) return DXGI_ERROR_INVALID_CALL;
+    if (!mode->Width || !mode->Height) return S_OK; // "keep the current size"
+    target_w_ = mode->Width;
+    target_h_ = mode->Height;
+    if (fullscreen_) return enter_fullscreen(target_w_, target_h_);
+    // Windowed: the window's client area becomes that size.
+    RECT r = {0, 0, (LONG)target_w_, (LONG)target_h_};
+    AdjustWindowRectEx(&r, GetWindowLongW(hwnd_, GWL_STYLE), FALSE, GetWindowLongW(hwnd_, GWL_EXSTYLE));
+    SetWindowPos(hwnd_, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **output) override {
@@ -174,6 +196,57 @@ public:
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void *) override { return S_OK; }
 
 private:
+  // Switch the display to w x h (if it is not already) and make the window cover it.
+  HRESULT enter_fullscreen(UINT w, UINT h) {
+    DEVMODEW cur = {};
+    cur.dmSize = sizeof(cur);
+    EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur);
+    if (cur.dmPelsWidth != w || cur.dmPelsHeight != h) {
+      DEVMODEW dm = {};
+      dm.dmSize = sizeof(dm);
+      dm.dmPelsWidth = w;
+      dm.dmPelsHeight = h;
+      dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+      LONG r = ChangeDisplaySettingsExW(nullptr, &dm, nullptr, CDS_FULLSCREEN, nullptr);
+      if (r != DISP_CHANGE_SUCCESSFUL) {
+        // No such display mode: stay at the desktop mode; the window still covers the screen and
+        // macOS scales the picture (borderless).
+        D3D12MTL_ERR("fullscreen: display mode %ux%u not available (%ld); borderless at %lux%lu instead", w, h, r,
+                     cur.dmPelsWidth, cur.dmPelsHeight);
+        w = cur.dmPelsWidth;
+        h = cur.dmPelsHeight;
+      } else {
+        mode_changed_ = true;
+        D3D12MTL_ERR("fullscreen: display mode %ux%u (desktop was %lux%lu)", w, h, cur.dmPelsWidth, cur.dmPelsHeight);
+      }
+    }
+    if (!fullscreen_) {
+      saved_style_ = GetWindowLongW(hwnd_, GWL_STYLE);
+      saved_exstyle_ = GetWindowLongW(hwnd_, GWL_EXSTYLE);
+      GetWindowRect(hwnd_, &saved_rect_);
+    }
+    SetWindowLongW(hwnd_, GWL_STYLE, (saved_style_ & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP);
+    SetWindowLongW(hwnd_, GWL_EXSTYLE, saved_exstyle_ & ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME));
+    SetWindowPos(hwnd_, HWND_TOP, 0, 0, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    fullscreen_ = true;
+    return S_OK;
+  }
+
+  void leave_fullscreen() {
+    if (mode_changed_) {
+      ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr); // back to the registry (desktop) mode
+      mode_changed_ = false;
+      D3D12MTL_ERR("fullscreen: desktop display mode restored");
+    }
+    if (fullscreen_ && IsWindow(hwnd_)) {
+      SetWindowLongW(hwnd_, GWL_STYLE, saved_style_);
+      SetWindowLongW(hwnd_, GWL_EXSTYLE, saved_exstyle_);
+      SetWindowPos(hwnd_, HWND_NOTOPMOST, saved_rect_.left, saved_rect_.top, saved_rect_.right - saved_rect_.left,
+                   saved_rect_.bottom - saved_rect_.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+    fullscreen_ = false;
+  }
+
   void fill_size() {
     if (desc_.Width && desc_.Height) return;
     RECT r = {};
@@ -226,6 +299,10 @@ private:
   UINT present_count_ = 0;
   UINT max_latency_ = 3;
   HANDLE latency_event_ = nullptr;
+  bool fullscreen_ = false, mode_changed_ = false;
+  UINT target_w_ = 0, target_h_ = 0;
+  LONG saved_style_ = 0, saved_exstyle_ = 0;
+  RECT saved_rect_ = {};
 };
 
 } // namespace
