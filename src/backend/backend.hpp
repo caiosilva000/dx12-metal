@@ -113,7 +113,7 @@ struct Queue {
   id<MTL4ArgumentTable> args;
   std::mutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
-  id<MTLComputePipelineState> ei_prepare;
+  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch;
   id<MTL4ArgumentTable> aux_args;
   // ExecuteIndirect statistics (see encode_ei_prepass): per command, the largest work its arguments
   // asked for and the active count, written by the pre-pass kernel; read when the GPU stalls.

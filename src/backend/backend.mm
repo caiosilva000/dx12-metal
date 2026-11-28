@@ -5,6 +5,7 @@
 // Built with ARC.
 #include "backend.hpp"
 #import <QuartzCore/QuartzCore.h>
+#import <MetalFX/MetalFX.h>
 #include "../common/formats.hpp"
 #include "../common/stages.hpp"
 
@@ -340,7 +341,8 @@ bool skipped(const Pipeline *p) {
   for (const char *q = env; *q;) {
     const char *e = strchr(q, '|');
     std::string tok(q, e ? (size_t)(e - q) : strlen(q));
-    if (!tok.empty() && p->name.find(tok) != std::string::npos) return true;
+    // "=NAME": the whole entry name; otherwise any name containing the token.
+    if (!tok.empty() && (tok[0] == '=' ? p->name == tok.substr(1) : p->name.find(tok) != std::string::npos)) return true;
     if (!e) break;
     q = e + 1;
   }
@@ -643,6 +645,7 @@ private:
     }
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
+    case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
     default:
       BERR("unknown command op %u", h->op);
       break;
@@ -1231,8 +1234,27 @@ private:
 
   // ExecuteIndirect pre-pass for command `c` (see execute_indirect), encoded into `enc`. Returns the
   // packed action arguments and, with root patches, the per-command top-level argument buffers.
+  struct EiParams { // ei_prepare's Params
+    uint64_t src, count, act_out, root_src, root_out;
+    uint32_t stride, max, act_off, act_words, root_size, npatch;
+    uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
+    uint32_t kind; // 0 draw, 1 draw indexed, 2 dispatch
+    uint32_t pad;
+    uint64_t stats; // Queue::ei_stats, or 0
+    uint32_t slot;
+  };
   void encode_ei_prepass(id<MTL4ComputeCommandEncoder> enc, const d3dmtl_cmd_execute_indirect *c, uint64_t root_src,
                          uint32_t root_size, uint64_t *act_out_ret, uint64_t *root_base_ret) {
+    EiParams *pp;
+    uint64_t params = up_.alloc(sizeof(EiParams), 16, (void **)&pp);
+    fill_ei_params(pp, c, root_src, root_size, act_out_ret, root_base_ret);
+    [enc setComputePipelineState:queue_->ei_prepare];
+    [queue_->aux_args setAddress:params atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  }
+  void fill_ei_params(EiParams *pp, const d3dmtl_cmd_execute_indirect *c, uint64_t root_src, uint32_t root_size,
+                      uint64_t *act_out_ret, uint64_t *root_base_ret) {
     bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
     uint32_t act_size = c->kind == D3DMTL_EI_DRAW ? 16 : c->kind == D3DMTL_EI_DRAW_INDEXED ? 20 : 12;
     if (!root_src) {
@@ -1243,16 +1265,6 @@ private:
     void *cpu = nullptr;
     uint64_t act_out = up_.alloc((uint64_t)c->max_count * 32, 16, &cpu), root_base = 0;
     if (c->num_patches) root_base = up_.alloc((uint64_t)c->max_count * root_size, 16, &cpu);
-    struct Params {
-      uint64_t src, count, act_out, root_src, root_out;
-      uint32_t stride, max, act_off, act_words, root_size, npatch;
-      uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
-      uint32_t kind; // 0 draw, 1 draw indexed, 2 dispatch
-      uint32_t pad;
-      uint64_t stats; // Queue::ei_stats, or 0
-      uint32_t slot;
-    } *pp;
-    uint64_t params = up_.alloc(sizeof(Params), 16, (void **)&pp);
     *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
            act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {},
            dispatch ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
@@ -1269,10 +1281,6 @@ private:
       pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
       pp->patch[k * 3 + 2] = c->patches[k].size;
     }
-    [enc setComputePipelineState:queue_->ei_prepare];
-    [queue_->aux_args setAddress:params atIndex:0];
-    [enc setArgumentTable:queue_->aux_args];
-    [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     *act_out_ret = act_out;
     *root_base_ret = root_base;
   }
@@ -1283,10 +1291,12 @@ private:
   // for UE's instance-culled shadow draws (a 520 ms submit).
   struct HoistedEi { const void *cmd; uint64_t act, root_base; };
   std::vector<HoistedEi> hoisted_;
+  size_t hoisted_pos_ = 0;
   const uint8_t *next_ = nullptr, *end_ = nullptr; // the command after the one being replayed
 
   void hoist_ei_prepass() {
     hoisted_.clear();
+    hoisted_pos_ = 0;
     if (!next_ || !end_) return;
     uint64_t root = gfx_.root_args;
     uint32_t rsize = gfx_.root_size;
@@ -1332,11 +1342,22 @@ private:
     if (items.empty()) return;
     id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
     apply_pending_barrier(enc);
-    for (const Item &it : items) {
-      HoistedEi e{it.c, 0, 0};
-      encode_ei_prepass(enc, it.c, it.root, it.rsize, &e.act, &e.root_base);
+    // One dispatch for all of them: a dispatch per ExecuteIndirect (UE issues one per mesh draw,
+    // ~16,000 a frame in Expedition 33's busy views) cost ~4 us each on the M1 Pro.
+    EiParams *arr;
+    uint64_t base = up_.alloc(sizeof(EiParams) * items.size(), 16, (void **)&arr);
+    uint32_t widest = 1;
+    for (size_t i = 0; i < items.size(); i++) {
+      HoistedEi e{items[i].c, 0, 0};
+      fill_ei_params(&arr[i], items[i].c, items[i].root, items[i].rsize, &e.act, &e.root_base);
+      widest = std::max(widest, items[i].c->max_count);
       hoisted_.push_back(e);
     }
+    [enc setComputePipelineState:queue_->ei_prepare_batch];
+    [queue_->aux_args setAddress:base atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    const NSUInteger tx = std::min<NSUInteger>(widest, 64);
+    [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
     [enc endEncoding];
     // the render encoder's apply_pending_barrier orders the pass after this encoder
   }
@@ -1356,9 +1377,12 @@ private:
     uint64_t root_base = 0;
 
     const HoistedEi *pre = nullptr;
-    if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty)
-      for (const HoistedEi &e : hoisted_)
-        if (e.cmd == c) { pre = &e; break; }
+    // Hoisted pre-passes are met in order: a cursor, not a search (a search per ExecuteIndirect was
+    // quadratic: ~3 us of CPU per command with 20,000 in a pass).
+    if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty) {
+      while (hoisted_pos_ < hoisted_.size() && hoisted_[hoisted_pos_].cmd != c) hoisted_pos_++;
+      if (hoisted_pos_ < hoisted_.size()) pre = &hoisted_[hoisted_pos_++];
+    }
     if (pre) {
       act_base = pre->act;
       act_stride = 32;
@@ -1648,6 +1672,92 @@ private:
     peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, out, MTLPixelFormatInvalid, 0, 0, 0, 0, 0, names});
   }
 
+  // MetalFX temporal upscale (the FFX upscaler replacement, src/ffx_metalfx). MetalFX encodes its
+  // own encoders; a fence orders them after everything before (an empty encoder that waits for all
+  // earlier work updates it) and the queue barrier of our next encoder orders what follows.
+  void metalfx_upscale(const d3dmtl_cmd_metalfx_upscale *c) {
+    Device *d = queue_->device;
+    id<MTLTexture> color = borrow<id<MTLTexture>>(c->color), depth = borrow<id<MTLTexture>>(c->depth),
+                   motion = borrow<id<MTLTexture>>(c->motion), output = borrow<id<MTLTexture>>(c->output);
+    id<MTLTexture> exposure = c->exposure ? borrow<id<MTLTexture>>(c->exposure) : nil;
+    if (!color || !depth || !motion || !output) return;
+    const bool auto_exposure = (c->flags & D3DMTL_MFX_AUTO_EXPOSURE) || !exposure || exposure.pixelFormat != MTLPixelFormatR16Float;
+    // Scalers are kept per configuration (formats, sizes).
+    struct Key {
+      MTLPixelFormat cf, df, mf, of;
+      NSUInteger iw, ih, ow, oh;
+      bool ae;
+      bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
+    } key;
+    memset(&key, 0, sizeof(key));
+    key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat, output.pixelFormat, color.width, color.height,
+           c->out_w ? c->out_w : output.width, c->out_h ? c->out_h : output.height, auto_exposure};
+    static std::mutex lock;
+    static std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>> scalers;
+    static id<MTLFence> fence;
+    id<MTL4FXTemporalScaler> sc = nil;
+    {
+      std::lock_guard<std::mutex> g(lock);
+      for (auto &e : scalers)
+        if (e.first == key) sc = e.second;
+      if (!sc) {
+        MTLFXTemporalScalerDescriptor *td = [MTLFXTemporalScalerDescriptor new];
+        td.colorTextureFormat = key.cf;
+        td.depthTextureFormat = key.df;
+        td.motionTextureFormat = key.mf;
+        td.outputTextureFormat = key.of;
+        td.inputWidth = key.iw;
+        td.inputHeight = key.ih;
+        td.outputWidth = key.ow;
+        td.outputHeight = key.oh;
+        td.autoExposureEnabled = key.ae;
+        td.inputContentPropertiesEnabled = YES;
+        td.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:d->mtl];
+        td.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:d->mtl];
+        sc = [td newTemporalScalerWithDevice:d->mtl compiler:d->compiler];
+        BERR("MetalFX: temporal scaler %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu output %lu, auto exposure %d: %s",
+             (unsigned long)key.iw, (unsigned long)key.ih, (unsigned long)key.ow, (unsigned long)key.oh, (unsigned long)key.cf,
+             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.of, key.ae, sc ? "ok" : "FAILED");
+        if (!sc) return;
+        auto missing = [](id<MTLTexture> t, MTLTextureUsage want) { return (t.usage & want) != want; };
+        if (missing(color, sc.colorTextureUsage) || missing(depth, sc.depthTextureUsage) || missing(motion, sc.motionTextureUsage) ||
+            missing(output, sc.outputTextureUsage))
+          BERR("MetalFX: texture usage missing (colour %#lx/%#lx depth %#lx/%#lx motion %#lx/%#lx output %#lx/%#lx)",
+               (unsigned long)color.usage, (unsigned long)sc.colorTextureUsage, (unsigned long)depth.usage,
+               (unsigned long)sc.depthTextureUsage, (unsigned long)motion.usage, (unsigned long)sc.motionTextureUsage,
+               (unsigned long)output.usage, (unsigned long)sc.outputTextureUsage);
+        scalers.push_back({key, sc});
+      }
+      if (!fence) fence = [d->mtl newFence];
+    }
+    sc.colorTexture = color;
+    sc.depthTexture = depth;
+    sc.motionTexture = motion;
+    sc.outputTexture = output;
+    sc.exposureTexture = auto_exposure ? nil : exposure;
+    sc.inputContentWidth = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
+    sc.inputContentHeight = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
+    sc.jitterOffsetX = c->jitter_x;
+    sc.jitterOffsetY = c->jitter_y;
+    sc.motionVectorScaleX = c->mv_scale_x;
+    sc.motionVectorScaleY = c->mv_scale_y;
+    sc.preExposure = c->pre_exposure > 0 ? c->pre_exposure : 1.0f;
+    sc.reset = (c->flags & D3DMTL_MFX_RESET) != 0;
+    sc.depthReversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+    sc.fence = fence;
+    flush_clears();
+    end_encoder();
+    id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
+    apply_pending_barrier(before);
+    [before updateFence:fence afterEncoderStages:MTLStageAll];
+    [before endEncoding];
+    [sc encodeToCommandBuffer:cb_];
+    sum_->encoders++;
+    // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
+    pending_after_ = pending_before_ = MTLStageAll;
+    pending_vis_ = MTL4VisibilityOptionDevice;
+  }
+
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
     // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
     // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
@@ -1931,7 +2041,7 @@ NSString *const kEiPrepareSource = @
 "using namespace metal;\n"
 "struct Params { ulong src, count, act_out, root_src, root_out; uint stride, max, act_off, act_words, root_size, npatch;\n"
 "  uint patch[48]; uint kind; uint pad; ulong stats; uint slot; };\n"
-"kernel void ei_prepare(constant Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"static void prepare(device const Params &p, uint i) {\n"
 "  if (i >= p.max) return;\n"
 "  uint n = p.count ? min(*(device const uint *)p.count, p.max) : p.max;\n"
 "  device const uchar *cmd = (device const uchar *)p.src + (ulong)i * p.stride;\n"
@@ -1958,9 +2068,12 @@ NSString *const kEiPrepareSource = @
 "    for (uint q = 0; q < p.npatch; q++)\n"
 "      for (uint k = 0; k < p.patch[q * 3 + 2]; k++) r[p.patch[q * 3 + 1] + k] = cmd[p.patch[q * 3] + k];\n"
 "  }\n"
-"}\n";
+"}\n"
+"kernel void ei_prepare(device const Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) { prepare(p, i); }\n"
+"// All pre-passes of a render pass in one dispatch: row y = ExecuteIndirect y, column x = its command x.\n"
+"kernel void ei_prepare_batch(device const Params *ps [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { prepare(ps[g.y], g.x); }\n";
 
-id<MTLComputePipelineState> ei_prepare_pipeline(Device *d) {
+id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, NSString *name = @"ei_prepare") {
   NSError *err = nil;
   MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
   ld.source = kEiPrepareSource;
@@ -1968,7 +2081,7 @@ id<MTLComputePipelineState> ei_prepare_pipeline(Device *d) {
   if (!lib) { BERR("ExecuteIndirect kernel: %s", err.localizedDescription.UTF8String); return nil; }
   MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
   fd.library = lib;
-  fd.name = @"ei_prepare";
+  fd.name = name;
   MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
   cpd.computeFunctionDescriptor = fd;
   id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
@@ -1997,6 +2110,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->mtl = q;
   Q->args = args;
   if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
+  if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 1;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];

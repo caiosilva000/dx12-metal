@@ -3,6 +3,7 @@
 // backend (checked by tests via d3d12mtl_debug_backend_calls).
 #include "frontend.hpp"
 #include "../common/stages.hpp"
+#include "d3d12mtl_metalfx.h"
 
 #include <algorithm>
 #include <cstring>
@@ -639,6 +640,34 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
     c->height = std::min(c->height, mh - std::min(mh, c->y));
   }
   c->bytes_per_image = (uint32_t)(fp.Footprint.RowPitch * rows_per_image);
+}
+
+HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, const void *data) {
+  static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT;
+  if (guid == kProbe) return D3DMTL_METALFX_PROBE_OK;
+  if (guid != kRecord) return ComObject::SetPrivateData(guid, size, data);
+  auto *p = static_cast<const d3dmtl_metalfx_params *>(data);
+  if (!p || size < sizeof(*p) || p->version != D3DMTL_METALFX_VERSION || !p->color || !p->depth || !p->motion || !p->output)
+    return E_INVALIDARG;
+  auto h = [](ID3D12Resource *r) { return r ? static_cast<Resource *>(r)->handle() : (d3dmtl_handle)0; };
+  auto *c = emit<d3dmtl_cmd_metalfx_upscale>(D3DMTL_CMD_METALFX_UPSCALE);
+  c->color = h(p->color);
+  c->depth = h(p->depth);
+  c->motion = h(p->motion);
+  c->exposure = h(p->exposure);
+  c->reactive = h(p->reactive);
+  c->output = h(p->output);
+  c->render_w = p->render_w;
+  c->render_h = p->render_h;
+  c->out_w = p->out_w;
+  c->out_h = p->out_h;
+  c->jitter_x = p->jitter_x;
+  c->jitter_y = p->jitter_y;
+  c->mv_scale_x = p->mv_scale_x;
+  c->mv_scale_y = p->mv_scale_y;
+  c->pre_exposure = p->pre_exposure;
+  c->flags = p->flags;
+  return S_OK;
 }
 
 void STDMETHODCALLTYPE CommandList::CopyResource(ID3D12Resource *pDst, ID3D12Resource *pSrc) {

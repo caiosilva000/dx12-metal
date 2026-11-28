@@ -37,6 +37,8 @@ FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cm
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/dxgi/*.hpp tests/*.hpp)
 
 DLL := $(B)/d3d12.dll
+# MetalFX replacement for games' amd_fidelityfx_upscaler_dx12.dll (x86-64, loaded by the game itself)
+FFX_MFX := $(B)/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll
 DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
@@ -46,7 +48,7 @@ SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/
                   build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
                   build/shaders/formats_cs.h build/shaders/layered_vs.h build/shaders/layered_ps.h build/shaders/uavtex_cs.h build/shaders/wave_cs66.h build/shaders/uavread_cs.h build/shaders/uav3d_cs.h build/shaders/stencilread_cs.h
 
-all: $(DLL) $(DXGI) $(TESTS)
+all: $(DLL) $(DXGI) $(TESTS) $(FFX_MFX)
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
@@ -71,13 +73,14 @@ $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(DXGI) $(SO)
+install: $(DLL) $(DXGI) $(SO) $(FFX_MFX)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
 	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
 	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"; \
 	  if [ -f build/dxc/lib/libdxilconv.dylib ]; then cp build/dxc/lib/libdxilconv.dylib $$lib/aarch64-unix/ && echo "installed libdxilconv.dylib (DXBC -> DXIL)"; fi; \
-	  if [ -f build/dxc/lib/libdxcompiler.dylib ]; then cp build/dxc/lib/libdxcompiler.dylib $$lib/aarch64-unix/ && echo "installed libdxcompiler.dylib (64-bit atomic emulation)"; fi
+	  if [ -f build/dxc/lib/libdxcompiler.dylib ]; then cp build/dxc/lib/libdxcompiler.dylib $$lib/aarch64-unix/ && echo "installed libdxcompiler.dylib (64-bit atomic emulation)"; fi; \
+	  mkdir -p $$lib/ffx_metalfx && cp $(FFX_MFX) $$lib/ffx_metalfx/ && echo "installed the MetalFX FFX upscaler DLL (D3D12METAL_METALFX=1)"
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
 test: install $(TESTS)
@@ -92,3 +95,7 @@ clean:
 	rm -rf $(B)
 
 .PHONY: all install test clean
+
+$(FFX_MFX): src/ffx_metalfx/upscaler.cpp include/d3d12mtl_metalfx.h include/d3d12mtl_abi.h
+	@mkdir -p $(dir $@)
+	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<

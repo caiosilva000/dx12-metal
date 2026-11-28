@@ -419,12 +419,29 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_FILL_U64,             /* struct d3dmtl_cmd_fill_u64 */
   D3DMTL_CMD_CLEAR_UAV,            /* struct d3dmtl_cmd_clear_uav */
   D3DMTL_CMD_PEEK,                 /* struct d3dmtl_cmd_peek (debugging: D3D12MTL_PEEK_DIR) */
+  D3DMTL_CMD_METALFX_UPSCALE,      /* struct d3dmtl_cmd_metalfx_upscale */
 };
+
+
 
 struct d3dmtl_cmd_header {
   uint16_t op;                     /* enum d3dmtl_cmd_op */
   uint16_t reserved;
   uint32_t size;                   /* bytes, multiple of 8 */
+};
+
+/* MetalFX temporal upscale (include/d3d12mtl_metalfx.h: the FFX upscaler replacement DLL asks for
+   it through SetPrivateData on the command list). Texture handles of the resources; 0 = none. */
+#define D3DMTL_MFX_RESET          1u
+#define D3DMTL_MFX_DEPTH_REVERSED 2u
+#define D3DMTL_MFX_AUTO_EXPOSURE  4u
+#define D3DMTL_MFX_JITTERED_MV    8u
+struct d3dmtl_cmd_metalfx_upscale {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle color, depth, motion, exposure, reactive, output;
+  uint32_t render_w, render_h, out_w, out_h;
+  float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
+  uint32_t flags;
 };
 
 /* A D3D12 ResourceBarrier batch, reduced to Metal 4 stage masks. */

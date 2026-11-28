@@ -127,6 +127,20 @@ case $verb in
                 done
             fi
         fi
+        # MetalFX upscaling (D3D12METAL_METALFX=1): games on AMD's FidelityFX API (FSR 3.1/4, e.g.
+        # Expedition 33) load amd_fidelityfx_upscaler_dx12.dll from their own folder; ours does the
+        # upscale with MetalFX's temporal scaler (src/ffx_metalfx). The game's own file is kept
+        # as .orig and put back when the option is off.
+        if [ "$mode" = dx12 ] && [ -n "${ue_exe:-}" ]; then
+            ffx="$(dirname "$ue_exe")/amd_fidelityfx_upscaler_dx12.dll"
+            ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
+            if [ "${D3D12METAL_METALFX:-0}" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
+                LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
+                cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
+            elif [ -f "$ffx.orig" ]; then
+                mv -f "$ffx.orig" "$ffx"
+            fi
+        fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")

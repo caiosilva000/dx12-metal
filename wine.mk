@@ -54,7 +54,7 @@ $(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
 $(SO): $(BACKEND_SRC) $(HEADERS)
 	@mkdir -p $(dir $@)
 	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_SRC) \
-	  -framework Metal -framework Foundation -framework QuartzCore
+	  -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore
 
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h \
