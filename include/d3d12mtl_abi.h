@@ -437,7 +437,8 @@ struct d3dmtl_cmd_header {
 #define D3DMTL_MFX_RESET          1u
 #define D3DMTL_MFX_DEPTH_REVERSED 2u
 #define D3DMTL_MFX_AUTO_EXPOSURE  4u
-#define D3DMTL_MFX_JITTERED_MV    8u
+#define D3DMTL_MFX_JITTERED_MV    8u   /* motion vectors include the jitter (MetalFX: jitteredMotionVectorsEnabled) */
+#define D3DMTL_MFX_DISPLAY_RES_MV 32u  /* motion vectors at output resolution (DLSS without MVLowRes) */
 /* MetalFX frame generation: this frame's depth and motion vectors (render resolution) and camera.
    The next present of the swap chain interpolates a frame between the previous and this one. */
 #define D3DMTL_MFX_FG_ENABLED 16u

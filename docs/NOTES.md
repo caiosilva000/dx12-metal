@@ -2140,3 +2140,74 @@ warm Mac):
 - **Testing note:** `tools/run_game.sh` must get `D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1`
   for UE5, as the Steam tool sets them. Without them Expedition 33 rejects D3D12, falls back to
   DXMT's D3D11 and stops at a dialog.
+
+
+## 2026-11-29: MetalFX behind the DLSS setting (NGX core)
+
+The user asked for the OptiScaler-style route: let games that ship DLSS turn it on, and do the
+upscale with MetalFX.
+
+- **What the games ship:** Lies of P (UE 4.27 DLSS plugin, NGX direct), Expedition 33 (UE 5.4 DLSS
+  plugin plus Streamline for DLSS-G), Cyberpunk (Streamline). All three have `nvngx_dlss.dll`.
+- **How the DLSS SDK finds the driver side** (from the game's own `nvsdk_ngx.log`,
+  `-NGXLogFileEnable`): `_nvngx.dll`, then `nvngx.dll` next to the exe; then a DXGI
+  QueryAdapterInfo path; then `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore\FullPath` +
+  `_nvngx.dll` / `nvngx.dll`. Every candidate goes through a signature check.
+- **The signature check** resolves its functions with `GetProcAddress` (not imports):
+  `CryptQueryObject`, `CryptMsgGetParam`, `CertFindCertificateInStore`, `CertGetNameStringA`,
+  `CertGetCertificateChain`, `WinVerifyTrust` and more. Our unsigned DLL first failed with
+  `CRYPT_E_NO_MATCH` (0x80092009) from `CryptQueryObject`, then with "error 0" until
+  `WinVerifyTrust` also ran on a real signed file.
+  - Patching at `D3D12CreateDevice` was too late: the loader had already resolved its pointers.
+    dxgi.dll (imported by the exe) now patches the exe's `GetProcAddress` and `CryptQueryObject`
+    imports in its `DllMain`, and all game modules (not `\windows\`) at every factory creation.
+  - For our file only (named `nvngx.dll`/`_nvngx.dll` and containing the `ngx-metalfx: ` marker):
+    `CryptQueryObject` reads the game's own NVIDIA-signed `nvngx_dlss.dll`
+    (`D3D12MTL_NGX_SIGNED_FILE`), and `WinVerifyTrust` verifies that file and returns success.
+    Wine verified NVIDIA's signature itself (verdict 0). Other files go to the real functions
+    (`m4_ngx`: another unsigned file still gets 0x800B0100).
+- **The NGX core** (`src/ngx_metalfx/nvngx.cpp`, written from the public SDK headers' names and
+  values, no NVIDIA or OptiScaler code):
+  - Exports: `NVSDK_NGX_D3D12_{Init,Init_Ext,Init_ProjectID,Shutdown,Shutdown1,GetParameters,
+    AllocateParameters,GetCapabilityParameters,DestroyParameters,GetScratchBufferSize,
+    GetFeatureRequirements,CreateFeature,ReleaseFeature,EvaluateFeature,EvaluateFeature_C}`,
+    `NVSDK_NGX_UpdateFeature`, the 16 `NVSDK_NGX_Parameter_{Set,Get}*` accessors.
+  - `NVSDK_NGX_Parameter` is called through its vtable by the game (MSVC layout). MSVC reverses
+    each overload group: slots 0–7 `Set(void*, D3D12, D3D11, int, uint, double, float, ull)`,
+    8–15 the same `Get`s, 16 `Reset`. Confirmed by tracing Lies of P (`NGX_METALFX_TRACE=1`):
+    `SetUI(Width, 1000)`, `SetI(PerfQualityValue, 3)` arrive in the right slots.
+  - UE 4.27's plugin asks availability with the old two-byte names (`"#\x01"` =
+    `SuperSampling.Available`); a table maps them to the long names.
+  - Optimal settings: 0.5 / 0.58 / 0.667 / 0.333 / 0.77 / 1.0 (Performance, Balanced, Quality,
+    Ultra Performance, Ultra Quality, DLAA). `D3D12MTL_DLSS_SCALE` overrides.
+  - Feature requirements: DLSS supported; frame generation (11) and ray reconstruction not.
+- **Motion vectors:** both UE plugins create DLSS with flags 0x49 (HDR, inverted depth, auto
+  exposure; no `MVLowRes`): the plugin dilates the motion vectors to output size (1728×1117 for a
+  1156×748 colour). Read as render-size vectors the picture smeared while turning. MetalFX on
+  macOS 27 has `outputResolutionMotionVectorsEnabled` (and `jitteredMotionVectorsEnabled`): new
+  ABI flags `D3DMTL_MFX_DISPLAY_RES_MV` / `D3DMTL_MFX_JITTERED_MV` select them; the FFX DLL maps
+  `ENABLE_DISPLAY_RES_MV` / `ENABLE_MV_JITTER_CANCELLATION` too. `r.NGX.DLSS.DilateMotionVectors=0`
+  in Engine.ini changed nothing in Lies of P.
+- **Lies of P** (`-dxm-dlss`, DLSS Quality): title 31.6 → 37 fps (it rendered native before, as
+  `DLSSMode` was reset to Off when DLSS was unavailable); in game ~27 fps (26.0, 27.6, 26.8 in three
+  runs), 1153×746 → 1728×1117. Camera turns stay sharp with output-size vectors. One shot of three
+  runs, taken as the mouse turn started, showed blocky ghosting; not seen again.
+- **Expedition 33:** with vendor 0x10DE, `CurrentSelectedUpscaler=DLSS` is kept and DLSS
+  evaluates through MetalFX in menus (75 fps at the menu). The game keys its settings on a
+  hardware profile that includes the vendor: it re-ran its benchmark and chose Epic + 1280×800
+  exclusive full screen. With Low restored, "Load game?" → Confirm did nothing (renderer alive,
+  Escape ignored too) — the same with FSR under the NVIDIA vendor, so not DLSS. An Apple-vendor
+  control run quit during startup (the known Nanite loading problem), so the comparison is open.
+  The earlier "hang after loading" with `-dxm-vendor-amd` may be the same thing.
+- **A bug the new test found:** the MetalFX upscale and the FG prepare ended their empty compute
+  encoder with `updateFence:afterEncoderStages:MTLStageAll`; Metal's debug layer aborts on that
+  (only `Dispatch | Blit` are valid there). Games run without the debug layer, so it never showed.
+- **Steam tool:** `-dxm-dlss` / `D3D12METAL_DLSS=1` (off by default): copies `nvngx.dll` next to
+  the game exe (UE: `Binaries/Win64`), finds the game's `nvngx_dlss.dll` for the signer, sets
+  `D3D12MTL_VENDOR_ID=0x10DE`. Without the flag our file is removed again (only if it is ours).
+- **Test:** `tests/m4_ngx.cpp` (x86-64 suite): the signature filter, capability parameters through
+  the C accessors, the MSVC vtable slot and the short name, the optimal-settings callback (1728×1117
+  Quality → 1152×745), and 4 evaluates of a flat colour 64×64 → 128×128 with output-size motion
+  vectors (MetalFX returns 0.250 0.500 0.750).
+- **Not done:** DLSS frame generation (Streamline's `sl.dlss_g` is loaded and dropped, since we say
+  FG is unsupported), ray reconstruction, Cyberpunk (Streamline also needs NVAPI).

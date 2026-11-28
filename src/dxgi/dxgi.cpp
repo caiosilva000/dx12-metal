@@ -7,6 +7,7 @@
 // Not yet: outputs (IDXGIOutput: monitors and display modes), D3D10/11 devices (this dxgi
 // replaces Wine's, so Wine's d3d11 does not work in a Wine install that has it).
 #include "dxgi_common.hpp"
+#include "ngx_trust.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -460,10 +461,29 @@ HRESULT create_factory(UINT flags, REFIID riid, void **out) {
 
 using namespace d3d12mtl;
 
-extern "C" HRESULT WINAPI CreateDXGIFactory(REFIID riid, void **factory) { return create_factory(0, riid, factory); }
-extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **factory) { return create_factory(0, riid, factory); }
+void ngx_log(const char *text) { d3d12mtl::log_line(text); }
+
+extern "C" HRESULT WINAPI CreateDXGIFactory(REFIID riid, void **factory) {
+  ngx_trust_patch(true);
+  return create_factory(0, riid, factory);
+}
+extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **factory) {
+  ngx_trust_patch(true);
+  return create_factory(0, riid, factory);
+}
 extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **factory) {
+  ngx_trust_patch(true);
   return create_factory(flags, riid, factory);
+}
+
+// The game's executable is patched as soon as it loads us (most games import dxgi.dll), before its
+// DLSS SDK code looks up WinVerifyTrust; the factory calls above catch modules loaded later.
+extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+  if (reason == DLL_PROCESS_ATTACH) {
+    DisableThreadLibraryCalls(instance);
+    ngx_trust_patch(false);
+  }
+  return TRUE;
 }
 extern "C" HRESULT WINAPI DXGIGetDebugInterface1(UINT, REFIID, void **debug) {
   if (debug) *debug = nullptr;

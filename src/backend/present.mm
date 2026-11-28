@@ -446,7 +446,7 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   {
     id<MTL4ComputeCommandEncoder> before = [cb1 computeCommandEncoder];
     [before barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-    [before updateFence:S->fg_fence afterEncoderStages:MTLStageAll];
+    [before updateFence:S->fg_fence afterEncoderStages:MTLStageDispatch | MTLStageBlit]; // the stages a compute encoder has
     [before endEncoding];
   }
   const d3dmtl_cmd_metalfx_fg_prepare &p = f.p;

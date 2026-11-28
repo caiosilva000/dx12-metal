@@ -38,6 +38,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `dxil_patch.cpp`: DXIL rewrites through DXC (64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
   - `ssgi_voxel.inc`: voxel GI kernels.
+- `src/ngx_metalfx/nvngx.cpp`: an NGX core (DLSS Super Resolution → MetalFX); `src/dxgi/ngx_trust.hpp`
+  makes the game's signature check accept it (signer read from the game's `nvngx_dlss.dll`).
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX.
 - `tools/steam-tool/run`: the Steam Play tool. It handles:
@@ -53,7 +55,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `make && make test`: native macOS lib plus 13 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
-- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX.
+- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
+  (the DLSS → MetalFX core and the signature filter; x86-64 only).
 - `make -f wine.mk test`: the arm64 Windows variant.
 - `.inc` files are build dependencies; shader cache key changes need a version bump in
   `shader.mm`, or stale cached entries come back.
@@ -77,6 +80,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-ssgi-voxel` | voxel GI |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR |
+| `-dxm-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE) |
 | `-dxm-hud` | Metal HUD |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | experimental: report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`) |
@@ -103,6 +107,12 @@ Flags (after `%command%` in Steam Launch Options):
   - the FFX FG prepare → swap-chain state; at present, `MTL4FXFrameInterpolator` shows the
     generated frame, then the real one ½ frame later.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
+- DLSS → MetalFX (`-dxm-dlss`): the DLSS SDK loads `nvngx.dll` next to the exe after a signature
+  check; dxgi.dll patches the game's `GetProcAddress`/`CryptQueryObject` imports (DllMain and every
+  factory) so `WinVerifyTrust` accepts our file and the signer comes from `D3D12MTL_NGX_SIGNED_FILE`.
+  NGX parameters: MSVC vtable order (overloads reversed) and old `"#\xNN"` names. UE's plugin sends
+  output-size motion vectors (`D3DMTL_MFX_DISPLAY_RES_MV` → `outputResolutionMotionVectorsEnabled`).
+  `NGX_METALFX_TRACE=1` logs every parameter access to `<game log>.ngx`.
 - HDR: DXGI output reports HDR10 when the screen has EDR headroom; `SetColorSpace1` sets the
   CAMetalLayer colour space + EDR. Sound is already CoreAudio (`winecoreaudio.drv`).
 - Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).
@@ -120,6 +130,10 @@ Flags (after `%command%` in Steam Launch Options):
 - **Lumen light:** −10 %. **Lumen full:** −25 %, and 8 fps in the busy view.
 - **Lies of P:** ~27–31 fps on a cool Mac, ~22 after hours of tests; MetalFX upscaling +8 % over its FSR 3 (22.6/22.9 vs 21.1/21.0, alternating runs); MetalFX frame generation 45–49 shown, 23–25 rendered.
 - **MetalFX is the default for every game** (the user's decision); do not switch games back to FSR.
+- **DLSS → MetalFX (`-dxm-dlss`):** Lies of P 31 → 37 fps at the title (vs no upscaler), ~27 in game,
+  sharp while turning. Expedition 33 offers DLSS and upscales in menus; loading a save was not
+  confirmed (the vendor change made it re-benchmark to Epic + 1280×800; same stuck "Load game?"
+  dialog with FSR under the NVIDIA vendor, so not DLSS-specific). Opt-in until that is settled.
 
 ## Measured and rejected (do not redo)
 - Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.

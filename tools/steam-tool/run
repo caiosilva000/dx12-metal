@@ -14,6 +14,8 @@ verb=${1:-}; shift || true
 # switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
 #   -dxm-metalfx / -dxm-no-metalfx       MetalFX upscaler (FFX API games) on / off
+#   -dxm-dlss / -dxm-no-dlss             MetalFX behind the game's DLSS setting: report an NVIDIA GPU
+#                                        and answer DLSS with MetalFX (games that ship nvngx_dlss.dll)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
@@ -23,7 +25,8 @@ verb=${1:-}; shift || true
 #   -dxm-retina                          real Retina pixels
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
 #   -dxm-vendor-amd                      experimental: report an AMD GPU (games that offer frame
-#                                        generation by vendor, e.g. Expedition 33; it hangs there yet)
+#                                        generation by vendor, e.g. Expedition 33; it hangs there yet;
+#                                        a vendor change also makes it redo its settings benchmark)
 #   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
 #   -dxm-profile                         GPU profile in the log every 2 s (D3D12MTL_PROFILE=1)
 #   -dxm-profile-ms=<ms>                 and every submit slower than <ms>
@@ -41,6 +44,8 @@ for a in "$@"; do
     case $a in
         -dxm-metalfx) D3D12METAL_METALFX=1 ;;
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
+        -dxm-dlss) D3D12METAL_DLSS=1 ;;
+        -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
@@ -222,6 +227,29 @@ case $verb in
                     mv -f "$ffx.orig" "$ffx"
                 fi
             done
+        fi
+        # MetalFX behind DLSS (D3D12METAL_DLSS=1, -dxm-dlss): games built with NVIDIA's DLSS SDK load
+        # an "NGX core" nvngx.dll from their own folder and only offer DLSS on an NVIDIA GPU. Ours
+        # (src/ngx_metalfx) answers DLSS Super Resolution with MetalFX's temporal scaler; the GPU is
+        # reported as NVIDIA (vendor 0x10DE); our dxgi.dll lets the game's signature check accept our
+        # core and read the signer from the game's own NVIDIA-signed nvngx_dlss.dll
+        # (D3D12MTL_NGX_SIGNED_FILE). A game that changes its hardware profile with the vendor may run
+        # its settings benchmark once more (Expedition 33 picked Epic settings).
+        if [ "$mode" = dx12 ]; then
+            game_dir=$exe_dir; root=$exe_dir
+            if [ -n "${ue_exe:-}" ]; then game_dir=$(dirname "$ue_exe"); root=$(dirname "$(dirname "$(dirname "$game_dir")")"); fi
+            ngx="$game_dir/nvngx.dll"
+            ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
+            signed=""
+            if [ "${D3D12METAL_DLSS:-0}" = 1 ] && [ -f "$ours" ]; then
+                signed=$(find "$root" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
+            fi
+            if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
+                cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
+                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
+            elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
+                rm -f "$ngx"
+            fi
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass

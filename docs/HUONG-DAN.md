@@ -39,6 +39,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
 | Hiện fps và tải GPU trên màn hình | `%command% -dxm-hud` |
 | Dùng FSR gốc của game thay MetalFX | `%command% -dxm-no-metalfx` |
+| **Bật MetalFX qua tuỳ chọn DLSS của game** (game có DLSS; rồi chọn DLSS trong game) | `%command% -dxm-dlss` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
 | GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
@@ -90,6 +91,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | Flag | Tác dụng |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
+| `-dxm-dlss` / `-dxm-no-dlss` | Báo GPU NVIDIA để game mở DLSS; DLSS được làm bằng MetalFX (game có `nvngx_dlss.dll`). Lần đầu game có thể tự chạy lại benchmark và đổi thiết lập đồ hoạ |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |

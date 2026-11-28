@@ -67,6 +67,7 @@ In the game's **Properties… → General → Launch Options** box. Steam on mac
 | **The game freezes while loading** (the Nanite emulation is still experimental) | `%command% -dxm-no-nanite` |
 | An fps / GPU overlay | `%command% -dxm-hud` |
 | The game's own FSR instead of MetalFX | `%command% -dxm-no-metalfx` |
+| **MetalFX through the game's DLSS setting** (games that ship DLSS; then pick DLSS in the game) | `%command% -dxm-dlss` |
 | Softer, more natural light (Lumen in light settings: about −10 % fps) | `%command% -dxm-lumen` |
 | Experimental voxel GI | `%command% -dxm-ssgi-voxel` |
 | Performance log for bug reports | `%command% -dxm-hud -dxm-profile` |
@@ -172,6 +173,25 @@ Each feature below is our own work. The format is: problem → idea → how it w
     private command.
   - The Steam tool swaps the DLLs in and keeps the originals as `.orig`.
 - **Result:** **+10 % fps** and a cleaner image ([comparison](#upscaling-fsr-31-vs-metalfx)).
+
+### 3b. MetalFX behind the DLSS setting
+- **Problem:** many games ship NVIDIA DLSS but offer it only on NVIDIA GPUs; on a Mac the DLSS
+  option is greyed out.
+- **Idea (as OptiScaler does on Windows):** report an NVIDIA GPU and answer DLSS with MetalFX.
+- **How:**
+  - `src/ngx_metalfx` is an "NGX core" (`nvngx.dll`, the driver side of DLSS). It reports DLSS
+    Super Resolution as available, answers the DLSS render-size query, and sends each DLSS evaluate
+    to `MTL4FXTemporalScaler` through the same private command as the FSR replacement.
+  - The DLSS SDK only loads an NGX core signed by NVIDIA. Our `dxgi.dll` filters that check for our
+    file alone: `WinVerifyTrust` accepts it, and the signer is read from the game's own
+    NVIDIA-signed `nvngx_dlss.dll`.
+  - Unreal's DLSS plugin sends motion vectors at output resolution; MetalFX on macOS 27 takes them
+    as they are (`outputResolutionMotionVectorsEnabled`).
+  - The Steam tool (`-dxm-dlss`) puts `nvngx.dll` next to the game, reports vendor 0x10DE, and
+    removes the file again without the flag.
+- **Result:** Lies of P and Expedition 33 offer DLSS; Lies of P plays with it (31 → 37 fps at the
+  title, ~27 fps in game, a sharp picture while the camera turns). DLSS frame generation and ray
+  reconstruction are not provided.
 
 ### 4. MetalFX frame generation
 - **Problem:** around 25–36 rendered frames per second feels choppy.
@@ -292,6 +312,7 @@ greenhouse with thousands of plant meshes.
 - Shader model 5 (DXBC) shaders go through a macOS port of DXC's `dxilconv`.
 - Geometry-shader shadows and fog work (emulated with mesh shaders).
 - FSR 3 frame generation works: about 45–50 fps presented, about 23 rendered.
+- DLSS works through MetalFX with `-dxm-dlss` (Quality: 1153×746 → 1728×1117, ~27 fps in game).
 
 ### Cyberpunk 2077 (Steam 1091500, REDengine 4)
 
@@ -464,6 +485,7 @@ It holds one `NAME=value` per line and is kept when the tools are reinstalled.
 | Option | Default | Effect |
 |---|---|---|
 | `D3D12METAL_METALFX=1` | **on** (`=0` or `-dxm-no-metalfx`: off) | Puts dx12-metal's `amd_fidelityfx_upscaler_dx12.dll` into the game folder, for games on AMD's FidelityFX API such as Expedition 33. The game's "FSR" then upscales with **MetalFX's temporal scaler**, which is faster on Apple GPUs. The original file is kept as `.orig` and restored when the option is off. |
+| `D3D12METAL_DLSS=1` | off (`-dxm-dlss`: on) | Puts dx12-metal's `nvngx.dll` (an NGX core) next to the game and reports an NVIDIA GPU, so the game's **DLSS** setting works and upscales with **MetalFX**. Only for games that ship `nvngx_dlss.dll`; removed again when the option is off. |
 | `D3D12METAL_NANITE=1` | **on** (`=0` or `-dxm-no-nanite`: off) | UE5: Nanite on, with 64-bit atomics emulated by a DXIL rewrite on M1 (M2 and later use their own). Fuller picture and faster busy scenes, but it can freeze while loading (see Known problems). |
 | `D3D12METAL_FAST_SHADOWS=1` | off | UE5: cascaded shadow maps with PCF instead of virtual shadow maps. Pairs with Nanite; a small gain without it, but some shadows are lost. |
 | `D3D12METAL_LUMEN=1` | off | UE5: Lumen in light settings (global distance field, sparser probes, SSR) instead of screen-space GI. Softer light for ~10 % fps. |
@@ -502,6 +524,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | Flag | Effect |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | MetalFX upscaler on or off (FFX API games such as Expedition 33) |
+| `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting: reports an NVIDIA GPU and answers DLSS with MetalFX (games that ship `nvngx_dlss.dll`). A game may redo its settings benchmark once when the GPU vendor changes. |
 | `-dxm-nanite` / `-dxm-no-nanite` | UE5 Nanite through 64-bit atomic emulation |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
 | `-dxm-lumen` / `-dxm-no-lumen` | UE5 Lumen in light settings instead of screen-space GI (about −10 % fps) |
@@ -628,7 +651,8 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
   - It works in Lies of P.
   - Expedition 33 offers frame generation only to AMD, NVIDIA and Intel GPUs (we report Apple).
     With `-dxm-vendor-amd` it creates the frame-generation swap chain through our DLL, then its
-    main thread hangs after loading. Still open.
+    main thread hangs after loading. Still open. A changed vendor also makes the game redo its
+    settings benchmark (it picked Epic settings and 1280×800 full screen), which may be part of it.
   - MetalFX interpolation costs ~4 ms of GPU per generated frame on an M1 Pro (Lies of P: 60 → 48
     rendered, 90 shown). That is MetalFX's own cost; lower settings leave it more room.
 - **UE5 GPU skin cache** is off by default (`r.SkinCache.Mode=0`). In Expedition 33 it sometimes

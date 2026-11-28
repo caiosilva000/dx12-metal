@@ -1739,7 +1739,7 @@ private:
     struct Key {
       MTLPixelFormat cf, df, mf, of;
       NSUInteger iw, ih, ow, oh;
-      bool ae;
+      bool ae, dmv, jmv;
       bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
     } key;
     memset(&key, 0, sizeof(key));
@@ -1747,7 +1747,8 @@ private:
     // its output texture (Lies of P: 1728x1120 for a 1728x1117 window), and a scaler made for the
     // larger size wrote nothing: a black scene under the UI.
     key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat, output.pixelFormat, color.width, color.height,
-           output.width, output.height, auto_exposure};
+           output.width, output.height, auto_exposure, (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0,
+           (c->flags & D3DMTL_MFX_JITTERED_MV) != 0};
     // Never destroyed: game threads may still present while the process exits.
     static std::mutex &lock = *new std::mutex;
     static auto &scalers = *new std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>>;
@@ -1771,10 +1772,16 @@ private:
         td.inputContentPropertiesEnabled = YES;
         td.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:d->mtl];
         td.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:d->mtl];
+        if (@available(macOS 27.0, *)) {
+          td.outputResolutionMotionVectorsEnabled = key.dmv;   // DLSS from Unreal: dilated, output-size vectors
+          td.jitteredMotionVectorsEnabled = key.jmv;
+        }
         sc = [td newTemporalScalerWithDevice:d->mtl compiler:d->compiler];
-        BERR("MetalFX: temporal scaler %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu output %lu, auto exposure %d: %s",
+        BERR("MetalFX: temporal scaler %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu output %lu, auto exposure %d, "
+             "motion texture %lux%lu, output-size motion %d, jittered motion %d: %s",
              (unsigned long)key.iw, (unsigned long)key.ih, (unsigned long)key.ow, (unsigned long)key.oh, (unsigned long)key.cf,
-             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.of, key.ae, sc ? "ok" : "FAILED");
+             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.of, key.ae, (unsigned long)motion.width,
+             (unsigned long)motion.height, key.dmv, key.jmv, sc ? "ok" : "FAILED");
         if (!sc) return;
         auto missing = [](id<MTLTexture> t, MTLTextureUsage want) { return (t.usage & want) != want; };
         if (missing(color, sc.colorTextureUsage) || missing(depth, sc.depthTextureUsage) || missing(motion, sc.motionTextureUsage) ||
@@ -1808,7 +1815,7 @@ private:
     end_encoder();
     id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
     apply_pending_barrier(before);
-    [before updateFence:fence afterEncoderStages:MTLStageAll];
+    [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit]; // the stages a compute encoder has
     [before endEncoding];
     [sc encodeToCommandBuffer:cb_];
     sum_->encoders++;

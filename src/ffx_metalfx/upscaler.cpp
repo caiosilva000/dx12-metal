@@ -335,7 +335,9 @@ uint32_t dispatch_upscale(Context *c, const DispatchUpscale *d) {
   p.mv_scale_y = d->motionVectorScale.y * msign;
   p.pre_exposure = d->preExposure;
   p.flags = (d->reset ? D3DMTL_MFX_RESET : 0) | ((c->flags & ENABLE_DEPTH_INVERTED) ? D3DMTL_MFX_DEPTH_REVERSED : 0) |
-            ((c->flags & ENABLE_AUTO_EXPOSURE) ? D3DMTL_MFX_AUTO_EXPOSURE : 0);
+            ((c->flags & ENABLE_AUTO_EXPOSURE) ? D3DMTL_MFX_AUTO_EXPOSURE : 0) |
+            ((c->flags & ENABLE_DISPLAY_RES_MV) ? D3DMTL_MFX_DISPLAY_RES_MV : 0) |
+            ((c->flags & ENABLE_MV_JITTER_CANCELLATION) ? D3DMTL_MFX_JITTERED_MV : 0);
   static bool first = true;
   if (first) {
     first = false;
