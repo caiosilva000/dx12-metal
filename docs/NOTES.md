@@ -2048,3 +2048,16 @@ GPU-bound):
   synchronisation, with the risk of deadlocks, for no expected gain. Not done.
 - What decides whether synchronisation matters at all: fsync off (`-dxm-no-fsync`) against on,
   queued as a measurement, plus `-dxm-fsync-stats` for how often threads sleep.
+
+## 2026-11-28 — MoltenVK's techniques against this layer (Vulkan → Metal lessons for D3D12 → Metal 4)
+
+| MoltenVK | Here | Verdict |
+|---|---|---|
+| `MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION` (`MTLDevice.shouldMaximizeConcurrentCompilation`) | now set at device creation (`D3D12MTL_MAX_COMPILE=0` turns it off) | On this M1 Pro, `maximumConcurrentCompilationTaskCount` is 10 with or without it. Harmless; may help on other Macs. |
+| Descriptor sets → Metal argument buffers (`MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS`) | MSC's descriptor tables in shared `MTLBuffer`s, Metal 4 argument tables, residency sets | Already the same model (tier-2 argument buffers, bindless). |
+| Render-pass load/store ops → Metal load/store actions (TBDR bandwidth) | Clears become load actions (deferred clears). `DiscardResource` was a no-op. `BeginRenderPass` honours CLEAR but not DISCARD. Every pass stores. | D3D12 games give fewer hints than Vulkan render passes. Counters added (`hint: DiscardResource / BeginRenderPass / … called N times`) to see whether Expedition 33 gives any before implementing DontCare loads and stores. UE5's D3D12 RHI is expected to use neither (no render-pass API, and the transient allocator, which would discard, is off). |
+| `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS`: encode Metal commands while the app records, on the app's threads | The command stream is replayed into Metal at `ExecuteCommandLists`, on the submit thread (13-15 ms per frame in Expedition 33) | **Biggest CPU lever left.** Metal 4 command buffers can be encoded on any thread and committed later. Needed: replay at `Close()` into a per-list `MTL4CommandBuffer`, with a per-list argument table and upload allocator, and with queue barriers as now. The game is GPU-bound in the measured scenes, so no fps now; it matters in CPU-bound scenes and with frame generation. Not started. |
+| `MVK_CONFIG_USE_MTLHEAP`: Vulkan memory aliasing on `MTLHeap` (placement heaps) | Placed resources get memory of their own, so UE needs `-rdgtransientallocator=0` | **Memory lever.** Placement heaps (`MTLHeapTypePlacement`) would let placed resources alias. Then UE's transient allocator could stay on: less Metal memory, and fewer textures created and zeroed per frame. Not started. |
+| Fast math (`MVK_CONFIG_FAST_MATH_ENABLED`) | Metal libraries come from MSC as metallib. Fast math is a front-end flag (`MTLCompileOptions.mathMode`) for MSL source, and MSC has no such option. | Not applicable. |
+| Indirect draws: compute pre-pass into Metal indirect layouts | Same design. Now one batched dispatch per render pass, with a cursor instead of a search (0.47 µs per ExecuteIndirect, CPU). | Done. |
+| Swapchain: `maximumDrawableCount`, `displaySyncEnabled` | present.mm | Unchanged. |

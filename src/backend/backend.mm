@@ -1899,6 +1899,11 @@ uint32_t device_create(d3dmtl_device_create *a) {
     BERR("device %s does not support MTLGPUFamilyMetal4", mtl.name.UTF8String);
     return D3DMTL_E_FAIL;
   }
+  // As MoltenVK's MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION: let Metal compile pipelines
+  // on as many threads as it can (games create tens of thousands at first launch).
+  // D3D12MTL_MAX_COMPILE=0: the system default.
+  if (!(getenv("D3D12MTL_MAX_COMPILE") && *getenv("D3D12MTL_MAX_COMPILE") == '0')) mtl.shouldMaximizeConcurrentCompilation = YES;
+  BLOG("Metal compiler threads: %lu", (unsigned long)mtl.maximumConcurrentCompilationTaskCount);
   NSError *err = nil;
   MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
   rsd.label = @"d3d12mtl device residency";

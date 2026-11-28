@@ -6,6 +6,7 @@
 #include "d3d12mtl_metalfx.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace d3d12mtl {
@@ -382,10 +383,27 @@ void STDMETHODCALLTYPE CommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_H
   c->has_stencil = has_stencil(d->mtl_format);
 }
 
+// Usage counters (D3D12MTL_LOG): which hints the game gives that a TBDR GPU could use.
+static void count_hint(const char *what, std::atomic<uint64_t> &n) {
+  uint64_t v = ++n;
+  if (v == 1 || v == 100 || v == 10000 || v == 1000000) D3D12MTL_ERR("hint: %s called %llu times", what, (unsigned long long)v);
+}
+
+void STDMETHODCALLTYPE CommandList::DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *) {
+  static std::atomic<uint64_t> n{0};
+  count_hint("DiscardResource", n);
+  (void)r;
+}
+
 // Render passes (ID3D12GraphicsCommandList4) map onto what the list already does: clears for
 // CLEAR beginning accesses, then the targets are bound. Resolve ending accesses are not done yet.
 void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rts,
                                                     const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *ds, D3D12_RENDER_PASS_FLAGS) {
+  static std::atomic<uint64_t> calls{0}, discards{0};
+  count_hint("BeginRenderPass", calls);
+  for (UINT i = 0; i < n && rts; i++)
+    if (rts[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD) count_hint("render pass DISCARD ending access", discards);
+  if (ds && ds->DepthEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD) count_hint("render pass DISCARD ending access", discards);
   D3D12_CPU_DESCRIPTOR_HANDLE handles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
   n = std::min<UINT>(n, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
   for (UINT i = 0; i < n; i++) {
