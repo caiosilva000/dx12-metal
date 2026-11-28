@@ -29,6 +29,13 @@ New tools for this:
    - The greenhouse ivy leaves are single triangles, the same as the islands below. So the ground
      cover is most likely Nanite foliage whose fallback mesh has (almost) no triangles. Same cause
      as item 2.
+   - Cross-check: MacPlanet's video (youtu.be/9i8j2u0049E, Jan 2026):
+     - MacBook Air **M3** 24 GB, CrossOver 26 Preview + D3DMetal + MSync;
+     - Low preset, DLSS Performance (50 %), frame generation Auto, borderless.
+     - The same terrace (intro cutscene, 1:55-2:15) shows lush hanging plants and a full
+       greenhouse.
+     - The M3 (Apple9) has the 64-bit atomics Nanite needs.
+     - Numbers: 26 fps in that cutscene, 24.7 fps in Lumière gameplay; Metal memory 7.9-9.1 GB.
 2. **Floating islands drawn as big flat triangles.** These are the Nanite **fallback meshes**:
    `r.Nanite=0`, because M1 (Apple7) has no 64-bit atomics. The fallback's detail is baked into
    the game's data, so this is not a layer bug, and it cannot be fixed without Nanite.
