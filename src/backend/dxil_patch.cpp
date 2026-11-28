@@ -150,6 +150,13 @@ int rewrite(std::string &ir, std::string &err) {
   std::vector<std::string> out;
   out.reserve(L.size() + atomics * 24);
   int k = 0;
+  // D3D12MTL_A64_BRANCH=1: losers skip the low-word atomics behind a branch. The block holding
+  // the atomic is split; phis that named it as a predecessor then name the block that now ends
+  // with its terminator. Measured slower in Expedition 33 (17.3 vs 17.9 fps), so off by default.
+  static const bool branchy = getenv("D3D12MTL_A64_BRANCH") && getenv("D3D12MTL_A64_BRANCH")[0] == '1';
+  static const std::regex label_re(R"(^; <label>:(\d+).*)");
+  std::string cur_orig = "0";
+  std::map<std::string, std::string> last_block; // original block number -> block ending with its terminator
   auto offset = [&](const std::string &p, const std::string &x, const std::string &y) {
     out.push_back("  " + p + "row = shl i32 " + y + ", " + std::to_string(kPitchShift));
     out.push_back("  " + p + "col = shl i32 " + x + ", 3");
@@ -157,6 +164,8 @@ int rewrite(std::string &ir, std::string &err) {
   };
   for (const std::string &l : L) {
     std::smatch m;
+    if (l.compare(0, 7, "define ") == 0) cur_orig = "0";
+    else if (l.compare(0, 10, "; <label>:") == 0 && std::regex_match(l, m, label_re)) cur_orig = m[1];
     if (std::regex_match(l, m, annot_re) && bases.count(m[2])) {
       out.push_back("  " + m[1].str() + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + m[2].str() +
                     ", %dx.types.ResourceProperties { i32 4107, i32 0 })");
@@ -167,6 +176,12 @@ int rewrite(std::string &ir, std::string &err) {
       offset(p, m[4], m[5]);
       out.push_back("  " + m[1].str() + " = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " +
                     m[2].str() + ", i32 " + p + "lo, i32 undef, i8 3, i32 8)");
+      continue;
+    }
+    // D3D12MTL_A64_NOOP=1 (measurement only, wrong picture): the atomics are dropped.
+    static const bool noop = getenv("D3D12MTL_A64_NOOP") && getenv("D3D12MTL_A64_NOOP")[0] == '1';
+    if (noop && std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
+      out.push_back("  " + m[1].str() + " = add i64 " + m[7].str() + ", 0");
       continue;
     }
     if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
@@ -181,17 +196,36 @@ int rewrite(std::string &ir, std::string &err) {
       out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
       out.push_back("  " + p + "ge = icmp uge i32 " + p + "vh, " + p + "oh");
       out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
+      std::string blk = p.substr(1); // "a64e.N."
+      if (branchy) {
+        out.push_back("  br i1 " + p + "ge, label %" + blk + "w, label %" + blk + "j");
+        out.push_back(blk + "w:");
+      }
       out.push_back("  " + p + "and = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 1, i32 " + p +
                     "lo, i32 undef, i32 undef, i32 " + p + "mask)");
       out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 0");
       out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
                     "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+      if (branchy) {
+        out.push_back("  br label %" + blk + "j");
+        out.push_back(blk + "j:");
+        last_block[cur_orig] = blk + "j";
+      }
       // The original numbered value stays defined (LLVM IR text numbers unnamed values in order).
       out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
       continue;
     }
     out.push_back(l);
   }
+  // Phis: an edge from a split block now comes from its last part.
+  if (!last_block.empty())
+    for (std::string &l : out) {
+      if (l.find(" = phi ") == std::string::npos) continue;
+      for (auto &[orig, last] : last_block) {
+        std::string from = ", %" + orig + " ]", to = ", %" + last + " ]";
+        for (size_t at = 0; (at = l.find(from, at)) != std::string::npos; at += to.size()) l.replace(at, from.size(), to);
+      }
+    }
   // Any other use of the converted handles is not handled.
   for (const std::string &l : out) {
     if (l.find("@dx.op.") == std::string::npos || l.find("annotateHandle") != std::string::npos) continue;

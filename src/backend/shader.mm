@@ -536,7 +536,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
     if (is_dxbc_sm5(dxil, size))
       head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
-    if (atomic64_emulation() && dxil_uses_i64_atomics(dxil, size)) head += "a64emu 2|"; // 2: the 64-bit UAV becomes a raw buffer
+    if (atomic64_emulation() && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
+              (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") + "|"; // 2: raw buffer, 3: branch
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
     if (cache_read(cpath, e) && e.stage == (uint32_t)want) {

@@ -4,6 +4,51 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Speeding up the Nanite emulation: what the time is, what helped, what cannot
+
+All runs: Expedition 33, same save and greenhouse view, FSR Quality, `D3D12MTL_ATOMIC64_EMU=1`
+`r.Nanite=1`, watchdog on, 0 GPU errors.
+
+| variant | fps |
+|---|---|
+| no Nanite (reference) | ~33 |
+| emulation, straight-line (three atomics, now the default) | 17.9 |
+| emulation, branchy (`D3D12MTL_A64_BRANCH=1`: losers skip two atomics) | 17.3 |
+| atomics removed (`D3D12MTL_A64_NOOP=1`, measurement only, wrong picture) | 21.2 |
+| `r.Nanite.MaxPixelsPerEdge=2` / `=4` | 12.6 / 11.6 (slower) |
+| `r.Nanite.MinPixelsPerEdgeHW=1000` (more compute raster) | 17.3 |
+| `r.Shadow.Virtual.ResolutionLodBias{Directional,Local}=1.5` | 17.3 |
+| `r.Shadow.Virtual.Enable=0` | 23.3, but shadows break into square blocks (CSM path bug) |
+
+- The emulated atomics cost ~8.5 ms per frame (55.7 → 47.1 ms with them removed). Hardware
+  atomics would cost part of that too.
+- Most of the drop from 33 fps is Nanite's own work on this GPU, per frame
+  (`D3D12MTL_PROFILE_MS=1`):
+  - culling and raster ~10 ms;
+  - compute material passes with ~590 indirect dispatches ~8 ms, replacing the 11.5 ms base pass;
+  - streaming / shadow work ~6 ms;
+  - more lighting-channel copies.
+- **Ceiling for this view with Nanite on M1: ~21 fps** even with free atomics.
+- Branching inside the rasterizers costs more than the atomics it saves (SIMD divergence), so
+  the straight-line form is the default (cache key `a64emu 3 br 0`).
+- The CSM shadow artifact (square tiles of light and shade) is a separate bug that is worth
+  fixing: it would make `r.Shadow.Virtual.Enable=0` a +30 % option.
+
+**CPU or Neural Engine instead of the GPU: not workable.**
+- The atomics are executed tens of millions of times per frame inside the GPU's rasterizers.
+  Their inputs (triangles after GPU culling) are produced by the GPU in the same frame, and their
+  output (the visibility buffer) is read by the next GPU passes.
+- Moving them to the CPU means a GPU → CPU → GPU round trip in the middle of every frame. The
+  memory is shared, but the GPU would wait for the CPU (and the CPU for the GPU) every frame, which
+  is several ms of stall before any work. 8 CPU cores also cannot do a per-pixel scatter at GPU
+  rates.
+- The Neural Engine runs only Core ML tensor graphs (matrix maths). It has no atomics and no
+  random memory writes, and is reachable only through Core ML with ms-scale dispatch latency.
+- Faster atomics only come from using fewer of them (done where measurable) or from hardware
+  that has them (M2/Apple8 adds 64-bit min/max on buffers and textures).
+
+---
+
 ## 2026-11-28 — Nanite on M1 through emulated 64-bit atomics (option, off by default)
 
 **Why.** Expedition 33's ground cover, ivy and floating islands are Nanite meshes. Without Nanite
