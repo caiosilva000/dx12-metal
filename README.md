@@ -9,6 +9,12 @@ DXIL/DXBC shaders are converted to Metal with Apple's **Metal Shader Converter**
 
 > 🇻🇳 Hướng dẫn chơi bằng tiếng Việt: [docs/HUONG-DAN.md](docs/HUONG-DAN.md)
 
+> **Built on [Protium](https://github.com/0xLeathery/protium).** dx12-metal grew out of Protium, the
+> native macOS port of Valve's Proton. It runs games with Protium's Wine runtime, its FEX (x86-64 →
+> ARM64EC) integration and its Steam Play launcher, and replaces one piece: Direct3D 12. Protium
+> ships Direct3D 12 through vkd3d-proton → Vulkan → MoltenVK; dx12-metal goes straight to Metal 4
+> instead. See [Origins and references](#origins-and-references).
+
 > **Status: experimental.** Two Unreal Engine games are playable on a 16 GB M1 Pro (see
 > [Status](#status)). Expect bugs, first-launch shader compilation that takes minutes, and the
 > occasional crash. This is a research project, not a product. It is not affiliated with Apple,
@@ -20,6 +26,8 @@ DXIL/DXBC shaders are converted to Metal with Apple's **Metal Shader Converter**
 
 - [Status](#status)
 - [How it works](#how-it-works)
+- [Diagrams](#diagrams)
+- [Where the GPU time goes, and how to win it back](#where-the-gpu-time-goes-and-how-to-win-it-back)
 - [Requirements](#requirements)
 - [Building](#building)
 - [Playing a Steam game](#playing-a-steam-game)
@@ -31,6 +39,7 @@ DXIL/DXBC shaders are converted to Metal with Apple's **Metal Shader Converter**
 - [Repository layout](#repository-layout)
 - [Known problems](#known-problems)
 - [What was hard (and how it was solved)](#what-was-hard-and-how-it-was-solved)
+- [Origins and references](#origins-and-references)
 - [Licence and credits](#licence-and-credits)
 
 ---
@@ -117,6 +126,157 @@ More detail:
 - [ARCHITECTURE.md](ARCHITECTURE.md): the original design.
 - [docs/NOTES.md](docs/NOTES.md): the lab notebook. Every bug, measurement and decision, newest at
   the bottom (about 2,000 lines).
+
+---
+
+## Diagrams
+
+### Components
+
+```mermaid
+flowchart TB
+  subgraph Mac["macOS (Apple Silicon)"]
+    Steam["Steam for macOS"] --> Tool["Steam Play tool<br/>tools/steam-tool/run<br/>(options, -dxm- flags, Engine.ini cvars)"]
+    Tool --> Launch["Protium steamplay-launch<br/>(prefix, Steam bridge)"]
+    Launch --> Wine["Protium Wine 11<br/>fsync · winemac.drv"]
+    subgraph Process["Game process (ARM64EC)"]
+      Game["Game .exe (x86-64)"] -- "FEX JIT<br/>hardware TSO" --> FEX["FEX"]
+      Game -- "COM calls" --> FE["d3d12.dll / dxgi.dll<br/>(ARM64X PE, src/frontend, src/dxgi)"]
+      Game -- "ffxCreateContext/<br/>ffxDispatch" --> FFX["amd_fidelityfx_*_dx12.dll<br/>replacement (src/ffx_metalfx)"]
+      FFX -- "SetPrivateData<br/>(private command)" --> FE
+    end
+    Wine --> Process
+    FE -- "__wine_unix_call<br/>command stream" --> BE["d3d12.so (arm64 macOS)<br/>src/backend: replay · shaders · present"]
+    BE --> MSC["Metal Shader Converter<br/>DXIL → metallib (+ DXC rewrites,<br/>dxilconv for DXBC)"]
+    BE --> M4["Metal 4<br/>MTL4CommandQueue · argument tables ·<br/>residency sets"]
+    BE --> MFX["MetalFX<br/>temporal scaler · frame interpolator"]
+    M4 --> GPU["Apple GPU (TBDR)"]
+    MFX --> GPU
+  end
+```
+
+### One frame, from the game's commands to the screen
+
+```mermaid
+sequenceDiagram
+  participant G as Game threads (x86-64 via FEX)
+  participant F as Frontend (d3d12.dll)
+  participant B as Backend replay (d3d12.so)
+  participant S as Shader path (MSC / DXC)
+  participant Q as Metal 4 queue / GPU
+  G->>F: CreateGraphicsPipelineState / CreateComputePipelineState
+  F->>B: DXIL + root signature
+  B->>S: rewrite DXIL if needed (typed-buffer offsets, 64-bit atomics), MSC → metallib (disk cache)
+  S-->>B: MTLRenderPipelineState / MTLComputePipelineState
+  G->>F: record command lists (draws, dispatches, ExecuteIndirect, barriers, root args)
+  F->>F: encode into a compact command stream (no Metal yet)
+  G->>F: ExecuteCommandLists
+  F->>B: one unix call per submit
+  B->>B: replay: render passes, deferred clears as load actions, batched ExecuteIndirect pre-pass
+  B->>Q: commit MTL4CommandBuffer (queue barrier per encoder)
+  G->>F: Present
+  F->>B: swapchain_present
+  B->>Q: [FG] MetalFX interpolates prev ↔ current → generated frame shown
+  B->>Q: blit back buffer → CAMetalDrawable (real frame, paced half a frame later with FG)
+```
+
+### Upscaling and frame generation with MetalFX
+
+```mermaid
+flowchart LR
+  subgraph Game["Game (FSR 3.1 / FSR 4 through the FidelityFX API)"]
+    R["Render at 59 % / 50 % / 33 %"] --> U["ffxDispatch(upscale)<br/>colour · depth · motion · jitter"]
+    U --> P["UI, post"] --> FP["ffxDispatch(FG prepare)<br/>depth · motion · camera"] --> PR["Present"]
+  end
+  U -- "private command" --> TS["MTL4FXTemporalScaler<br/>render size → display size"]
+  FP -- "private command" --> ST["Swap chain state:<br/>this frame's depth + motion"]
+  PR --> FI["MTL4FXFrameInterpolator<br/>previous + current colour"]
+  ST --> FI
+  FI --> D1["Drawable 1: generated frame"]
+  PR --> D2["Drawable 2: real frame<br/>(presentAfterMinimumDuration ½ frame)"]
+```
+
+### Shader path
+
+```mermaid
+flowchart LR
+  A["Game shader bytecode"] --> B{"DXBC (SM 5)?"}
+  B -- yes --> C["dxilconv (DXC, ported to macOS)<br/>DXBC → DXIL"]
+  B -- no --> D["DXIL"]
+  C --> D
+  D --> E{"needs a rewrite?"}
+  E -- "typed buffer access" --> F["index += GetDimensions() & 15<br/>(unaligned views)"]
+  E -- "64-bit atomics on M1" --> G["UMax64 → 3 × 32-bit atomics<br/>on a buffer-backed texture"]
+  E -- no --> H
+  F --> H["Metal Shader Converter<br/>+ game's root signature"]
+  G --> H
+  H --> I["metallib → disk cache<br/>~/Library/Caches/d3d12mtl/msc"]
+  I --> J["MTL4Compiler → GPU binary<br/>(Metal's own cache)"]
+```
+
+---
+
+## Where the GPU time goes, and how to win it back
+
+All numbers are from Expedition 33 on the M1 Pro (16 GB), Low preset, 1728×1117 output, MetalFX
+upscaling from 59 %. They come from `D3D12MTL_PROFILE_MS` (GPU time per submit), the Metal HUD and
+`ioreg` GPU utilisation.
+
+### A light view (~28 ms per frame, ~36 fps), GPU 100 % busy, CPU ~3.4 of 10 cores
+
+```mermaid
+pie showData title GPU time per frame, light view (ms)
+  "Base pass (G-buffer)" : 11.5
+  "Translucency, scene-colour copies" : 3.8
+  "Depth pre-pass" : 3.5
+  "Translucency lighting volume" : 3.0
+  "Lighting channels, stencil copies" : 2.5
+  "Screen-space GI" : 2.5
+  "Shadows, post, MetalFX, rest" : 1.2
+```
+
+### The busy view (~77 ms per frame, ~13 fps): geometry
+
+```mermaid
+pie showData title GPU time per frame, busy greenhouse view (ms)
+  "Base-pass submits (2,100-2,700 draws each)" : 46.4
+  "Translucency, lighting volume" : 6.5
+  "Everything else" : 24
+```
+
+### Bottlenecks
+
+| # | Bottleneck | Evidence | Why it costs on Apple GPUs | Direction | Status |
+|---|---|---|---|---|---|
+| 1 | **Geometry in busy scenes** | Render scale 59 % → 33 % gives only +6 % in the busy view; ~16,600 indirect plus 2,000+ direct draws per frame; GPU 100 % | With Nanite off (M1 has no 64-bit atomics), UE draws Nanite assets' dense *fallback meshes*. TBDR binning cost grows with triangles, not pixels. | Make emulated Nanite stable: 17.5 fps instead of 13 there, with the right picture. A per-draw GPU cost of only ~0.25 µs (benchmark) rules out draw overhead. | Nanite emulation works but freezes about half the runs: open |
+| 2 | **Synchronisation between passes** | Every encoder waits for all earlier work (one queue barrier per encoder, ~145 encoders per frame) | A TBDR GPU overlaps one pass's vertex work with the previous pass's fragment work, and full barriers forbid it. Apple's Metal HUD for D3DMetal flags "too many encoders"; D3DMetal users report over-synchronisation too. | Turn D3D12's own `ResourceBarrier`s into narrow Metal barriers within a command list, and merge render passes where no barrier separates them. | Planned: high risk (an earlier attempt hung the GPU) |
+| 3 | **Tile memory traffic** | Every pass ends with `Store`. Clears already become `Clear` load actions (deferred clears). | Load/store actions run per tile; storing attachments nobody reads back wastes bandwidth. | `DontCare` stores and loads where D3D12 hints allow (DiscardResource, render-pass discard) or where look-ahead in the stream proves no read. | Hint counters in place; measuring |
+| 4 | **Upscaling cost** | FSR 3.1 compute passes | Generic compute; MetalFX is tuned for Apple GPUs | MetalFX temporal scaler through a drop-in FFX DLL | **Done**: +10 % |
+| 5 | **Perceived frame rate** | ~36 fps rendered | | MetalFX frame interpolation at present (paced) | Implemented, testing |
+| 6 | **Shader precision** | DXBC `min16float` runs at 32 bits | Apple GPUs run FP16 at twice the FP32 rate | `D3D12MTL_DXBC_MINPREC=1`, checked per game for artefacts | Measuring |
+| 7 | **CPU: translation of commands** | 13-15 ms per frame on the submit thread (was 21; ExecuteIndirect 3.7 → 0.47 µs per command) | Not the limit while the GPU is at 100 % | Encode Metal command buffers in parallel at `Close()` (like MoltenVK's prefill); Metal 4 allows it | Planned |
+| 8 | **CPU: x86-64 emulation** | Game threads under FEX; ~3.4 cores busy | FEX already uses hardware TSO; clocks are not lowered by the layers | FEX multiblock, SMC checks (`-dxm-env:FEX_…`) | Measuring |
+| 9 | **Memory and hitches** | Placed resources get their own memory, so UE's transient allocator is off; textures are created and zeroed during play | | Placement heaps (`MTLHeap`, like MoltenVK's `MVK_CONFIG_USE_MTLHEAP`) to alias memory | Planned |
+| 10 | **Stability: skin-cache slow mode** | Rarely, 210 ms per frame in UE's GPU skin cache | A loop count read from bad data | Unaligned typed-buffer fix (done, fewer hits); remaining cause under investigation, `r.SkinCache.Mode=0` as fallback | Open |
+
+### How to think about it
+
+1. **Measure where the frame goes before changing anything.**
+   - Use `D3D12MTL_PROFILE_MS=<ms>` and the Metal HUD.
+   - On M1 there are no per-dispatch GPU timers, so skip suspects with `D3D12MTL_SKIP` and compare.
+2. **Know which resource is the limit.**
+   - GPU at 100 % with CPU to spare means CPU work does not show in fps. The CPU fixes above
+     matter only in CPU-bound scenes and for frame generation's headroom.
+   - If lowering the resolution barely helps, the limit is geometry, not pixels.
+3. **Respect the tile architecture.**
+   - Fewer, longer render passes.
+   - The right load and store actions.
+   - No needless full barriers.
+4. **Let Apple's fixed-function and tuned paths do the work:** MetalFX for upscaling and frame
+   generation, mesh pipelines for geometry shaders.
+5. **Never trade stability for speed in a running game.**
+   - Synchronisation experiments run first in unit tests.
+   - In the game they run under a watchdog that kills the process on the first GPU error.
 
 ---
 
@@ -367,8 +527,9 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
 - **First launch is slow:** every shader goes through MSC (and DXC for rewrites). Expedition 33 and
   Lies of P convert 10,000–35,000 shaders. They are cached afterwards. The cache key changes when
   the layer's shader rewrites change, so updates can trigger a recompile.
-- **Frame generation in Expedition 33** loads AMD's DLL but does not turn on yet. It works in
-  Lies of P.
+- **Frame generation** now goes through MetalFX for FFX API games. It is implemented but still
+  being tested in Expedition 33 and Lies of P. With AMD's own DLL, frame generation did not turn on
+  in Expedition 33, and worked in Lies of P.
 - Cutscene videos may show magenta: Protium's FFmpeg has no H.264 decoder.
 - **Not implemented:** DirectX Raytracing, sampler feedback, tiled resources, video encode/decode,
   UAV counters (append/consume), and real 64-bit atomics on M1.
@@ -403,6 +564,43 @@ A few of the bugs from the lab notebook that took the longest:
   - It hands the game's colour, depth and motion textures to `MTL4FXTemporalScaler` through a
     private command.
   - A Metal fence orders MetalFX's own encoders after the game's work.
+
+---
+
+## Origins and references
+
+**dx12-metal is a fork of the [Protium](https://github.com/0xLeathery/protium) idea and runs on its
+runtime.**
+- Protium (Ethan Hurst) ports Valve's [Proton](https://github.com/ValveSoftware/Proton) to macOS:
+  Wine, FEX for x86-64 games on Apple Silicon, fsync for macOS, and a Steam Play launcher.
+- dx12-metal took that base and replaced the Direct3D 12 path, which in Protium is vkd3d-proton →
+  Vulkan → MoltenVK, with a layer that goes straight to Metal 4.
+- `make -f x64.mk install` copies Protium's runtime and puts dx12-metal's DLLs into the copy. The
+  Steam tool uses Protium's `steamplay-launch`.
+- Protium's licence covers its own files; its Wine, FEX and Proton parts keep their upstream
+  licences.
+
+Projects read, used or learned from:
+
+| Project | What it gave this project |
+|---|---|
+| [Protium](https://github.com/0xLeathery/protium) | The runtime: Wine 11 with ARM64EC, FEX with hardware TSO, macOS fsync, the Steam Play launcher and prefix handling. The starting point of this fork. |
+| [Valve Proton](https://github.com/ValveSoftware/Proton) | What Protium ports: the Steam Play design, prefixes, `lsteamclient`. |
+| [Wine](https://gitlab.winehq.org/wine/wine) | PE/Unix split (`__wine_unix_call`), the Mac driver whose Metal view dx12-metal presents into. |
+| [FEX-Emu](https://github.com/FEX-Emu/FEX) | x86-64 → ARM64 JIT (ARM64EC) that runs the game's code; tuning knobs (`FEX_MULTIBLOCK`, `FEX_SMCCHECKS`). |
+| [DXMT](https://github.com/3Shain/dxmt) | Direct3D 11 → Metal. Its Wine ↔ Metal bridge and design informed ARCHITECTURE.md; per-resource hazard tracking ([#51](https://github.com/3Shain/dxmt/pull/51), [#73](https://github.com/3Shain/dxmt/pull/73)) informs the barrier plan; it is the DX11 fallback tool. |
+| [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) | The reference D3D12 implementation on Vulkan: root signatures, descriptor heaps, ExecuteIndirect handling. |
+| [MoltenVK](https://github.com/KhronosGroup/MoltenVK) | Vulkan → Metal lessons: argument buffers, concurrent pipeline compilation, prefill encoding, MTLHeap aliasing, load/store actions. |
+| [DXVK](https://github.com/doitsujin/dxvk) | How a translation layer structures its command stream and its state caches. |
+| [Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/) | DXIL → Metal IR with D3D12 root signatures, descriptor tables, geometry-shader emulation. |
+| [Microsoft DirectX-Headers](https://github.com/microsoft/DirectX-Headers) | D3D12/DXGI headers. |
+| [Microsoft DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler) | DXIL disassembler and assembler for the shader rewrites, and `dxilconv` (DXBC → DXIL, ported to macOS in `patches/`). |
+| [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | The FFX API (upscaler, frame generation, swap chain) that `src/ffx_metalfx` implements with MetalFX. |
+| [fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos) | Studied: FSR 4 in Metal and MetalFX interception in D3DMetal. Too costly on M1 Pro, so MetalFX was chosen. |
+| [wine-msync](https://github.com/marzent/wine-msync) | Studied: Mach-semaphore synchronisation. Protium's fsync already covers it (see docs/NOTES.md). |
+| [apple-silicon-port-factory](https://github.com/mweinbach/apple-silicon-port-factory) | Barrier-narrowing ideas for D3DMetal ([#41](https://github.com/mweinbach/apple-silicon-port-factory/pull/41)). |
+| Apple: [TBDR guide](https://developer.apple.com/documentation/metal/tailor-your-apps-for-apple-gpus-and-tile-based-deferred-rendering), [load and store actions](https://developer.apple.com/documentation/metal/setting-load-and-store-actions), [Optimize Metal performance for Apple silicon Macs (WWDC20)](https://developer.apple.com/videos/play/wwdc2020/10632), [Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit) | How the GPU wants to be fed; what D3DMetal does. |
+| [Epic: Unreal Engine on macOS](https://www.unrealengine.com/en-US/tech-blog/bringing-unreal-engine-on-macos-up-to-feature-parity-with-windowsprogress-report) | How UE behaves on Apple GPUs (TSR cost, Lumen software tracing, Nanite limits). |
 
 ---
 
