@@ -4,6 +4,53 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Fast shadows (CSM + PCF) option; the checkerboard was shadow acne
+
+**Symptom.** `r.Shadow.Virtual.Enable=0` (cascaded shadow maps instead of virtual shadow maps)
+showed square tiles of light and shade on the ivy wall, the ground and the character's jacket.
+It happens without Nanite too, and also with deferred clears off.
+
+**Cause.**
+- At the game's Low shadow quality the projection shader (`ShadowProjectionNoTransformVS` / `Main`,
+  dumped with `D3D12MTL_DUMP_DIR` + `D3D12MTL_DUMP_MATCH`, which now matches "vs/ps") takes **one
+  point sample** of `ShadowDepthTexture` (`sampleLevel`) and compares it by hand. That is
+  classic shadow acne: a world-aligned checkerboard the size of a shadow-map texel.
+- `r.Shadow.CSMDepthBias=100 r.Shadow.CSMSlopeScaleDepthBias=30` removes it, and so does PCF
+  (`r.ShadowQuality=5`). Shadows stay correct in both (`docs`: ground crops of VSM, CSM, CSM+bias,
+  CSM+PCF were compared).
+- Why D3D needs no extra bias here is not known: same D16 path, same comparison.
+
+**Option.** `D3D12METAL_FAST_SHADOWS=1` in `d3d12-metal.conf` makes the Steam tool write
+`r.Shadow.Virtual.Enable=0 r.ShadowQuality=5`. Without the option it writes
+`r.Shadow.Virtual.Enable=1` and removes `r.ShadowQuality=5`. `r.Nanite`, `r.Shadow.Virtual.Enable`
+and `r.ShadowQuality` are now rewritten on every launch, so options can be turned off again. The
+merge was dry-run with bash: an earlier zsh test failed only because zsh does not split words.
+
+**Results**, Expedition 33, emulated Nanite plus fast shadows:
+
+| view | VSM (default) | fast shadows |
+|---|---|---|
+| greenhouse | 17.9 fps | 23 fps |
+| other views | 12.4 fps | 16 fps |
+
+- No acne, soft shadows.
+- 0 GPU errors.
+
+**Open: the game sometimes quits with Nanite on.**
+- 3 of 5 Nanite runs without `WINEDEBUG=+seh` quit 10-60 s into gameplay. All 3 runs with
+  `+seh` played through.
+- A quit shows as `RtlQueryProcessDebugInformation` from the game's crash handler (Sentry) at
+  the end of the log. Neither Sentry nor Unreal writes a report or minidump under Wine.
+- `+seh` logs no access violation in good runs; it only slows exception dispatch, which points
+  to a timing race.
+- Candidates:
+  - a Nanite streaming readback read too early;
+  - a race in the game's own threads under FEX;
+  - memory pressure (game footprint ~9.7 GB, swap 4.5 of 6 GB used).
+- Never seen with Nanite off.
+
+---
+
 ## 2026-11-28 — Review of a proposed "UE5 on Apple silicon" optimization plan
 
 A plan the user forwarded, checked item by item against this project and its measurements:

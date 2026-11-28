@@ -89,15 +89,28 @@ case $verb in
                     nanite=0; [ "${D3D12METAL_NANITE:-0}" = 1 ] && nanite=1
                     [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
                 esac
+                # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
+                # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
+                # at the game's Low shadow quality the one-sample CSM lookup shows shadow acne
+                # (a checkerboard of light and shade), which r.ShadowQuality=5 removes.
+                if [ $ue5 = 1 ]; then
+                    if [ "${D3D12METAL_FAST_SHADOWS:-0}" = 1 ]; then kvs="$kvs r.Shadow.Virtual.Enable=0 r.ShadowQuality=5"
+                    else kvs="$kvs r.Shadow.Virtual.Enable=1"; fi
+                fi
                 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
                     kvs="$kvs r.Streaming.PoolSize=1500"
                     [ $ue5 = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
                 fi
+                # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
+                # option off undoes it); the rest are only added once.
+                if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
                 for kv in $kvs; do
-                    # r.Nanite follows D3D12METAL_NANITE on every launch; the rest are only added once.
-                    if [ "${kv%%=*}" = r.Nanite ] && grep -qi "^r.Nanite=" "$ini"; then
-                        sed -i "" -e "s/^[rR]\.Nanite=.*/$kv/" "$ini"; continue
-                    fi
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality)
+                        if grep -qi "^${kv%%=*}=" "$ini"; then
+                            key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
+                            sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue
+                        fi ;;
+                    esac
                     grep -qi "^${kv%%=*}=" "$ini" && continue
                     if grep -q '^\[SystemSettings\]' "$ini"; then
                         awk -v line="$kv" '{print} /^\[SystemSettings\]/{print line}' "$ini" > "$ini.tmp" && mv "$ini.tmp" "$ini"

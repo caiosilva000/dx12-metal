@@ -792,7 +792,7 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
   // matching pipelines (for disassembly with dxc -dumpbin).
   if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
     const char *match = getenv("D3D12MTL_DUMP_MATCH");
-    if (psName && (!match || strstr(psName.UTF8String, match))) {
+    if (psName && (!match || strstr(P->name.c_str(), match))) { // match on "vs/ps"
       auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
         std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
         if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)ptr, 1, size, f); fclose(f); }
