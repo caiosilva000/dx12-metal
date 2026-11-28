@@ -251,6 +251,15 @@ case $verb in
                 rm -f "$ngx"
             fi
         fi
+        # A reported GPU vendor is part of Unreal's hardware profile name (Expedition 33:
+        # UserConfigHardwareProfile=UnknownARMCPU6569930 + the vendor ID in decimal). A new name makes
+        # the game rerun its settings benchmark and replace the player's settings (it chose Epic and
+        # 1280x800 full screen). Rename the saved profile to the vendor reported now, so the settings stay.
+        if [ -n "${ue_project:-}" ]; then
+            gus="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini"
+            vend=$((${D3D12MTL_VENDOR_ID:-0x106B}))
+            [ -f "$gus" ] && perl -pi -e 's/^(UserConfigHardwareProfile=\w*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
+        fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")

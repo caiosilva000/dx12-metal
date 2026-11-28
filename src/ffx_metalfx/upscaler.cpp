@@ -549,8 +549,8 @@ __declspec(dllexport) uint32_t ffxQuery(void **context, ffxApiHeader *desc) {
     for (auto &k : seen)
       if (k == key) { first = false; break; } else if (!k) { k = key; break; }
     if (first)
-      log("query: type %#llx%s%#llx on %s context -> %u", (unsigned long long)h->type,
-          h->type == kQueryGetVersions ? " for create type " : "", h->type == kQueryGetVersions ? (unsigned long long)reinterpret_cast<QueryVersions *>(h)->createDescType : 0ull,
+      log(h->type == kQueryGetVersions ? "query: type %#llx for create type %#llx on %s context -> %u" : "query: type %#llx%.0llu on %s context -> %u",
+          (unsigned long long)h->type, h->type == kQueryGetVersions ? (unsigned long long)reinterpret_cast<QueryVersions *>(h)->createDescType : 0ull,
           !c ? "no" : c->kind == Kind::FrameGen ? "frame generation" : c->kind == Kind::SwapChain ? "swap chain" : "upscale", e);
   }
   return r;

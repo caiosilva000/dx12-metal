@@ -2233,3 +2233,19 @@ upscale with MetalFX.
   every frame and does nothing more when that fails: no prepare, no FG dispatch. Our DLL now hands
   out a real command list on the game queue (3 allocators, a fence) and runs it at the FG
   dispatch that names it, or at the next query.
+
+## 2026-11-29: Nanite quits: a Steam-tool cvar, not the layer (bisecting)
+
+Runs: same save, Apple vendor, Nanite emulated, load + 2 min of camera turns (`keysend mouse`).
+- With the Steam tool's Engine.ini (Nanite pool 256 MB): 1 of 3 quit.
+- Same ini, game-default Nanite pool: 2 of 2 quit. So the 256 MB pool is not the cause.
+- **No Engine.ini at all** (Nanite still on, the game's own defaults): 0 quits in 6 runs (2 of them
+  with camera turns, 4 earlier ones without).
+- The crash site, disassembled (`SandFall-Win64-Shipping.exe`):
+  - `+0x3B81420` walks the pending page requests (12-byte entries at `this+0x4B0`).
+  - It looks each resource up by `RuntimeResourceID & 0x1FFFF` and an exact ID check.
+  - It passes the resource's page base (`+0xC`) to `+0x3B7F2D0`. That function walks the
+    page's dependencies and calls `+0x3B80770` with `index = dependency + base`.
+  - That function reads `table[index]` (8-byte entries at `this+0x3F0`). It faults when the
+    base is invalid, for example a resource that is registered but whose root pages are not
+    installed yet.

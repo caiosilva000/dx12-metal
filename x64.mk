@@ -45,7 +45,7 @@ DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe \
-         $(B)/tests/m4_ngx.exe
+         $(B)/tests/m4_ngx.exe $(B)/tests/m4_ffx_fg.exe
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
                   build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
@@ -106,5 +106,6 @@ $(NGX_MFX): src/ngx_metalfx/nvngx.cpp include/d3d12mtl_metalfx.h include/d3d12mt
 	cp $@ $(B)/tests/nvngx.dll   # m4_ngx loads it from its own folder
 
 $(FFX_MFX): src/ffx_metalfx/upscaler.cpp include/d3d12mtl_metalfx.h include/d3d12mtl_abi.h
-	@mkdir -p $(dir $@)
+	@mkdir -p $(dir $@) $(B)/tests
 	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<
+	cp $@ $(B)/tests/amd_fidelityfx_upscaler_dx12.dll   # m4_ffx_fg loads it from its own folder
