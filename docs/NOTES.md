@@ -4,6 +4,68 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Nanite on M1 through emulated 64-bit atomics (option, off by default)
+
+**Why.** Expedition 33's ground cover, ivy and floating islands are Nanite meshes. Without Nanite
+(M1/Apple7 has no 64-bit atomics) the game draws fallback meshes: single-triangle leaves, flat
+triangle islands, no ground cover. A MacBook Air M3 with D3DMetal shows them in full.
+
+**What the refused shaders do.**
+- The pipelines Metal refuses ("Unsupported i64 atomic operation") are written out with
+  `D3D12MTL_DUMP_I64_DIR`; 199 were caught, in 131 of which DXC's disassembler shows the 64-bit
+  atomics:
+  - the rasterizers `HWRasterizeVS/PS` and `MicropolyRasterize`;
+  - all 266 64-bit atomics are `InterlockedMax` (UMax) on one `RWTexture2D<uint64>` (u0, the
+    visibility buffer: depth in the high word, ids in the low word);
+  - no atomic result is used;
+  - the only other access to that resource is `textureLoad` (77).
+- MSC itself converts them; Metal's back end refuses them for Apple7.
+
+**The emulation** (`src/backend/dxil_patch.cpp`, `D3D12MTL_ATOMIC64_EMU=1`):
+- Shaders whose SFI0 flags ask for 64-bit atomics go container → DXC disassembler → edited IR text
+  → DXC assembler (`libdxcompiler.dylib`, now installed next to `d3d12.so`) → MSC.
+- In those shaders the 64-bit UAV becomes a **raw buffer**: the `!dx.resources` kind is set to
+  RawBuffer and the `annotateHandle` properties to those of a RWByteAddressBuffer.
+  - MSC picks the access kind from the declaration. With only the handle re-annotated it still
+    emitted texture atomics, and the test read zeros.
+- `textureLoad` → `rawBufferLoad` at byte offset `y*32768 + x*8`.
+- Each UMax becomes three 32-bit atomics, with no loops, so it cannot hang:
+  `old = max(hi, vh)`; `and(lo, vh > old ? 0 : ~0)`; `max(lo, vh >= old ? vl : 0)`.
+- The texture side: an RG32Uint single-level 2D UAV texture up to 4096 wide is created **in a
+  buffer** (linear, bytesPerRow 32768). Its UAV descriptors carry the buffer's address and size
+  next to the texture view. Shaders that were not rewritten see the texture, rewritten ones the
+  buffer, through the same descriptor.
+- Cache key `a64emu 2`.
+- Offline checker `tools/i64emu_check.mm` (rewrite → MSC → Metal pipeline, nothing runs): 63/63
+  dumped compute pipelines build on the M1 Pro. Rewrite time ~0.15 s per shader (cached after).
+- Steam tool: `D3D12METAL_NANITE=1` in `d3d12-metal.conf` sets the emulation and `r.Nanite=1`.
+
+**Limits.**
+- The two words are not updated together. A slower loser can leave its ids next to the
+  winner's depth.
+- Test `m4_atomic64` (4096 threads, 32 writers per pixel at once): depth always exact; 11 % of
+  pixels end with another writer's ids. Rasterizers contend far less; in the game this would show
+  as rare wrong-triangle pixels, and none were noticed in the screenshots.
+
+**Results** (Expedition 33, same save and views, FSR Quality, watchdog on, 0 GPU errors).
+`docs/img/e33_nanite_emulated.png`: left without Nanite, right emulated; it now matches the
+reference shot (ground cover, ivy wall with flowers, shaped islands).
+
+| | without Nanite | Nanite emulated |
+|---|---|---|
+| greenhouse / sea views | ~33 fps | 17.4-17.5 fps |
+| city-facing views | 11.6-12.3 fps | 12.4-12.7 fps |
+| Metal memory | ~3.0 GB | ~4.1 GB |
+
+- In 2 of 4 runs the game quit shortly after loading, with Sentry's handler starting and no Unreal
+  crash report. One of them got extra Enter presses from the test script; the other did not.
+- The clean run, with `+seh` logging, played through all views with no exception. Still open, not
+  understood.
+- Not on by default: the frame rate halves where the scene is light. Where the scene is heavy, it
+  costs nothing and looks right.
+
+---
+
 ## 2026-11-28 — Expedition 33 "missing details": ground cover restored; floating islands and the city view explained
 
 The user compared a PC screenshot (terrace above the harbour) with ours and saw details missing.
