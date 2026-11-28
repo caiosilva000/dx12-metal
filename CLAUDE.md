@@ -111,7 +111,8 @@ Flags (after `%command%` in Steam Launch Options):
 - **Nanite emulated:** busy view 17.5 fps with the right picture, but about half the loads freeze
   or quit (bad streaming page data). Open.
 - **Lumen light:** −10 %. **Lumen full:** −25 %, and 8 fps in the busy view.
-- **Lies of P:** ~27–31 fps; MetalFX frame generation 45–49 shown, 23–25 rendered.
+- **Lies of P:** ~27–31 fps on a cool Mac, ~22 after hours of tests; MetalFX upscaling +8 % over its FSR 3 (22.6/22.9 vs 21.1/21.0, alternating runs); MetalFX frame generation 45–49 shown, 23–25 rendered.
+- **MetalFX is the default for every game** (the user's decision); do not switch games back to FSR.
 
 ## Measured and rejected (do not redo)
 - Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.
@@ -135,7 +136,6 @@ Flags (after `%command%` in Steam Launch Options):
 5. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
 6. Load/store `DontCare` by looking ahead in the command stream.
 7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
-8. Lies of P: check MetalFX against its own FSR 3 (runs with MetalFX gave 22-29 fps against 27-31 earlier; maybe heat after hours of testing). A/B with `-dxm-no-metalfx`.
 
 ## Testing in games (how it was done)
 - Scripts lived in the session scratchpad. Rebuild them when needed.

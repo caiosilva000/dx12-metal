@@ -287,8 +287,9 @@ greenhouse with thousands of plant meshes.
 
 ### Lies of P (Steam 1627720, Unreal Engine 4.27)
 
-- 27–31 fps at the test spot with FSR 3 upscaling. Shader model 5 (DXBC) shaders go through a
-  macOS port of DXC's `dxilconv`.
+- 27–31 fps at the test spot. MetalFX upscaling is about **8 % faster than the game's FSR 3** (22.6
+  and 22.9 against 21.1 and 21.0 fps, alternating runs on a warm Mac).
+- Shader model 5 (DXBC) shaders go through a macOS port of DXC's `dxilconv`.
 - Geometry-shader shadows and fog work (emulated with mesh shaders).
 - FSR 3 frame generation works: about 45–50 fps presented, about 23 rendered.
 

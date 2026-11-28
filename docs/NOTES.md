@@ -2087,3 +2087,9 @@ GPU-bound):
   discard ending accesses.
 - **FEX multiblock + `FEX_SMCCHECKS=0`:** 35.2 / 12.9 / 39.6 / 13.0 fps, unchanged (GPU-bound).
 - **Live sample in gameplay:** GPU 100 % busy; the game uses about 3.4 of 10 CPU cores.
+
+**Lies of P, MetalFX against its own FSR 3** (Quality, no frame generation, alternating runs on a
+warm Mac):
+- MetalFX: 22.6 and 22.9 fps. FSR 3: 21.1 and 21.0 fps. So MetalFX is about 8 % faster.
+- The lower level than earlier (27-31) affects both, so it comes from the Mac's state.
+- MetalFX stays the default for every game (the user's decision).
