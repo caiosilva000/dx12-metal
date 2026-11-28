@@ -197,6 +197,8 @@ public:
   Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC &desc);
   ~Resource();
   HRESULT init();
+  uint64_t atomic_buffer_va() const { return buffer_va_; }
+  uint64_t atomic_buffer_size() const { return buffer_size_; }
 
   HRESULT STDMETHODCALLTYPE Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) override;
   void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) override {}
@@ -249,6 +251,7 @@ private:
   uint8_t *cpu_ = nullptr;
   uint32_t mtl_format_ = 0;
   uint64_t resource_id_ = 0;
+  uint64_t buffer_va_ = 0, buffer_size_ = 0; // texture kept in a buffer (64-bit atomic emulation)
   uint32_t texture_type_ = 0; // MTLTextureType
   struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; };
   std::vector<View> views_;

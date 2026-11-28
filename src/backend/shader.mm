@@ -536,6 +536,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
     if (is_dxbc_sm5(dxil, size))
       head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
+    if (atomic64_emulation() && dxil_uses_i64_atomics(dxil, size)) head += "a64emu 2|"; // 2: the 64-bit UAV becomes a raw buffer
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
     if (cache_read(cpath, e) && e.stage == (uint32_t)want) {
@@ -558,6 +559,20 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
     dxil = converted.data();
     size = converted.size();
+  }
+  // D3D12MTL_ATOMIC64_EMU=1: 64-bit atomics (Nanite) rewritten as 32-bit ones (dxil_patch.cpp).
+  std::vector<uint8_t> emulated;
+  if (atomic64_emulation() && dxil_uses_i64_atomics(dxil, size)) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_emulate_i64_atomics(dxil, size, &emulated, &replaced, why)) {
+      BERR("64-bit atomic emulation: %s", why.c_str());
+    } else if (replaced) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BLOG("64-bit atomic emulation: %d atomics rewritten in a %zu-byte shader", replaced, size);
+      dxil = emulated.data();
+      size = emulated.size();
+    }
   }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
   if (!in) { error = "not a DXIL container"; return false; }
@@ -722,6 +737,20 @@ std::atomic<uint32_t> pso_counter{0};
 bool unsupported_feature(const std::string &err) {
   static const bool strict = getenv("D3D12MTL_STRICT_PSO") != nullptr;
   return !strict && (err.find("i64 atomic") != std::string::npos || err.find("Unsupported") != std::string::npos);
+}
+
+// D3D12MTL_DUMP_I64_DIR=<dir>: keep the bytecode of pipelines Metal refuses for 64-bit atomics
+// (Nanite, virtual shadow maps on Apple7), for the emulation work.
+void dump_i64(const std::string &err, const char *kind, std::initializer_list<std::pair<uint64_t, uint64_t>> parts) {
+  const char *dir = getenv("D3D12MTL_DUMP_I64_DIR");
+  if (!dir || err.find("i64 atomic") == std::string::npos) return;
+  static std::atomic<int> n{0};
+  int k = n++, i = 0;
+  for (auto &p : parts) {
+    if (!p.first || !p.second) { i++; continue; }
+    std::string path = std::string(dir) + "/" + kind + "_" + std::to_string(k) + "_" + std::to_string(i++) + ".bin";
+    if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)p.first, 1, p.second, f); fclose(f); }
+  }
 }
 
 uint32_t placeholder_pso(d3dmtl_handle *out, const std::string &err, const char *kind) {
@@ -1066,6 +1095,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   }
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
+    dump_i64(e, "gfx", {{a->vs, a->vs_size}, {a->ps, a->ps_size}});
     if (unsupported_feature(e) || a->skipped_stages) return placeholder_pso(&a->pso, e, "graphics");
     set_error(a->error, sizeof(a->error), std::string("render pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
@@ -1146,6 +1176,7 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   id<MTLComputePipelineState> pso = timed_pso([&] { return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&nserr]; });
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
+    dump_i64(e, "cs", {{a->cs, a->cs_size}});
     if (unsupported_feature(e)) return placeholder_pso(&a->pso, e, "compute");
     set_error(a->error, sizeof(a->error), std::string("compute pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;

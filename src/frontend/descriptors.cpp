@@ -260,6 +260,13 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
   type = array_view_type(type);
   if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl)) {
     write_texture(d, id, 0);
+    // A texture kept in a buffer (64-bit atomic emulation): the descriptor also carries the buffer,
+    // which the rewritten shaders reach as a raw buffer through the same binding. The size in the
+    // metadata reads as a ~1e-38 min-LOD clamp on the texture side.
+    if (r->atomic_buffer_va()) {
+      d->gpu_va = r->atomic_buffer_va();
+      d->metadata = r->atomic_buffer_size() & 0xffffffffull;
+    }
     if (peek_enabled()) dbg_note_uav(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
   }
   UavInfo u;

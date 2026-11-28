@@ -18,15 +18,18 @@ STUB_IFACES := ID3D12Device9 ID3D12CommandQueue ID3D12CommandAllocator ID3D12Gra
                ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature ID3D12QueryHeap
 
 FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxguids.o
-BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o
+BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/dxil_patch.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(B)/obj/dxguids.o: $(DXH)/src/dxguids.cpp | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_patch.o: src/backend/dxil_patch.cpp | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(B)/obj/%.o: src/backend/%.mm $(HEADERS) src/backend/backend.hpp | $(B)/obj
@@ -60,7 +63,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h \
                   $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h \
                   $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h $(B)/shaders/stencilread_cs.h $(B)/shaders/vsread_vs.h $(B)/shaders/vsread_ps.h $(B)/shaders/nullread_cs.h $(B)/shaders/oob_cs.h \
-                  $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h
+                  $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h $(B)/shaders/atomic64_cs66.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
 $(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
@@ -96,6 +99,7 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m3_null
 	MTL_DEBUG_LAYER=1 $(B)/m4_gs
 	MTL_DEBUG_LAYER=1 $(B)/m4_clears
+	MTL_DEBUG_LAYER=1 D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_atomic64
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp

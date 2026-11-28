@@ -2150,6 +2150,30 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
   if (a->usage & D3DMTL_TEX_USAGE_RENDER_TARGET) usage |= MTLTextureUsageRenderTarget;
   if (a->usage & D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW) usage |= MTLTextureUsagePixelFormatView;
+  // D3D12MTL_ATOMIC64_EMU=1: a single-level 2D RG32Uint UAV (UE's 64-bit Nanite visibility buffer)
+  // lives in a buffer, so the emulated 64-bit atomics (dxil_patch.cpp) can reach its words as a raw
+  // buffer. Fixed row pitch of 32768 bytes, which the rewritten shaders assume.
+  if (atomic64_emulation() && a->pixel_format == MTLPixelFormatRG32Uint && (usage & MTLTextureUsageShaderWrite) &&
+      a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1 && a->width <= 4096) {
+    NSUInteger pitch = 32768; // dxil_patch.cpp kPitchShift
+    NSUInteger size = pitch * a->height;
+    id<MTLBuffer> buf = [d->mtl newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    if (!buf) return D3DMTL_E_OUTOFMEMORY;
+    td.usage = usage;
+    td.storageMode = MTLStorageModePrivate;
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    id<MTLTexture> t = [buf newTextureWithDescriptor:td offset:0 bytesPerRow:pitch];
+    if (!t) return D3DMTL_E_OUTOFMEMORY;
+    d->add(buf);
+    d->add(t);
+    a->resource_id = t.gpuResourceID._impl;
+    a->texture = retain(t);
+    a->buffer_va = buf.gpuAddress;
+    a->buffer_size = size;
+    static std::atomic<int> logged{0};
+    if (logged++ < 10) BLOG("64-bit atomic emulation: %ux%u RG32Uint UAV texture in a buffer (pitch %lu)", a->width, a->height, (unsigned long)pitch);
+    return D3DMTL_OK;
+  }
   bool added_rt = false; // render-target usage only for the zero-initialising clear
   // UAV-only textures are zero-initialised too (see zero_new_textures), which needs a render
   // pass: common colour formats get render-target usage for that.

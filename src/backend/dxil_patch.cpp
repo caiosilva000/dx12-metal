@@ -1,0 +1,361 @@
+// d3d12mtl — DXIL rewriting: 64-bit typed-UAV atomics emulated with 32-bit ones (Apple7 / M1).
+// SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Unreal's Nanite rasterizers write their visibility buffer with InterlockedMax on a
+// RWTexture2D<uint64> (R32G32_UINT): depth in the high word, cluster/triangle ids in the low word.
+// M1 GPUs have no 64-bit atomics, so Metal refuses those pipelines. With
+// D3D12MTL_ATOMIC64_EMU=1 each such atomic (UMax, result unused: every case in UE 5.4) becomes
+// three 32-bit atomics on the same memory seen as a raw buffer:
+//   old_hi = atomicUMax(hi, new_hi)
+//   atomicAnd(lo, new_hi > old_hi ? 0 : ~0)          // a nearer surface won: forget the old ids
+//   atomicUMax(lo, new_hi >= old_hi ? new_lo : 0)    // ties keep the larger id, like the 64-bit max
+// No loops, so no GPU hang. A loser that raced past a later winner can leave its ids in one
+// pixel for one frame.
+// The texture lives in a buffer (backend texture_create: linear, bytesPerRow 32768) and its UAV
+// descriptor carries that buffer's address and size next to the texture view: shaders that were
+// not rewritten see the texture, rewritten ones a raw buffer, through the same descriptor.
+//
+// The rewrite goes through DXC's own disassembler and assembler (libdxcompiler.dylib next to
+// d3d12.so): container -> LLVM IR text -> edited text -> container.
+#include <dlfcn.h>
+#include <cstdio>
+#include <cstdlib>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <map>
+#include <regex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace d3d12mtl::backend {
+
+namespace {
+
+struct GUIDx { uint32_t a; uint16_t b, c; uint8_t d[8]; };
+typedef int32_t (*CreateFn)(const GUIDx &, const GUIDx &, void **);
+
+const GUIDx kClsidCompiler = {0x73e22d93, 0xe6ce, 0x47f3, {0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0}};
+const GUIDx kClsidLibrary = {0x6245d6af, 0x66e0, 0x48fd, {0x80, 0xb4, 0x4d, 0x27, 0x17, 0x96, 0x74, 0x8c}};
+const GUIDx kClsidAssembler = {0xd728db68, 0xf903, 0x4f80, {0x94, 0xcd, 0xdc, 0xcf, 0x76, 0xec, 0x71, 0x51}};
+const GUIDx kIidLibrary = {0xe5204dc7, 0xd18c, 0x4c3c, {0xbd, 0xfb, 0x85, 0x16, 0x73, 0x98, 0x0f, 0xe7}};
+const GUIDx kIidCompiler = {0x8c210bf3, 0x011f, 0x4422, {0x8d, 0x70, 0x6f, 0x9a, 0xcb, 0x8d, 0xb6, 0x17}};
+const GUIDx kIidAssembler = {0x091f7a26, 0x1c1f, 0x4948, {0x90, 0x4b, 0xe6, 0xe3, 0xa8, 0xa7, 0x71, 0xd5}};
+
+// COM through vtables (IUnknown: 0 QueryInterface, 1 AddRef, 2 Release).
+template <typename F> F slot(void *obj, int i) { return reinterpret_cast<F>((*reinterpret_cast<void ***>(obj))[i]); }
+void release(void *obj) {
+  if (obj) slot<uint32_t (*)(void *)>(obj, 2)(obj);
+}
+const uint8_t *blob_ptr(void *b) { return (const uint8_t *)slot<void *(*)(void *)>(b, 3)(b); }
+size_t blob_size(void *b) { return slot<size_t (*)(void *)>(b, 4)(b); }
+
+struct Dxc {
+  void *library = nullptr, *compiler = nullptr, *assembler = nullptr;
+  std::mutex lock;
+  std::string error;
+};
+
+Dxc &dxc() {
+  static Dxc d;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    std::vector<std::string> paths;
+    if (const char *e = getenv("D3D12MTL_DXCOMPILER_PATH")) paths.push_back(e);
+    Dl_info info;
+    if (dladdr((const void *)&dxc, &info) && info.dli_fname) {
+      std::string self = info.dli_fname;
+      paths.push_back(self.substr(0, self.rfind('/') + 1) + "libdxcompiler.dylib");
+    }
+    paths.push_back("/usr/local/lib/libdxcompiler.dylib");
+    for (auto &p : paths) {
+      void *lib = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
+      if (!lib) continue;
+      auto create = (CreateFn)dlsym(lib, "DxcCreateInstance");
+      if (create && create(kClsidLibrary, kIidLibrary, &d.library) >= 0 &&
+          create(kClsidCompiler, kIidCompiler, &d.compiler) >= 0 && create(kClsidAssembler, kIidAssembler, &d.assembler) >= 0)
+        return;
+    }
+    d.error = "libdxcompiler.dylib not found or incomplete";
+  });
+  return d;
+}
+
+// Row pitch of a 64-bit UAV texture kept in a buffer: fixed, so the rewritten shaders need no
+// width (textures up to 4096 texels wide; backend texture_create uses the same value).
+constexpr int kPitchShift = 15; // 32768 bytes = 4096 texels x 8 bytes
+
+std::vector<std::string> split_lines(const std::string &s) {
+  std::vector<std::string> v;
+  size_t a = 0;
+  while (a <= s.size()) {
+    size_t b = s.find('\n', a);
+    if (b == std::string::npos) b = s.size();
+    v.emplace_back(s, a, b - a);
+    a = b + 1;
+  }
+  return v;
+}
+
+// Rewrites the IR text. Returns the number of atomics replaced, or -1 (with `err`) when the
+// shader uses its 64-bit UAV texture in a way the emulation does not handle.
+//
+// The UAV texture the 64-bit atomics target becomes a raw buffer in this shader (Metal Shader
+// Converter picks the access kind from the resource declaration): its !dx.resources record gets
+// kind RawBuffer, its annotateHandle properties those of a RWByteAddressBuffer, its textureLoads
+// become rawBufferLoads and its atomics the 32-bit sequence above, all at byte offset
+// y * 32768 + x * 8.
+int rewrite(std::string &ir, std::string &err) {
+  std::vector<std::string> L = split_lines(ir);
+  static const std::regex atomic_re(
+      R"(^  (%[\w.]+) = call i64 @dx\.op\.atomicBinOp\.i64\(i32 78, %dx\.types\.Handle (%[\w.]+), i32 (\d+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i64 ([^)]+)\).*)");
+  static const std::regex annot_re(
+      R"(^  (%[\w.]+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle (%[\w.]+), %dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}\).*)");
+  static const std::regex bind_re(
+      R"(^  (%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandleFromBinding\(i32 217, %dx\.types\.ResBind \{ i32 (\d+), i32 (\d+), i32 (\d+), i8 1 \}.*)");
+  static const std::regex load_re(
+      R"(^  (%[\w.]+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(i32 66, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\).*)");
+  static const std::regex name_re(R"(%[\w.]+)");
+
+  // Which handles annotate which base, where bases are bound, and every use of every name.
+  std::map<std::string, std::string> annot_base;
+  std::map<std::string, std::pair<std::string, std::string>> base_bind; // base -> (space, lower)
+  std::map<std::string, int> uses;
+  std::set<std::string> bases;
+  int atomics = 0;
+  for (const std::string &l : L) {
+    std::smatch m;
+    if (std::regex_match(l, m, annot_re)) annot_base[m[1]] = m[2];
+    else if (std::regex_match(l, m, bind_re)) base_bind[m[1]] = {m[4], m[2]};
+    for (auto it = std::sregex_iterator(l.begin(), l.end(), name_re); it != std::sregex_iterator(); ++it) uses[it->str()]++;
+  }
+  for (const std::string &l : L) {
+    std::smatch m;
+    if (!std::regex_match(l, m, atomic_re)) continue;
+    if (m[3] != "7") { err = "64-bit atomic op " + m[3].str() + " (only UMax is emulated)"; return -1; }
+    if (uses[m[1]] > 1) { err = "64-bit atomic result is used"; return -1; }
+    auto a = annot_base.find(m[2]);
+    if (a == annot_base.end()) { err = "64-bit atomic on a handle without annotateHandle"; return -1; }
+    if (!base_bind.count(a->second)) { err = "64-bit atomic on a resource not bound by register"; return -1; }
+    bases.insert(a->second);
+    atomics++;
+  }
+  if (!atomics) return 0;
+  std::set<std::string> handles;
+  for (auto &[h, b] : annot_base)
+    if (bases.count(b)) handles.insert(h);
+
+  std::vector<std::string> out;
+  out.reserve(L.size() + atomics * 24);
+  int k = 0;
+  auto offset = [&](const std::string &p, const std::string &x, const std::string &y) {
+    out.push_back("  " + p + "row = shl i32 " + y + ", " + std::to_string(kPitchShift));
+    out.push_back("  " + p + "col = shl i32 " + x + ", 3");
+    out.push_back("  " + p + "lo = add i32 " + p + "row, " + p + "col");
+  };
+  for (const std::string &l : L) {
+    std::smatch m;
+    if (std::regex_match(l, m, annot_re) && bases.count(m[2])) {
+      out.push_back("  " + m[1].str() + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + m[2].str() +
+                    ", %dx.types.ResourceProperties { i32 4107, i32 0 })");
+      continue;
+    }
+    if (std::regex_match(l, m, load_re) && handles.count(m[2])) {
+      std::string p = "%a64e." + std::to_string(k++) + ".";
+      offset(p, m[4], m[5]);
+      out.push_back("  " + m[1].str() + " = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " +
+                    m[2].str() + ", i32 " + p + "lo, i32 undef, i8 3, i32 8)");
+      continue;
+    }
+    if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
+      std::string p = "%a64e." + std::to_string(k++) + ".", h = m[2], v = m[7];
+      offset(p, m[4], m[5]);
+      out.push_back("  " + p + "hi = add i32 " + p + "lo, 4");
+      out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
+      out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
+      out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
+      out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
+                    "hi, i32 undef, i32 undef, i32 " + p + "vh)");
+      out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
+      out.push_back("  " + p + "ge = icmp uge i32 " + p + "vh, " + p + "oh");
+      out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
+      out.push_back("  " + p + "and = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 1, i32 " + p +
+                    "lo, i32 undef, i32 undef, i32 " + p + "mask)");
+      out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 0");
+      out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
+                    "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+      // The original numbered value stays defined (LLVM IR text numbers unnamed values in order).
+      out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
+      continue;
+    }
+    out.push_back(l);
+  }
+  // Any other use of the converted handles is not handled.
+  for (const std::string &l : out) {
+    if (l.find("@dx.op.") == std::string::npos || l.find("annotateHandle") != std::string::npos) continue;
+    for (const std::string &h : handles)
+      if (l.find(h + ",") != std::string::npos || l.find(h + ")") != std::string::npos) {
+        bool ok = l.find("@dx.op.atomicBinOp.i32(") != std::string::npos || l.find("@dx.op.rawBufferLoad.i32(") != std::string::npos;
+        if (!ok) { err = "64-bit UAV texture used by: " + l.substr(0, 160); return -1; }
+      }
+  }
+
+  // !dx.resources = !{srvs, uavs, cbvs, samplers}: the UAV records of the converted bindings.
+  std::map<std::string, size_t> node; // "!N" -> line
+  for (size_t i = 0; i < out.size(); i++)
+    if (out[i].size() > 1 && out[i][0] == '!' && isdigit((unsigned char)out[i][1])) node[out[i].substr(0, out[i].find(' '))] = i;
+  std::smatch rm;
+  std::string uav_list;
+  for (const std::string &l : out)
+    if (std::regex_match(l, rm, std::regex(R"(^!dx\.resources = !\{(![\d]+)\}.*)"))) {
+      auto it = node.find(rm[1]);
+      if (it != node.end() && std::regex_match(out[it->second], rm, std::regex(R"(^![\d]+ = !\{[^,]+, (![\d]+|null), .*)")))
+        uav_list = rm[1];
+    }
+  if (uav_list.empty() || !node.count(uav_list)) { err = "no UAV list in !dx.resources"; return -1; }
+  int patched = 0;
+  {
+    const std::string &ul = out[node[uav_list]];
+    static const std::regex ref_re(R"(![\d]+)");
+    for (auto it = std::sregex_iterator(ul.begin() + ul.find('{'), ul.end(), ref_re); it != std::sregex_iterator(); ++it) {
+      auto rec = node.find(it->str());
+      if (rec == node.end()) continue;
+      std::string &r = out[rec->second];
+      size_t open = r.find("!{"), close = r.rfind('}');
+      if (open == std::string::npos || close == std::string::npos) continue;
+      std::vector<std::string> f;
+      std::string body = r.substr(open + 2, close - open - 2);
+      for (size_t a = 0;;) {
+        size_t b = body.find(", ", a);
+        f.push_back(body.substr(a, b == std::string::npos ? std::string::npos : b - a));
+        if (b == std::string::npos) break;
+        a = b + 2;
+      }
+      if (f.size() < 11) continue;
+      for (auto &[b, bind] : base_bind) {
+        if (!bases.count(b) || f[3] != "i32 " + bind.first || f[4] != "i32 " + bind.second) continue;
+        f[6] = "i32 11"; // ResourceKind::RawBuffer
+        f[10] = "null";  // no element type
+        std::string nb;
+        for (size_t i = 0; i < f.size(); i++) nb += (i ? ", " : "") + f[i];
+        r = r.substr(0, open + 2) + nb + r.substr(close);
+        patched++;
+        break;
+      }
+    }
+  }
+  if (patched != (int)bases.size()) { err = "UAV record of the 64-bit texture not found"; return -1; }
+
+  // Declarations the new code needs.
+  std::string attr_rw = "#1", attr_ro = "#2";
+  for (const std::string &l : out) {
+    if (std::regex_match(l, rm, std::regex(R"(^declare i64 @dx\.op\.atomicBinOp\.i64\(.*\) (#\d+))"))) attr_rw = rm[1];
+    if (std::regex_match(l, rm, std::regex(R"(^declare %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(.*\) (#\d+))"))) attr_ro = rm[1];
+  }
+  std::string text;
+  for (const std::string &l : out) text += l + "\n";
+  std::string decls;
+  if (text.find("declare i32 @dx.op.atomicBinOp.i32(") == std::string::npos)
+    decls += "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) " + attr_rw + "\n";
+  if (text.find("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(") == std::string::npos &&
+      text.find("@dx.op.rawBufferLoad.i32(i32 139") != std::string::npos)
+    decls += "declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) " + attr_ro + "\n";
+  size_t at = text.find("\ndeclare ");
+  if (at == std::string::npos) { err = "no declarations in the module"; return -1; }
+  text.insert(at + 1, decls);
+  ir.swap(text);
+  return atomics;
+}
+
+} // namespace
+
+// True when the container's feature flags (SFI0) ask for 64-bit atomics on typed resources,
+// group shared memory or heap resources.
+bool dxil_uses_i64_atomics(const void *code, size_t size) {
+  const uint8_t *b = (const uint8_t *)code;
+  if (size < 32 || memcmp(b, "DXBC", 4)) return false;
+  uint32_t n;
+  memcpy(&n, b + 28, 4);
+  for (uint32_t i = 0; i < n && 32 + 4 * i + 4 <= size; i++) {
+    uint32_t off;
+    memcpy(&off, b + 32 + 4 * i, 4);
+    if (off + 16 > size || memcmp(b + off, "SFI0", 4)) continue;
+    uint64_t flags;
+    memcpy(&flags, b + off + 8, 8);
+    return flags & (0x400000ull | 0x800000ull | 0x10000000ull); // ShaderFeatureInfo_AtomicInt64On{TypedResource,GroupShared,HeapResource}
+  }
+  return false;
+}
+
+// D3D12MTL_ATOMIC64_EMU=1: see the top of this file. Returns false with `err` when the shader
+// cannot be rewritten; *replaced = number of atomics emulated (0: nothing to do, out untouched).
+bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  *replaced = 0;
+  Dxc &d = dxc();
+  if (!d.library) { err = d.error; return false; }
+  std::lock_guard<std::mutex> g(d.lock);
+  void *src = nullptr, *text = nullptr, *src_text = nullptr, *result = nullptr, *container = nullptr;
+  bool ok = false;
+  do {
+    // CreateBlobWithEncodingFromPinned(pText, size, codePage, IDxcBlobEncoding**)
+    if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, code, (uint32_t)size, 0, &src) < 0) {
+      err = "blob";
+      break;
+    }
+    // IDxcCompiler::Disassemble(IDxcBlob*, IDxcBlobEncoding**)
+    if (slot<int32_t (*)(void *, void *, void **)>(d.compiler, 5)(d.compiler, src, &text) < 0 || !text) {
+      err = "disassembly failed";
+      break;
+    }
+    std::string ir((const char *)blob_ptr(text), blob_size(text));
+    while (!ir.empty() && ir.back() == 0) ir.pop_back();
+    int n = rewrite(ir, err);
+    if (n < 0) break;
+    if (n == 0) { ok = true; break; }
+    if (const char *dump = getenv("D3D12MTL_DUMP_A64_IR")) { // debugging: the rewritten IR text
+      if (FILE *f = fopen(dump, "w")) { fwrite(ir.data(), 1, ir.size(), f); fclose(f); }
+    }
+    if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, ir.data(), (uint32_t)ir.size(), 65001, &src_text) < 0) {
+      err = "blob";
+      break;
+    }
+    // IDxcAssembler::AssembleToContainer(IDxcBlob*, IDxcOperationResult**)
+    if (slot<int32_t (*)(void *, void *, void **)>(d.assembler, 3)(d.assembler, src_text, &result) < 0 || !result) {
+      err = "assembler call failed";
+      break;
+    }
+    int32_t status = -1;
+    slot<int32_t (*)(void *, int32_t *)>(result, 3)(result, &status);
+    if (status < 0) {
+      void *eb = nullptr;
+      slot<int32_t (*)(void *, void **)>(result, 5)(result, &eb);
+      err = "assembly failed: " + (eb ? std::string((const char *)blob_ptr(eb), blob_size(eb)).substr(0, 300) : std::string("?"));
+      release(eb);
+      break;
+    }
+    slot<int32_t (*)(void *, void **)>(result, 4)(result, &container);
+    if (!container) { err = "no container"; break; }
+    out->assign(blob_ptr(container), blob_ptr(container) + blob_size(container));
+    *replaced = n;
+    ok = true;
+  } while (false);
+  release(container);
+  release(result);
+  release(src_text);
+  release(text);
+  release(src);
+  return ok;
+}
+
+// D3D12MTL_ATOMIC64_EMU=1 (default off).
+bool atomic64_emulation() {
+  static const bool on = [] {
+    const char *v = getenv("D3D12MTL_ATOMIC64_EMU");
+    return v && *v == '1';
+  }();
+  return on;
+}
+
+} // namespace d3d12mtl::backend

@@ -119,6 +119,8 @@ HRESULT Resource::init() {
   }
   handle_ = a.texture;
   resource_id_ = a.resource_id;
+  buffer_va_ = a.buffer_va;
+  buffer_size_ = a.buffer_size;
   return S_OK;
 }
 

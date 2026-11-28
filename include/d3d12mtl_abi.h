@@ -151,6 +151,7 @@ struct d3dmtl_texture_create {
   uint32_t pad;
   d3dmtl_handle texture;          /* out */
   uint64_t resource_id;           /* out: MTLResourceID._impl, for descriptor heaps */
+  uint64_t buffer_va, buffer_size; /* out: a texture kept in a buffer (64-bit atomic emulation), else 0 */
 };
 
 struct d3dmtl_resource_destroy {

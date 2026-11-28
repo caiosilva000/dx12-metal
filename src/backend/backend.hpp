@@ -216,6 +216,9 @@ using GraphicsPipeline = Pipeline;
 
 MTL4CommitOptions *commit_options(Queue *q);
 bool trace_sync();
+bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
+bool dxil_uses_i64_atomics(const void *code, size_t size);
+bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);

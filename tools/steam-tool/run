@@ -86,13 +86,18 @@ case $verb in
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
+                    nanite=0; [ "${D3D12METAL_NANITE:-0}" = 1 ] && nanite=1
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
                 esac
                 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
                     kvs="$kvs r.Streaming.PoolSize=1500"
                     [ $ue5 = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
                 fi
                 for kv in $kvs; do
+                    # r.Nanite follows D3D12METAL_NANITE on every launch; the rest are only added once.
+                    if [ "${kv%%=*}" = r.Nanite ] && grep -qi "^r.Nanite=" "$ini"; then
+                        sed -i "" -e "s/^[rR]\.Nanite=.*/$kv/" "$ini"; continue
+                    fi
                     grep -qi "^${kv%%=*}=" "$ini" && continue
                     if grep -q '^\[SystemSettings\]' "$ini"; then
                         awk -v line="$kv" '{print} /^\[SystemSettings\]/{print line}' "$ini" > "$ini.tmp" && mv "$ini.tmp" "$ini"
@@ -106,6 +111,9 @@ case $verb in
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
         [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1
+        # Nanite on M1 (no 64-bit atomics): D3D12METAL_NANITE=1 in d3d12-metal.conf emulates them
+        # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
+        [ "${D3D12METAL_NANITE:-0}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
         # Retina screens: games are told the screen in points (1728x1117 on a 16-inch MacBook Pro)
         # and macOS scales the picture up, as for a Mac app; borderless full screen then renders a
         # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
