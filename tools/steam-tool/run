@@ -17,6 +17,7 @@ verb=${1:-}; shift || true
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
+#   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
 #   -dxm-ssgi-voxel                      experimental voxel GI in place of UE5's SSGI
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
@@ -41,6 +42,8 @@ for a in "$@"; do
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
         -dxm-no-fast-shadows) D3D12METAL_FAST_SHADOWS=0 ;;
+        -dxm-skincache) D3D12METAL_SKINCACHE=1 ;;
+        -dxm-no-skincache) D3D12METAL_SKINCACHE=0 ;;
         -dxm-lumen) D3D12METAL_LUMEN=1 ;;
         -dxm-no-lumen) D3D12METAL_LUMEN=0 ;;
         -dxm-ssgi-voxel) D3D12METAL_SSGI_VOXEL=1 ;;
@@ -152,7 +155,11 @@ case $verb in
                     # for about 10 % fps in Expedition 33 (full Lumen fell to 8 fps in busy views).
                     gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
                     [ "${D3D12METAL_LUMEN:-0}" = 1 ] && gi="r.DynamicGlobalIlluminationMethod=1 r.Lumen.TraceMeshSDFs=0 r.Lumen.ScreenProbeGather.DownsampleFactor=32 r.Lumen.ScreenProbeGather.TracingOctahedronResolution=4 r.Lumen.Reflections.Allow=0 r.Lumen.ScreenProbeGather.ShortRangeAO=0"
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
+                    # GPU skin cache off by default (D3D12METAL_SKINCACHE=1 / -dxm-skincache keeps it): in
+                    # Expedition 33 it sometimes reads a garbage bone-influence count (up to 255 per vertex)
+                    # and takes ~210 ms per frame (3.5 fps); skinning in the vertex shader looks the same.
+                    skin=0; [ "${D3D12METAL_SKINCACHE:-0}" = 1 ] && skin=1
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
                 esac
                 # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
@@ -177,7 +184,7 @@ case $verb in
                 # option off undoes it); the rest are only added once.
                 if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
                 for kv in $kvs; do
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*)
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue

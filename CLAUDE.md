@@ -1,0 +1,150 @@
+# CLAUDE.md: project brief for coding agents
+
+Read this first. It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab notebook, newest at the
+bottom). Open NOTES only for the history of a specific subsystem.
+
+## What this is
+- dx12-metal: Direct3D 12 → **Metal 4** for Windows games on Apple Silicon, under Wine.
+- Built on **Protium** (github.com/0xLeathery/protium): its Wine 11 (ARM64EC + FEX, hardware TSO,
+  macOS fsync) and Steam Play launcher. We replace only the D3D12 path.
+- Target hardware: **MacBook Pro M1 Pro, 16-core GPU, 16 GB, macOS 27.3**. Apple7 GPU family: no
+  64-bit atomics, no ray-tracing hardware, TBDR.
+- Games: **Clair Obscur: Expedition 33** (Steam 1903340, UE 5.4) and **Lies of P** (1627720,
+  UE 4.27). Both playable.
+- Repo: github.com/suservu123/dx12-metal (public). Licence LGPL-2.1.
+
+## Working rules (from the user)
+- **Reply in simple Vietnamese.** Code, comments, NOTES and README are in English
+  (`docs/HUONG-DAN.md` is the Vietnamese guide).
+- Make technical choices yourself. Ask before anything that needs sudo, money or an Apple ID.
+  Never type passwords.
+- **Push to GitHub after each finished batch of work** (`git push`, no need to ask). Keep this file
+  and the README current.
+- Every commit message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Log findings and measurements in `docs/NOTES.md`.
+- Check Metal 4 / MetalFX APIs against the SDK headers (`xcrun --show-sdk-path`).
+- **GPU safety:** synchronisation experiments go into unit tests first. In a game, always run a
+  watchdog that kills it on `GPU error`. Removing barriers once hung the GPU and WindowServer.
+
+## Layout
+- `include/d3d12mtl_abi.h`: frontend ↔ backend command stream and calls.
+- `include/d3d12mtl_metalfx.h`: the private MetalFX commands (via `SetPrivateData` GUIDs).
+- `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll`).
+- `src/dxgi/`: DXGI.
+- `src/backend/`: the macOS side (`d3d12.so`).
+  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX upscale, SSGI voxel.
+  - `shader.mm`: MSC, root signatures, PSOs, shader cache.
+  - `present.mm`: swap chain, screenshots, **MetalFX frame generation**.
+  - `dxil_patch.cpp`: DXIL rewrites through DXC (64-bit atomic emulation, typed-buffer offsets),
+    with per-thread DXC instances.
+  - `ssgi_voxel.inc`: voxel GI kernels.
+- `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
+  frame generation, swap chain) → MetalFX.
+- `tools/steam-tool/run`: the Steam Play tool. It handles:
+  - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
+  - UE `Engine.ini` cvars;
+  - swapping the FFX DLLs (originals kept as `.orig`).
+- `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,
+  `tools/fetch_deps.sh`.
+- `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
+- `experimental/lighting_override/`: stand-alone voxel lighting experiment.
+
+## Build and test
+- `make && make test`: native macOS lib plus 13 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
+  `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
+- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX.
+- `make -f wine.mk test`: the arm64 Windows variant.
+- `.inc` files are build dependencies; shader cache key changes need a version bump in
+  `shader.mm`, or stale cached entries come back.
+- After changing the tool: `tools/install_steam_tool.sh`.
+
+## Defaults (Steam tool, as of 2026-11-28)
+On by default:
+- MetalFX upscaling (`D3D12METAL_METALFX`)
+- Nanite, emulated on M1 (`D3D12METAL_NANITE`)
+- virtual shadow maps
+- screen-space GI
+- UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
+
+Flags (after `%command%` in Steam Launch Options):
+
+| Flag | Effect |
+|---|---|
+| `-dxm-no-nanite` | Nanite off |
+| `-dxm-fast-shadows` | cascaded shadows |
+| `-dxm-lumen` | Lumen in light settings |
+| `-dxm-ssgi-voxel` | voxel GI |
+| `-dxm-skincache` | GPU skin cache back on |
+| `-dxm-no-metalfx` | the game's own FSR |
+| `-dxm-hud` | Metal HUD |
+| `-dxm-profile[-ms=N]` | GPU profile in the log |
+| `-dxm-no-fsync` | Wine fsync off |
+| `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
+| `-dxm-print` | dry run, written to `logs/steam-tool.log` |
+
+## Key mechanisms (one line each)
+- Descriptors are MSC `IRDescriptorTableEntry`s in shared buffers. Root arguments go at argument-table
+  index 2, the heaps at 0 and 1.
+- Every encoder starts with a queue barrier on all earlier work. This is coarse, and the biggest
+  remaining GPU lever (planned: narrow it using D3D12's own barriers).
+- ExecuteIndirect: the pre-passes of a render pass run as **one** batched dispatch
+  (`ei_prepare_batch`) before the pass. A cursor, not a search: 0.47 µs of CPU per command.
+- Deferred clears become load actions. Kernel writes to game UAV textures from our own MSL are
+  lost, so we write our own textures and blit them in (see the SSGI voxel notes).
+- Unaligned typed buffer views: the view width is `16k + elem_off`, and the DXIL adds
+  `GetDimensions & 15` to the index. `m3_formats FORMATS_FIRST=3` tests it.
+- Nanite on M1: 64-bit `UMax` becomes 3 × 32-bit atomics on a buffer-backed texture
+  (`D3D12MTL_ATOMIC64_EMU`, only on Apple7).
+- MetalFX:
+  - the FFX upscale dispatch → `MTL4FXTemporalScaler` (fence-ordered);
+  - the FFX FG prepare → swap-chain state; at present, `MTL4FXFrameInterpolator` shows the
+    generated frame, then the real one ½ frame later.
+- Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
+
+## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
+- **Light views:** 35–40 fps. **Busy greenhouse view:** ~13 fps, GPU-bound on geometry (Nanite
+  fallback meshes).
+- **Load:** GPU 100 %, CPU ~3.4 of 10 cores. Clocks are not lowered by the translation layers.
+- **Per-frame costs (light view):** base pass ~11.5 ms, translucency/copies ~3.8, depth pre-pass
+  3.5, translucency lighting volume 3, SSGI 2.5.
+- **Nanite emulated:** busy view 17.5 fps with the right picture, but about half the loads freeze
+  or quit (bad streaming page data). Open.
+- **Lumen light:** −10 %. **Lumen full:** −25 %, and 8 fps in the busy view.
+- **Lies of P:** ~27–31 fps; MetalFX frame generation 45–49 shown, 23–25 rendered.
+
+## Measured and rejected (do not redo)
+- Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.
+- FEX multiblock or no SMC checks: no change (GPU-bound).
+- Cascaded shadows without Nanite: +2 %, loses shadows.
+- Render scale 33 %: +6 % only.
+- Async compute: no gain, artefacts.
+- Pass merge: no gain.
+- msync: Protium's macOS fsync already covers it.
+- FSR4 native on M1: too slow.
+- Fast math: MSC has no option for it.
+- `shouldMaximizeConcurrentCompilation`: already 10 threads here.
+- UE gives no `DiscardResource` / render-pass hints, so load/store savings need look-ahead.
+
+## Open work, roughly by value
+1. Narrow barriers per command list (expected +5–15 % GPU; risky; unit tests first).
+2. Nanite stability (garbage streaming pages, freezes on load).
+3. Expedition 33 frame generation: the game never creates the FG context. Find what its UI checks.
+4. Encode Metal in parallel at `Close()`, like MoltenVK's prefill (CPU-bound scenes, FG headroom).
+5. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
+6. Load/store `DontCare` by looking ahead in the command stream.
+7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
+8. DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: being measured.
+
+## Testing in games (how it was done)
+- Scripts lived in the session scratchpad. Rebuild them when needed.
+- **Expedition 33:** `tools/run_game.sh 1903340`; load the save with `keysend` (`tools/keysend`);
+  turn the camera through 4 views; then read the `fps:` and `profile` lines in
+  `~/projects/protium-release/logs/1903340.log`.
+  - Screenshots: `D3D12MTL_SCREENSHOT_DIR=<dir>`, then touch `<dir>/shot`.
+  - Settings: `GameUserSettings.ini` in the prefix (`AppData/Local/Sandfall/...`). The game ignores
+    `sg.*`; `CurrentSelectedUpscalerQualityMode` sets the render scale.
+- **Lies of P:** run it with `-dx12`. Settings are in the install folder
+  (`LiesofP/Saved/Config/WindowsNoEditor`).
+- Results vary about 10 % from run to run. Repeat A/B runs before believing a small difference.
+- Discard any run in the 3.5 fps slow mode or one that never reached gameplay.
