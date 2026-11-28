@@ -259,8 +259,17 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-no-shader-cache` | convert every shader again (slow; for testing shader changes) |
 | `-dxm-no-typed-offset` | turn off the unaligned typed-buffer fix (for comparisons) |
 | `-dxm-skip=<a>\|<b>\|=<exact>` | skip passes by shader entry name (`D3D12MTL_SKIP`) |
-| `-dxm-env:NAME=value` | set any `D3D12MTL_*`, `D3D12METAL_*` or `MTL_*` variable, e.g. `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Other names are refused. |
+| `-dxm-no-fsync` | turn off Wine's fsync for this launch (see below) |
+| `-dxm-fsync-stats[=<s>]` | log how the game's threads sleep and wake, every `<s>` seconds (default 10) |
+| `-dxm-env:NAME=value` | set any `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` or `WINE_FSYNC_*` variable, e.g. `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Other names are refused. |
 | `-dxm-print` | do not start the game: write the resulting options and the game command to `steam-tool.log` (to check a set of flags) |
+
+**fsync (the macOS counterpart of msync) is already on.**
+- Protium's Wine keeps Windows events, semaphores and mutexes in shared memory (`WINEFSYNC=1`,
+  "fsync: up and running" in the log), so waits do not round-trip through wineserver. That is
+  the job msync does in CrossOver-style builds.
+- msync itself would need a different Wine build. Protium's notarized runtime cannot be rebuilt
+  without losing the entitlement FEX needs.
 
 The game's own arguments (for example `-windowed`) can be mixed in freely. Unknown `-dxm-` flags
 are reported in the log and ignored.

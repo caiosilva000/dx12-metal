@@ -71,8 +71,15 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-no-shader-cache` | Dịch lại toàn bộ shader (rất chậm, chỉ để thử nghiệm) |
 | `-dxm-no-typed-offset` | Tắt bản sửa typed buffer (để so sánh) |
 | `-dxm-skip=<tên>` | Bỏ qua các pass có tên shader chứa `<tên>` (nhiều tên cách nhau bằng `\|`; `=TÊN` là khớp đúng tên) |
-| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*` hoặc `MTL_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Biến tên khác sẽ bị từ chối. |
+| `-dxm-no-fsync` | Tắt fsync của Wine (chỉ để so sánh; mặc định fsync đang bật) |
+| `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây) |
+| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Biến tên khác sẽ bị từ chối. |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
+
+**msync/fsync:** Wine của Protium có sẵn **fsync** và đang bật mặc định. Nó làm đúng việc của
+msync: event, semaphore và mutex nằm trong bộ nhớ chia sẻ, các luồng chờ nhau mà không phải đi qua
+wineserver. Bản msync của CrossOver cần một bản Wine khác. Runtime của Protium đã được Apple ký với
+quyền chạy x86 qua FEX, nên không thể tự build lại mà vẫn giữ quyền đó.
 
 Có thể trộn chung với tham số riêng của game (ví dụ `-windowed`). Flag `-dxm-` gõ sai sẽ được báo
 trong log rồi bỏ qua. Muốn quay về như cũ thì xoá trống ô Launch Options.

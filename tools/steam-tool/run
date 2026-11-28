@@ -25,7 +25,10 @@ verb=${1:-}; shift || true
 #   -dxm-no-shader-cache                 convert every shader again
 #   -dxm-no-typed-offset                 unaligned typed-buffer fix off (comparisons)
 #   -dxm-skip=<names>                    skip passes by shader entry name (D3D12MTL_SKIP)
-#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_* or MTL_* variable
+#   -dxm-no-fsync                        Wine's fsync off (Protium turns it on: shared-memory
+#                                        events/semaphores/mutexes, the macOS counterpart of msync)
+#   -dxm-fsync-stats[=<s>]               log how threads sleep and wake every <s> seconds (10)
+#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, MTL_* or WINE_FSYNC_* variable
 #   -dxm-print                           print the result in steam-tool.log and do not start the game
 dxm_print=0
 args=()
@@ -48,11 +51,14 @@ for a in "$@"; do
         -dxm-no-shader-cache) export D3D12MTL_NO_SHADER_CACHE=1 ;;
         -dxm-no-typed-offset) export D3D12MTL_TYPED_OFFSET=0 ;;
         -dxm-skip=*) export D3D12MTL_SKIP=${a#*=} ;;
+        -dxm-no-fsync) export PROTON_NO_FSYNC=1 ;;
+        -dxm-fsync-stats) export WINE_FSYNC_STATS=10 ;;
+        -dxm-fsync-stats=*) export WINE_FSYNC_STATS=${a#*=} ;;
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|MTL_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
-                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, MTL_*)" >&2 ;;
+                D3D12MTL_*|D3D12METAL_*|MTL_*|WINE_FSYNC_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, MTL_*, WINE_FSYNC_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
         -dxm-*) echo "unknown launch flag $a" >&2 ;;
@@ -215,7 +221,7 @@ case $verb in
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-0} nanite=${D3D12METAL_NANITE:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} ssgi_voxel=${D3D12METAL_SSGI_VOXEL:-0} hud=${D3D12METAL_HUD:-0}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL)_' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
