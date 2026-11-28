@@ -43,7 +43,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
 | GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
-| Thử nghiệm: báo GPU AMD để mở frame gen ở Expedition 33 (hiện còn treo sau khi tải) | `%command% -dxm-vendor-amd` |
+| Báo GPU AMD để mở frame gen ở Expedition 33 (khoảng gấp đôi số khung hình hiển thị) | `%command% -dxm-vendor-amd` |
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 
@@ -156,4 +156,5 @@ Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn đư�
 - Chưa có ray tracing (DXR).
 - Nanite trên M1 chỉ chạy qua giả lập và chưa ổn định. Từ M2 trở lên GPU có sẵn atomic 64-bit.
 - Video cắt cảnh có thể bị màu tím: FFmpeg của Protium thiếu bộ giải mã H.264.
-- Frame generation của Expedition 33 chưa bật được. Của Lies of P thì chạy được.
+- Frame generation của Expedition 33 cần `-dxm-vendor-amd`. Lần đầu đổi GPU, game có thể tự đặt lại
+  đồ hoạ (Epic, 1280×800): hãy chọn lại Low trong menu.

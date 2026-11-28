@@ -1,6 +1,7 @@
 // keysend.exe: presses keys in a running Unreal game under the same Wine prefix (for testing
 // without a keyboard). Usage: keysend.exe enter down up left right esc space w a s d wait:MS hold:KEY:MS
 //   mouse:DX:DY[:STEPS]  relative mouse move in STEPS steps (camera turn)
+//   keysend.exe list     prints every top-level window (hidden dialogs, disabled owners)
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -29,7 +30,26 @@ static void key(HWND w, WORD vk, int down) {
   SendInput(1, &in, sizeof(in));
 }
 
+static BOOL CALLBACK list_one(HWND h, LPARAM lp) {
+  char cls[128] = "", title[256] = "";
+  DWORD pid = 0, tid = GetWindowThreadProcessId(h, &pid);
+  RECT r = {0};
+  GetClassNameA(h, cls, sizeof(cls));
+  GetWindowTextA(h, title, sizeof(title));
+  GetWindowRect(h, &r);
+  printf("hwnd %p pid %lu tid %lu %s%s class \"%s\" title \"%s\" rect %ld,%ld %ldx%ld owner %p\n", (void *)h,
+         pid, tid, IsWindowVisible(h) ? "visible" : "hidden", IsWindowEnabled(h) ? "" : " DISABLED", cls, title,
+         r.left, r.top, r.right - r.left, r.bottom - r.top, (void *)GetWindow(h, GW_OWNER));
+  (void)lp;
+  return TRUE;
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "list")) { // every top-level window (finds hidden modal dialogs)
+    printf("foreground %p\n", (void *)GetForegroundWindow());
+    EnumWindows(list_one, 0);
+    return 0;
+  }
   HWND w = FindWindowA("UnrealWindow", NULL);
   if (!w) { printf("no UnrealWindow\n"); return 1; }
   SetForegroundWindow(w); SetActiveWindow(w); SetFocus(w);

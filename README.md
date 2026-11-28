@@ -189,8 +189,9 @@ Each feature below is our own work. The format is: problem → idea → how it w
     as they are (`outputResolutionMotionVectorsEnabled`).
   - The Steam tool (`-dxm-dlss`) puts `nvngx.dll` next to the game, reports vendor 0x10DE, and
     removes the file again without the flag.
-- **Result:** Lies of P and Expedition 33 offer DLSS; Lies of P plays with it (31 → 37 fps at the
-  title, ~27 fps in game, a sharp picture while the camera turns). DLSS frame generation and ray
+- **Result:** Lies of P and Expedition 33 offer DLSS and play with it. Lies of P: 31 → 37 fps at
+  the title, ~27 fps in game, a sharp picture while the camera turns. Expedition 33: loads saves and
+  plays (988×616 → 1280×800 in the busy greenhouse view, 11 fps there, as with FSR). DLSS frame generation and ray
   reconstruction are not provided.
 
 ### 4. MetalFX frame generation
@@ -532,7 +533,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
 | `-dxm-retina` | real Retina pixels |
 | `-dxm-no-hdr` | SDR only. On an HDR screen (MacBook Pro XDR) games are offered HDR10 and scRGB, shown with macOS EDR |
-| `-dxm-vendor-amd` | experimental: report an AMD GPU, for games that offer frame generation by GPU vendor (Expedition 33 then shows it, but hangs after loading) |
+| `-dxm-vendor-amd` | report an AMD GPU, for games that offer frame generation by GPU vendor (Expedition 33: FSR frame generation through MetalFX, ~2× frames shown). The game may reset its graphics settings once |
 | `-dxm-dx11` | Protium's DXMT (Direct3D 11) runtime instead of dx12-metal |
 | `-dxm-profile` | GPU profile line in the log every 2 s (`D3D12MTL_PROFILE=1`) |
 | `-dxm-profile-ms=<ms>` | also log every submit slower than `<ms>`, with its shaders |
@@ -650,9 +651,10 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
 - **Frame generation** goes through MetalFX for FidelityFX API games.
   - It works in Lies of P.
   - Expedition 33 offers frame generation only to AMD, NVIDIA and Intel GPUs (we report Apple).
-    With `-dxm-vendor-amd` it creates the frame-generation swap chain through our DLL, then its
-    main thread hangs after loading. Still open. A changed vendor also makes the game redo its
-    settings benchmark (it picked Epic settings and 1280×800 full screen), which may be part of it.
+    With `-dxm-vendor-amd` it offers FSR frame generation, and it works: greenhouse 20.5 fps shown,
+    10.2 rendered. (Its FFX plugin records frame generation only into a command list it asks the
+    FG swap chain for; our DLL now provides one.) A changed vendor makes the game redo its settings
+    benchmark once (it picked Epic and 1280×800 full screen): set Low again in the menu.
   - MetalFX interpolation costs ~4 ms of GPU per generated frame on an M1 Pro (Lies of P: 60 → 48
     rendered, 90 shown). That is MetalFX's own cost; lower settings leave it more room.
 - **UE5 GPU skin cache** is off by default (`r.SkinCache.Mode=0`). In Expedition 33 it sometimes

@@ -41,7 +41,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/ngx_metalfx/nvngx.cpp`: an NGX core (DLSS Super Resolution → MetalFX); `src/dxgi/ngx_trust.hpp`
   makes the game's signature check accept it (signer read from the game's `nvngx_dlss.dll`).
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
-  frame generation, swap chain) → MetalFX.
+  frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
+  command list (UE5's plugin skips FG without one).
 - `tools/steam-tool/run`: the Steam Play tool. It handles:
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
   - UE `Engine.ini` cvars;
@@ -83,7 +84,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE) |
 | `-dxm-hud` | Metal HUD |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
-| `-dxm-vendor-amd` | experimental: report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`) |
+| `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
@@ -131,9 +132,10 @@ Flags (after `%command%` in Steam Launch Options):
 - **Lies of P:** ~27–31 fps on a cool Mac, ~22 after hours of tests; MetalFX upscaling +8 % over its FSR 3 (22.6/22.9 vs 21.1/21.0, alternating runs); MetalFX frame generation 45–49 shown, 23–25 rendered.
 - **MetalFX is the default for every game** (the user's decision); do not switch games back to FSR.
 - **DLSS → MetalFX (`-dxm-dlss`):** Lies of P 31 → 37 fps at the title (vs no upscaler), ~27 in game,
-  sharp while turning. Expedition 33 offers DLSS and upscales in menus; loading a save was not
-  confirmed (the vendor change made it re-benchmark to Epic + 1280×800; same stuck "Load game?"
-  dialog with FSR under the NVIDIA vendor, so not DLSS-specific). Opt-in until that is settled.
+  sharp while turning. Expedition 33 plays with it (greenhouse 11 fps, as FSR). A vendor change
+  makes E33 re-benchmark its settings once (Epic + 1280×800), so the flag stays opt-in.
+- **E33 frame generation (`-dxm-vendor-amd`, FG on):** greenhouse 20.5 fps shown, 10.2 rendered.
+  The "stuck Load game?" of 2026-11-29 was the key script (the dialog needs one more Enter).
 
 ## Measured and rejected (do not redo)
 - Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.
@@ -152,12 +154,10 @@ Flags (after `%command%` in Steam Launch Options):
 ## Open work, roughly by value
 1. Narrow barriers per command list (expected +5–15 % GPU; risky; unit tests first).
 2. Nanite stability (garbage streaming pages, freezes on load).
-3. Expedition 33 frame generation: the game gates FG on GPU vendor. With `-dxm-vendor-amd` the FG
-   swap chain is created, then the main thread hangs after loading. Find the hang.
-4. Encode Metal in parallel at `Close()`, like MoltenVK's prefill (CPU-bound scenes, FG headroom).
-5. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
-6. Load/store `DontCare` by looking ahead in the command stream.
-7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
+3. Encode Metal in parallel at `Close()`, like MoltenVK's prefill (CPU-bound scenes, FG headroom).
+4. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
+5. Load/store `DontCare` by looking ahead in the command stream.
+6. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
 
 ## Testing in games (how it was done)
 - Scripts lived in the session scratchpad. Rebuild them when needed.

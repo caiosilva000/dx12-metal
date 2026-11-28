@@ -24,9 +24,9 @@ verb=${1:-}; shift || true
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
-#   -dxm-vendor-amd                      experimental: report an AMD GPU (games that offer frame
-#                                        generation by vendor, e.g. Expedition 33; it hangs there yet;
-#                                        a vendor change also makes it redo its settings benchmark)
+#   -dxm-vendor-amd                      report an AMD GPU (games that offer frame generation by
+#                                        vendor, e.g. Expedition 33: FSR FG through MetalFX; a vendor
+#                                        change makes it redo its settings benchmark once)
 #   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
 #   -dxm-profile                         GPU profile in the log every 2 s (D3D12MTL_PROFILE=1)
 #   -dxm-profile-ms=<ms>                 and every submit slower than <ms>

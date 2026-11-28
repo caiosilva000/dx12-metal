@@ -10,6 +10,11 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+// llvm-mingw's d3d12.h declares no __uuidof for these
+__CRT_UUID_DECL(ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7)
+__CRT_UUID_DECL(ID3D12Fence, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76)
+__CRT_UUID_DECL(ID3D12CommandAllocator, 0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24)
+__CRT_UUID_DECL(ID3D12GraphicsCommandList, 0x5b160d0f, 0xac1b, 0x4185, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55)
 
 #include <cmath>
 #include <cstdarg>
@@ -92,6 +97,17 @@ struct Context {
   // Swap chain contexts own a reference, as AMD's do: games release theirs and expect the
   // swap chain to live until ffxDestroyContext (Expedition 33 crashed in a dying swap chain).
   IUnknown *swapchain = nullptr;
+  // The swap chain's interpolation command list (QueryCmdList). Unreal's FFX plugin records its
+  // frame generation work (prepare, dispatch) only into this list and skips frame generation
+  // entirely when the query fails (Expedition 33). We hand out a real list on the game queue and
+  // run it when the frame generation dispatch arrives (or at the next query).
+  ID3D12CommandQueue *queue = nullptr;
+  ID3D12GraphicsCommandList *list = nullptr;
+  ID3D12CommandAllocator *allocs[3] = {};
+  ID3D12Fence *fence = nullptr;
+  uint64_t fence_values[3] = {}, fence_next = 1;
+  uint32_t slot = 0;
+  bool list_open = false;
 };
 
 // ---- frame generation (FidelityFX SDK ffx_framegeneration.h / ffx_api_framegeneration_dx12.h) ----
@@ -140,6 +156,7 @@ struct SwapForHwnd {
   ID3D12CommandQueue *gameQueue;
 };
 struct QueryCmdList { ffxApiHeader header; void **pOutCommandList; };
+struct DispatchFg { ffxApiHeader header; void *commandList; /* presentColor, outputs, ... */ };
 struct QueryTexture { ffxApiHeader header; Resource *pOutTexture; };
 enum : uint32_t { FG_ENABLE_DEPTH_INVERTED = 1u << 3 };
 
@@ -192,6 +209,45 @@ Context *ctx_of(void **context) {
   if (!context || !*context) return nullptr;
   auto *c = static_cast<Context *>(*context);
   return c->magic == 0x4d465858 ? c : nullptr;
+}
+
+Context *g_swapctx = nullptr; // the newest frame generation swap chain context
+
+// Closes the handed-out interpolation list and runs it on the game queue.
+void run_interp_list(Context *c) {
+  if (!c || !c->list_open) return;
+  c->list_open = false;
+  if (FAILED(c->list->Close())) { log("interpolation list: Close failed"); return; }
+  ID3D12CommandList *l = c->list;
+  c->queue->ExecuteCommandLists(1, &l);
+  c->fence_values[c->slot] = c->fence_next;
+  c->queue->Signal(c->fence, c->fence_next++);
+}
+
+ID3D12GraphicsCommandList *open_interp_list(Context *c) {
+  if (!c || !c->queue) return nullptr;
+  run_interp_list(c);
+  if (!c->list) {
+    ID3D12Device *dev = nullptr;
+    if (FAILED(c->queue->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) return nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd;
+    c->queue->GetDesc(&qd); // mingw: the struct-return ABI form
+    D3D12_COMMAND_LIST_TYPE type = qd.Type;
+    bool ok = SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&c->fence));
+    for (auto &a : c->allocs)
+      ok = ok && SUCCEEDED(dev->CreateCommandAllocator(type, __uuidof(ID3D12CommandAllocator), (void **)&a));
+    ok = ok && SUCCEEDED(dev->CreateCommandList(0, type, c->allocs[0], nullptr, __uuidof(ID3D12GraphicsCommandList), (void **)&c->list));
+    dev->Release();
+    if (!ok) { log("interpolation list: creation failed"); return nullptr; }
+    c->list->Close();
+    log("interpolation list: created (queue type %d)", (int)type);
+  }
+  c->slot = (c->slot + 1) % 3;
+  if (c->fence->GetCompletedValue() < c->fence_values[c->slot]) c->fence->SetEventOnCompletion(c->fence_values[c->slot], nullptr);
+  c->allocs[c->slot]->Reset();
+  if (FAILED(c->list->Reset(c->allocs[c->slot], nullptr))) return nullptr;
+  c->list_open = true;
+  return c->list;
 }
 
 uint32_t query_one(Context *c, ffxApiHeader *h) {
@@ -284,9 +340,11 @@ uint32_t query_one(Context *c, ffxApiHeader *h) {
   }
   case kSwapQueryCmdList: {
     auto *q = reinterpret_cast<QueryCmdList *>(h);
-    if (q->pOutCommandList) *q->pOutCommandList = nullptr;
-    log("query: the frame generation swap chain's interpolation command list (not provided: MetalFX interpolates at present)");
-    return RET_ERROR;
+    ID3D12GraphicsCommandList *l = open_interp_list(c);
+    if (q->pOutCommandList) *q->pOutCommandList = l;
+    static bool once;
+    if (!once) { once = true; log("query: the frame generation swap chain's interpolation command list -> %p", (void *)l); }
+    return l ? RET_OK : RET_ERROR;
   }
   case kSwapQueryTexture: {
     auto *q = reinterpret_cast<QueryTexture *>(h);
@@ -398,6 +456,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       c = new Context;
       c->kind = Kind::SwapChain;
       if (w->swapchain && *w->swapchain) (c->swapchain = *w->swapchain)->AddRef();
+      if ((c->queue = w->gameQueue)) c->queue->AddRef();
       log("create: frame generation swap chain (wrap %p)", w->swapchain ? (void *)*w->swapchain : nullptr);
     } else if (h->type == kSwapNew) {
       auto *n = reinterpret_cast<SwapNew *>(h);
@@ -409,6 +468,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       c = new Context;
       c->kind = Kind::SwapChain;
       (c->swapchain = *n->swapchain)->AddRef();
+      if ((c->queue = n->gameQueue)) c->queue->AddRef();
       log("create: frame generation swap chain (new)");
     } else if (h->type == kSwapForHwnd) {
       auto *n = reinterpret_cast<SwapForHwnd *>(h);
@@ -424,6 +484,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       c = new Context;
       c->kind = Kind::SwapChain;
       (c->swapchain = *n->swapchain)->AddRef();
+      if ((c->queue = n->gameQueue)) c->queue->AddRef();
       log("create: frame generation swap chain (for HWND)");
     } else if (h->type == kCreateUpscale) {
       auto *u = reinterpret_cast<CreateUpscale *>(h);
@@ -440,6 +501,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
     log("create: no upscale description in the chain (type %#llx)", desc ? (unsigned long long)desc->type : 0ull);
     return RET_UNKNOWN_DESCTYPE;
   }
+  if (c->kind == Kind::SwapChain) g_swapctx = c;
   *context = c;
   return RET_OK;
 }
@@ -448,6 +510,14 @@ __declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAlloca
   Context *c = ctx_of(context);
   if (!c) return RET_PARAMETER;
   if (c->kind == Kind::SwapChain) log("destroy: frame generation swap chain");
+  if (c == g_swapctx) g_swapctx = nullptr;
+  if (c->list_open) run_interp_list(c);
+  if (c->fence && c->fence_next > 1 && c->fence->GetCompletedValue() < c->fence_next - 1)
+    c->fence->SetEventOnCompletion(c->fence_next - 1, nullptr);
+  if (c->list) c->list->Release();
+  for (auto *a : c->allocs) if (a) a->Release();
+  if (c->fence) c->fence->Release();
+  if (c->queue) c->queue->Release();
   if (c->swapchain) c->swapchain->Release();
   delete c;
   *context = nullptr;
@@ -493,7 +563,11 @@ __declspec(dllexport) uint32_t ffxDispatch(void **context, const ffxApiHeader *d
   case kDispatchUpscale: return dispatch_upscale(c, reinterpret_cast<const DispatchUpscale *>(desc));
   case kDispatchReactiveMask: return RET_OK; // MetalFX makes no use of it
   case kDispatchFgPrepare: case kDispatchFgPrepareV2: return dispatch_fg_prepare(c, reinterpret_cast<const PrepareFg *>(desc));
-  case kDispatchFg: return RET_OK;         // generation happens at present, in d3d12mtl's swap chain
+  case kDispatchFg: { // generation happens at present, in d3d12mtl's swap chain; run the list it came in
+    auto *d = reinterpret_cast<const DispatchFg *>(desc);
+    if (g_swapctx && g_swapctx->list_open && d->commandList == g_swapctx->list) run_interp_list(g_swapctx);
+    return RET_OK;
+  }
   case kSwapWaitPresents: return RET_OK;
   default:
     log("dispatch: unknown desc type %#llx", (unsigned long long)desc->type);

@@ -2211,3 +2211,25 @@ upscale with MetalFX.
   vectors (MetalFX returns 0.250 0.500 0.750).
 - **Not done:** DLSS frame generation (Streamline's `sl.dlss_g` is loaded and dropped, since we say
   FG is unsupported), ray reconstruction, Cyberpunk (Streamline also needs NVAPI).
+
+## 2026-11-29: the "stuck Load game?" was the test script; FG swap-chain command list
+
+- **Expedition 33 under a spoofed vendor loads saves.** The "Load game?" dialog needs one Enter more
+  than the old key script sent (it opens on the second press, Confirm is preselected). With Low
+  settings re-keyed to the vendor's hardware profile (`UserConfigHardwareProfile=UnknownARMCPU6569930`
+  + vendor ID in decimal: 4203 Apple, 4318 NVIDIA, 4098 AMD), the game loads into gameplay with:
+  - vendor NVIDIA + FSR setting: greenhouse 12.4 fps, no GPU error;
+  - vendor NVIDIA + **DLSS → MetalFX** (`nvngx.dll`): 988×616 → 1280×800, greenhouse 11.0 fps,
+    correct picture, no GPU error;
+  - vendor AMD + frame generation on: gameplay reached, no hang (11.7 fps rendered).
+- One DLSS start (of two) hit a GPU timeout on submit 40-41, right after the first MetalFX scaler
+  was made (a 4.2 s submit of eye adaptation and velocity passes). The rerun was clean; it looks
+  like the intermittent start-up stall seen before, not DLSS. Watch for it.
+- Test script: scratchpad `e33nv.sh` (`VENDOR`, `DLSS`, `UPSCALER`, `FG`, `PLAY`), with a watchdog
+  that also stops Wine; `keysend.exe list` prints every top-level window (to look for hidden
+  dialogs: there were none).
+- **Why E33 frame generation never generated:** with FG on, Unreal's FFX plugin asks the FG swap
+  chain for its interpolation command list (`QueryDescFrameGenerationSwapChainInterpolationCommandListDX12`)
+  every frame and does nothing more when that fails: no prepare, no FG dispatch. Our DLL now hands
+  out a real command list on the game queue (3 allocators, a fence) and runs it at the FG
+  dispatch that names it, or at the next query.
