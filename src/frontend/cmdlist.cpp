@@ -661,8 +661,27 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
 }
 
 HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, const void *data) {
-  static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT;
+  static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT, kFg = D3DMTL_METALFX_FG_GUID_INIT;
   if (guid == kProbe) return D3DMTL_METALFX_PROBE_OK;
+  if (guid == kFg) {
+    auto *f = static_cast<const d3dmtl_metalfx_fg_params *>(data);
+    if (!f || size < sizeof(*f) || f->version != D3DMTL_METALFX_VERSION || !f->depth || !f->motion) return E_INVALIDARG;
+    auto *c = emit<d3dmtl_cmd_metalfx_fg_prepare>(D3DMTL_CMD_METALFX_FG_PREPARE);
+    c->depth = static_cast<Resource *>(f->depth)->handle();
+    c->motion = static_cast<Resource *>(f->motion)->handle();
+    c->render_w = f->render_w;
+    c->render_h = f->render_h;
+    c->jitter_x = f->jitter_x;
+    c->jitter_y = f->jitter_y;
+    c->mv_scale_x = f->mv_scale_x;
+    c->mv_scale_y = f->mv_scale_y;
+    c->frame_time_ms = f->frame_time_ms;
+    c->near_plane = f->near_plane;
+    c->far_plane = f->far_plane;
+    c->fov_y = f->fov_y;
+    c->flags = f->flags;
+    return S_OK;
+  }
   if (guid != kRecord) return ComObject::SetPrivateData(guid, size, data);
   auto *p = static_cast<const d3dmtl_metalfx_params *>(data);
   if (!p || size < sizeof(*p) || p->version != D3DMTL_METALFX_VERSION || !p->color || !p->depth || !p->motion || !p->output)

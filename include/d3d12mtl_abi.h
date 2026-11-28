@@ -420,6 +420,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_CLEAR_UAV,            /* struct d3dmtl_cmd_clear_uav */
   D3DMTL_CMD_PEEK,                 /* struct d3dmtl_cmd_peek (debugging: D3D12MTL_PEEK_DIR) */
   D3DMTL_CMD_METALFX_UPSCALE,      /* struct d3dmtl_cmd_metalfx_upscale */
+  D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
 };
 
 
@@ -436,6 +437,19 @@ struct d3dmtl_cmd_header {
 #define D3DMTL_MFX_DEPTH_REVERSED 2u
 #define D3DMTL_MFX_AUTO_EXPOSURE  4u
 #define D3DMTL_MFX_JITTERED_MV    8u
+/* MetalFX frame generation: this frame's depth and motion vectors (render resolution) and camera.
+   The next present of the swap chain interpolates a frame between the previous and this one. */
+#define D3DMTL_MFX_FG_ENABLED 16u
+struct d3dmtl_cmd_metalfx_fg_prepare {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle depth, motion;
+  uint32_t render_w, render_h;
+  float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
+  float frame_time_ms, near_plane, far_plane, fov_y;
+  uint32_t flags;                  /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED, D3DMTL_MFX_FG_ENABLED */
+  uint32_t pad;
+};
+
 struct d3dmtl_cmd_metalfx_upscale {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle color, depth, motion, exposure, reactive, output;

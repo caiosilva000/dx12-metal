@@ -20,6 +20,7 @@
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
+#import <MetalFX/MetalFX.h>
 #include <dlfcn.h>
 #include <cstring>
 #include <map>
@@ -71,7 +72,44 @@ struct SwapChain {
   double fps_t0 = 0, fps_last = 0, fps_worst = 0;
   uint64_t fps_n = 0;
   Queue *probe_queue = nullptr;
+  // MetalFX frame generation
+  id<MTL4FXFrameInterpolator> fg;
+  id<MTLTexture> fg_prev, fg_out;
+  id<MTLFence> fg_fence;
+  MTLPixelFormat fg_key_color = MTLPixelFormatInvalid, fg_key_depth = MTLPixelFormatInvalid, fg_key_motion = MTLPixelFormatInvalid;
+  NSUInteger fg_key_in_w = 0, fg_key_in_h = 0, fg_key_out_w = 0, fg_key_out_h = 0;
+  bool fg_have_prev = false;
+  double fg_last = 0, fg_period = 0;   // real-frame period (smoothed), for pacing the real frame
+  uint64_t fg_generated = 0;
 };
+
+// ---- MetalFX frame generation state (one game at a time) ----
+namespace {
+struct FgFrame {
+  id<MTLTexture> depth, motion;
+  d3dmtl_cmd_metalfx_fg_prepare p;
+  uint64_t seq = 0;
+};
+std::mutex fg_lock;
+FgFrame fg_latest;
+uint64_t fg_taken = 0;
+}
+
+void fg_record_impl(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion) {
+  std::lock_guard<std::mutex> g(fg_lock);
+  fg_latest.depth = depth;
+  fg_latest.motion = motion;
+  fg_latest.p = *c;
+  fg_latest.seq++;
+}
+
+static bool fg_take(FgFrame *out) {
+  std::lock_guard<std::mutex> g(fg_lock);
+  if (!fg_latest.seq || fg_latest.seq == fg_taken) return false;
+  fg_taken = fg_latest.seq;
+  *out = fg_latest;
+  return true;
+}
 
 uint32_t bytes_per_pixel(MTLPixelFormat f) {
   switch (f) {
@@ -264,11 +302,189 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   return D3DMTL_OK;
 }
 
+// Draw `tex` into `drawable` (full-screen triangle), in a new render encoder of `cb`.
+static void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable) {
+  MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+  pass.colorAttachments[0].texture = drawable.texture;
+  pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+  [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+  [enc setRenderPipelineState:S->pso];
+  [S->args setTexture:tex.gpuResourceID atIndex:0];
+  [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
+  [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [enc endEncoding];
+}
+
+// Frame generation present: interpolate between the previous and this back buffer with MetalFX,
+// show the generated frame now and the real one half a frame later. Returns false when it cannot
+// (first frame, failure): the caller presents normally.
+static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f) {
+  Device *d = S->device;
+  id<MTLTexture> depth = f.depth, motion = f.motion;
+  const bool reshape = !S->fg || S->fg_key_color != src.pixelFormat || S->fg_key_depth != depth.pixelFormat ||
+                       S->fg_key_motion != motion.pixelFormat || S->fg_key_in_w != depth.width || S->fg_key_in_h != depth.height ||
+                       S->fg_key_out_w != src.width || S->fg_key_out_h != src.height;
+  if (reshape) {
+    MTLFXFrameInterpolatorDescriptor *fd = [MTLFXFrameInterpolatorDescriptor new];
+    fd.colorTextureFormat = src.pixelFormat;
+    fd.outputTextureFormat = src.pixelFormat;
+    fd.depthTextureFormat = depth.pixelFormat;
+    fd.motionTextureFormat = motion.pixelFormat;
+    fd.inputWidth = depth.width;
+    fd.inputHeight = depth.height;
+    fd.outputWidth = src.width;
+    fd.outputHeight = src.height;
+    S->fg = [fd newFrameInterpolatorWithDevice:d->mtl compiler:d->compiler];
+    BERR("MetalFX frame generation: interpolator %lux%lu (depth %lu, motion %lu) -> %lux%lu (colour %lu): %s",
+         (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat, (unsigned long)motion.pixelFormat,
+         (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat, S->fg ? "ok" : "FAILED");
+    S->fg_key_color = src.pixelFormat;
+    S->fg_key_depth = depth.pixelFormat;
+    S->fg_key_motion = motion.pixelFormat;
+    S->fg_key_in_w = depth.width;
+    S->fg_key_in_h = depth.height;
+    S->fg_key_out_w = src.width;
+    S->fg_key_out_h = src.height;
+    if (S->fg_prev) d->remove(S->fg_prev);
+    if (S->fg_out) d->remove(S->fg_out);
+    S->fg_prev = S->fg_out = nil;
+    S->fg_have_prev = false;
+    if (!S->fg) return false;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
+                                                                                height:src.height mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | S->fg.colorTextureUsage |
+               S->fg.outputTextureUsage;
+    S->fg_prev = [d->mtl newTextureWithDescriptor:td];
+    S->fg_out = [d->mtl newTextureWithDescriptor:td];
+    if (!S->fg_prev || !S->fg_out) { S->fg = nil; return false; }
+    d->add(S->fg_prev);
+    d->add(S->fg_out);
+    if (!S->fg_fence) S->fg_fence = [d->mtl newFence];
+    auto missing = [](id<MTLTexture> t, MTLTextureUsage want) { return (t.usage & want) != want; };
+    if (missing(src, S->fg.colorTextureUsage) || missing(depth, S->fg.depthTextureUsage) || missing(motion, S->fg.motionTextureUsage))
+      BERR("MetalFX frame generation: texture usage missing (colour %#lx/%#lx depth %#lx/%#lx motion %#lx/%#lx)",
+           (unsigned long)src.usage, (unsigned long)S->fg.colorTextureUsage, (unsigned long)depth.usage,
+           (unsigned long)S->fg.depthTextureUsage, (unsigned long)motion.usage, (unsigned long)S->fg.motionTextureUsage);
+  }
+  if (!S->fg) return false;
+  d->commit_residency();
+
+  const double now = CACurrentMediaTime();
+  if (S->fg_last > 0) {
+    const double dt = now - S->fg_last;
+    S->fg_period = S->fg_period > 0 ? S->fg_period * 0.8 + dt * 0.2 : dt;
+  }
+  S->fg_last = now;
+
+  std::lock_guard<std::mutex> g(q->lock);
+  auto copy_to_prev = [&](id<MTL4CommandBuffer> cb) {
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [ce copyFromTexture:src toTexture:S->fg_prev];
+    [ce endEncoding];
+  };
+  auto submit = [&](id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, id<CAMetalDrawable> drawable, double after) {
+    [cb endCommandBuffer];
+    if (drawable) [q->mtl waitForDrawable:drawable];
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [q->mtl commit:cbs count:1 options:commit_options(q)];
+    if (drawable) {
+      [q->mtl signalDrawable:drawable];
+      if (after > 0) [drawable presentAfterMinimumDuration:after];
+      else [drawable present];
+    }
+    q->submits++;
+    [q->mtl signalEvent:q->timeline value:q->submits];
+    q->allocators.push_back({alloc, q->submits});
+  };
+
+  if (!S->fg_have_prev) { // first frame: nothing to interpolate from yet
+    id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    copy_to_prev(cb);
+    submit(cb, alloc, nil, 0);
+    S->fg_have_prev = true;
+    return false; // and present this frame normally
+  }
+
+  id<CAMetalDrawable> gen = [S->layer nextDrawable];
+  if (!gen) return false;
+  // 1) the generated frame
+  id<MTL4CommandAllocator> alloc1 = q->acquire_allocator();
+  id<MTL4CommandBuffer> cb1 = [d->mtl newCommandBuffer];
+  [cb1 beginCommandBufferWithAllocator:alloc1];
+  if (id<MTLResidencySet> rs = S->layer.residencySet) [cb1 useResidencySet:rs];
+  {
+    id<MTL4ComputeCommandEncoder> before = [cb1 computeCommandEncoder];
+    [before barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [before updateFence:S->fg_fence afterEncoderStages:MTLStageAll];
+    [before endEncoding];
+  }
+  const d3dmtl_cmd_metalfx_fg_prepare &p = f.p;
+  S->fg.colorTexture = src;
+  S->fg.prevColorTexture = S->fg_prev;
+  S->fg.depthTexture = depth;
+  S->fg.motionTexture = motion;
+  S->fg.outputTexture = S->fg_out;
+  S->fg.motionVectorScaleX = p.mv_scale_x;
+  S->fg.motionVectorScaleY = p.mv_scale_y;
+  S->fg.jitterOffsetX = p.jitter_x;
+  S->fg.jitterOffsetY = p.jitter_y;
+  S->fg.deltaTime = p.frame_time_ms > 0 ? p.frame_time_ms / 1000.0f : (float)S->fg_period;
+  S->fg.nearPlane = p.near_plane;
+  S->fg.farPlane = p.far_plane;
+  S->fg.fieldOfView = p.fov_y * 57.29578f;
+  S->fg.aspectRatio = (float)src.width / (float)src.height;
+  S->fg.shouldResetHistory = (p.flags & D3DMTL_MFX_RESET) != 0;
+  if (p.render_w && p.render_w <= depth.width) S->fg.contentWidth = p.render_w;
+  if (p.render_h && p.render_h <= depth.height) S->fg.contentHeight = p.render_h;
+  S->fg.fence = S->fg_fence;
+  [S->fg encodeToCommandBuffer:cb1];
+  blit_to_drawable(S, cb1, S->fg_out, gen);
+  submit(cb1, alloc1, gen, 0);
+  S->fg_generated++;
+
+  // 2) the real frame, half a frame later; then it becomes the previous colour
+  id<CAMetalDrawable> real = [S->layer nextDrawable];
+  id<MTL4CommandAllocator> alloc2 = q->acquire_allocator();
+  id<MTL4CommandBuffer> cb2 = [d->mtl newCommandBuffer];
+  [cb2 beginCommandBufferWithAllocator:alloc2];
+  if (id<MTLResidencySet> rs = S->layer.residencySet) [cb2 useResidencySet:rs];
+  if (real) blit_to_drawable(S, cb2, src, real);
+  copy_to_prev(cb2);
+  submit(cb2, alloc2, real, std::min(S->fg_period * 0.5, 0.05));
+  S->presents++;
+  S->fps_n += 2; // displayed frames
+  {
+    const double t = CACurrentMediaTime();
+    if (S->fps_t0 == 0) S->fps_t0 = t;
+    if (t - S->fps_t0 >= 5.0) {
+      BLOG("fps: %.1f displayed with MetalFX frame generation (%.1f rendered; %llu generated so far)", S->fps_n / (t - S->fps_t0),
+           S->fps_n / 2.0 / (t - S->fps_t0), (unsigned long long)S->fg_generated);
+      S->fps_t0 = t;
+      S->fps_n = 0;
+    }
+  }
+  return true;
+}
+
 uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
   Queue *q = que(a->queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(a->texture);
   S->layer.displaySyncEnabled = a->sync_interval > 0;
+
+  // MetalFX frame generation: a prepare arrived since the last present and FG is on.
+  FgFrame fgf;
+  const bool fg_on = fg_take(&fgf) && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
+  if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
+  if (fg_on && fg_present(S, q, src, fgf)) return D3DMTL_OK;
+  if (!fg_on) S->fg_have_prev = false;
 
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
   if (!drawable) {
@@ -455,5 +671,7 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   }
   return D3DMTL_OK;
 }
+
+void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion) { fg_record_impl(c, depth, motion); }
 
 } // namespace d3d12mtl::backend

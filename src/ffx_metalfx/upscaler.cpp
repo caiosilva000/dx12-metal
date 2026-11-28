@@ -9,6 +9,7 @@
 // d3d12mtl the dispatch fails.
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_6.h>
 
 #include <cmath>
 #include <cstdarg>
@@ -80,11 +81,67 @@ enum : uint32_t {
 constexpr uint64_t kVersionId = (3u << 22) | (1u << 12) | 5u;
 const char *const kVersionName = "3.1.5 (MetalFX)";
 
+enum class Kind { Upscale, FrameGen, SwapChain };
 struct Context {
   uint32_t magic = 0x4d465858; // "XXFM"
+  Kind kind = Kind::Upscale;
   uint32_t flags = 0;
   Dims max_render{}, max_upscale{};
+  bool fg_enabled = false;   // frame generation: the latest ffxConfigure's frameGenerationEnabled
+  uint64_t prepares = 0;
 };
+
+// ---- frame generation (FidelityFX SDK ffx_framegeneration.h / ffx_api_framegeneration_dx12.h) ----
+constexpr uint64_t kCreateFg = 0x20001, kConfigureFg = 0x20002, kDispatchFg = 0x20003, kDispatchFgPrepare = 0x20004,
+                   kQueryFgMem = 0x20007,
+                   kDispatchFgPrepareV2 = 0x2000c, kQueryFgMem2 = 0x2000b;
+constexpr uint64_t kSwapWrap = 0x30001, kSwapQueryCmdList = 0x30003, kSwapQueryTexture = 0x30004,
+                   kSwapNew = 0x30005, kSwapForHwnd = 0x30006, kSwapWaitPresents = 0x30007,
+                   kSwapQueryMem = 0x30009, kSwapQueryMem2 = 0x3000a;
+constexpr uint64_t kVersionFg = (3u << 22) | (1u << 12) | 5u;
+const char *const kVersionFgName = "3.1.5 (MetalFX frame interpolation)";
+
+struct CreateFg { ffxApiHeader header; uint32_t flags; Dims displaySize, maxRenderSize; uint32_t backBufferFormat; };
+struct ConfigureFg {
+  ffxApiHeader header;
+  void *swapChain;
+  void *presentCallback, *presentCallbackUserContext, *frameGenerationCallback, *frameGenerationCallbackUserContext;
+  bool frameGenerationEnabled, allowAsyncWorkloads;
+  Resource HUDLessColor;
+  uint32_t flags;
+  bool onlyPresentGenerated;
+  int32_t generationRect[4];
+  uint64_t frameID;
+};
+struct PrepareFg { // ffxDispatchDescFrameGenerationPrepare and ...PrepareV2 (same prefix)
+  ffxApiHeader header;
+  uint64_t frameID;
+  uint32_t flags;
+  void *commandList;
+  Dims renderSize;
+  Coords jitterOffset, motionVectorScale;
+  float frameTimeDelta;
+  bool reset;
+  float cameraNear, cameraFar, cameraFovAngleVertical, viewSpaceToMetersFactor;
+  Resource depth, motionVectors;
+};
+struct SwapWrap { ffxApiHeader header; IDXGISwapChain4 **swapchain; ID3D12CommandQueue *gameQueue; };
+struct SwapNew { ffxApiHeader header; IDXGISwapChain4 **swapchain; DXGI_SWAP_CHAIN_DESC *desc; IDXGIFactory *dxgiFactory; ID3D12CommandQueue *gameQueue; };
+struct SwapForHwnd {
+  ffxApiHeader header;
+  IDXGISwapChain4 **swapchain;
+  HWND hwnd;
+  DXGI_SWAP_CHAIN_DESC1 *desc;
+  DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreenDesc;
+  IDXGIFactory *dxgiFactory;
+  ID3D12CommandQueue *gameQueue;
+};
+struct QueryCmdList { ffxApiHeader header; void **pOutCommandList; };
+struct QueryTexture { ffxApiHeader header; Resource *pOutTexture; };
+enum : uint32_t { FG_ENABLE_DEPTH_INVERTED = 1u << 3 };
+
+// Frame generation is on while the game says so (one FG context per process in practice).
+bool g_fg_enabled = false;
 
 void log(const char *fmt, ...) {
   static int n;
@@ -129,6 +186,15 @@ uint32_t query_one(Context *c, ffxApiHeader *h) {
   switch (h->type) {
   case kQueryGetVersions: {
     auto *q = reinterpret_cast<QueryVersions *>(h);
+    if (q->createDescType == kCreateFg || q->createDescType == kSwapWrap || q->createDescType == kSwapNew ||
+        q->createDescType == kSwapForHwnd) {
+      if (q->outputCount) {
+        if (q->versionIds && *q->outputCount >= 1) q->versionIds[0] = kVersionFg;
+        if (q->versionNames && *q->outputCount >= 1) q->versionNames[0] = kVersionFgName;
+        *q->outputCount = 1;
+      }
+      return RET_OK;
+    }
     if (q->createDescType != kCreateUpscale) {
       if (q->outputCount) *q->outputCount = 0;
       return RET_OK;
@@ -192,6 +258,29 @@ uint32_t query_one(Context *c, ffxApiHeader *h) {
     q->optional = 8 | 16 | 32;
     return RET_OK;
   }
+  case kQueryFgMem: case kSwapQueryMem: {
+    auto *q = reinterpret_cast<QueryMem *>(h);
+    if (q->usage) *q->usage = {};
+    return RET_OK;
+  }
+  case kQueryFgMem2: case kSwapQueryMem2: {
+    // ...V2 structs end with the output pointer; clear what it points to.
+    MemUsage **out = reinterpret_cast<MemUsage **>(reinterpret_cast<uint8_t *>(h) +
+                                                   (h->type == kQueryFgMem2 ? 8 + 8 + 8 + 8 + 8 + 4 + 4 + 4 + 4 : 8 + 8 + 8 + 8 + 4 + 4 + 8 + 4 + 4));
+    if (*out) **out = {};
+    return RET_OK;
+  }
+  case kSwapQueryCmdList: {
+    auto *q = reinterpret_cast<QueryCmdList *>(h);
+    if (q->pOutCommandList) *q->pOutCommandList = nullptr;
+    log("query: the frame generation swap chain's interpolation command list (not provided: MetalFX interpolates at present)");
+    return RET_ERROR;
+  }
+  case kSwapQueryTexture: {
+    auto *q = reinterpret_cast<QueryTexture *>(h);
+    if (q->pOutTexture) *q->pOutTexture = {};
+    return RET_OK;
+  }
   default:
     log("query: unknown desc type %#llx", (unsigned long long)h->type);
     return RET_UNKNOWN_DESCTYPE;
@@ -247,6 +336,33 @@ uint32_t dispatch_upscale(Context *c, const DispatchUpscale *d) {
   return SUCCEEDED(list->SetPrivateData(record, sizeof(p), &p)) ? RET_OK : RET_ERROR;
 }
 
+uint32_t dispatch_fg_prepare(Context *c, const PrepareFg *p) {
+  auto *list = static_cast<ID3D12GraphicsCommandList *>(p->commandList);
+  if (!list || !p->depth.resource || !p->motionVectors.resource) return RET_PARAMETER;
+  if (!is_d3d12mtl(list)) return RET_ERROR;
+  d3dmtl_metalfx_fg_params f = {};
+  f.version = D3DMTL_METALFX_VERSION;
+  f.flags = (g_fg_enabled ? D3DMTL_MFX_FG_ENABLED : 0) | (p->reset ? D3DMTL_MFX_RESET : 0) |
+            ((c->flags & FG_ENABLE_DEPTH_INVERTED) ? D3DMTL_MFX_DEPTH_REVERSED : 0);
+  f.depth = static_cast<ID3D12Resource *>(p->depth.resource);
+  f.motion = static_cast<ID3D12Resource *>(p->motionVectors.resource);
+  f.render_w = p->renderSize.width;
+  f.render_h = p->renderSize.height;
+  f.jitter_x = p->jitterOffset.x;
+  f.jitter_y = p->jitterOffset.y;
+  f.mv_scale_x = p->motionVectorScale.x;
+  f.mv_scale_y = p->motionVectorScale.y;
+  f.frame_time_ms = p->frameTimeDelta;
+  f.near_plane = p->cameraNear;
+  f.far_plane = p->cameraFar;
+  f.fov_y = p->cameraFovAngleVertical;
+  if (c->prepares++ == 0)
+    log("frame generation: first prepare, render %ux%u, mv scale %.1f %.1f, near %.2f far %.1f fov %.3f, enabled %d",
+        f.render_w, f.render_h, f.mv_scale_x, f.mv_scale_y, f.near_plane, f.far_plane, f.fov_y, (int)g_fg_enabled);
+  static const GUID fg = D3DMTL_METALFX_FG_GUID_INIT;
+  return SUCCEEDED(list->SetPrivateData(fg, sizeof(f), &f)) ? RET_OK : RET_ERROR;
+}
+
 } // namespace
 
 extern "C" {
@@ -255,7 +371,44 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
   if (!context) return RET_PARAMETER;
   Context *c = nullptr;
   for (ffxApiHeader *h = desc; h; h = h->pNext) {
-    if (h->type == kCreateUpscale) {
+    if (h->type == kCreateFg) {
+      auto *f = reinterpret_cast<CreateFg *>(h);
+      c = new Context;
+      c->kind = Kind::FrameGen;
+      c->flags = f->flags;
+      log("create: frame generation, flags %#x, display %ux%u, max render %ux%u, back buffer format %u", f->flags,
+          f->displaySize.width, f->displaySize.height, f->maxRenderSize.width, f->maxRenderSize.height, f->backBufferFormat);
+    } else if (h->type == kSwapWrap) {
+      // Our swap chain does the frame generation itself: the game keeps presenting with its own.
+      auto *w = reinterpret_cast<SwapWrap *>(h);
+      c = new Context;
+      c->kind = Kind::SwapChain;
+      log("create: frame generation swap chain (wrap %p)", w->swapchain ? (void *)*w->swapchain : nullptr);
+    } else if (h->type == kSwapNew) {
+      auto *n = reinterpret_cast<SwapNew *>(h);
+      IDXGISwapChain *sc = nullptr;
+      if (!n->dxgiFactory || !n->swapchain || FAILED(n->dxgiFactory->CreateSwapChain(n->gameQueue, n->desc, &sc))) return RET_ERROR;
+      HRESULT hr = sc->QueryInterface(__uuidof(IDXGISwapChain4), (void **)n->swapchain);
+      sc->Release();
+      if (FAILED(hr)) return RET_ERROR;
+      c = new Context;
+      c->kind = Kind::SwapChain;
+      log("create: frame generation swap chain (new)");
+    } else if (h->type == kSwapForHwnd) {
+      auto *n = reinterpret_cast<SwapForHwnd *>(h);
+      IDXGIFactory2 *f2 = nullptr;
+      if (!n->dxgiFactory || !n->swapchain || FAILED(n->dxgiFactory->QueryInterface(__uuidof(IDXGIFactory2), (void **)&f2))) return RET_ERROR;
+      IDXGISwapChain1 *sc = nullptr;
+      HRESULT hr = f2->CreateSwapChainForHwnd(n->gameQueue, n->hwnd, n->desc, n->fullscreenDesc, nullptr, &sc);
+      f2->Release();
+      if (FAILED(hr)) return RET_ERROR;
+      hr = sc->QueryInterface(__uuidof(IDXGISwapChain4), (void **)n->swapchain);
+      sc->Release();
+      if (FAILED(hr)) return RET_ERROR;
+      c = new Context;
+      c->kind = Kind::SwapChain;
+      log("create: frame generation swap chain (for HWND)");
+    } else if (h->type == kCreateUpscale) {
       auto *u = reinterpret_cast<CreateUpscale *>(h);
       c = new Context;
       c->flags = u->flags;
@@ -281,7 +434,17 @@ __declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAlloca
   return RET_OK;
 }
 
-__declspec(dllexport) uint32_t ffxConfigure(void **, const ffxApiHeader *) { return RET_OK; }
+__declspec(dllexport) uint32_t ffxConfigure(void **context, const ffxApiHeader *desc) {
+  for (const ffxApiHeader *h = desc; h; h = h->pNext) {
+    if (h->type == kConfigureFg) {
+      auto *f = reinterpret_cast<const ConfigureFg *>(h);
+      if (f->frameGenerationEnabled != g_fg_enabled)
+        log("configure: frame generation %s", f->frameGenerationEnabled ? "on (MetalFX)" : "off");
+      g_fg_enabled = f->frameGenerationEnabled;
+    }
+  }
+  return RET_OK;
+}
 
 __declspec(dllexport) uint32_t ffxQuery(void **context, ffxApiHeader *desc) {
   Context *c = ctx_of(context);
@@ -299,6 +462,9 @@ __declspec(dllexport) uint32_t ffxDispatch(void **context, const ffxApiHeader *d
   switch (desc->type) {
   case kDispatchUpscale: return dispatch_upscale(c, reinterpret_cast<const DispatchUpscale *>(desc));
   case kDispatchReactiveMask: return RET_OK; // MetalFX makes no use of it
+  case kDispatchFgPrepare: case kDispatchFgPrepareV2: return dispatch_fg_prepare(c, reinterpret_cast<const PrepareFg *>(desc));
+  case kDispatchFg: return RET_OK;         // generation happens at present, in d3d12mtl's swap chain
+  case kSwapWaitPresents: return RET_OK;
   default:
     log("dispatch: unknown desc type %#llx", (unsigned long long)desc->type);
     return RET_UNKNOWN_DESCTYPE;

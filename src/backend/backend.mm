@@ -646,6 +646,11 @@ private:
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
+    case D3DMTL_CMD_METALFX_FG_PREPARE: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
+      fg_record(c, borrow<id<MTLTexture>>(c->depth), borrow<id<MTLTexture>>(c->motion));
+      break;
+    }
     default:
       BERR("unknown command op %u", h->op);
       break;

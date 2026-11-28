@@ -27,3 +27,16 @@ struct d3dmtl_metalfx_params {
   float mv_scale_x, mv_scale_y;  /* motion vectors -> pixels */
   float pre_exposure;
 };
+
+/* Frame generation: list->SetPrivateData(D3DMTL_METALFX_FG_GUID, sizeof(struct d3dmtl_metalfx_fg_params), &params)
+ * once per frame (the FFX "prepare" dispatch). */
+/* {6d4e2f93-3b7a-4c55-9e1d-0a8f3c2b7d10} */
+#define D3DMTL_METALFX_FG_GUID_INIT {0x6d4e2f93, 0x3b7a, 0x4c55, {0x9e, 0x1d, 0x0a, 0x8f, 0x3c, 0x2b, 0x7d, 0x10}}
+struct d3dmtl_metalfx_fg_params {
+  uint32_t version;              /* D3DMTL_METALFX_VERSION */
+  uint32_t flags;                /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED, D3DMTL_MFX_FG_ENABLED */
+  struct ID3D12Resource *depth, *motion;
+  uint32_t render_w, render_h;
+  float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
+  float frame_time_ms, near_plane, far_plane, fov_y; /* fov in radians */
+};

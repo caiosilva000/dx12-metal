@@ -28,7 +28,7 @@ verb=${1:-}; shift || true
 #   -dxm-no-fsync                        Wine's fsync off (Protium turns it on: shared-memory
 #                                        events/semaphores/mutexes, the macOS counterpart of msync)
 #   -dxm-fsync-stats[=<s>]               log how threads sleep and wake every <s> seconds (10)
-#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, MTL_* or WINE_FSYNC_* variable
+#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, MTL_*, WINE_FSYNC_* or FEX_* variable
 #   -dxm-print                           print the result in steam-tool.log and do not start the game
 dxm_print=0
 args=()
@@ -57,8 +57,8 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|MTL_*|WINE_FSYNC_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
-                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, MTL_*, WINE_FSYNC_*)" >&2 ;;
+                D3D12MTL_*|D3D12METAL_*|MTL_*|WINE_FSYNC_*|FEX_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, MTL_*, WINE_FSYNC_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
         -dxm-*) echo "unknown launch flag $a" >&2 ;;
@@ -189,14 +189,19 @@ case $verb in
         # upscale with MetalFX's temporal scaler (src/ffx_metalfx). The game's own file is kept
         # as .orig and put back when the option is off.
         if [ "$mode" = dx12 ] && [ -n "${ue_exe:-}" ]; then
-            ffx="$(dirname "$ue_exe")/amd_fidelityfx_upscaler_dx12.dll"
+            # Every FidelityFX API DLL of the game (FSR 3.1/4 upscaler, frame generation, or the
+            # single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced by ours: upscaling with MetalFX's
+            # temporal scaler, frame generation with MetalFX's frame interpolator.
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
-            if [ "${D3D12METAL_METALFX:-0}" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
-                LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
-                cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
-            elif [ -f "$ffx.orig" ]; then
-                mv -f "$ffx.orig" "$ffx"
-            fi
+            for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
+                ffx="$(dirname "$ue_exe")/$name"
+                if [ "${D3D12METAL_METALFX:-0}" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
+                    LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
+                    cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
+                elif [ -f "$ffx.orig" ]; then
+                    mv -f "$ffx.orig" "$ffx"
+                fi
+            done
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
