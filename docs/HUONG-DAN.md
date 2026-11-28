@@ -1,80 +1,87 @@
 # Hướng dẫn chơi game Steam bằng dx12-metal (tiếng Việt)
 
-## Đã làm sẵn cho bạn
+dx12-metal thay `d3d12.dll`/`dxgi.dll` của Wine: game Windows dùng Direct3D 12 sẽ chạy thẳng
+trên **Metal 4** của Mac. Tài liệu kỹ thuật đầy đủ (tiếng Anh): [README.md](../README.md).
 
-- Hai "công cụ tương thích" (Steam Play tool) đã được cài vào Steam (không cần quyền admin):
-  - **Metal via Direct3D 11 (DXMT, stable)**: chế độ **ổn định**. Game chạy bằng Direct3D 11 → Metal.
-    Expedition 33 chạy được, không văng (khoảng 9–10 khung hình/giây, cấu hình Low, 1728×1117).
-  - **D3D12 -> Metal 4 (dx12-metal, experimental)**: lớp D3D12 → Metal 4 của chúng ta. **Còn thử
-    nghiệm**: Expedition 33 đã chạy 5 phút không văng (công cụ tự thêm `-rdgtransientallocator=0`
-    cho game Unreal). Một số shader Nanite bị bỏ qua nên hình có thể thiếu chi tiết; chưa ai
-    nhìn tận mắt hình ảnh ở chế độ này.
-- Cài đặt đồ hoạ của Expedition 33 đã được hạ xuống Low, cửa sổ 1728×1117 (bản cũ được lưu
-  thành `GameUserSettings.ini.bak`).
+## Cài đặt (làm một lần)
 
-## Cách chơi (làm một lần)
+1. Build và cài layer vào bản sao runtime của Protium (xem phần *Building* trong README):
+   ```bash
+   cd ~/dx12-metal && make -f x64.mk install
+   ```
+2. Cài hai "công cụ tương thích" (Steam Play tool) vào Steam, không cần quyền admin:
+   ```bash
+   ~/dx12-metal/tools/install_steam_tool.sh
+   ```
+   - **D3D12 -> Metal 4 (dx12-metal, experimental)**: lớp D3D12 → Metal 4 của dự án này. Đây
+     là lựa chọn nên dùng.
+   - **Metal via Direct3D 11 (DXMT, stable)**: runtime của Protium, game chạy bằng Direct3D 11.
+     Chỉ dùng dự phòng cho game nào không chạy được bằng D3D12.
+3. **Thoát Steam hoàn toàn rồi mở lại.**
+4. Trong Thư viện: chuột phải vào game → **Properties** → **Compatibility** → tích **Force the
+   use of a specific Steam Play compatibility tool** → chọn **D3D12 -> Metal 4**.
+5. Bấm **Play**. Lần đầu rất lâu (vài phút, CPU chạy hết công suất) vì phải dịch hàng chục nghìn
+   shader. Những lần sau shader được lấy từ cache nên vào game nhanh.
 
-1. **Thoát Steam hoàn toàn** rồi mở lại **theo cách bạn vẫn mở để dùng NotProton** (NotProton
-   cần được bật thì Steam mới hiện mục Compatibility cho game Windows).
-2. Trong Thư viện (Library): chuột phải **Clair Obscur: Expedition 33** → **Properties** →
-   **Compatibility**.
-3. Tích **Force the use of a specific Steam Play compatibility tool** và chọn
-   **Metal via Direct3D 11 (DXMT, stable)**.
-4. Bấm **Play**. Lần đầu sẽ chậm hơn (dựng prefix, biên dịch shader).
+## Game đã thử (MacBook Pro M1 Pro 16 GB)
 
-Muốn thử lớp DX12 của chúng ta thì chọn **D3D12 -> Metal 4 (dx12-metal, experimental)** ở bước 3.
+| Game | Kết quả |
+|---|---|
+| Clair Obscur: Expedition 33 | Chơi được. Cấu hình Low, cửa sổ 1728×1117, MetalFX: **35–40 fps** ở cảnh thoáng, **~13 fps** ở cảnh rất nhiều cây (nhà kính). |
+| Lies of P | Chơi được. **27–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
+
+## Tuỳ chọn (file `d3d12-metal.conf`)
+
+File: `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`.
+Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ nguyên khi cài lại công cụ.
+
+| Tuỳ chọn | Tác dụng |
+|---|---|
+| `D3D12METAL_METALFX=1` | **Đang bật.** Thay bộ upscale FSR của game (game dùng AMD FidelityFX như Expedition 33) bằng **MetalFX** của Apple. Nhanh hơn khoảng 10%, hình nét. File gốc của game được giữ thành `.orig` và được trả lại khi bạn tắt tuỳ chọn. |
+| `D3D12METAL_NANITE=1` | Bật Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), nhưng **chưa ổn định**: khoảng một nửa số lần bị treo hoặc thoát khi đang tải. |
+| `D3D12METAL_FAST_SHADOWS=1` | Bóng đổ CSM nhẹ hơn. Nên đi kèm Nanite. Không có Nanite thì chỉ nhanh hơn ~6% và mất một số bóng. |
+| `D3D12METAL_SSGI_VOXEL=1` | Thử nghiệm: thay GI màn hình của UE5 bằng GI voxel. Tốc độ và hình gần như như cũ. |
+| `D3D12METAL_HUD=1` | Hiện HUD hiệu năng của Metal (fps, thời gian GPU, bộ nhớ). |
+| `D3D12METAL_RETINA=1` | Cho game độ phân giải Retina thật (nhiều gấp 4 lần pixel, chậm hơn nhiều). |
+| `export D3D12MTL_RAM_PERCENT=70` | Giới hạn bộ nhớ đồ hoạ theo % RAM (mặc định 80). |
 
 ## Nếu có lỗi
 
-- **"OS Error 260"** khi bấm Play: game đang có Launch Options dạng `TÊN=giá_trị ... %command%`
-  (ví dụ `MTL_HUD_ENABLED=1 WINEMSYNC=1 %command%`). Steam trên Mac không chạy được kiểu đó với
-  công cụ của chúng ta. Vào Properties → General → **Launch Options** và **xoá trống** ô đó.
-  Muốn bật HUD của Metal thì thêm dòng `D3D12METAL_HUD=1` vào file
-  `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`.
+- **"OS Error 260"** khi bấm Play: ô **Launch Options** của game có dạng `TÊN=giá_trị ...
+  %command%`. Steam trên Mac không chạy được kiểu đó với công cụ này. Hãy xoá trống ô đó và đặt
+  tuỳ chọn trong `d3d12-metal.conf`.
+- **Nhật ký (log):**
+  - `~/projects/protium-release/logs/<appid>.log` (Expedition 33 là 1903340, Lies of P là 1627720).
+    Dòng `fps:` cho biết tốc độ, dòng `GPU error` báo lỗi đồ hoạ.
+  - `~/projects/protium-release/logs/steam-tool.log`.
+- **Tóm tắt lỗi và báo cáo crash** của game Unreal:
+  ```bash
+  ~/dx12-metal/tools/game_status.sh 1903340
+  ```
+- **Chạy thử không cần bấm Play** (Steam vẫn phải đang mở và đăng nhập):
+  ```bash
+  ~/dx12-metal/tools/run_game.sh 1903340
+  ```
+- **Cài lại công cụ** (ví dụ sau khi Steam cập nhật):
+  ```bash
+  ~/dx12-metal/tools/install_steam_tool.sh
+  ```
 
-- Nhật ký (log): `~/projects/protium-release/logs/1903340.log` và
-  `~/projects/protium-release/logs/steam-tool.log`.
-- Cài lại các công cụ (ví dụ sau khi Steam cập nhật):
+## Thiết lập Unreal tự động
 
-```bash
-~/dx12-metal/tools/install_steam_tool.sh
-```
+Mỗi lần bấm Play, công cụ ghi vài dòng vào `Engine.ini` của game trong prefix riêng
+(`.../AppData/Local/<TênDựÁn>/Saved/Config/Windows/Engine.ini`, mục `[SystemSettings]`):
 
-- Chạy thử không cần Steam bấm Play (Steam vẫn phải đang mở và đăng nhập):
+- mật độ cỏ cây;
+- GI và phản chiếu dạng màn hình;
+- morph target tính bằng CPU;
+- bộ nhớ Nanite và virtual texture nhỏ hơn trên máy 16 GB.
 
-```bash
-~/dx12-metal/tools/run_game.sh 1903340
-```
+Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn được giữ nguyên.
 
-## Bộ nhớ (RAM)
+## Giới hạn hiện tại
 
-- Mặc định game được giữ quanh **80% RAM** của máy (bộ nhớ đồ hoạ tự co lại khi game dùng nhiều).
-  Đổi tỉ lệ bằng biến `D3D12MTL_RAM_PERCENT` (ví dụ 70), đặt trong file
-  `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`
-  dưới dạng `export D3D12MTL_RAM_PERCENT=70`.
-
-## Thiết lập Unreal tự động (game UE như Expedition 33)
-
-Mỗi lần bấm Play, công cụ tự ghi vài dòng vào `Engine.ini` của game trong prefix riêng
-(`.../AppData/Local/<TênDựÁn>/Saved/Config/Windows/Engine.ini`, mục `[SystemSettings]`).
-Nếu bạn đã tự đặt cùng biến đó thì giá trị của bạn được giữ nguyên.
-
-- `r.PostProcessing.PreferCompute=1` và `r.LUT.UpdateEveryFrame=1`: sửa lỗi **màn hình đen khi
-  vào game** (bảng màu LUT của UE cần geometry shader, lớp DX12 chưa hỗ trợ).
-- `r.Bloom.CacheKernel=0`, `r.Bloom.AsyncCompute=0`: tránh lỗi bloom loá trắng thỉnh thoảng gặp.
-- `r.RDG.AsyncCompute=0`: tránh lỗi Lumen phủ hoa văn ô vuông và ám màu.
-- `r.DynamicGlobalIlluminationMethod=0`, `r.ReflectionMethod=2` (chỉ trên chip M1): tắt Lumen (game vẫn bật Lumen kể cả ở Low); ở Low 1080p native tăng từ 13,9 lên 23,7 FPS.
-- `r.Nanite=0` (chỉ trên chip M1): M1 không vẽ được Nanite, nên tắt đi để hiện địa hình đang bị thiếu.
-- `r.Shadow.Virtual.MaxPhysicalPages=2048`, `r.Streaming.PoolSize=1500` (máy 16 GB RAM trở xuống):
-  bớt khoảng 1,3 GB bộ nhớ đồ hoạ.
-
-Muốn giảm RAM thêm: trong game vào **Settings → Graphics**, hạ Texture, Shadows, Global
-Illumination xuống Medium hoặc Low. Phần lớn RAM còn lại (khoảng 7–8 GB) là bộ nhớ CPU của chính
-game, lớp đồ hoạ không giảm được phần đó.
-
-## Lưu ý
-
-- Máy M1 không có phép toán nguyên tử 64-bit trên GPU, thứ mà Nanite của Unreal Engine 5 cần.
-  Vì vậy chế độ DX12 phải bỏ qua một số shader, và đây là lý do chính khiến nó chưa ổn định.
-- Prefix (ổ C: ảo) của game nằm riêng ở `~/projects/protium-release/compatdata/1903340`,
-  không đụng tới dữ liệu của NotProton.
+- Chưa có ray tracing (DXR).
+- Nanite trên M1 chỉ chạy qua giả lập và chưa ổn định. Từ M2 trở lên GPU có sẵn atomic 64-bit.
+- Video cắt cảnh có thể bị màu tím: FFmpeg của Protium thiếu bộ giải mã H.264.
+- Frame generation của Expedition 33 chưa bật được. Của Lies of P thì chạy được.

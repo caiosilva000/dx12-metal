@@ -60,14 +60,18 @@ struct Dxc {
   std::string error;
 };
 
-Dxc &dxc() {
-  static Dxc d;
+// DxcCreateInstance of the library found once; each thread then gets its own library, compiler
+// and assembler objects (one shared set behind a lock serialised every shader-compiling thread:
+// a first launch of Lies of P spent ~16 minutes of CPU there).
+CreateFn dxc_create(std::string *error) {
+  static CreateFn create = nullptr;
+  static std::string err;
   static std::once_flag once;
   std::call_once(once, [] {
     std::vector<std::string> paths;
     if (const char *e = getenv("D3D12MTL_DXCOMPILER_PATH")) paths.push_back(e);
     Dl_info info;
-    if (dladdr((const void *)&dxc, &info) && info.dli_fname) {
+    if (dladdr((const void *)&dxc_create, &info) && info.dli_fname) {
       std::string self = info.dli_fname;
       paths.push_back(self.substr(0, self.rfind('/') + 1) + "libdxcompiler.dylib");
     }
@@ -75,13 +79,26 @@ Dxc &dxc() {
     for (auto &p : paths) {
       void *lib = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL);
       if (!lib) continue;
-      auto create = (CreateFn)dlsym(lib, "DxcCreateInstance");
-      if (create && create(kClsidLibrary, kIidLibrary, &d.library) >= 0 &&
-          create(kClsidCompiler, kIidCompiler, &d.compiler) >= 0 && create(kClsidAssembler, kIidAssembler, &d.assembler) >= 0)
-        return;
+      if ((create = (CreateFn)dlsym(lib, "DxcCreateInstance"))) return;
     }
-    d.error = "libdxcompiler.dylib not found or incomplete";
+    err = "libdxcompiler.dylib not found or incomplete";
   });
+  if (error) *error = err;
+  return create;
+}
+
+Dxc &dxc() {
+  thread_local Dxc d;
+  thread_local bool tried = false;
+  if (!tried) {
+    tried = true;
+    CreateFn create = dxc_create(&d.error);
+    if (create && !(create(kClsidLibrary, kIidLibrary, &d.library) >= 0 && create(kClsidCompiler, kIidCompiler, &d.compiler) >= 0 &&
+                    create(kClsidAssembler, kIidAssembler, &d.assembler) >= 0)) {
+      d.library = nullptr;
+      d.error = "libdxcompiler.dylib: DxcCreateInstance failed";
+    }
+  }
   return d;
 }
 
@@ -488,7 +505,6 @@ static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, 
   *replaced = 0;
   Dxc &d = dxc();
   if (!d.library) { err = d.error; return false; }
-  std::lock_guard<std::mutex> g(d.lock);
   void *src = nullptr, *text = nullptr, *src_text = nullptr, *result = nullptr, *container = nullptr;
   bool ok = false;
   do {
@@ -547,7 +563,6 @@ static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, 
 bool dxil_disassemble(const void *code, size_t size, std::string *out) {
   Dxc &d = dxc();
   if (!d.library) return false;
-  std::lock_guard<std::mutex> g(d.lock);
   void *src = nullptr, *text = nullptr;
   bool ok = false;
   if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, code, (uint32_t)size, 0, &src) >= 0 &&

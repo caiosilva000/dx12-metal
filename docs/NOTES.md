@@ -1958,3 +1958,72 @@ submit is always the GPU skin cache, ~206-217 ms: SkinCacheUpdateBatchCS plus 2 
   saves.
 - It hooks D3DMetal's MetalFX, not D3D12, so it does not apply to d3d12-metal as is.
 - Not pursued.
+
+## 2026-11-28 — MetalFX upscaling, ExecuteIndirect CPU cost, per-thread DXC, where the busy view's time goes
+
+**MetalFX in place of FSR 3.1** (`D3D12METAL_METALFX=1`, now on in this Mac's Steam tool config):
+- Expedition 33 loads `amd_fidelityfx_upscaler_dx12.dll` from its Binaries folder. The DLL has
+  five exports (`ffxCreateContext`, `ffxDestroyContext`, `ffxConfigure`, `ffxQuery`,
+  `ffxDispatch`).
+- `src/ffx_metalfx/upscaler.cpp` is an x86-64 drop-in built by `x64.mk`. It answers the
+  render-size and jitter queries as FSR does (Halton 2/3, phase count 8·ratio²). It records the
+  upscale with `SetPrivateData(D3DMTL_METALFX_GUID)` on the game's command list
+  (`include/d3d12mtl_metalfx.h`).
+- The backend (`metalfx_upscale`):
+  - keeps one `MTL4FXTemporalScaler` per format and size, with input-content scaling on;
+  - an empty compute encoder waits for all earlier work and updates an `MTLFence`; the scaler's
+    `fence` property makes MetalFX's own encoders wait for it;
+  - our next encoder's queue barrier orders what follows.
+- The Steam tool copies the DLL into the game folder (the original becomes `.orig`, and is put
+  back when the option is off).
+- Expedition 33, same save: 35.4 / 12.7 / 39.6 / 12.9 fps against FSR's 32 / 12.3 / 35.3 / 12.4.
+  Colour format 92, depth 260, motion 65 (RG16Float), output 115. The picture is sharp, with no
+  smearing.
+
+**ExecuteIndirect CPU cost** (`build/m5_drawbench`, 20,000 one-pixel draws):
+
+| | before | after |
+|---|---|---|
+| direct draws | 0.44 µs | 0.44 µs |
+| ExecuteIndirect draws | 4.09 µs | 0.47 µs |
+| native Metal 4 (direct or indirect) | 0.14 µs | |
+
+- The GPU cost per ExecuteIndirect draw was always ~0.25 µs. The rest was CPU:
+  `execute_indirect` searched `hoisted_` linearly for every command, so a pass with n
+  ExecuteIndirect calls cost O(n²). It is now a cursor.
+- All hoisted pre-passes of a pass also run as one 2D dispatch (`ei_prepare_batch`: row = one
+  ExecuteIndirect) instead of one dispatch each.
+- Expedition 33: CPU in submits 21.4 → 15.1 ms per frame. The fps is unchanged, because the
+  game is GPU-bound.
+
+**DXC per thread:**
+- The typed-offset rewrite made every shader with a typed buffer go through DXC, behind one
+  mutex. Lies of P's first launch after the cache key changed spent 971 s of CPU on 5,233
+  shaders and did not reach the menu within the test.
+- `dxc()` now gives each thread its own library, compiler and assembler (`DxcCreateInstance`
+  found once). Next run: 9,646 shaders in 614 s of CPU (64 ms each instead of 186 ms), spread
+  over all cores.
+- The third run took everything from the cache: 26.8 fps at the test spot, 0 GPU errors.
+
+**Where the busy view's time goes** (Expedition 33 looking into the greenhouse, ~77 ms per frame,
+GPU-bound):
+- Render scale 59 % → 33 % (Ultra Performance): +6 %.
+- Cascaded shadows instead of virtual shadow maps: +2 % (+6 % in the light views), but the
+  glass-house shadows on the floor are lost. Not enabled.
+- Per-draw GPU overhead is small (benchmark above), so the time is real geometry: Nanite fallback
+  meshes.
+- Nanite (emulated) plus cascaded shadows: 17.5 fps here and 24 in the light views.
+- Nanite A/B with and without the typed-offset fix, 2 runs each:
+  - with the fix: one run fine, one froze after the first view;
+  - without it: one run fine apart from a slow-mode view, one froze.
+  - So Nanite freezes or quits about half the time either way. The typed fix is not the cause.
+    Some Nanite frames also show garbage triangles in the sky. Still open.
+
+**Also:**
+- `D3D12MTL_SKIP==NAME` matches an entry name exactly ("CS" would otherwise skip every "MainCS").
+- `tests/m5_drawbench.cpp` is the draw-cost benchmark. It is not part of `make test`.
+- README.md is rewritten for publishing, and docs/HUONG-DAN.md is brought up to date.
+- Retested after all of this:
+  - `make test`, `make -f wine.mk test` and `make -f x64.mk test` all pass;
+  - Expedition 33 runs with MetalFX;
+  - Lies of P runs (after its shader recompile).
