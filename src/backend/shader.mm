@@ -536,7 +536,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
     if (is_dxbc_sm5(dxil, size))
       head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
-    if (atomic64_emulation() && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
+    if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
               (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") + "|"; // 2: raw buffer, 3: branch
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
@@ -563,7 +563,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   }
   // D3D12MTL_ATOMIC64_EMU=1: 64-bit atomics (Nanite) rewritten as 32-bit ones (dxil_patch.cpp).
   std::vector<uint8_t> emulated;
-  if (atomic64_emulation() && dxil_uses_i64_atomics(dxil, size)) {
+  if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) {
     int replaced = 0;
     std::string why;
     if (!dxil_emulate_i64_atomics(dxil, size, &emulated, &replaced, why)) {

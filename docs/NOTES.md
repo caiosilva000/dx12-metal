@@ -4,6 +4,46 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Review of a proposed "UE5 on Apple silicon" optimization plan
+
+A plan the user forwarded, checked item by item against this project and its measurements:
+
+- **CPU translation**
+  - *AOT cache of translated blocks*: already there. FEX's disk cache (`RWCacheDB_*.foz` in the
+    prefix) is active.
+  - *Thunking PhysX/math/SIMD to native*: not applicable. UE5 uses Chaos, linked into the game
+    executable; FEX thunks exist for host libraries (GL/Vulkan on Linux), not for code inside a
+    Windows .exe.
+  - *Hardware TSO*: already on (`FEX_HARDWARE_TSO`, `thread_set_x86_64_compat`).
+  - *Zero copy / everything Shared*: upload and readback heaps are already shared memory.
+    GPU-only resources stay Private on purpose: that allows lossless compression and is faster on
+    the GPU.
+- **Shaders and threads**
+  - *Precompiled binary archive*: MSC output is cached on disk, and Metal caches its GPU
+    binaries. A warm start compiles 4703 pipelines in ~4 s, so an MTL4Archive gains little.
+  - *Pin to P-cores / QoS user-interactive*: tried. Wine threads refuse the QoS change (EPERM);
+    raising the sched priority instead gave no fps change. macOS has no core pinning.
+- **Nanite**
+  - *M2+ native 64-bit atomics*: now done. The emulation applies only to Apple7
+    (`emulate_atomic64`). Apple8+ keeps the shaders' own atomics, and `D3D12MTL_ATOMIC64_EMU=2`
+    forces the emulation. Not testable here (M1).
+  - *SIMD-group pre-reduction, "85 % fewer atomics"*: it helps only when lanes of one SIMD group
+    hit the same pixel at the same time. In Nanite's rasterizers lanes mostly write different
+    pixels. The whole emulation costs ~8.5 ms per frame (17.9 fps vs 21.2 with atomics removed),
+    so no reduction can gain more than that.
+  - *Separate 32-bit depth and id buffers, lock-free*: this is what the emulation already does
+    (high and low words). Two buffers do not remove the race between the depth winner and its id
+    write.
+- **Lumen**
+  - *Software RT*: M1 has no ray-tracing hardware, so Lumen is already software. We use SSGI
+    instead (Lumen 6-27 ms per frame).
+  - *Imageblocks between Nanite and Lumen passes*: not possible from a translation layer. These
+    are separate compute passes; tile memory lives only inside one render pass.
+- **"1-2 ms target"**: not realistic. This view's frame is ~56 ms of GPU work with Nanite and
+  ~30 ms without; the translation layer's own CPU cost is ~4-6 ms per frame on another thread.
+
+---
+
 ## 2026-11-28 — Speeding up the Nanite emulation: what the time is, what helped, what cannot
 
 All runs: Expedition 33, same save and greenhouse view, FSR Quality, `D3D12MTL_ATOMIC64_EMU=1`

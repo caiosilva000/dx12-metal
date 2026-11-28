@@ -387,7 +387,7 @@ bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t
 bool atomic64_emulation() {
   static const bool on = [] {
     const char *v = getenv("D3D12MTL_ATOMIC64_EMU");
-    return v && *v == '1';
+    return v && (*v == '1' || *v == '2');
   }();
   return on;
 }

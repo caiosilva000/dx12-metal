@@ -2153,7 +2153,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   // D3D12MTL_ATOMIC64_EMU=1: a single-level 2D RG32Uint UAV (UE's 64-bit Nanite visibility buffer)
   // lives in a buffer, so the emulated 64-bit atomics (dxil_patch.cpp) can reach its words as a raw
   // buffer. Fixed row pitch of 32768 bytes, which the rewritten shaders assume.
-  if (atomic64_emulation() && a->pixel_format == MTLPixelFormatRG32Uint && (usage & MTLTextureUsageShaderWrite) &&
+  if (emulate_atomic64(d) && a->pixel_format == MTLPixelFormatRG32Uint && (usage & MTLTextureUsageShaderWrite) &&
       a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1 && a->width <= 4096) {
     NSUInteger pitch = 32768; // dxil_patch.cpp kPitchShift
     NSUInteger size = pitch * a->height;

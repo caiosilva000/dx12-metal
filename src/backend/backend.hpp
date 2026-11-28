@@ -217,6 +217,9 @@ using GraphicsPipeline = Pipeline;
 MTL4CommitOptions *commit_options(Queue *q);
 bool trace_sync();
 bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
+// The emulation is for GPUs without 64-bit atomics (Apple7 = M1). Apple8+ (M2 and later) keep the
+// shaders' own 64-bit atomics; D3D12MTL_ATOMIC64_EMU=2 forces the emulation anyway (testing).
+inline bool emulate_atomic64(const struct Device *d);
 bool dxil_uses_i64_atomics(const void *code, size_t size);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
@@ -237,5 +240,10 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a);
 uint32_t swapchain_destroy(d3dmtl_handle_arg *a);
 uint32_t swapchain_resize(d3dmtl_swapchain_resize *a);
 uint32_t swapchain_present(d3dmtl_swapchain_present *a);
+
+inline bool emulate_atomic64(const Device *d) {
+  static const bool force = getenv("D3D12MTL_ATOMIC64_EMU") && getenv("D3D12MTL_ATOMIC64_EMU")[0] == '2';
+  return atomic64_emulation() && (force || d->apple_family < 8);
+}
 
 } // namespace d3d12mtl::backend
