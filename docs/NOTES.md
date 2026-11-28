@@ -20,6 +20,15 @@ New tools for this:
      brings the plants back (`docs/img/e33_foliage_ab.png`: top before, bottom after) at no
      measurable cost (34 fps at the same spot).
    - The Steam tool now sets both for UE5 games on M1.
+1b. **The dense leafy ground cover of the reference shot is still missing.**
+   - `grass.CullDistanceScale=4 foliage.LODDistanceScale=4` changed nothing.
+   - A wider set made the whole frame unlit (silhouettes only) at 8 fps: `r.ViewDistanceScale=3`,
+     `r.StaticMeshLODDistanceScale=0.25`, `r.SkeletalMeshLODBias=-2`, `foliage.MinimumScreenSize`.
+     Do not use it.
+   - Only Nanite-specific placeholders exist (i64 atomics).
+   - The greenhouse ivy leaves are single triangles, the same as the islands below. So the ground
+     cover is most likely Nanite foliage whose fallback mesh has (almost) no triangles. Same cause
+     as item 2.
 2. **Floating islands drawn as big flat triangles.** These are the Nanite **fallback meshes**:
    `r.Nanite=0`, because M1 (Apple7) has no 64-bit atomics. The fallback's detail is baked into
    the game's data, so this is not a layer bug, and it cannot be fixed without Nanite.
