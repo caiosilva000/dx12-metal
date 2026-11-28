@@ -9,6 +9,57 @@ conf="$(dirname "$0")/d3d12-metal.conf"
 [ -f "$conf" ] && . "$conf"
 R=${D3D12METAL_ROOT:-$HOME/projects/protium-release}
 verb=${1:-}; shift || true
+# Launch flags: Steam on macOS cannot start a compatibility tool with "NAME=value %command%"
+# launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
+# switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
+# game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
+#   -dxm-metalfx / -dxm-no-metalfx       MetalFX upscaler (FFX API games) on / off
+#   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
+#   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
+#   -dxm-ssgi-voxel                      experimental voxel GI in place of UE5's SSGI
+#   -dxm-hud / -dxm-no-hud               Metal performance HUD
+#   -dxm-retina                          real Retina pixels
+#   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
+#   -dxm-profile                         GPU profile in the log every 2 s (D3D12MTL_PROFILE=1)
+#   -dxm-profile-ms=<ms>                 and every submit slower than <ms>
+#   -dxm-no-shader-cache                 convert every shader again
+#   -dxm-no-typed-offset                 unaligned typed-buffer fix off (comparisons)
+#   -dxm-skip=<names>                    skip passes by shader entry name (D3D12MTL_SKIP)
+#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_* or MTL_* variable
+#   -dxm-print                           print the result in steam-tool.log and do not start the game
+dxm_print=0
+args=()
+for a in "$@"; do
+    case $a in
+        -dxm-metalfx) D3D12METAL_METALFX=1 ;;
+        -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
+        -dxm-nanite) D3D12METAL_NANITE=1 ;;
+        -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
+        -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
+        -dxm-no-fast-shadows) D3D12METAL_FAST_SHADOWS=0 ;;
+        -dxm-ssgi-voxel) D3D12METAL_SSGI_VOXEL=1 ;;
+        -dxm-no-ssgi-voxel) D3D12METAL_SSGI_VOXEL=0 ;;
+        -dxm-hud) D3D12METAL_HUD=1 ;;
+        -dxm-no-hud) D3D12METAL_HUD=0 ;;
+        -dxm-retina) D3D12METAL_RETINA=1 ;;
+        -dxm-dx11) D3D12METAL_MODE=dx11 ;;
+        -dxm-profile) export D3D12MTL_PROFILE=1 ;;
+        -dxm-profile-ms=*) export D3D12MTL_PROFILE=1 D3D12MTL_PROFILE_MS=${a#*=} ;;
+        -dxm-no-shader-cache) export D3D12MTL_NO_SHADER_CACHE=1 ;;
+        -dxm-no-typed-offset) export D3D12MTL_TYPED_OFFSET=0 ;;
+        -dxm-skip=*) export D3D12MTL_SKIP=${a#*=} ;;
+        -dxm-env:*)
+            kv=${a#-dxm-env:}
+            case ${kv%%=*} in
+                D3D12MTL_*|D3D12METAL_*|MTL_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, MTL_*)" >&2 ;;
+            esac ;;
+        -dxm-print) dxm_print=1 ;;
+        -dxm-*) echo "unknown launch flag $a" >&2 ;;
+        *) args+=("$a") ;;
+    esac
+done
+set -- ${args[@]+"${args[@]}"}
 appid=${SteamAppId:-${SteamGameId:-0}}
 data=$R/compatdata/$appid
 case $verb in
@@ -161,6 +212,13 @@ case $verb in
         # here; shaders that really use them get placeholder pipelines (Apple7 has none).
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+        if [ "$dxm_print" = 1 ]; then
+            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-0} nanite=${D3D12METAL_NANITE:-0}" \
+                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} ssgi_voxel=${D3D12METAL_SSGI_VOXEL:-0} hud=${D3D12METAL_HUD:-0}" \
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL)_' | sort | tr '\n' ' ')"
+              echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+            exit 0
+        fi
         exec "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} ;;
     *) exit 0 ;;
 esac

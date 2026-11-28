@@ -45,11 +45,43 @@ Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ ngu
 | `D3D12METAL_RETINA=1` | Cho game độ phân giải Retina thật (nhiều gấp 4 lần pixel, chậm hơn nhiều). |
 | `export D3D12MTL_RAM_PERCENT=70` | Giới hạn bộ nhớ đồ hoạ theo % RAM (mặc định 80). |
 
+## Bật/tắt tính năng ngay trong Steam (Launch Options)
+
+Steam trên Mac không nhận kiểu `TÊN=giá_trị %command%`, nhưng nhận được tham số đặt **sau**
+`%command%`. Công cụ hiểu các flag bắt đầu bằng `-dxm-`. Chúng chỉ có tác dụng cho lần chạy đó,
+được ưu tiên hơn `d3d12-metal.conf`, và được bỏ đi trước khi chạy game.
+
+Cách dùng: chuột phải vào game → **Properties** → **General** → **Launch Options**, gõ ví dụ:
+
+```
+%command% -dxm-nanite -dxm-fast-shadows -dxm-hud
+```
+
+| Flag | Tác dụng |
+|---|---|
+| `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
+| `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
+| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
+| `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | GI voxel thử nghiệm thay GI màn hình của UE5 |
+| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal |
+| `-dxm-retina` | Độ phân giải Retina thật |
+| `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho dx12-metal |
+| `-dxm-profile` | Ghi thống kê GPU vào log mỗi 2 giây |
+| `-dxm-profile-ms=<ms>` | Ghi thêm mọi lần submit chậm hơn `<ms>` mili giây, kèm tên shader |
+| `-dxm-no-shader-cache` | Dịch lại toàn bộ shader (rất chậm, chỉ để thử nghiệm) |
+| `-dxm-no-typed-offset` | Tắt bản sửa typed buffer (để so sánh) |
+| `-dxm-skip=<tên>` | Bỏ qua các pass có tên shader chứa `<tên>` (nhiều tên cách nhau bằng `\|`; `=TÊN` là khớp đúng tên) |
+| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*` hoặc `MTL_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Biến tên khác sẽ bị từ chối. |
+| `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
+
+Có thể trộn chung với tham số riêng của game (ví dụ `-windowed`). Flag `-dxm-` gõ sai sẽ được báo
+trong log rồi bỏ qua. Muốn quay về như cũ thì xoá trống ô Launch Options.
+
 ## Nếu có lỗi
 
 - **"OS Error 260"** khi bấm Play: ô **Launch Options** của game có dạng `TÊN=giá_trị ...
-  %command%`. Steam trên Mac không chạy được kiểu đó với công cụ này. Hãy xoá trống ô đó và đặt
-  tuỳ chọn trong `d3d12-metal.conf`.
+  %command%`. Steam trên Mac không chạy được kiểu đó với công cụ này. Hãy dùng flag `-dxm-…` đặt
+  sau `%command%` (mục trên) hoặc đặt tuỳ chọn trong `d3d12-metal.conf`.
 - **Nhật ký (log):**
   - `~/projects/protium-release/logs/<appid>.log` (Expedition 33 là 1903340, Lies of P là 1627720).
     Dòng `fps:` cho biết tốc độ, dòng `GPU error` báo lỗi đồ hoạ.

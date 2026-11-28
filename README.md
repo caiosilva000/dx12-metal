@@ -24,6 +24,7 @@ DXIL/DXBC shaders are converted to Metal with Apple's **Metal Shader Converter**
 - [Building](#building)
 - [Playing a Steam game](#playing-a-steam-game)
 - [Options (`d3d12-metal.conf`)](#options-d3d12-metalconf)
+- [Launch flags (Steam Launch Options)](#launch-flags-steam-launch-options)
 - [Environment variables](#environment-variables)
 - [Tests](#tests)
 - [Debugging and measuring](#debugging-and-measuring)
@@ -190,7 +191,8 @@ make -f x64.mk test
 Notes:
 
 - Steam on macOS cannot pass `NAME=value … %command%` launch options to a compatibility tool
-  ("OS Error 260"). Leave *Launch Options* empty and use `d3d12-metal.conf` instead (next section).
+  ("OS Error 260"). Use `d3d12-metal.conf` ([Options](#options-d3d12-metalconf)) or the tool's
+  `-dxm-…` flags after `%command%` ([Launch flags](#launch-flags-steam-launch-options)) instead.
 - Each game gets its own Wine prefix in `~/projects/protium-release/compatdata/<appid>`. It never
   shares one with other tools.
 - Logs:
@@ -230,10 +232,45 @@ Values the player set themselves are kept.
 
 ---
 
+## Launch flags (Steam Launch Options)
+
+Steam on macOS cannot start a compatibility tool with `NAME=value %command%` launch options
+("OS Error 260"). Plain arguments **after** `%command%` do work, so the Steam tool understands
+its own `-dxm-…` flags. They switch a feature for that launch only: they win over
+`d3d12-metal.conf` and are removed before the game sees its arguments.
+
+Example. Open the game's **Properties → General → Launch Options** and enter:
+
+```
+%command% -dxm-nanite -dxm-fast-shadows -dxm-hud
+```
+
+| Flag | Effect |
+|---|---|
+| `-dxm-metalfx` / `-dxm-no-metalfx` | MetalFX upscaler on or off (FFX API games such as Expedition 33) |
+| `-dxm-nanite` / `-dxm-no-nanite` | UE5 Nanite through 64-bit atomic emulation |
+| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
+| `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
+| `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
+| `-dxm-retina` | real Retina pixels |
+| `-dxm-dx11` | Protium's DXMT (Direct3D 11) runtime instead of dx12-metal |
+| `-dxm-profile` | GPU profile line in the log every 2 s (`D3D12MTL_PROFILE=1`) |
+| `-dxm-profile-ms=<ms>` | also log every submit slower than `<ms>`, with its shaders |
+| `-dxm-no-shader-cache` | convert every shader again (slow; for testing shader changes) |
+| `-dxm-no-typed-offset` | turn off the unaligned typed-buffer fix (for comparisons) |
+| `-dxm-skip=<a>\|<b>\|=<exact>` | skip passes by shader entry name (`D3D12MTL_SKIP`) |
+| `-dxm-env:NAME=value` | set any `D3D12MTL_*`, `D3D12METAL_*` or `MTL_*` variable, e.g. `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Other names are refused. |
+| `-dxm-print` | do not start the game: write the resulting options and the game command to `steam-tool.log` (to check a set of flags) |
+
+The game's own arguments (for example `-windowed`) can be mixed in freely. Unknown `-dxm-` flags
+are reported in the log and ignored.
+
+---
+
 ## Environment variables
 
-For development, set them in the shell before `tools/run_game.sh`, or as `export NAME=value` in
-`d3d12-metal.conf`. The full list is in the source (`grep -r 'getenv("D3D12MTL_' src`). The useful
+For development, set them in the shell before `tools/run_game.sh`, as `export NAME=value` in
+`d3d12-metal.conf`, or for one launch from Steam with `-dxm-env:NAME=value`. The full list is in the source (`grep -r 'getenv("D3D12MTL_' src`). The useful
 ones:
 
 | Variable | Meaning |
