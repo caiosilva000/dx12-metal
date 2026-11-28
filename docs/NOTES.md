@@ -2061,3 +2061,29 @@ GPU-bound):
 | Fast math (`MVK_CONFIG_FAST_MATH_ENABLED`) | Metal libraries come from MSC as metallib. Fast math is a front-end flag (`MTLCompileOptions.mathMode`) for MSL source, and MSC has no such option. | Not applicable. |
 | Indirect draws: compute pre-pass into Metal indirect layouts | Same design. Now one batched dispatch per render pass, with a cursor instead of a search (0.47 µs per ExecuteIndirect, CPU). | Done. |
 | Swapchain: `maximumDrawableCount`, `displaySyncEnabled` | present.mm | Unchanged. |
+
+## 2026-11-28 — Lies of P 16-bit min precision; skin cache off by default; MetalFX frame generation works
+
+- **`D3D12MTL_DXBC_MINPREC=1`** (DXBC `min16float` at 16 bits), Lies of P, alternating runs:
+  - 16-bit: 27.2 and 22.8 fps; 32-bit: 21.9 and 22.6 fps.
+  - The picture is identical, but there is no gain. An earlier "35 fps" 16-bit run never left the
+    title screen. Stays off.
+- These runs used our MetalFX DLL in place of Lies of P's FSR 3 and gave 22-29 fps, against 27-31
+  in earlier runs. To check with an A/B (`-dxm-no-metalfx`); the Mac had been under test load for
+  hours.
+- **Skin cache slow mode:**
+  - `SkinCacheUpdateBatchCS` loops `InputWeightLookupStream[v] & 255` times (normally 4-8 bone
+    influences). Garbage there gives up to 255 iterations per vertex, which is the 210 ms frames.
+  - Metal 4 buffer copies with odd offsets and sizes are exact (standalone test), so the copy path
+    is not it.
+  - The Steam tool now sets `r.SkinCache.Mode=0` for UE5 (`-dxm-skincache` keeps the skin cache).
+    An earlier run with Mode=0: 32.0 / 12.3 / 35.2 / 12.0 fps, normal picture.
+- **MetalFX frame generation:**
+  - Lies of P: 45-49 fps shown, 23-25 rendered; 0 GPU errors; the generated frames look right
+    (`docs/img/cmp_framegen.jpg`).
+  - Expedition 33 creates no frame-generation context, with AMD's DLL or ours. It did not with
+    `CurrentSelectedFrameGenerationMode=1`, borderless mode, or `r.FidelityFX.FI.Enabled=1` either.
+- **Hint counters:** Expedition 33 never calls `DiscardResource`, and has no render passes with
+  discard ending accesses.
+- **FEX multiblock + `FEX_SMCCHECKS=0`:** 35.2 / 12.9 / 39.6 / 13.0 fps, unchanged (GPU-bound).
+- **Live sample in gameplay:** GPU 100 % busy; the game uses about 3.4 of 10 CPU cores.

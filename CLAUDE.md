@@ -125,6 +125,7 @@ Flags (after `%command%` in Steam Launch Options):
 - Fast math: MSC has no option for it.
 - `shouldMaximizeConcurrentCompilation`: already 10 threads here.
 - UE gives no `DiscardResource` / render-pass hints, so load/store savings need look-ahead.
+- DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
 1. Narrow barriers per command list (expected +5–15 % GPU; risky; unit tests first).
@@ -134,7 +135,7 @@ Flags (after `%command%` in Steam Launch Options):
 5. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
 6. Load/store `DontCare` by looking ahead in the command stream.
 7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
-8. DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: being measured.
+8. Lies of P: check MetalFX against its own FSR 3 (runs with MetalFX gave 22-29 fps against 27-31 earlier; maybe heat after hours of testing). A/B with `-dxm-no-metalfx`.
 
 ## Testing in games (how it was done)
 - Scripts lived in the session scratchpad. Rebuild them when needed.
