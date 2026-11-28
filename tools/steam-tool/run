@@ -62,6 +62,9 @@ case $verb in
             #    cost ~3 ms/frame (Expedition 33 with FSR: 30-31 -> 34.4 fps), CPU unchanged.
             #  - on M1 (Apple7, no 64-bit atomics) r.Nanite=0: Nanite's rasteriser needs them, so its
             #    meshes were simply missing; the fallback meshes render.
+            #  - grass.DensityScale=1 foliage.DensityScale=1: Expedition 33 ignores the sg.* levels in
+            #    GameUserSettings.ini and kept its ground cover (ivy, flowers, grass) at Low density;
+            #    full density cost no measurable fps (34 fps at the same spot).
             #  - with 16 GB of RAM or less: virtual shadow map pages 2048 (256 MB less) and a 1.5 GB
             #    texture streaming pool (measured: Metal memory 6.5 -> 5.2 GB in Expedition 33).
             if [ -n "$ue_project" ]; then
@@ -83,7 +86,7 @@ case $verb in
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2" ;;
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=0 r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3 r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
                 esac
                 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
                     kvs="$kvs r.Streaming.PoolSize=1500"

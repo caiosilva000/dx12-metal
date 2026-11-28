@@ -4,6 +4,36 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Expedition 33 "missing details": ground cover restored; floating islands and the city view explained
+
+The user compared a PC screenshot (terrace above the harbour) with ours and saw details missing.
+New tools for this:
+- `keysend.exe mouse:DX:DY[:STEPS]` turns the camera;
+- touching `<D3D12MTL_SCREENSHOT_DIR>/shot` writes one **full-size** screenshot (`frameN_full.ppm`);
+  the periodic ones are quarter size.
+
+**Findings, same save, several camera angles:**
+1. **Ground cover (ivy, flowers, ferns) was thin.**
+   - The game ignores the `sg.*` levels in `GameUserSettings.ini`: Low (0) and High (2) gave
+     identical frames.
+   - Engine.ini `[SystemSettings]` cvars do apply: `grass.DensityScale=1 foliage.DensityScale=1`
+     brings the plants back (`docs/img/e33_foliage_ab.png`: top before, bottom after) at no
+     measurable cost (34 fps at the same spot).
+   - The Steam tool now sets both for UE5 games on M1.
+2. **Floating islands drawn as big flat triangles.** These are the Nanite **fallback meshes**:
+   `r.Nanite=0`, because M1 (Apple7) has no 64-bit atomics. The fallback's detail is baked into
+   the game's data, so this is not a layer bug, and it cannot be fixed without Nanite.
+3. **Looking toward the city behind the greenhouse: 34 → 12 fps.**
+   - Draws per frame go from ~950 to ~14,800, plus ~17,000 indirect.
+   - Base-pass submits take ~50 ms of GPU per frame, the depth pre-pass ~5 ms; GPU 99 % busy.
+   - Without Nanite, every city mesh is a separate fallback draw.
+   - `r.ViewDistanceScale=0.5` changed nothing (same draw count).
+   - The CPU replay (~21 ms per frame) is below the GPU time, so the GPU is the limit.
+   - Same cause as item 2. Possible mitigations, not tried yet: HLOD or World Partition
+     settings, shadow-map draw settings.
+
+---
+
 ## 2026-11-28 — Expedition 33: where the GPU time goes now; deferred clears; what did not help
 
 All runs use the same save and spot, FSR Quality + SSGI, a watchdog, and had 0 GPU errors.

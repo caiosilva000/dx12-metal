@@ -88,16 +88,17 @@ float half_to_float(uint16_t h) {
   return s ? -v : v;
 }
 
-void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFormat f, uint32_t w, uint32_t h, uint32_t bpr) {
-  std::string path = std::string(dir) + "/frame" + std::to_string(n) + ".ppm";
+void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFormat f, uint32_t w, uint32_t h, uint32_t bpr,
+                      uint32_t scale = 4) {
+  std::string path = std::string(dir) + "/frame" + std::to_string(n) + (scale == 1 ? "_full" : "") + ".ppm";
   FILE *out = fopen(path.c_str(), "wb");
   if (!out) return;
-  uint32_t ow = w / 4, oh = h / 4;
+  uint32_t ow = w / scale, oh = h / scale;
   fprintf(out, "P6\n%u %u\n255\n", ow, oh);
   const uint8_t *base = (const uint8_t *)buf.contents;
   for (uint32_t y = 0; y < oh; y++)
     for (uint32_t x = 0; x < ow; x++) {
-      const uint8_t *p = base + (size_t)(y * 4) * bpr + (size_t)(x * 4) * bytes_per_pixel(f);
+      const uint8_t *p = base + (size_t)(y * scale) * bpr + (size_t)(x * scale) * bytes_per_pixel(f);
       uint8_t rgb[3];
       uint32_t v;
       switch (f) {
@@ -301,7 +302,13 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   static const char *shot_dir = getenv("D3D12MTL_SCREENSHOT_DIR");
   id<MTLBuffer> shot = nil;
   uint32_t shot_bpr = 0;
-  if (shot_dir && S->presents % 300 == 299) {
+  // Touching <dir>/shot takes one full-size screenshot at the next present (the file is removed).
+  bool full_shot = false;
+  if (shot_dir) {
+    std::string trig = std::string(shot_dir) + "/shot";
+    if (access(trig.c_str(), F_OK) == 0) { unlink(trig.c_str()); full_shot = true; }
+  }
+  if (shot_dir && (full_shot || S->presents % 300 == 299)) {
     shot_bpr = (uint32_t)(src.width * bytes_per_pixel(src.pixelFormat));
     if (shot_bpr) {
       shot = [S->device->mtl newBufferWithLength:(NSUInteger)shot_bpr * src.height options:MTLResourceStorageModeShared];
@@ -338,7 +345,8 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   S->probe_done_at = q->submits;
   if (shot) {
     [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
-    write_screenshot(shot_dir, S->presents + 1, shot, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, shot_bpr);
+    write_screenshot(shot_dir, S->presents + 1, shot, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, shot_bpr,
+                     full_shot ? 1 : 4);
     S->device->remove(shot);
   }
   peek_present();

@@ -1,5 +1,6 @@
 // keysend.exe: presses keys in a running Unreal game under the same Wine prefix (for testing
 // without a keyboard). Usage: keysend.exe enter down up left right esc space w a s d wait:MS hold:KEY:MS
+//   mouse:DX:DY[:STEPS]  relative mouse move in STEPS steps (camera turn)
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +36,23 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strncmp(a, "wait:", 5)) { Sleep(atoi(a + 5)); continue; }
+    if (!strncmp(a, "mouse:", 6)) {
+      int dx = 0, dy = 0, steps = 20;
+      sscanf(a + 6, "%d:%d:%d", &dx, &dy, &steps);
+      if (steps < 1) steps = 1;
+      SetForegroundWindow(w);
+      for (int k = 0; k < steps; k++) {
+        INPUT in = {0};
+        in.type = INPUT_MOUSE;
+        in.mi.dx = dx / steps;
+        in.mi.dy = dy / steps;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInput(1, &in, sizeof(in));
+        Sleep(16);
+      }
+      printf("mouse %d %d\n", dx, dy);
+      continue;
+    }
     int ms = 80;
     char name[32];
     if (!strncmp(a, "hold:", 5)) {
