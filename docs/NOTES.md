@@ -1851,3 +1851,54 @@ encoder barriers `barrierAfterQueueStages:beforeStages:visibilityOptions:`,
 - [ ] DXC (to compile HLSL test shaders to DXIL) on macOS: official release binaries or build.
 - [ ] How DXMT's dxgi expects a D3D12 device/queue for swap chain creation (interface it
       queries) — needed for M1 windowed present.
+
+## 2026-11-28 — Experimental voxel GI in place of UE's SSGI pass (`D3D12MTL_SSGI_VOXEL=1`)
+
+The experimental lighting override (experimental/lighting_override) now runs in Expedition 33 as
+a replacement for UE5's screen-space GI pass. It is off by default; the Steam tool option is
+`D3D12METAL_SSGI_VOXEL=1`.
+
+**How it works:**
+- At compute PSO creation, a `MainCS` with numthreads 4,4,16 whose DXIL disassembly names
+  `IndirectDiffuseOutput` and `AmbientOcclusionOutput` is UE's SSGI pass
+  (SSRTDiffuseIndirect.usf). Its bindings t0..t4, u0, u1, b0 and b1 are looked up in the root
+  signature (`RootSignature::binds`).
+- At its dispatch, `Replayer::dispatch_ssgi` runs the kernels of `src/backend/ssgi_voxel.inc`
+  instead. They read the pass's own resources through its root arguments.
+  - inject: every 2x2 pixels, last frame's colour goes into a toroidal 64^3 grid, one atomic max
+    per pixel (stamp | luminance | RGB565, HDR stored as c/(1+max)).
+  - resolve, then 6 mip levels.
+  - gather: 5 cones of 4 taps each, writing indirect diffuse and AO.
+- Defaults: voxel 30 cm, so the grid covers 19 m around the camera. Env overrides:
+  `D3D12MTL_SSGI_VOXEL_SIZE`, `D3D12MTL_SSGI_VOXEL_SCALE` (a negative value writes a constant
+  red, as a test), `D3D12MTL_SSGI_VOXEL_AO` (0.5), `D3D12MTL_SSGI_VOXEL_AGE` (120 frames).
+  `D3D12MTL_SSGI_VOXEL_DEBUG=1` logs counters every 300 dispatches.
+
+**Finding: kernel writes to the game's UAV textures are lost.**
+- The SSGI outputs are RGBA16Float and R16Float, private, usage read|write|RT, resident.
+- A kernel compiled from MSL source reads them fine through the resource ID in the descriptor
+  (the stock pass's results read back correctly).
+- But its writes are dropped, even a write, `fence()`, read in the same thread, and even through
+  the ID copied into our own memory.
+- Writes to our own textures work in the same encoder. A stand-alone Metal 4 test (private
+  510x330 RGBA16F, usage 7, untracked, GPU-optimised contents off, view or not) also writes fine.
+- The cause is not found. Workaround: gather writes our own textures, and a blit in the compute
+  encoder copies them into the pass's UAVs. The textures are found through a weak map from
+  resource ID to texture view, filled at `texture_view_create` when the option is on.
+- Worth remembering for any future Metal-side replacement of a game pass.
+
+**Results** (greenhouse save, FSR Quality, Low, 4 camera views, watchdog, 0 GPU errors):
+
+| run | view 0 | view 1 | view 2 | view 3 |
+|---|---|---|---|---|
+| stock SSGI (base1) | 27.0 | 11.0 | 29.8 | 11.1 |
+| stock SSGI (vox4: the kernels failed to compile, so the stock pass ran) | 31.4 | 12.2 | 34.8 | 12.3 |
+| voxel GI (vox19) | 32.2 | 12.4 | 35.4 | 12.4 |
+
+- Run-to-run noise is about 10 %, so the voxel GI costs about the same as stock SSGI. Stock SSGI
+  costs ~2.5 ms; the voxel passes cost ~1-1.5 ms in the unit test.
+- The picture is close to stock SSGI. Bounce light is weak: under 1 % of pixels get more than
+  0.01, because surfaces are one-voxel shells seen by the camera only.
+- Not a visible win yet. Possible next steps: a stronger bounce (scale, more cones), keeping
+  off-screen surfaces longer, or using the grid for shadows (bitmask_shadow) where the real
+  savings are (virtual shadow maps).

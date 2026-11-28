@@ -139,6 +139,12 @@ struct RootSignature {
   IRRootSignature *ir = nullptr;
   id<MTLBuffer> static_table; // static samplers (IRDescriptorTableEntry each)
   std::string text; // its parameters (and static sampler registers): logs and the shader cache key
+  // Where each register lives in the root arguments (D3D12MTL_SSGI_VOXEL finds the SSGI pass's
+  // resources with it): range type (D3DMTL_RANGE_*), registers [reg, reg + count) of `space`, the
+  // root parameter's top-level offset and the first register's descriptor index in its table
+  // (-1: a root descriptor).
+  struct Bind { uint32_t type, reg, count, space, top; int32_t index; };
+  std::vector<Bind> binds;
   ~RootSignature() {
     if (ir) msc().IRRootSignatureDestroy(ir);
     if (static_table) device->remove(static_table);
@@ -242,6 +248,20 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   R->device = dev(a->device);
   R->ir = rs;
   R->text = text;
+  for (uint32_t i = 0; i < a->num_params; i++) {
+    const d3dmtl_root_param &p = params[i];
+    if (p.type == D3DMTL_ROOT_PARAM_TABLE) {
+      uint32_t next = 0;
+      for (auto &r : ranges[i]) {
+        uint32_t start = r.OffsetInDescriptorsFromTableStart == 0xffffffffu ? next : r.OffsetInDescriptorsFromTableStart;
+        R->binds.push_back({(uint32_t)r.RangeType, r.BaseShaderRegister, r.NumDescriptors, r.RegisterSpace, a->param_offset[i], (int32_t)start});
+        next = start + r.NumDescriptors;
+      }
+    } else if (p.type == D3DMTL_ROOT_PARAM_CBV || p.type == D3DMTL_ROOT_PARAM_SRV || p.type == D3DMTL_ROOT_PARAM_UAV) {
+      uint32_t t = p.type == D3DMTL_ROOT_PARAM_CBV ? D3DMTL_RANGE_CBV : p.type == D3DMTL_ROOT_PARAM_SRV ? D3DMTL_RANGE_SRV : D3DMTL_RANGE_UAV;
+      R->binds.push_back({t, p.shader_register, 1, p.register_space, a->param_offset[i], -1});
+    }
+  }
   if (static_table) {
     // The table, in declaration order: {sampler resource ID, 0, LOD bias} per sampler.
     auto *ss = reinterpret_cast<const d3dmtl_static_sampler *>((uintptr_t)a->static_samplers);
@@ -1153,6 +1173,33 @@ bool dxil_declares_uav(const void *ptr, uint64_t size) {
   return true;
 }
 
+// D3D12MTL_SSGI_VOXEL=1: recognise UE5's screen-space GI pass (SSRTDiffuseIndirect.usf MainCS,
+// numthreads 4,4,16, writing IndirectDiffuseOutput and AmbientOcclusionOutput) and find its
+// bindings in the root signature.
+static void find_ssgi(Pipeline *P, RootSignature *rs, uint64_t cs, uint64_t size, const uint32_t threads[3]) {
+  static const bool on = [] { const char *e = getenv("D3D12MTL_SSGI_VOXEL"); return e && *e == '1'; }();
+  if (!on || !rs || P->name != "MainCS" || threads[0] != 4 || threads[1] != 4 || threads[2] != 16) return;
+  std::string text;
+  if (!dxil_disassemble((const void *)(uintptr_t)cs, size, &text)) return;
+  if (text.find("IndirectDiffuseOutput") == std::string::npos || text.find("AmbientOcclusionOutput") == std::string::npos) return;
+  const struct { uint32_t type, reg; } want[9] = {{D3DMTL_RANGE_SRV, 0}, {D3DMTL_RANGE_SRV, 1}, {D3DMTL_RANGE_SRV, 2},
+                                                   {D3DMTL_RANGE_SRV, 3}, {D3DMTL_RANGE_SRV, 4}, {D3DMTL_RANGE_UAV, 0},
+                                                   {D3DMTL_RANGE_UAV, 1}, {D3DMTL_RANGE_CBV, 0}, {D3DMTL_RANGE_CBV, 1}};
+  for (int k = 0; k < 9; k++) {
+    bool found = false;
+    for (auto &b : rs->binds)
+      if (b.type == want[k].type && b.space == 0 && want[k].reg >= b.reg && want[k].reg - b.reg < b.count) {
+        P->ssgi_top[k] = b.top;
+        P->ssgi_index[k] = b.index < 0 ? -1 : b.index + (int32_t)(want[k].reg - b.reg);
+        found = true;
+        break;
+      }
+    if (!found) { BERR("SSGI voxel: PSO #%u: binding %d not in the root signature (%s)", P->id, k, rs->text.c_str()); return; }
+  }
+  P->ssgi = true;
+  BERR("SSGI voxel: PSO #%u is UE's screen-space GI pass; replaced (root signature: %s)", P->id, rs->text.c_str());
+}
+
 uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -1190,6 +1237,7 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   P->id = ++pso_counter;
   P->name = name.UTF8String;
   BLOG("compute PSO #%u %s, numthreads %u,%u,%u", P->id, name.UTF8String, threads[0], threads[1], threads[2]);
+  find_ssgi(P, rs, a->cs, a->cs_size, threads);
   snprintf(a->error, sizeof(a->error), "%s #%u", name.UTF8String, P->id); // for D3D12MTL_TRACE_PS
   if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2)) {
     uint64_t h = 1469598103934665603ull;

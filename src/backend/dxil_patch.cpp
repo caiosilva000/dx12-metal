@@ -384,6 +384,23 @@ bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t
 }
 
 // D3D12MTL_ATOMIC64_EMU=1 (default off).
+// DXIL -> its disassembly text (used to recognise passes by their resource names).
+bool dxil_disassemble(const void *code, size_t size, std::string *out) {
+  Dxc &d = dxc();
+  if (!d.library) return false;
+  std::lock_guard<std::mutex> g(d.lock);
+  void *src = nullptr, *text = nullptr;
+  bool ok = false;
+  if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, code, (uint32_t)size, 0, &src) >= 0 &&
+      slot<int32_t (*)(void *, void *, void **)>(d.compiler, 5)(d.compiler, src, &text) >= 0 && text) {
+    out->assign((const char *)blob_ptr(text), blob_size(text));
+    ok = true;
+  }
+  release(text);
+  release(src);
+  return ok;
+}
+
 bool atomic64_emulation() {
   static const bool on = [] {
     const char *v = getenv("D3D12MTL_ATOMIC64_EMU");

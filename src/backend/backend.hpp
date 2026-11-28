@@ -211,6 +211,11 @@ struct Pipeline {
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;
   uint32_t gs_vertex_size = 0, gs_max_prims = 0;
+  // D3D12MTL_SSGI_VOXEL=1: UE's screen-space GI pass, replaced by the voxel kernels
+  // (ssgi_voxel.inc). Its bindings t0..t4, u0, u1, b0, b1: top-level offset and table index.
+  bool ssgi = false;
+  uint32_t ssgi_top[9] = {};
+  int32_t ssgi_index[9] = {};
 };
 using GraphicsPipeline = Pipeline;
 
@@ -221,6 +226,7 @@ bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 // shaders' own 64-bit atomics; D3D12MTL_ATOMIC64_EMU=2 forces the emulation anyway (testing).
 inline bool emulate_atomic64(const struct Device *d);
 bool dxil_uses_i64_atomics(const void *code, size_t size);
+bool dxil_disassemble(const void *code, size_t size, std::string *out);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);

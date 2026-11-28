@@ -134,6 +134,8 @@ case $verb in
         # Nanite on M1 (no 64-bit atomics): D3D12METAL_NANITE=1 in d3d12-metal.conf emulates them
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
         [ "${D3D12METAL_NANITE:-0}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
+        # Experimental: UE5's screen-space GI pass replaced by a voxel-cone GI (D3D12METAL_SSGI_VOXEL=1)
+        [ "${D3D12METAL_SSGI_VOXEL:-0}" = 1 ] && export D3D12MTL_SSGI_VOXEL=1
         # Retina screens: games are told the screen in points (1728x1117 on a 16-inch MacBook Pro)
         # and macOS scales the picture up, as for a Mac app; borderless full screen then renders a
         # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
