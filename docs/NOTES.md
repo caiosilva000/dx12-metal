@@ -4,6 +4,49 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Experimental voxel-cone GI + bitmask shadows (not wired into the layer)
+
+`experimental/lighting_override/`, written at the user's request as a Lumen/VSM replacement:
+- `VoxelInject.metal`: 64^3 grid injected from depth + lit colour every 4th frame. One packed word
+  per voxel (stamp | luminance | RGB565) merged with `atomic_fetch_max` (1 MB), plus decay.
+  `voxel_resolve` expands it to an RGBA16F 3D texture (averaged mips, for cones) and an R8 occupancy
+  texture (max mips, for shadow rays).
+- `LightingKernels.metal`: `bitmask_shadow` (8 cone rays x 6 steps, one bit each,
+  `popcount` → penumbra) and `voxel_cone_gi` (4 screen-space steps reusing last frame, else
+  4 diffuse cones + 1 specular cone).
+- `LightingHook.mm`: classifies compute dispatches by entry-point prefix and thread-group size,
+  cached per pipeline id:
+  - `VirtualShadowMapProjection` → shadow kernel into its UAV;
+  - `ScreenProbeIntegrate` → GI kernel into its UAV;
+  - other VSM / Lumen passes → dropped;
+  - everything else → runs normally.
+  Objective-C++ because Metal 4 is Objective-C only here. No allocation per dispatch.
+- `test_lighting.mm`: a synthetic top-down scene at 1130x636 run through the hook. Results:
+  - classification correct (VSM / ScreenProbe replaced, Lumen scene dropped, TSR passed through);
+  - shadow band where expected (visibility 0.27 next to the box, 1.0 on the far floor);
+  - GI finite;
+  - **~1.2-1.5 ms GPU per frame** on the M1 Pro once warm (2.9 ms in the first frames).
+
+Bugs found while testing:
+- Writing each mip through its own texture view, then reading the next level through another
+  view, was not ordered by a Dispatch→Dispatch barrier, with or without `ResourceAlias`: mip 1
+  came out a quarter written, mip 2 empty. Writing and reading the whole texture with a level
+  argument fixed it.
+- Averaged mips thin a one-voxel surface to 1/2^mip, so shadow rays need max-mipped occupancy.
+- The far samples must be lifted by one coarse cell, or the start surface shadows itself.
+
+**Why it is not wired in:**
+- UE's lighting reads these passes' outputs in engine-specific formats. The VSM projection writes
+  packed shadow-mask bits, and Lumen's integrate pass feeds later Lumen passes. Writing our float
+  results into those UAVs is only an approximation.
+- The camera matrices must be read from UE's View uniform buffer at per-version offsets.
+- Screen-injected voxels only know surfaces the camera saw: occluders behind or beside the view
+  cast no shadow, unlike VSM.
+- Expedition 33 already runs with SSGI instead of Lumen, and with `D3D12METAL_FAST_SHADOWS=1`
+  without VSM. That leaves little to replace there.
+
+---
+
 ## 2026-11-28 — Memory trimmed for 16 GB Macs; the Nanite quit is a crash in Nanite streaming
 
 **Memory.**
