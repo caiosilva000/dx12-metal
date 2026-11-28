@@ -91,7 +91,7 @@ struct FgFrame {
   d3dmtl_cmd_metalfx_fg_prepare p;
   uint64_t seq = 0;
 };
-std::mutex fg_lock;
+std::mutex &fg_lock = *new std::mutex; // never destroyed: presents can race the process exit
 FgFrame fg_latest;
 uint64_t fg_taken = 0;
 }
@@ -197,6 +197,14 @@ void fill_adapter(id<MTLDevice> mtl, d3dmtl_device_create *a) {
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS) a->process_footprint = vm.phys_footprint;
   a->supports_metal4 = [mtl supportsFamily:MTLGPUFamilyMetal4];
+  // HDR: the screen's EDR headroom (16 on a MacBook Pro XDR display). NSScreen through the
+  // runtime: AppKit is loaded in Wine's process (winemac.drv), not in the native tests.
+  a->edr_headroom_x100 = 100;
+  if (Class screen = NSClassFromString(@"NSScreen")) {
+    id main = [screen valueForKey:@"mainScreen"];
+    NSNumber *v = main ? [main valueForKey:@"maximumPotentialExtendedDynamicRangeColorComponentValue"] : nil;
+    if (v && v.doubleValue > 1.0) a->edr_headroom_x100 = (uint32_t)(v.doubleValue * 100.0);
+  }
   a->argument_buffers_tier = (uint32_t)mtl.argumentBuffersSupport;
   a->gpu_family_apple = 0;
   for (int n = 10; n >= 1; n--)
@@ -297,9 +305,24 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
     S->pso = pso;
     S->layer.pixelFormat = (MTLPixelFormat)a->layer_format;
   }
-  S->width = a->width;
-  S->height = a->height;
-  S->layer.drawableSize = CGSizeMake(a->width, a->height);
+  if (a->color_space) {
+    // DXGI colour spaces on the layer: HDR10 (ST.2084 PQ, BT.2020) and scRGB (linear, extended
+    // sRGB) are shown with EDR, as a Mac app does; anything else is SDR sRGB.
+    const uint32_t cs = a->color_space - 1;
+    CFStringRef name = cs == 12 /* RGB_FULL_G2084_NONE_P2020 */ ? kCGColorSpaceITUR_2100_PQ
+                     : cs == 1 /* RGB_FULL_G10_NONE_P709 */    ? kCGColorSpaceExtendedLinearSRGB
+                                                                : kCGColorSpaceSRGB;
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(name);
+    S->layer.colorspace = space;
+    CGColorSpaceRelease(space);
+    S->layer.wantsExtendedDynamicRangeContent = cs == 12 || cs == 1;
+    BLOG("swap chain: colour space %u (%s)", cs, cs == 12 ? "HDR10, EDR" : cs == 1 ? "scRGB, EDR" : "SDR");
+  }
+  if (a->width) {
+    S->width = a->width;
+    S->height = a->height;
+    S->layer.drawableSize = CGSizeMake(a->width, a->height);
+  }
   return D3DMTL_OK;
 }
 

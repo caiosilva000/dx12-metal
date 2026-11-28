@@ -224,6 +224,41 @@ int main() {
   }
 
   for (UINT i = 0; i < N; i++) { bufs[i]->Release(); allocs[i]->Release(); }
+  {
+    // ResizeBuffers through IDXGISwapChain4, on a swap chain from the legacy CreateSwapChain
+    // (FidelityFX frame generation creates its swap chain that way), then through sc itself
+    IDXGISwapChain4 *sc4 = nullptr;
+    HR(sc->QueryInterface(__uuidof(IDXGISwapChain4), (void **)&sc4));
+    CHECK(SUCCEEDED(sc4->ResizeBuffers(0, W / 2, H / 2, DXGI_FORMAT_UNKNOWN, 0)), "ResizeBuffers through IDXGISwapChain4");
+    sc4->Release();
+    CHECK(SUCCEEDED(sc->ResizeBuffers(0, W, H, DXGI_FORMAT_UNKNOWN, 0)), "ResizeBuffers back");
+  }
+  {
+    // HDR: an FP16 swap chain takes HDR10 and scRGB when the screen has EDR headroom (the
+    // output then reports HDR10); SDR always
+    IDXGIOutput *out = nullptr;
+    IDXGIOutput6 *out6 = nullptr;
+    DXGI_OUTPUT_DESC1 od = {};
+    if (SUCCEEDED(adapter->EnumOutputs(0, &out)) && SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), (void **)&out6))) {
+      out6->GetDesc1(&od);
+      out6->Release();
+    }
+    if (out) out->Release();
+    const bool hdr = od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    printf("info: output colour space %d, %u bits, max %.0f nits\n", (int)od.ColorSpace, od.BitsPerColor, od.MaxLuminance);
+    HR(sc->ResizeBuffers(0, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, 0));
+    UINT s10 = 0, sc_rgb = 0, sdr = 0;
+    sc->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &s10);
+    sc->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &sc_rgb);
+    sc->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &sdr);
+    CHECK(sdr && !!s10 == hdr && !!sc_rgb == hdr, "colour spaces on FP16: SDR %u, HDR10 %u, scRGB %u (HDR screen %d)", sdr, s10, sc_rgb, hdr);
+    if (hdr) {
+      CHECK(SUCCEEDED(sc->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)), "SetColorSpace1 HDR10");
+      CHECK(SUCCEEDED(sc->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)), "SetColorSpace1 scRGB");
+    }
+    CHECK(SUCCEEDED(sc->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)), "SetColorSpace1 SDR");
+    HR(sc->ResizeBuffers(0, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+  }
   list->Release();
   fence->Release();
   rtv_heap->Release();

@@ -2093,3 +2093,50 @@ warm Mac):
 - MetalFX: 22.6 and 22.9 fps. FSR 3: 21.1 and 21.0 fps. So MetalFX is about 8 % faster.
 - The lower level than earlier (27-31) affects both, so it comes from the Mac's state.
 - MetalFX stays the default for every game (the user's decision).
+
+## 2026-11-28 (evening): user bug list: black scene, Cyberpunk, Wine leftovers, HDR
+
+- **Lies of P black scene under the UI** after switching apps or modes:
+  - the MetalFX scaler was sized from the upscale command's output size (1728x1120) rather than
+    the output texture (1728x1117). After a window change the scaler wrote nothing.
+  - Sizes now come from the textures; at most 4 scalers are kept.
+  - Expedition 33 showed the same 1120 size.
+- **Exit crash** `mutex lock failed: Invalid argument`: static mutexes were destroyed at exit while
+  game threads still presented. Every shared mutex and container in the back end is now allocated
+  once and never destroyed.
+- **Cyberpunk 2077** (REDengine, not UE) hit a 120 s engine watchdog in `AsyncMaterialCompiler`
+  with no PSO created. Fixes, all generic:
+  - `WriteBufferImmediate`: a one-thread kernel writes the values to GPU addresses in order.
+  - `ID3D12PipelineLibrary1`: pipelines stored by name for the run. The serialized form is an
+    8-byte header (Metal caches pipelines itself); foreign blobs return
+    `D3D12_ERROR_DRIVER_VERSION_MISMATCH`.
+  - MSAA 8x (Apple7 has 1/2/4) becomes 4x for textures and pipelines alike.
+  - Dual-source blending with several render targets made Metal abort the process. Source1
+    factors become Source0 when more than one attachment is bound, and on attachments > 0 always.
+  - `ClearRenderTargetView` with rects (6,770 per run): a draw per rect with a scissor (float,
+    uint and sint pipelines). A pending deferred clear is flushed first; before this fix it could
+    land after the rect clear.
+  - Result: it reaches the CD PROJEKT RED user agreement (~117 fps in menus), 5 minutes without
+    errors. The agreement is the user's to accept.
+- **Wine leftovers:** the Steam tool no longer `exec`s the launcher. It waits for it, then runs
+  `wineserver -k` for the game's prefix, on exit and on Steam's Stop (TERM/INT/HUP trap).
+- **GPU tools services** are macOS's, started by the Metal HUD and Xcode, not by the layer.
+- **CoreAudio:** Protium's Wine already uses `winecoreaudio.drv` (CoreAudio); nothing to add.
+- **HDR:**
+  - `IDXGIOutput6::GetDesc1` reports HDR10 (P3 primaries, 1600 nits peak, 1000 full frame) when
+    the main screen has EDR headroom. It is read through `NSScreen` via the runtime, because
+    AppKit is only loaded inside Wine.
+  - Swap chains take HDR10 (10-bit or FP16) and scRGB (FP16). `SetColorSpace1` sets the
+    CAMetalLayer colour space (ITU-R 2100 PQ or extended linear sRGB) and turns EDR on.
+  - `D3D12MTL_HDR=0` / `-dxm-no-hdr` turns it off. Tested in `m1c_window` under Wine.
+- **Expedition 33 frame generation greyed out:**
+  - The game never queries frame generation (our DLL now logs to `<game log>.ffx`).
+  - Its settings name FG per vendor (`Setting_FrameGeneration_AMD/NVIDIA/INTEL`). With
+    `D3D12MTL_VENDOR_ID=0x1002` (`-dxm-vendor-amd`) it creates the FG swap chain through our DLL.
+  - FFX swap-chain contexts now hold a reference to the swap chain, as AMD's do. Without it,
+    `ResizeBuffers` reached a dying swap chain.
+  - After that the main thread hangs after loading (the UE hang detector fires). Still open; the
+    flag stays experimental.
+- **Testing note:** `tools/run_game.sh` must get `D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1`
+  for UE5, as the Steam tool sets them. Without them Expedition 33 rejects D3D12, falls back to
+  DXMT's D3D11 and stops at a dialog.

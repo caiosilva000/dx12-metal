@@ -167,7 +167,7 @@ struct PeekEntry {
   id<MTLBuffer> buf; MTLPixelFormat fmt; uint32_t w, h, bpr, full_w, full_h;
   std::string names;
 };
-std::mutex peek_lock;
+std::mutex &peek_lock = *new std::mutex;
 std::vector<PeekEntry> peek_entries;
 std::atomic<bool> peek_active{false};
 uint64_t peek_bytes = 0;
@@ -384,8 +384,8 @@ static_assert(sizeof(SsgiParams) == 168, "SsgiParams layout");
 SsgiVoxel *ssgi_voxel(Device *d);
 // D3D12MTL_SSGI_VOXEL diagnostics: resource ID -> description of the texture view.
 bool ssgi_debug_views() { static const bool on = getenv("D3D12MTL_SSGI_VOXEL") != nullptr; return on; }
-std::mutex view_info_lock;
-std::unordered_map<uint64_t, __weak id<MTLTexture>> view_obj; // weak: views come and go every frame
+std::mutex &view_info_lock = *new std::mutex; // never destroyed (used until the process exits)
+std::unordered_map<uint64_t, __weak id<MTLTexture>> &view_obj = *new std::unordered_map<uint64_t, __weak id<MTLTexture>>; // weak: views come and go every frame
 void note_view(uint64_t rid, id<MTLTexture> v) {
   std::lock_guard<std::mutex> g(view_info_lock);
   view_obj[rid] = v;
@@ -421,6 +421,8 @@ std::string view_residency(Device *d, uint64_t rid) {
            t.heap ? (int)[d->residency containsAllocation:t.heap] : -1, (unsigned long long)d->residency.allocationCount);
   return b;
 }
+
+id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
 
 class Replayer {
 public:
@@ -643,6 +645,26 @@ private:
                            size:(uint64_t)c->count * c->stride];
       break;
     }
+    case D3DMTL_CMD_WRITE_IMMEDIATE: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_write_immediate *>(h);
+      if (!c->count) break;
+      void *cpu;
+      uint64_t base = up_.alloc(sizeof(d3dmtl_write_immediate) * c->count + 16, 16, &cpu);
+      memcpy(cpu, c + 1, sizeof(d3dmtl_write_immediate) * c->count);
+      uint32_t *n = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(cpu) + sizeof(d3dmtl_write_immediate) * c->count);
+      *n = c->count;
+      flush_clears();
+      end_encoder();
+      id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+      apply_pending_barrier(enc);
+      [enc setComputePipelineState:queue_->write_immediate];
+      [queue_->aux_args setAddress:base atIndex:0];
+      [queue_->aux_args setAddress:base + sizeof(d3dmtl_write_immediate) * c->count atIndex:1];
+      [enc setArgumentTable:queue_->aux_args];
+      [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+      [enc endEncoding];
+      break;
+    }
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
@@ -840,6 +862,7 @@ private:
       defer(pc);
       return;
     }
+    flush_clears(); // earlier pending clears (of this target too) come first
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->layers); l++) clear_rtv_slice(c, c->slice + l);
   }
 
@@ -856,10 +879,35 @@ private:
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(c->color[0], c->color[1], c->color[2], c->color[3]);
-    if (c->num_rects && slice == c->slice)
-      BERR("ClearRenderTargetView with rects is not implemented; clearing the whole view");
+    // Rects (Cyberpunk 2077 clears parts of its targets): a draw per rect clipped by a scissor.
+    // Rects that cover the whole level are a plain clear.
+    const int32_t *rects = reinterpret_cast<const int32_t *>(c + 1);
+    const int64_t lw = std::max<int64_t>(1, (int64_t)tex.width >> c->level), lh = std::max<int64_t>(1, (int64_t)tex.height >> c->level);
+    bool whole = !c->num_rects;
+    for (uint32_t i = 0; i < c->num_rects && !whole; i++)
+      whole = rects[i * 4] <= 0 && rects[i * 4 + 1] <= 0 && rects[i * 4 + 2] >= lw && rects[i * 4 + 3] >= lh;
+    id<MTLRenderPipelineState> pso = whole ? nil : clear_pipeline(queue_->device, tex.pixelFormat, tex.sampleCount);
+    if (!whole && pso) pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    else if (!whole) BERR("ClearRenderTargetView with rects: no clear pipeline for format %lu; clearing the whole view",
+                          (unsigned long)tex.pixelFormat);
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     apply_pending_barrier(enc);
+    if (!whole && pso) {
+      [enc setRenderPipelineState:pso];
+      [enc setViewport:(MTLViewport){0, 0, (double)lw, (double)lh, 0, 1}];
+      void *cpu;
+      uint64_t va = up_.alloc(16, 16, &cpu);
+      memcpy(cpu, c->color, 16);
+      [queue_->aux_args setAddress:va atIndex:0];
+      [enc setArgumentTable:queue_->aux_args atStages:MTLRenderStageFragment];
+      for (uint32_t i = 0; i < c->num_rects; i++) {
+        int64_t x0 = std::clamp<int64_t>(rects[i * 4], 0, lw), y0 = std::clamp<int64_t>(rects[i * 4 + 1], 0, lh);
+        int64_t x1 = std::clamp<int64_t>(rects[i * 4 + 2], 0, lw), y1 = std::clamp<int64_t>(rects[i * 4 + 3], 0, lh);
+        if (x1 <= x0 || y1 <= y0) continue;
+        [enc setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      }
+    }
     [enc endEncoding];
   }
 
@@ -1695,10 +1743,14 @@ private:
       bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
     } key;
     memset(&key, 0, sizeof(key));
+    // Sizes from the textures themselves: a game may state an upscale size a few pixels larger than
+    // its output texture (Lies of P: 1728x1120 for a 1728x1117 window), and a scaler made for the
+    // larger size wrote nothing: a black scene under the UI.
     key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat, output.pixelFormat, color.width, color.height,
-           c->out_w ? c->out_w : output.width, c->out_h ? c->out_h : output.height, auto_exposure};
-    static std::mutex lock;
-    static std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>> scalers;
+           output.width, output.height, auto_exposure};
+    // Never destroyed: game threads may still present while the process exits.
+    static std::mutex &lock = *new std::mutex;
+    static auto &scalers = *new std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>>;
     static id<MTLFence> fence;
     id<MTL4FXTemporalScaler> sc = nil;
     {
@@ -1731,6 +1783,8 @@ private:
                (unsigned long)color.usage, (unsigned long)sc.colorTextureUsage, (unsigned long)depth.usage,
                (unsigned long)sc.depthTextureUsage, (unsigned long)motion.usage, (unsigned long)sc.motionTextureUsage,
                (unsigned long)output.usage, (unsigned long)sc.outputTextureUsage);
+        // Window size changes (alt-tab, fullscreen) make new scalers; keep only the newest few.
+        if (scalers.size() >= 4) scalers.erase(scalers.begin());
         scalers.push_back({key, sc});
       }
       if (!fence) fence = [d->mtl newFence];
@@ -2046,6 +2100,61 @@ id<MTLComputePipelineState> probe_pipeline(Device *d) {
 }
 
 // ExecuteIndirect pre-pass (see execute_indirect). Pointers are GPU addresses.
+// Rect clears (clear_rtv_slice): a full-screen triangle, the scissor picks the rect.
+NSString *const kClearSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct V { float4 pos [[position]]; };\n"
+"vertex V clear_vs(uint i [[vertex_id]]) { V v; v.pos = float4(float2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1); return v; }\n"
+"fragment float4 clear_f(constant float4 &c [[buffer(0)]]) { return c; }\n"
+"fragment uint4 clear_u(constant float4 &c [[buffer(0)]]) { return uint4(c); }\n"
+"fragment int4 clear_i(constant float4 &c [[buffer(0)]]) { return int4(c); }\n";
+
+static bool is_uint_format(MTLPixelFormat f) {
+  switch (f) {
+  case MTLPixelFormatR8Uint: case MTLPixelFormatR16Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatR32Uint:
+  case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG32Uint:
+  case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA32Uint: return true;
+  default: return false;
+  }
+}
+static bool is_sint_format(MTLPixelFormat f) {
+  switch (f) {
+  case MTLPixelFormatR8Sint: case MTLPixelFormatR16Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatR32Sint:
+  case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Sint:
+  case MTLPixelFormatRGBA32Sint: return true;
+  default: return false;
+  }
+}
+
+id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples) {
+  const uint64_t key = (uint64_t)format << 8 | samples;
+  std::lock_guard<std::mutex> g(d->clear_pso_lock);
+  auto it = d->clear_psos.find(key);
+  if (it != d->clear_psos.end()) return it->second;
+  static id<MTLLibrary> lib; // under clear_pso_lock
+  NSError *err = nil;
+  if (!lib) {
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kClearSource;
+    lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (!lib) { BERR("clear kernel: %s", err.localizedDescription.UTF8String); return nil; }
+  }
+  MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
+  vf.library = ff.library = lib;
+  vf.name = @"clear_vs";
+  ff.name = is_uint_format(format) ? @"clear_u" : is_sint_format(format) ? @"clear_i" : @"clear_f";
+  MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+  rpd.vertexFunctionDescriptor = vf;
+  rpd.fragmentFunctionDescriptor = ff;
+  rpd.colorAttachments[0].pixelFormat = format;
+  rpd.rasterSampleCount = samples;
+  id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
+  if (!pso) BERR("clear pipeline (format %lu): %s", (unsigned long)format, err.localizedDescription.UTF8String);
+  d->clear_psos[key] = pso;
+  return pso;
+}
+
 NSString *const kEiPrepareSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -2081,7 +2190,12 @@ NSString *const kEiPrepareSource = @
 "}\n"
 "kernel void ei_prepare(device const Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) { prepare(p, i); }\n"
 "// All pre-passes of a render pass in one dispatch: row y = ExecuteIndirect y, column x = its command x.\n"
-"kernel void ei_prepare_batch(device const Params *ps [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { prepare(ps[g.y], g.x); }\n";
+"kernel void ei_prepare_batch(device const Params *ps [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { prepare(ps[g.y], g.x); }\n"
+"// WriteBufferImmediate: one thread writes them all, in order (the same address may come twice).\n"
+"struct WriteImm { ulong va; uint value, pad; };\n"
+"kernel void write_immediate(device const WriteImm *w [[buffer(0)]], constant uint &n [[buffer(1)]]) {\n"
+"  for (uint i = 0; i < n; i++) *(device uint *)w[i].va = w[i].value;\n"
+"}\n";
 
 id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, NSString *name = @"ei_prepare") {
   NSError *err = nil;
@@ -2121,8 +2235,9 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->args = args;
   if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
+  if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
-  aux.maxBufferBindCount = 1;
+  aux.maxBufferBindCount = 2;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
   Q->ei_stats = [d->mtl newBufferWithLength:Queue::kEiSlots * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
   memset(Q->ei_stats.contents, 0, Queue::kEiSlots * 16);
@@ -2175,7 +2290,7 @@ bool profile_on() {
 // D3D12MTL_PROFILE=1: every 2 s of submits, log GPU time and what the submits contained, plus the
 // slowest submit of the period.
 void profile_record(double gpu_s, const SubmitSummary &s) {
-  static std::mutex m;
+  static std::mutex &m = *new std::mutex;
   static double total = 0, worst = 0, t0 = 0;
   static uint64_t n = 0, enc = 0, renc = 0, bar = 0, draws = 0, disp = 0, ei = 0, eic = 0, dclr = 0;
   static std::string worst_what;
@@ -2219,7 +2334,7 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
   total = worst = 0; n = enc = renc = bar = draws = disp = ei = eic = dclr = 0; t0 = now;
 }
 
-std::mutex summaries_lock;
+std::mutex &summaries_lock = *new std::mutex;
 std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 
 void dump_ei(Queue *q, uint64_t first, uint64_t last);
@@ -2399,7 +2514,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
 
 // What each queue last signalled and waited for, to explain a CPU wait that never ends.
 struct QueueSyncNote { Queue *q; uint64_t event, value, submits_then; bool wait; };
-std::mutex g_sync_lock;
+std::mutex &g_sync_lock = *new std::mutex;
 std::vector<QueueSyncNote> g_sync_notes; // the last 64
 std::vector<Queue *> g_queues;
 void note_sync(Queue *q, uint64_t event, uint64_t value, bool wait) {
@@ -2408,7 +2523,7 @@ void note_sync(Queue *q, uint64_t event, uint64_t value, bool wait) {
   g_sync_notes.push_back({q, event, value, q->submits, wait});
   if (g_sync_notes.size() > 64) g_sync_notes.erase(g_sync_notes.begin());
 }
-extern std::mutex summaries_lock;
+extern std::mutex &summaries_lock;
 extern std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 // The biggest ExecuteIndirect workloads of submits [first, last] (as the GPU pre-pass saw them).
 void dump_ei(Queue *q, uint64_t first, uint64_t last) {
@@ -2511,7 +2626,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if (a->kind == D3DMTL_TEX_3D) td.depth = a->depth_or_array;
   else td.arrayLength = a->depth_or_array;
   td.mipmapLevelCount = a->mip_levels;
-  td.sampleCount = a->sample_count ? a->sample_count : 1;
+  td.sampleCount = metal_sample_count(d->mtl, a->sample_count);
   MTLTextureUsage usage = 0;
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_READ) usage |= MTLTextureUsageShaderRead;
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
@@ -2730,7 +2845,7 @@ bool trace_sync() { return trace_sync_impl(); }
 // D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.
 uint32_t sampler_create(d3dmtl_sampler_create *a) {
   Device *d = dev(a->device);
-  static std::mutex lock;
+  static std::mutex &lock = *new std::mutex;
   static std::vector<std::pair<std::vector<uint8_t>, id<MTLSamplerState>>> cache;
   std::vector<uint8_t> key((const uint8_t *)&a->filter, (const uint8_t *)&a->resource_id);
   std::lock_guard<std::mutex> g(lock);

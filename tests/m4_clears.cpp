@@ -5,6 +5,7 @@
 //  3. ClearDepthStencilView 0 then a draw at z = 0 with LESS: nothing passes, colour stays the
 //     red clear; ClearDepthStencilView 1: the draw passes.
 //  4. Two clears of the same target before a draw: the second wins.
+//  5. A clear with a rect changes only the rect.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -142,6 +143,19 @@ int main() {
   g.submit_and_wait();
   read(28, 8, r);
   CHECK(r[2] == 255 && r[0] == 0, "two clears before a draw: right half %u,%u,%u (want blue)", r[0], r[1], r[2]);
+
+  // 5. Clear with rects: red everywhere, then blue in a rect at (20,4)-(30,12) only
+  g.begin();
+  g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
+  D3D12_RECT rc = {20, 4, 30, 12};
+  g.list->ClearRenderTargetView(rtv, blue, 1, &rc);
+  copy_out();
+  g.submit_and_wait();
+  uint8_t in[4], out[4];
+  read(24, 8, in);
+  read(4, 8, out);
+  CHECK(in[2] == 255 && in[0] == 0 && out[0] == 255 && out[2] == 0,
+        "clear with a rect: inside %u,%u,%u (want blue), outside %u,%u,%u (want red)", in[0], in[1], in[2], out[0], out[1], out[2]);
 
   readback->Release();
   rheap->Release();

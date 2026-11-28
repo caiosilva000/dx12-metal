@@ -1,5 +1,8 @@
 // d3d12mtl — command signatures for ExecuteIndirect. SPDX-License-Identifier: LGPL-2.1-or-later
 #include "frontend.hpp"
+#ifndef D3D12_ERROR_DRIVER_VERSION_MISMATCH
+#define D3D12_ERROR_DRIVER_VERSION_MISMATCH ((HRESULT)0x887E0002L)
+#endif
 
 namespace d3d12mtl {
 
@@ -69,6 +72,52 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandSignature(const D3D12_COMMAND_SIG
 HRESULT STDMETHODCALLTYPE Device::CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **ppv) {
   if (!desc) return E_INVALIDARG;
   return create_object<QueryHeap>(riid, ppv, this, *desc);
+}
+
+HRESULT STDMETHODCALLTYPE Device::CreatePipelineLibrary(const void *blob, SIZE_T size, REFIID riid, void **ppv) {
+  if (size && !blob) return E_INVALIDARG;
+  if (size) {
+    uint64_t magic = 0;
+    if (size < sizeof(magic)) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    memcpy(&magic, blob, sizeof(magic));
+    if (magic != PipelineLibrary::kMagic) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+  }
+  if (!ppv) return S_FALSE;
+  return create_object<PipelineLibrary>(riid, ppv, this);
+}
+
+PipelineLibrary::~PipelineLibrary() {
+  for (auto &e : pipelines_) e.second->Release();
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::StorePipeline(LPCWSTR name, ID3D12PipelineState *pso) {
+  if (!pso) return E_INVALIDARG;
+  std::lock_guard<std::mutex> g(lock_);
+  std::wstring key = name ? name : L"";
+  if (pipelines_.count(key)) return E_INVALIDARG; // D3D12: the name is already in use
+  pso->AddRef();
+  pipelines_[key] = pso;
+  return S_OK;
+}
+
+HRESULT PipelineLibrary::load(LPCWSTR name, REFIID riid, void **ppv) {
+  std::lock_guard<std::mutex> g(lock_);
+  auto it = pipelines_.find(name ? name : L"");
+  if (it == pipelines_.end()) return E_INVALIDARG;
+  return it->second->QueryInterface(riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadGraphicsPipeline(LPCWSTR name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *,
+                                                                REFIID riid, void **ppv) { return load(name, riid, ppv); }
+HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadComputePipeline(LPCWSTR name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *,
+                                                               REFIID riid, void **ppv) { return load(name, riid, ppv); }
+HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadPipeline(LPCWSTR name, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID riid,
+                                                        void **ppv) { return load(name, riid, ppv); }
+
+HRESULT STDMETHODCALLTYPE PipelineLibrary::Serialize(void *data, SIZE_T size) {
+  if (!data || size < sizeof(kMagic)) return E_INVALIDARG;
+  memcpy(data, &kMagic, sizeof(kMagic));
+  return S_OK;
 }
 
 } // namespace d3d12mtl

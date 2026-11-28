@@ -39,6 +39,19 @@ template <class F> F d3d12_proc(const char *name) {
 constexpr LUID kAdapterLuid = {0x4d544c34, 0}; // "MTL4", the same LUID d3d12.dll's device reports
 
 // One monitor, as Wine's user32 sees the Mac's displays.
+// The main screen's EDR headroom x 100 from the back end (100 = SDR); 100 with D3D12MTL_HDR=0.
+uint32_t edr_headroom_x100() {
+  static const uint32_t v = [] {
+    char e[8];
+    DWORD n = GetEnvironmentVariableA("D3D12MTL_HDR", e, sizeof(e));
+    if (n && n < sizeof(e) && e[0] == '0') return 100u;
+    auto info = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
+    d3dmtl_device_create a = {};
+    return info && SUCCEEDED(info(&a)) ? a.edr_headroom_x100 : 100u;
+  }();
+  return v;
+}
+
 class Output final
     : public ComObject<DxgiObjectBase<Stub_IDXGIOutput6<IDXGIOutput6>>, IDXGIOutput6, IDXGIOutput5, IDXGIOutput4,
                        IDXGIOutput3, IDXGIOutput2, IDXGIOutput1, IDXGIOutput, IDXGIObject> {
@@ -68,15 +81,25 @@ public:
     d->AttachedToDesktop = TRUE;
     d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
     d->Monitor = monitor_;
-    d->BitsPerColor = 8;
-    d->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    // sRGB primaries, D65
-    d->RedPrimary[0] = 0.64f; d->RedPrimary[1] = 0.33f;
-    d->GreenPrimary[0] = 0.30f; d->GreenPrimary[1] = 0.60f;
-    d->BluePrimary[0] = 0.15f; d->BluePrimary[1] = 0.06f;
+    // HDR-capable screens (EDR headroom, e.g. the MacBook Pro XDR display: Display P3, 1000 nits
+    // full screen, 1600 peak) report HDR10 as Windows does with HDR on, so games offer HDR.
+    // D3D12MTL_HDR=0: SDR (sRGB, 500 nits).
+    bool hdr = edr_headroom_x100() > 100;
+    d->BitsPerColor = hdr ? 10 : 8;
+    d->ColorSpace = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if (hdr) { // Display P3 primaries, D65
+      d->RedPrimary[0] = 0.680f; d->RedPrimary[1] = 0.320f;
+      d->GreenPrimary[0] = 0.265f; d->GreenPrimary[1] = 0.690f;
+      d->BluePrimary[0] = 0.150f; d->BluePrimary[1] = 0.060f;
+    } else { // sRGB primaries, D65
+      d->RedPrimary[0] = 0.64f; d->RedPrimary[1] = 0.33f;
+      d->GreenPrimary[0] = 0.30f; d->GreenPrimary[1] = 0.60f;
+      d->BluePrimary[0] = 0.15f; d->BluePrimary[1] = 0.06f;
+    }
     d->WhitePoint[0] = 0.3127f; d->WhitePoint[1] = 0.3290f;
-    d->MinLuminance = 0.5f;
-    d->MaxLuminance = d->MaxFullFrameLuminance = 500.0f;
+    d->MinLuminance = hdr ? 0.0005f : 0.5f;
+    d->MaxLuminance = hdr ? 1600.0f : 500.0f;
+    d->MaxFullFrameLuminance = hdr ? 1000.0f : 500.0f;
     return S_OK;
   }
 
@@ -220,7 +243,14 @@ public:
     if (!d) return E_INVALIDARG;
     memset(d, 0, sizeof(*d));
     MultiByteToWideChar(CP_UTF8, 0, info_.name, -1, d->Description, (int)(sizeof(d->Description) / sizeof(WCHAR)));
-    d->VendorId = 0x106b; // Apple
+    // Apple. D3D12MTL_VENDOR_ID (e.g. 0x1002, AMD) for games that offer features by vendor:
+    // Expedition 33 offers FSR frame generation only to AMD/NVIDIA/Intel adapters.
+    static const UINT vendor = [] {
+      char v[32];
+      DWORD n = GetEnvironmentVariableA("D3D12MTL_VENDOR_ID", v, sizeof(v));
+      return n && n < sizeof(v) ? (UINT)strtoul(v, nullptr, 0) : 0x106bu;
+    }();
+    d->VendorId = vendor;
     // Unified memory: report the GPU working set as dedicated memory (games size budgets by it).
     d->DedicatedVideoMemory = budget();
     d->SharedSystemMemory = info_.recommended_working_set - budget();

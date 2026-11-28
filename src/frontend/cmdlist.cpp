@@ -425,6 +425,17 @@ void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_P
   OMSetRenderTargets(n, handles, FALSE, ds ? &ds->cpuDescriptor : nullptr);
 }
 
+// Markers (Cyberpunk 2077 writes them for its crash reports). The modes (before/after other work)
+// do not matter: the write runs in its own encoder, ordered after all earlier work.
+void STDMETHODCALLTYPE CommandList::WriteBufferImmediate(UINT n, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params,
+                                                         const D3D12_WRITEBUFFERIMMEDIATE_MODE *) {
+  if (!n || !params) return;
+  auto *c = emit<d3dmtl_cmd_write_immediate>(D3DMTL_CMD_WRITE_IMMEDIATE, sizeof(d3dmtl_write_immediate) * n);
+  c->count = n;
+  auto *w = reinterpret_cast<d3dmtl_write_immediate *>(c + 1);
+  for (UINT i = 0; i < n; i++) w[i] = {params[i].Dest, params[i].Value, 0};
+}
+
 void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT n,
                                                      ID3D12Resource *dst, UINT64 offset) {
   if (!heap || !dst || !n) return;
@@ -485,7 +496,9 @@ void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_H
                                                           UINT num_rects, const D3D12_RECT *rects) {
   auto *d = reinterpret_cast<const RtvDescriptor *>(rtv.ptr);
   if (!d->texture) return;
-  auto *c = emit<d3dmtl_cmd_clear_rtv>(D3DMTL_CMD_CLEAR_RTV);
+  if (!rects) num_rects = 0;
+  auto *c = emit<d3dmtl_cmd_clear_rtv>(D3DMTL_CMD_CLEAR_RTV, sizeof(D3D12_RECT) * num_rects);
+  if (num_rects) memcpy(c + 1, rects, sizeof(D3D12_RECT) * num_rects);
   c->texture = d->texture;
   c->level = d->level;
   c->slice = d->slice;

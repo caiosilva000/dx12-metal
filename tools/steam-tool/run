@@ -21,6 +21,9 @@ verb=${1:-}; shift || true
 #   -dxm-ssgi-voxel                      experimental voxel GI in place of UE5's SSGI
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
+#   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
+#   -dxm-vendor-amd                      experimental: report an AMD GPU (games that offer frame
+#                                        generation by vendor, e.g. Expedition 33; it hangs there yet)
 #   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
 #   -dxm-profile                         GPU profile in the log every 2 s (D3D12MTL_PROFILE=1)
 #   -dxm-profile-ms=<ms>                 and every submit slower than <ms>
@@ -49,6 +52,8 @@ for a in "$@"; do
         -dxm-ssgi-voxel) D3D12METAL_SSGI_VOXEL=1 ;;
         -dxm-no-ssgi-voxel) D3D12METAL_SSGI_VOXEL=0 ;;
         -dxm-hud) D3D12METAL_HUD=1 ;;
+        -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
+        -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-dx11) D3D12METAL_MODE=dx11 ;;
@@ -245,6 +250,19 @@ case $verb in
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
-        exec "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} ;;
+        # Not exec: once the game quits, its prefix's wineserver and helper processes (services,
+        # explorer, winedevice) would otherwise keep running and holding memory. Steam waits for
+        # this script, so it still sees the game as running until it exits.
+        compat=${STEAM_COMPAT_DATA_PATH:-"$HOME/Library/Application Support/Steam/steamapps/compatdata/$appid"}
+        wineserver=${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wineserver
+        cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; }
+        trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
+        "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} &
+        child=$!
+        wait "$child"; status=$?
+        # Steam's "Stop" kills this script; a game that quits by itself ends up here
+        cleanup
+        { echo "=== $(date '+%F %T') game exited ($status); wineserver of $compat/pfx stopped"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+        exit $status ;;
     *) exit 0 ;;
 esac

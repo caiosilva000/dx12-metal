@@ -293,6 +293,12 @@ greenhouse with thousands of plant meshes.
 - Geometry-shader shadows and fog work (emulated with mesh shaders).
 - FSR 3 frame generation works: about 45–50 fps presented, about 23 rendered.
 
+### Cyberpunk 2077 (Steam 1091500, REDengine 4)
+
+Starts and reaches its user agreement screen (~117 fps in menus), with no patch for the game.
+It needed `WriteBufferImmediate`, a pipeline library, rect clears, MSAA 8x mapped to 4x, and
+dual-source blending limited to one render target. Gameplay is not tested yet.
+
 ### Other D3D12 games
 
 Untested. Anything that needs DirectX Raytracing, sampler feedback or a real 64-bit atomic
@@ -502,6 +508,8 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
 | `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
 | `-dxm-retina` | real Retina pixels |
+| `-dxm-no-hdr` | SDR only. On an HDR screen (MacBook Pro XDR) games are offered HDR10 and scRGB, shown with macOS EDR |
+| `-dxm-vendor-amd` | experimental: report an AMD GPU, for games that offer frame generation by GPU vendor (Expedition 33 then shows it, but hangs after loading) |
 | `-dxm-dx11` | Protium's DXMT (Direct3D 11) runtime instead of dx12-metal |
 | `-dxm-profile` | GPU profile line in the log every 2 s (`D3D12MTL_PROFILE=1`) |
 | `-dxm-profile-ms=<ms>` | also log every submit slower than `<ms>`, with its shaders |
@@ -618,13 +626,21 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
   the layer's shader rewrites change, so updates can trigger a recompile.
 - **Frame generation** goes through MetalFX for FidelityFX API games.
   - It works in Lies of P.
-  - Expedition 33 never creates a frame-generation context, with AMD's DLL or with ours, and also
-    not when frame generation is forced in its settings or cvars. Still open.
+  - Expedition 33 offers frame generation only to AMD, NVIDIA and Intel GPUs (we report Apple).
+    With `-dxm-vendor-amd` it creates the frame-generation swap chain through our DLL, then its
+    main thread hangs after loading. Still open.
+  - MetalFX interpolation costs ~4 ms of GPU per generated frame on an M1 Pro (Lies of P: 60 → 48
+    rendered, 90 shown). That is MetalFX's own cost; lower settings leave it more room.
 - **UE5 GPU skin cache** is off by default (`r.SkinCache.Mode=0`). In Expedition 33 it sometimes
   read a garbage bone-influence count (up to 255 per vertex) and took ~210 ms per frame.
   - Unaligned typed-buffer views were one cause, now fixed.
   - Buffer copies were tested and are correct. The rest is not found yet.
   - Skinning in the vertex shader looks the same. `-dxm-skincache` brings the skin cache back.
+- **Leftover Wine processes:** the Steam tool now stops the game's `wineserver` (and Wine's helper
+  processes) when the game exits or Steam stops it.
+- **GPU tools services** (`GPUToolsReplayService`, `gputoolsserviced`) belong to macOS: the Metal
+  HUD and Xcode start them. They are not part of the game; turn the HUD off if their memory matters.
+- **Sound** already goes through CoreAudio natively (Wine's `winecoreaudio.drv`).
 - Cutscene videos may show magenta: Protium's FFmpeg has no H.264 decoder.
 - **Not implemented:** DirectX Raytracing, sampler feedback, tiled resources, video encode/decode,
   UAV counters (append/consume), and real 64-bit atomics on M1.

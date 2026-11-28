@@ -18,6 +18,7 @@
 #endif
 
 #include <cstddef>
+#include <vector>
 #include <initializer_list>
 
 // A pipeline state stream as d3dx12 builds it: alignas(void*) {type; inner}.
@@ -229,6 +230,59 @@ int main() {
   CHECK(bad == 0, "stream PSO (left %u,%u,%u) and embedded-root-signature PSO (right %u,%u,%u): %u wrong pixels",
         l[0], l[1], l[2], r[0], r[1], r[2], bad);
   readback->Unmap(0, nullptr);
+
+  // WriteBufferImmediate (Cyberpunk 2077's GPU crash markers), the same address twice: last wins
+  {
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC wd = bd;
+    wd.Width = 256;
+    ID3D12Resource *marks = nullptr;
+    HR(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &wd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&marks));
+    ID3D12GraphicsCommandList2 *l2 = nullptr;
+    HR(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&l2));
+    HR(alloc->Reset());
+    HR(list->Reset(alloc, nullptr));
+    D3D12_GPU_VIRTUAL_ADDRESS va = marks->GetGPUVirtualAddress();
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER wp[3] = {{va + 4, 0x11111111u}, {va + 12, 0xdeadbeefu}, {va + 4, 0xcafef00du}};
+    l2->WriteBufferImmediate(3, wp, nullptr);
+    HR(list->Close());
+    queue->ExecuteCommandLists(1, lists);
+    HR(queue->Signal(fence, 2));
+    HR(fence->SetEventOnCompletion(2, nullptr));
+    uint32_t *m = nullptr;
+    HR(marks->Map(0, nullptr, (void **)&m));
+    CHECK(m[1] == 0xcafef00du && m[3] == 0xdeadbeefu, "WriteBufferImmediate: %08x %08x", m[1], m[3]);
+    marks->Unmap(0, nullptr);
+    l2->Release();
+    marks->Release();
+  }
+
+  // Pipeline library: store, load by name, serialize, reload (empty), foreign blob refused
+  {
+    ID3D12Device1 *d1 = nullptr;
+    HR(dev->QueryInterface(__uuidof(ID3D12Device1), (void **)&d1));
+    ID3D12PipelineLibrary *lib = nullptr;
+    HR(d1->CreatePipelineLibrary(nullptr, 0, __uuidof(ID3D12PipelineLibrary), (void **)&lib));
+    HR(lib->StorePipeline(L"stream", pso_stream));
+    CHECK(lib->StorePipeline(L"stream", pso_stream) == E_INVALIDARG, "pipeline library: a name is stored once");
+    ID3D12PipelineState *got = nullptr;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC none = {};
+    HRESULT hr = lib->LoadGraphicsPipeline(L"stream", &none, __uuidof(ID3D12PipelineState), (void **)&got);
+    CHECK(hr == S_OK && got == pso_stream, "pipeline library: load by name");
+    if (got) got->Release();
+    CHECK(lib->LoadGraphicsPipeline(L"other", &none, __uuidof(ID3D12PipelineState), (void **)&got) == E_INVALIDARG,
+          "pipeline library: unknown name");
+    std::vector<uint8_t> blob(lib->GetSerializedSize());
+    HR(lib->Serialize(blob.data(), blob.size()));
+    lib->Release();
+    HR(d1->CreatePipelineLibrary(blob.data(), blob.size(), __uuidof(ID3D12PipelineLibrary), (void **)&lib));
+    lib->Release();
+    const uint8_t foreign[16] = {1, 2, 3};
+    hr = d1->CreatePipelineLibrary(foreign, sizeof(foreign), __uuidof(ID3D12PipelineLibrary), (void **)&lib);
+    CHECK(hr == (HRESULT)0x887E0002, "pipeline library: foreign blob refused (%#lx)", (unsigned long)hr);
+    d1->Release();
+  }
 
 #ifdef _WIN32
   IDXGIFactory4 *factory = nullptr;

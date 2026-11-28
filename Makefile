@@ -12,7 +12,7 @@ CXX      := clang++
 CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
             -Iinclude -I$(DXH)/include -I$(DXH)/include/wsl/stubs -fvisibility=hidden
 OBJCXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Iinclude -fvisibility=hidden -I/usr/local/include
-LDFLAGS  := -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore
+LDFLAGS  := -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework CoreGraphics
 
 STUB_IFACES := ID3D12Device9 ID3D12CommandQueue ID3D12CommandAllocator ID3D12GraphicsCommandList6 \
                ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature ID3D12QueryHeap

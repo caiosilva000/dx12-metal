@@ -26,6 +26,7 @@ __CRT_UUID_DECL(ID3D10Blob, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 
 #include <condition_variable>
 #include <thread>
 #include <map>
+#include <unordered_map>
 
 #include "d3d12mtl_abi.h"
 #include "d3d12mtl_log.hpp"
@@ -396,6 +397,8 @@ public:
                                                        const D3D12_RECT *pRects) override;
   void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *region) override;
   void clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res, const void *values, bool is_float);
+  void STDMETHODCALLTYPE WriteBufferImmediate(UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams,
+                                              const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes) override;
   void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex,
                                           UINT NumQueries, ID3D12Resource *pDestinationBuffer,
                                           UINT64 AlignedDestinationBufferOffset) override;
@@ -581,6 +584,34 @@ private:
   D3D12_QUERY_HEAP_DESC desc_;
 };
 
+// Pipeline library: pipelines stored by name for this run. Metal keeps compiled pipelines in its
+// own cache, so the serialized form is only a header: a library loaded from it is empty, Load*
+// returns E_INVALIDARG and the game creates (and stores) the pipeline again, as after a driver
+// update. Blobs of another driver get D3D12_ERROR_DRIVER_VERSION_MISMATCH.
+class PipelineLibrary final
+    : public ComObject<DeviceChildBase<Stub_ID3D12DeviceChild<ID3D12PipelineLibrary1>>, ID3D12PipelineLibrary1,
+                       ID3D12PipelineLibrary, ID3D12DeviceChild, ID3D12Object> {
+public:
+  explicit PipelineLibrary(Device *device) : ComObject(device) {}
+  ~PipelineLibrary();
+  HRESULT init() { return S_OK; }
+  static constexpr uint64_t kMagic = 0x3162694c4c4d5844ull; // "DXMLLib1"
+  HRESULT STDMETHODCALLTYPE StorePipeline(LPCWSTR pName, ID3D12PipelineState *pPipeline) override;
+  HRESULT STDMETHODCALLTYPE LoadGraphicsPipeline(LPCWSTR pName, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc,
+                                                 REFIID riid, void **ppPipelineState) override;
+  HRESULT STDMETHODCALLTYPE LoadComputePipeline(LPCWSTR pName, const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc,
+                                                REFIID riid, void **ppPipelineState) override;
+  HRESULT STDMETHODCALLTYPE LoadPipeline(LPCWSTR pName, const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid,
+                                         void **ppPipelineState) override;
+  SIZE_T STDMETHODCALLTYPE GetSerializedSize() override { return sizeof(kMagic); }
+  HRESULT STDMETHODCALLTYPE Serialize(void *pData, SIZE_T DataSizeInBytes) override;
+
+private:
+  HRESULT load(LPCWSTR name, REFIID riid, void **ppv);
+  std::mutex lock_;
+  std::unordered_map<std::wstring, ID3D12PipelineState *> pipelines_;
+};
+
 // Nanoseconds on the CPU clock that GetClockCalibration and timestamp queries share.
 uint64_t now_ns();
 
@@ -762,6 +793,8 @@ public:
                                                 void **ppPipelineState) override;
   HRESULT check_feature(D3D12_FEATURE feature, void *data, UINT size);
   HRESULT STDMETHODCALLTYPE CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *pDesc, REFIID riid, void **ppvHeap) override;
+  HRESULT STDMETHODCALLTYPE CreatePipelineLibrary(const void *pLibraryBlob, SIZE_T BlobLength, REFIID riid,
+                                                  void **ppPipelineLibrary) override;
   HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
                                                    ID3D12RootSignature *pRootSignature, REFIID riid,
                                                    void **ppvCommandSignature) override;

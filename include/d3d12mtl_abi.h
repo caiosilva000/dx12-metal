@@ -85,7 +85,7 @@ struct d3dmtl_device_create {
   uint32_t supports_metal4;
   uint32_t argument_buffers_tier; /* MTLArgumentBuffersTier raw value */
   uint32_t gpu_family_apple;      /* highest N with MTLGPUFamilyAppleN supported */
-  uint32_t pad2;
+  uint32_t edr_headroom_x100;     /* out: main screen's potential EDR headroom x 100 (100 = SDR only) */
   uint64_t current_allocated;     /* out: MTLDevice.currentAllocatedSize (process-wide) */
   uint64_t total_memory;          /* out: physical RAM of the Mac */
   uint64_t process_footprint;     /* out: this process's physical footprint (all memory, GPU included) */
@@ -376,7 +376,7 @@ struct d3dmtl_swapchain_resize {
   d3dmtl_handle swapchain;
   uint32_t width, height;
   uint32_t layer_format;          /* 0 = keep */
-  uint32_t pad;
+  uint32_t color_space;           /* DXGI_COLOR_SPACE_TYPE + 1; 0 = keep */
 };
 
 struct d3dmtl_swapchain_present {
@@ -421,6 +421,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_PEEK,                 /* struct d3dmtl_cmd_peek (debugging: D3D12MTL_PEEK_DIR) */
   D3DMTL_CMD_METALFX_UPSCALE,      /* struct d3dmtl_cmd_metalfx_upscale */
   D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
+  D3DMTL_CMD_WRITE_IMMEDIATE,      /* struct d3dmtl_cmd_write_immediate + count d3dmtl_write_immediate */
 };
 
 
@@ -476,7 +477,7 @@ struct d3dmtl_cmd_clear_rtv {
   d3dmtl_handle texture;
   uint32_t level, slice;           /* slice: array layer or depth plane */
   float color[4];
-  /* D3D12 allows rects; 0 rects = whole view. Rects are not supported in M1a. */
+  /* 0 rects = whole view; otherwise num_rects int32 {left, top, right, bottom} follow */
   uint32_t num_rects;
   uint32_t layers;                 /* slices of the view to clear (>= 1) */
 };
@@ -671,6 +672,17 @@ struct d3dmtl_cmd_peek {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle texture;
   uint32_t level, slice;
+};
+
+/* WriteBufferImmediate: 32-bit values written to GPU virtual addresses, in order. */
+struct d3dmtl_write_immediate {
+  uint64_t va;
+  uint32_t value, pad;
+};
+struct d3dmtl_cmd_write_immediate {
+  struct d3dmtl_cmd_header h;
+  uint32_t count, pad;
+  /* followed by count struct d3dmtl_write_immediate */
 };
 
 struct d3dmtl_cmd_fill_u64 {

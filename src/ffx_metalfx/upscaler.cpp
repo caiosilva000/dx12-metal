@@ -89,6 +89,9 @@ struct Context {
   Dims max_render{}, max_upscale{};
   bool fg_enabled = false;   // frame generation: the latest ffxConfigure's frameGenerationEnabled
   uint64_t prepares = 0;
+  // Swap chain contexts own a reference, as AMD's do: games release theirs and expect the
+  // swap chain to live until ffxDestroyContext (Expedition 33 crashed in a dying swap chain).
+  IUnknown *swapchain = nullptr;
 };
 
 // ---- frame generation (FidelityFX SDK ffx_framegeneration.h / ffx_api_framegeneration_dx12.h) ----
@@ -143,16 +146,25 @@ enum : uint32_t { FG_ENABLE_DEPTH_INVERTED = 1u << 3 };
 // Frame generation is on while the game says so (one FG context per process in practice).
 bool g_fg_enabled = false;
 
+// Log: FFX_METALFX_LOG, else next to the Steam tool's game log (<log>.ffx), a Unix path seen
+// through drive Z:. A game's stderr goes nowhere under Wine.
 void log(const char *fmt, ...) {
   static int n;
-  if (n++ > 40) return;
+  if (n++ > 200) return;
   char b[512];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(b, sizeof(b), fmt, ap);
   va_end(ap);
   OutputDebugStringA(b);
-  fprintf(stderr, "ffx-metalfx: %s\n", b);
+  static FILE *f = [] {
+    char path[1024] = "";
+    if (const char *e = getenv("FFX_METALFX_LOG")) snprintf(path, sizeof(path), "%s", e);
+    else if (const char *e = getenv("STEAMPLAY_LOG")) snprintf(path, sizeof(path), "%s%s.ffx", e[0] == '/' ? "Z:" : "", e);
+    return path[0] ? fopen(path, "a") : nullptr;
+  }();
+  if (f) { fprintf(f, "ffx-metalfx: %s\n", b); fflush(f); }
+  else fprintf(stderr, "ffx-metalfx: %s\n", b);
 }
 
 float ratio(uint32_t mode) {
@@ -383,6 +395,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       auto *w = reinterpret_cast<SwapWrap *>(h);
       c = new Context;
       c->kind = Kind::SwapChain;
+      if (w->swapchain && *w->swapchain) (c->swapchain = *w->swapchain)->AddRef();
       log("create: frame generation swap chain (wrap %p)", w->swapchain ? (void *)*w->swapchain : nullptr);
     } else if (h->type == kSwapNew) {
       auto *n = reinterpret_cast<SwapNew *>(h);
@@ -393,6 +406,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       if (FAILED(hr)) return RET_ERROR;
       c = new Context;
       c->kind = Kind::SwapChain;
+      (c->swapchain = *n->swapchain)->AddRef();
       log("create: frame generation swap chain (new)");
     } else if (h->type == kSwapForHwnd) {
       auto *n = reinterpret_cast<SwapForHwnd *>(h);
@@ -407,6 +421,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       if (FAILED(hr)) return RET_ERROR;
       c = new Context;
       c->kind = Kind::SwapChain;
+      (c->swapchain = *n->swapchain)->AddRef();
       log("create: frame generation swap chain (for HWND)");
     } else if (h->type == kCreateUpscale) {
       auto *u = reinterpret_cast<CreateUpscale *>(h);
@@ -419,6 +434,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
     }
   }
   if (!c) {
+    for (ffxApiHeader *h = desc; h; h = h->pNext) log("create: unhandled desc type %#llx", (unsigned long long)h->type);
     log("create: no upscale description in the chain (type %#llx)", desc ? (unsigned long long)desc->type : 0ull);
     return RET_UNKNOWN_DESCTYPE;
   }
@@ -429,6 +445,8 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
 __declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAllocationCallbacks *) {
   Context *c = ctx_of(context);
   if (!c) return RET_PARAMETER;
+  if (c->kind == Kind::SwapChain) log("destroy: frame generation swap chain");
+  if (c->swapchain) c->swapchain->Release();
   delete c;
   *context = nullptr;
   return RET_OK;
@@ -452,6 +470,16 @@ __declspec(dllexport) uint32_t ffxQuery(void **context, ffxApiHeader *desc) {
   for (ffxApiHeader *h = desc; h; h = h->pNext) {
     uint32_t e = query_one(c, h);
     if (e != RET_OK) r = e;
+    // Each kind of query once, to see what a game asks before it offers frame generation
+    static uint64_t seen[32];
+    uint64_t key = h->type == kQueryGetVersions ? h->type << 32 ^ reinterpret_cast<QueryVersions *>(h)->createDescType : h->type;
+    bool first = true;
+    for (auto &k : seen)
+      if (k == key) { first = false; break; } else if (!k) { k = key; break; }
+    if (first)
+      log("query: type %#llx%s%#llx on %s context -> %u", (unsigned long long)h->type,
+          h->type == kQueryGetVersions ? " for create type " : "", h->type == kQueryGetVersions ? (unsigned long long)reinterpret_cast<QueryVersions *>(h)->createDescType : 0ull,
+          !c ? "no" : c->kind == Kind::FrameGen ? "frame generation" : c->kind == Kind::SwapChain ? "swap chain" : "upscale", e);
   }
   return r;
 }

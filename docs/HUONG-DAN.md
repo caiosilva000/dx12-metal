@@ -41,6 +41,8 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Dùng FSR gốc của game thay MetalFX | `%command% -dxm-no-metalfx` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
 | GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
+| Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
+| Thử nghiệm: báo GPU AMD để mở frame gen ở Expedition 33 (hiện còn treo sau khi tải) | `%command% -dxm-vendor-amd` |
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 

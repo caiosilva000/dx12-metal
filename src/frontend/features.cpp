@@ -183,7 +183,7 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   }
   case D3D12_FEATURE_SHADER_CACHE: {
     FEATURE(D3D12_FEATURE_DATA_SHADER_CACHE, c)
-    c->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_NONE;
+    c->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_LIBRARY; // a run-time library (PipelineLibrary)
     return S_OK;
   }
   case D3D12_FEATURE_D3D12_OPTIONS5: {

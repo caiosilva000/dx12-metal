@@ -49,6 +49,10 @@ struct Device {
 
   // All-zero buffer, the source of zero UAV clears of textures (copies, no upload). It only
   // grows; replaced buffers stay alive (in-flight copies may read them).
+  // Rect clears of render targets: a draw per rect with this pipeline (per format and samples)
+  std::mutex clear_pso_lock;
+  std::unordered_map<uint64_t, id<MTLRenderPipelineState>> clear_psos;
+
   std::mutex zero_buf_lock;
   id<MTLBuffer> zero_buf;
   std::vector<id<MTLBuffer>> zero_bufs_old;
@@ -113,7 +117,7 @@ struct Queue {
   id<MTL4ArgumentTable> args;
   std::mutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
-  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch;
+  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, write_immediate;
   id<MTL4ArgumentTable> aux_args;
   // ExecuteIndirect statistics (see encode_ei_prepass): per command, the largest work its arguments
   // asked for and the active count, written by the pre-pass kernel; read when the GPU stalls.
@@ -225,6 +229,7 @@ bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 // The emulation is for GPUs without 64-bit atomics (Apple7 = M1). Apple8+ (M2 and later) keep the
 // shaders' own 64-bit atomics; D3D12MTL_ATOMIC64_EMU=2 forces the emulation anyway (testing).
 inline bool emulate_atomic64(const struct Device *d);
+NSUInteger metal_sample_count(id<MTLDevice> dev, uint32_t n); // shader.mm
 bool dxil_uses_i64_atomics(const void *code, size_t size);
 bool dxil_disassemble(const void *code, size_t size, std::string *out);
 bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte aligned (on unless D3D12MTL_TYPED_OFFSET=0)

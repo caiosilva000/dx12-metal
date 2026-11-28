@@ -952,6 +952,38 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
 } // namespace
 
 
+// Metal takes dual-source blend factors only with a single colour attachment and aborts the
+// process otherwise (D3D12 leaves the result undefined; Cyberpunk 2077 has such pipelines with
+// several render targets). Then every attachment gets the Source0 twins.
+static MTLBlendFactor single_source(MTLBlendFactor f) {
+  switch (f) {
+  case MTLBlendFactorSource1Color: return MTLBlendFactorSourceColor;
+  case MTLBlendFactorOneMinusSource1Color: return MTLBlendFactorOneMinusSourceColor;
+  case MTLBlendFactorSource1Alpha: return MTLBlendFactorSourceAlpha;
+  case MTLBlendFactorOneMinusSource1Alpha: return MTLBlendFactorOneMinusSourceAlpha;
+  default: return f;
+  }
+}
+template <class Desc> static void dual_source_single_target(Desc *pd) {
+  int targets = 0;
+  for (NSUInteger i = 0; i < 8; i++) targets += pd.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid;
+  for (NSUInteger i = targets > 1 ? 0 : 1; i < 8; i++) {
+    MTL4RenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
+    ca.sourceRGBBlendFactor = single_source(ca.sourceRGBBlendFactor);
+    ca.destinationRGBBlendFactor = single_source(ca.destinationRGBBlendFactor);
+    ca.sourceAlphaBlendFactor = single_source(ca.sourceAlphaBlendFactor);
+    ca.destinationAlphaBlendFactor = single_source(ca.destinationAlphaBlendFactor);
+  }
+}
+
+// Sample counts the GPU lacks (8 on Apple7) become the largest it has, for render targets and
+// pipelines alike, so that they still match.
+NSUInteger metal_sample_count(id<MTLDevice> dev, uint32_t n) {
+  NSUInteger c = n ? n : 1;
+  while (c > 1 && ![dev supportsTextureSampleCount:c]) c >>= 1;
+  return c;
+}
+
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -1028,7 +1060,8 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
       }
     }
     if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
-    mpd.rasterSampleCount = a->sample_count ? a->sample_count : 1;
+    mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
+    dual_source_single_target(mpd);
     pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:nil error:&nserr]; });
     if (!pso) {
       std::string e = nserr ? nserr.localizedDescription.UTF8String : "unknown error";
@@ -1097,7 +1130,8 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
     }
     rpd.vertexDescriptor = vd;
   }
-  rpd.rasterSampleCount = a->sample_count ? a->sample_count : 1;
+  rpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
+  dual_source_single_target(rpd);
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
 
   pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });

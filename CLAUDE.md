@@ -10,7 +10,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - Target hardware: **MacBook Pro M1 Pro, 16-core GPU, 16 GB, macOS 27.3**. Apple7 GPU family: no
   64-bit atomics, no ray-tracing hardware, TBDR.
 - Games: **Clair Obscur: Expedition 33** (Steam 1903340, UE 5.4) and **Lies of P** (1627720,
-  UE 4.27). Both playable.
+  UE 4.27). Both playable. **Cyberpunk 2077** (1091500, REDengine) reaches its menus.
 - Repo: github.com/suservu123/dx12-metal (public). Licence LGPL-2.1.
 
 ## Working rules (from the user)
@@ -78,6 +78,8 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR |
 | `-dxm-hud` | Metal HUD |
+| `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
+| `-dxm-vendor-amd` | experimental: report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
@@ -100,6 +102,11 @@ Flags (after `%command%` in Steam Launch Options):
   - the FFX upscale dispatch → `MTL4FXTemporalScaler` (fence-ordered);
   - the FFX FG prepare → swap-chain state; at present, `MTL4FXFrameInterpolator` shows the
     generated frame, then the real one ½ frame later.
+- The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
+- HDR: DXGI output reports HDR10 when the screen has EDR headroom; `SetColorSpace1` sets the
+  CAMetalLayer colour space + EDR. Sound is already CoreAudio (`winecoreaudio.drv`).
+- Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).
+- Back-end mutexes and shared containers are never destroyed (exit races crashed games).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
@@ -131,7 +138,8 @@ Flags (after `%command%` in Steam Launch Options):
 ## Open work, roughly by value
 1. Narrow barriers per command list (expected +5–15 % GPU; risky; unit tests first).
 2. Nanite stability (garbage streaming pages, freezes on load).
-3. Expedition 33 frame generation: the game never creates the FG context. Find what its UI checks.
+3. Expedition 33 frame generation: the game gates FG on GPU vendor. With `-dxm-vendor-amd` the FG
+   swap chain is created, then the main thread hangs after loading. Find the hang.
 4. Encode Metal in parallel at `Close()`, like MoltenVK's prefill (CPU-bound scenes, FG headroom).
 5. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
 6. Load/store `DontCare` by looking ahead in the command stream.
@@ -147,5 +155,9 @@ Flags (after `%command%` in Steam Launch Options):
     `sg.*`; `CurrentSelectedUpscalerQualityMode` sets the render scale.
 - **Lies of P:** run it with `-dx12`. Settings are in the install folder
   (`LiesofP/Saved/Config/WindowsNoEditor`).
+- `tools/run_game.sh` for UE5 needs `D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1` (the Steam tool
+  sets them); without them Expedition 33 falls back to D3D11 and stops at a dialog.
+- **Cyberpunk:** launch `bin/x64/Cyberpunk2077.exe --launcher-skip` with the Steam prefix
+  (`steamapps/compatdata/1091500`).
 - Results vary about 10 % from run to run. Repeat A/B runs before believing a small difference.
 - Discard any run in the 3.5 fps slow mode or one that never reached gameplay.

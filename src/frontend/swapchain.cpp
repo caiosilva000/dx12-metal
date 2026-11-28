@@ -14,6 +14,29 @@ namespace d3d12mtl {
 
 namespace {
 
+// HDR output: when the screen has EDR headroom (MacBook Pro XDR displays) and D3D12MTL_HDR is
+// not 0. HDR10 needs a 10-bit or FP16 back buffer, scRGB an FP16 one.
+bool hdr_display() {
+  static const bool hdr = [] {
+    char v[8];
+    DWORD n = GetEnvironmentVariableA("D3D12MTL_HDR", v, sizeof(v));
+    if (n && n < sizeof(v) && v[0] == '0') return false;
+    d3dmtl_device_create info = {};
+    info.abi_version = D3DMTL_ABI_VERSION;
+    return backend_call(D3DMTL_CALL_ADAPTER_INFO, &info) == D3DMTL_OK && info.edr_headroom_x100 > 100;
+  }();
+  return hdr;
+}
+
+bool color_space_ok(DXGI_COLOR_SPACE_TYPE cs, DXGI_FORMAT format) {
+  if (cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) return true;
+  if (!hdr_display()) return false;
+  if (cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+    return format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+  if (cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) return format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+  return false;
+}
+
 class SwapChain final
     : public ComObject<DxgiObjectBase<Stub_IDXGISwapChain4<IDXGISwapChain4>>, IDXGISwapChain4, IDXGISwapChain3,
                        IDXGISwapChain2, IDXGISwapChain1, IDXGISwapChain, IDXGIDeviceSubObject, IDXGIObject> {
@@ -187,11 +210,16 @@ public:
   }
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE cs, UINT *support) override {
     if (!support) return E_POINTER;
-    *support = cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
+    *support = color_space_ok(cs, desc_.Format) ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE cs) override {
-    return cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? S_OK : E_INVALIDARG;
+    if (!color_space_ok(cs, desc_.Format)) return E_INVALIDARG;
+    if (cs == color_space_) return S_OK;
+    d3dmtl_swapchain_resize a = {handle_, 0, 0, 0, (uint32_t)cs + 1};
+    if (backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a) != D3DMTL_OK) return E_FAIL;
+    color_space_ = cs;
+    return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void *) override { return S_OK; }
 
@@ -300,6 +328,7 @@ private:
   UINT max_latency_ = 3;
   HANDLE latency_event_ = nullptr;
   bool fullscreen_ = false, mode_changed_ = false;
+  DXGI_COLOR_SPACE_TYPE color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   UINT target_w_ = 0, target_h_ = 0;
   LONG saved_style_ = 0, saved_exstyle_ = 0;
   RECT saved_rect_ = {};
