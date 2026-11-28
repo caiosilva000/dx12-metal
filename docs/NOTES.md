@@ -2027,3 +2027,24 @@ GPU-bound):
   - `make test`, `make -f wine.mk test` and `make -f x64.mk test` all pass;
   - Expedition 33 runs with MetalFX;
   - Lies of P runs (after its shader recompile).
+
+## 2026-11-28 — msync (github.com/marzent/wine-msync) evaluated: not ported
+
+- Protium's Wine is **11.0**, with Proton-style fsync and ntsync's `inproc_sync`. Its
+  `dlls/ntdll/unix/fsync.c` (1,560 lines) has a macOS back end:
+  - single waits sleep on the object's own address with `os_sync_wait_on_address` /
+    `__ulock_wait2` (shared);
+  - multi-object waits sleep on a per-process "channel" word;
+  - wineserver takes no part in waits.
+  - It is on by default (`WINEFSYNC=1`; "fsync: up and running" in the game log).
+- msync's patches target Wine 9.15-staging, Wine devel of that time, and CrossOver 22/23. They
+  are about 5,000 lines over 54 files, built on esync (server objects, protocol, ntdll), and
+  Wine 11 does not have that esync base.
+- msync's fast path for single waits is the same `__ulock_wait2`. For multi-object waits it
+  registers Mach semaphores with wineserver through Mach messages: 2-3 system calls and a
+  server hop, where Protium's fsync stays in user space.
+- Its README measures against esync (pipe file descriptors), not against an fsync like this one.
+- Porting it would mean replacing a working fsync with a big rewrite of the server's
+  synchronisation, with the risk of deadlocks, for no expected gain. Not done.
+- What decides whether synchronisation matters at all: fsync off (`-dxm-no-fsync`) against on,
+  queued as a measurement, plus `-dxm-fsync-stats` for how often threads sleep.
