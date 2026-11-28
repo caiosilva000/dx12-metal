@@ -4,6 +4,41 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
+## 2026-11-28 — Memory trimmed for 16 GB Macs; the Nanite quit is a crash in Nanite streaming
+
+**Memory.**
+- `D3D12MTL_MEMDUMP=1` and `footprint` in gameplay show no growth over time (no leak).
+- The process uses ~9.3-10 GB: ~3.5 GB is the game's own memory under Wine ("Untagged"), and
+  Metal is 2.7-4.1 GB.
+- The largest Metal items:
+  - Nanite's streaming pool, 576 MB, which exists even with `r.Nanite=0`;
+  - virtual texture pools (BC textures 8-16K wide), ~490 MB;
+  - ~20 32 MB buffers of Unreal's own;
+  - our upload ring 36 MB.
+- Steam tool, 16 GB Macs, UE5:
+  - `r.Nanite.Streaming.StreamingPoolSize=256` with `D3D12METAL_NANITE=1`, else 64;
+  - `r.VT.PoolSizeScale=0.5`.
+- Expedition 33 with Nanite: Metal 3.7-4.1 → 3.2 GB, same fps (~23 with fast shadows), no visible
+  texture blur. Without Nanite: 2.8 GB, picture and fps unchanged, no quit.
+
+**The quit with Nanite is a game crash.** It was caught with `WINEDEBUG=+seh` in 3 runs.
+- An access violation in `SandFall-Win64-Shipping.exe` at +0x3B80821 / +0x3B8078E.
+- The function takes a page index, then reads and writes `table[index]` (8-byte entries).
+- Its caller (+0x3B7F2D0) walks a page's dependency list (`0x68`: 20-byte page entries with a
+  16-bit count at +0x10; `0x78`: dependency indices). This is Nanite streaming, handling the page
+  requests the GPU wrote and the CPU read back.
+- The faulting addresses are garbage (`0xFFFFFFFD…`, from a negative index), so a request names a
+  page that does not exist.
+- The address is not in any buffer the layer maps (`D3D12MTL_LOG_MAPS=1` logs them all).
+- `r.Nanite.Streaming.Async=0` still quit once in 4.
+- `D3D12MTL_SYNC_SUBMIT` (CPU waits for every submit) killed the game at start-up. Some submits
+  wait on events the blocked thread signals later. Removed.
+- Leading guess: the GPU produces a bad request now and then. Candidates are a race in how
+  installed pages reach the GPU (Nanite's `ScatterCopyCS` page uploads), or in the emulated
+  visibility buffer feeding feedback. Not resolved; Nanite stays opt-in.
+
+---
+
 ## 2026-11-28 — Fast shadows (CSM + PCF) option; the checkerboard was shadow acne
 
 **Symptom.** `r.Shadow.Virtual.Enable=0` (cascaded shadow maps instead of virtual shadow maps)
