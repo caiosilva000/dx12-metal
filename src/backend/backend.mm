@@ -2022,6 +2022,10 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   g_commit_us += (uint64_t)((CACurrentMediaTime() - tc) * 1e6);
   q->submits++;
   [q->mtl signalEvent:q->timeline value:q->submits];
+  // D3D12MTL_SYNC_SUBMIT=1 (diagnosis, slow): the CPU waits for every submit to finish on the GPU,
+  // which removes all CPU/GPU overlap.
+  static const bool sync_submit = getenv("D3D12MTL_SYNC_SUBMIT") != nullptr;
+  if (sync_submit) [q->timeline waitUntilSignaledValue:q->submits timeoutMS:10000];
   q->allocators.push_back({alloc, q->submits});
   q->trim_chunks();
   reap_graves(q->device);

@@ -53,6 +53,11 @@ HRESULT Resource::init() {
     gpu_va_ = a.gpu_address;
     dbg_register_memory(gpu_va_, a.size, (const void *)(uintptr_t)a.cpu_address);
     cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
+    // D3D12MTL_LOG_MAPS=1 (debugging): CPU ranges of mappable buffers, to place a faulting address.
+    static const bool log_maps = getenv_any("D3D12MTL_LOG_MAPS") != nullptr;
+    if (log_maps && cpu_)
+      D3D12MTL_ERR("map %p-%p (%llu bytes, heap %u)", (void *)cpu_, (void *)(cpu_ + a.size), (unsigned long long)a.size,
+                   (unsigned)heap_.Type);
     return S_OK;
   }
 
@@ -192,6 +197,8 @@ bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t
 
 Resource::~Resource() {
   if (is_buffer()) dbg_unregister_memory(gpu_va_);
+  static const bool log_maps = getenv_any("D3D12MTL_LOG_MAPS") != nullptr;
+  if (log_maps && cpu_ && is_buffer()) D3D12MTL_ERR("unmap %p", (void *)cpu_);
   for (auto &v : views_) {
     d3dmtl_handle_arg r = {v.handle};
     backend_call(D3DMTL_CALL_OBJECT_RELEASE, &r);

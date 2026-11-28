@@ -99,13 +99,20 @@ case $verb in
                 fi
                 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
                     kvs="$kvs r.Streaming.PoolSize=1500"
-                    [ $ue5 = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
+                    # Halved virtual texture pools (~250 MB, no visible blur in Expedition 33).
+                    [ $ue5 = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048 r.VT.PoolSizeScale=0.5"
+                fi
+                # Nanite's streaming pool (576 MB in Expedition 33) is allocated even with r.Nanite=0:
+                # 64 MB then, 256 MB with Nanite on (same picture and fps, Metal 4.1 -> 3.2 GB).
+                if [ $ue5 = 1 ]; then
+                    if [ "${D3D12METAL_NANITE:-0}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256"
+                    else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
                 fi
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
                 # option off undoes it); the rest are only added once.
                 if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
                 for kv in $kvs; do
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality)
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue
