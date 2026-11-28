@@ -13,6 +13,7 @@
 // waitForDrawable / commit / signalDrawable / present on the presenting queue, after the
 // application's own submissions to it.
 #include <unistd.h>
+#include <sys/stat.h>
 #include "backend.hpp"
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -459,6 +460,41 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   copy_to_prev(cb2);
   submit(cb2, alloc2, real, std::min(S->fg_period * 0.5, 0.05));
   S->presents++;
+  // Screenshots as in the normal path (D3D12MTL_SCREENSHOT_DIR): the real frame, and the generated
+  // one as frameN_gen*.ppm.
+  if (const char *dir = getenv("D3D12MTL_SCREENSHOT_DIR")) {
+    std::string trig = std::string(dir) + "/shot";
+    bool full = access(trig.c_str(), F_OK) == 0;
+    if (full) unlink(trig.c_str());
+    if (full || S->presents % 300 == 299) {
+      uint32_t bpr = (uint32_t)(src.width * bytes_per_pixel(src.pixelFormat));
+      if (bpr) {
+        id<MTLBuffer> b_real = [d->mtl newBufferWithLength:(NSUInteger)bpr * src.height options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gen = [d->mtl newBufferWithLength:(NSUInteger)bpr * src.height options:MTLResourceStorageModeShared];
+        d->add(b_real);
+        d->add(b_gen);
+        d->commit_residency();
+        id<MTL4CommandAllocator> alloc3 = q->acquire_allocator();
+        id<MTL4CommandBuffer> cb3 = [d->mtl newCommandBuffer];
+        [cb3 beginCommandBufferWithAllocator:alloc3];
+        id<MTL4ComputeCommandEncoder> ce = [cb3 computeCommandEncoder];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        for (int k = 0; k < 2; k++)
+          [ce copyFromTexture:k ? S->fg_out : src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src.width, src.height, 1) toBuffer:k ? b_gen : b_real destinationOffset:0
+          destinationBytesPerRow:bpr destinationBytesPerImage:(NSUInteger)bpr * src.height];
+        [ce endEncoding];
+        submit(cb3, alloc3, nil, 0);
+        [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
+        std::string gdir = std::string(dir) + "/gen";
+        mkdir(gdir.c_str(), 0755);
+        write_screenshot(gdir.c_str(), S->presents, b_gen, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, bpr, full ? 1 : 4);
+        write_screenshot(dir, S->presents, b_real, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, bpr, full ? 1 : 4);
+        d->remove(b_real);
+        d->remove(b_gen);
+      }
+    }
+  }
   S->fps_n += 2; // displayed frames
   {
     const double t = CACurrentMediaTime();
