@@ -155,6 +155,5 @@ Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn đư�
 
 - Chưa có ray tracing (DXR).
 - Nanite trên M1 chỉ chạy qua giả lập. Từ M2 trở lên GPU có sẵn atomic 64-bit.
-- Video cắt cảnh có thể bị màu tím: FFmpeg của Protium thiếu bộ giải mã H.264.
 - Frame generation của Expedition 33 cần `-dxm-vendor-amd`. Lần đầu đổi GPU, game có thể tự đặt lại
   đồ hoạ (Epic, 1280×800): hãy chọn lại Low trong menu.

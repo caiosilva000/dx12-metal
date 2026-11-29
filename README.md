@@ -662,7 +662,6 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
 - **GPU tools services** (`GPUToolsReplayService`, `gputoolsserviced`) belong to macOS: the Metal
   HUD and Xcode start them. They are not part of the game; turn the HUD off if their memory matters.
 - **Sound** already goes through CoreAudio natively (Wine's `winecoreaudio.drv`).
-- Cutscene videos may show magenta: Protium's FFmpeg has no H.264 decoder.
 - **Not implemented:** DirectX Raytracing, sampler feedback, tiled resources, video encode/decode,
   UAV counters (append/consume), and real 64-bit atomics on M1.
 

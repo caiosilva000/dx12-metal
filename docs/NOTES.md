@@ -2464,3 +2464,32 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
   and UAVs. Unreal's texture streaming pool (`r.Streaming.PoolSize`, already 1500 MB on 16 GB Macs)
   is the right lever.
 - *Buffer sub-allocation.* Unreal's D3D12 RHI already pools its buffers (few creations during play).
+
+## 2026-11-29: H.264 cutscenes already decode; VideoToolbox plugin built and not needed (roadmap module 4)
+
+- **The premise was wrong.** The old note "Protium's FFmpeg has no H.264 decoder" (2026-11-26) is
+  not true for the current runtime:
+  - Wine 11 plays Media Foundation video through **winedmo**, which links the runtime's
+    `libavcodec.58`. That library has the H.264 decoder: `avdec_h264` decodes Expedition 33's
+    `LoadingScreen_Loop_Petals.mp4` (H.264 1920×1080) at 300 frames in 0.08 s.
+  - winedmo only substitutes a placeholder video when `avcodec_find_decoder` fails. In 452 saved
+    game logs it only ever logged the `h264-used` tag, never `placeholder-video-used` or
+    `Failed to find decoder`. The `STEAM_COMPAT_TRANSCODED_MEDIA_PATH not set` error is about that
+    tag file only.
+  - The magenta frames were uninitialised render targets, fixed by `zero_new_textures`. The
+    "known problem" line in the README and the guide is removed.
+- **VideoToolbox through GStreamer, built anyway:**
+  - gstreamer, gst-plugins-base and gst-plugins-bad 1.22.5, the runtime's version, from the
+    tarballs on gstreamer.freedesktop.org.
+  - Built with meson in a venv, Homebrew glib 2.90 (= the runtime's), bison and flex.
+  - `-Dapplemedia=enabled`, with CFLAGS adding `lib/gstreamer-1.0/include` and LDFLAGS adding
+    `-lgstgl-1.0`.
+  - Install names rewritten to `@loader_path/../lib*.dylib` of the runtime.
+  - `vtdec` decodes the same file (300 frames in 0.19 s) when loaded in-process
+    (`GST_REGISTRY_FORK=no`).
+  - Not shipped:
+    - games use winedmo, not GStreamer;
+    - the runtime's `gst-plugin-scanner` is signed with another Team ID and refuses an ad-hoc
+      signed plugin;
+    - CPU decoding of a 1080p cutscene is cheap here.
+  - Sources and build: `~/projects/gst-src`.
