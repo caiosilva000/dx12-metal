@@ -442,6 +442,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_METALFX_UPSCALE,      /* struct d3dmtl_cmd_metalfx_upscale */
   D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
   D3DMTL_CMD_WRITE_IMMEDIATE,      /* struct d3dmtl_cmd_write_immediate + count d3dmtl_write_immediate */
+  D3DMTL_CMD_RESOLVE,              /* struct d3dmtl_cmd_resolve */
 };
 
 
@@ -528,6 +529,18 @@ struct d3dmtl_cmd_copy_tex_tex {
   uint32_t src_x, src_y, src_z;
   uint32_t dst_x, dst_y, dst_z;
   uint32_t width, height, depth;
+  uint32_t pad;
+};
+
+/* ResolveSubresource(Region): multisampled src -> single-sampled dst. */
+enum d3dmtl_resolve_mode { D3DMTL_RESOLVE_AVERAGE, D3DMTL_RESOLVE_MIN, D3DMTL_RESOLVE_MAX };
+struct d3dmtl_cmd_resolve {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle src, dst;
+  uint32_t src_level, src_slice, dst_level, dst_slice;
+  uint32_t src_x, src_y, width, height; /* the source rectangle */
+  uint32_t dst_x, dst_y;
+  uint32_t mode;                   /* enum d3dmtl_resolve_mode */
   uint32_t pad;
 };
 

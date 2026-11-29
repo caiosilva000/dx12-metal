@@ -53,7 +53,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `experimental/lighting_override/`: stand-alone voxel lighting experiment.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 19 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 22 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
@@ -121,6 +121,9 @@ Flags (after `%command%` in Steam Launch Options):
 - Back-end mutexes and shared containers are never destroyed (exit races crashed games).
 - Pipelines compile on worker threads (`D3D12MTL_ASYNC_PSO`, default 1): Create*PipelineState waits up to
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
+- Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
+- ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
+- The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
@@ -161,13 +164,14 @@ Flags (after `%command%` in Steam Launch Options):
 1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
-2. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
-3. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
+2. Cyberpunk DLSS / DLSS-G: Streamline needs NVAPI (`nvapi64.dll` reporting an Ada GPU, HAGS, Reflex) before it loads NGX.
+3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
+4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
-4. Encode Metal in parallel at `Close()` (CPU-bound scenes, FG headroom; E33 is GPU-bound on M1).
-5. Store DontCare: no safe case without discard hints; with the transient allocator Unreal sends
+5. Encode Metal in parallel at `Close()` (CPU-bound scenes, FG headroom; E33 is GPU-bound on M1).
+6. Store DontCare: no safe case without discard hints; with the transient allocator Unreal sends
    DiscardResource, which could become DontCare.
-6. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
+7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
 
 ## Testing in games (how it was done)
 - Scripts lived in the session scratchpad. Rebuild them when needed.

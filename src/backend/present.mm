@@ -76,6 +76,11 @@ struct SwapChain {
   // MetalFX frame generation
   id<MTL4FXFrameInterpolator> fg;
   id<MTLTexture> fg_prev, fg_out;
+  // The previous real frame's back buffer: it stays untouched until the game renders into it again,
+  // which comes later on the same queue, so it serves as the interpolator's previous colour without a
+  // copy. With a single buffer (src == the last one) fg_prev holds a copy as before.
+  id<MTLTexture> fg_prev_src;
+  bool fg_paused = false; // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
   id<MTLFence> fg_fence;
   MTLPixelFormat fg_key_color = MTLPixelFormatInvalid, fg_key_depth = MTLPixelFormatInvalid, fg_key_motion = MTLPixelFormatInvalid;
   NSUInteger fg_key_in_w = 0, fg_key_in_h = 0, fg_key_out_w = 0, fg_key_out_h = 0;
@@ -345,6 +350,13 @@ static void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTextu
 // Frame generation present: interpolate between the previous and this back buffer with MetalFX,
 // show the generated frame now and the real one half a frame later. Returns false when it cannot
 // (first frame, failure): the caller presents normally.
+// D3D12MTL_FG_PREV_COPY=1: copy every real frame for the interpolator's previous colour (as before
+// 2026-11-29) instead of using the previous back buffer.
+static bool no_prev_reuse() {
+  static const bool on = getenv("D3D12MTL_FG_PREV_COPY") && getenv("D3D12MTL_FG_PREV_COPY")[0] == '1';
+  return on;
+}
+
 static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f) {
   Device *d = S->device;
   id<MTLTexture> depth = f.depth, motion = f.motion;
@@ -375,6 +387,7 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
     if (S->fg_prev) d->remove(S->fg_prev);
     if (S->fg_out) d->remove(S->fg_out);
     S->fg_prev = S->fg_out = nil;
+    S->fg_prev_src = nil;
     S->fg_have_prev = false;
     if (!S->fg) return false;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
@@ -404,6 +417,25 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   }
   S->fg_last = now;
 
+  // D3D12MTL_FG_MIN_FPS=<n> (off by default): below n real frames a second (smoothed), present the real
+  // frame alone: interpolation then costs GPU time the game needs and adds latency. Generation resumes
+  // above n * 1.15 (no flapping at the threshold).
+  static const double min_fps = getenv("D3D12MTL_FG_MIN_FPS") ? atof(getenv("D3D12MTL_FG_MIN_FPS")) : 0;
+  if (min_fps > 0 && S->fg_period > 0) {
+    const double fps = 1.0 / S->fg_period;
+    if (!S->fg_paused && fps < min_fps) {
+      S->fg_paused = true;
+      BLOG("MetalFX frame generation paused: %.1f real frames a second, below %.1f (D3D12MTL_FG_MIN_FPS)", fps, min_fps);
+    } else if (S->fg_paused && fps > min_fps * 1.15) {
+      S->fg_paused = false;
+      BLOG("MetalFX frame generation resumed: %.1f real frames a second", fps);
+    }
+    if (S->fg_paused) {
+      S->fg_prev_src = src; // keeps the previous colour current for when it resumes
+      return false;         // the caller presents the real frame
+    }
+  }
+
   std::lock_guard<std::mutex> g(q->lock);
   auto copy_to_prev = [&](id<MTL4CommandBuffer> cb) {
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -432,6 +464,7 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
     [cb beginCommandBufferWithAllocator:alloc];
     copy_to_prev(cb);
     submit(cb, alloc, nil, 0);
+    S->fg_prev_src = src;
     S->fg_have_prev = true;
     return false; // and present this frame normally
   }
@@ -451,7 +484,9 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   }
   const d3dmtl_cmd_metalfx_fg_prepare &p = f.p;
   S->fg.colorTexture = src;
-  S->fg.prevColorTexture = S->fg_prev;
+  const bool zero_copy = S->fg_prev_src && S->fg_prev_src != src && S->fg_prev_src.pixelFormat == src.pixelFormat &&
+                         S->fg_prev_src.width == src.width && S->fg_prev_src.height == src.height && !no_prev_reuse();
+  S->fg.prevColorTexture = zero_copy ? S->fg_prev_src : S->fg_prev;
   S->fg.depthTexture = depth;
   S->fg.motionTexture = motion;
   S->fg.outputTexture = S->fg_out;
@@ -480,7 +515,8 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   [cb2 beginCommandBufferWithAllocator:alloc2];
   if (id<MTLResidencySet> rs = S->layer.residencySet) [cb2 useResidencySet:rs];
   if (real) blit_to_drawable(S, cb2, src, real);
-  copy_to_prev(cb2);
+  if (!zero_copy) copy_to_prev(cb2); // (the next frame decides again; the copy keeps fg_prev valid)
+  S->fg_prev_src = src;
   submit(cb2, alloc2, real, std::min(S->fg_period * 0.5, 0.05));
   S->presents++;
   // Screenshots as in the normal path (D3D12MTL_SCREENSHOT_DIR): the real frame, and the generated

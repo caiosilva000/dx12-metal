@@ -15,6 +15,7 @@ __CRT_UUID_DECL(ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21
 __CRT_UUID_DECL(ID3D12Fence, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76)
 __CRT_UUID_DECL(ID3D12CommandAllocator, 0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24)
 __CRT_UUID_DECL(ID3D12GraphicsCommandList, 0x5b160d0f, 0xac1b, 0x4185, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55)
+__CRT_UUID_DECL(ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad)
 
 #include <cmath>
 #include <cstdarg>
@@ -108,6 +109,10 @@ struct Context {
   uint64_t fence_values[3] = {}, fence_next = 1;
   uint32_t slot = 0;
   bool list_open = false;
+  // The swap chain's interpolation texture (QueryTexture): Lies of P's FSR3 plugin copies into it
+  // once it has the interpolation list, and crashed on the null resource we used to return. Our
+  // frame generation happens at present, so the content is not used.
+  ID3D12Resource *interp_tex = nullptr;
 };
 
 // ---- frame generation (FidelityFX SDK ffx_framegeneration.h / ffx_api_framegeneration_dx12.h) ----
@@ -162,6 +167,7 @@ enum : uint32_t { FG_ENABLE_DEPTH_INVERTED = 1u << 3 };
 
 // Frame generation is on while the game says so (one FG context per process in practice).
 bool g_fg_enabled = false;
+uint32_t g_backbuffer_ffx_format = 0; // the frame generation context's backBufferFormat (FFX surface format)
 
 // Log: FFX_METALFX_LOG, else next to the Steam tool's game log (<log>.ffx), a Unix path seen
 // through drive Z:. A game's stderr goes nowhere under Wine.
@@ -248,6 +254,53 @@ ID3D12GraphicsCommandList *open_interp_list(Context *c) {
   if (FAILED(c->list->Reset(c->allocs[c->slot], nullptr))) return nullptr;
   c->list_open = true;
   return c->list;
+}
+
+static D3D12_RESOURCE_DESC desc_of(ID3D12Resource *r) { // mingw's headers return it through a pointer
+  D3D12_RESOURCE_DESC d;
+#if defined(_MSC_VER) || !defined(_WIN32)
+  d = r->GetDesc();
+#else
+  r->GetDesc(&d);
+#endif
+  return d;
+}
+
+// A texture like the swap chain's back buffer (UAV-capable, so not sRGB), made again when the
+// back buffer's size or format changes.
+ID3D12Resource *interp_texture(Context *c) {
+  if (!c || !c->swapchain) return nullptr;
+  IDXGISwapChain *sc = nullptr;
+  if (FAILED(c->swapchain->QueryInterface(__uuidof(IDXGISwapChain), (void **)&sc))) return nullptr;
+  ID3D12Resource *bb = nullptr;
+  HRESULT hr = sc->GetBuffer(0, __uuidof(ID3D12Resource), (void **)&bb);
+  sc->Release();
+  if (FAILED(hr) || !bb) return nullptr;
+  D3D12_RESOURCE_DESC d = desc_of(bb);
+  switch (d.Format) {
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+  case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+  default: break;
+  }
+  if (c->interp_tex) {
+    const D3D12_RESOURCE_DESC o = desc_of(c->interp_tex);
+    if (o.Width == d.Width && o.Height == d.Height && o.Format == d.Format) { bb->Release(); return c->interp_tex; }
+    c->interp_tex->Release(); // the game no longer uses the old one after a resize
+    c->interp_tex = nullptr;
+  }
+  ID3D12Device *dev = nullptr;
+  if (SUCCEEDED(bb->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) {
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    d.Alignment = 0;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&c->interp_tex);
+    log("query: interpolation texture %llux%u format %u -> %p (hr %#x)", (unsigned long long)d.Width, d.Height, (unsigned)d.Format,
+        (void *)c->interp_tex, (unsigned)hr);
+    dev->Release();
+  }
+  bb->Release();
+  return c->interp_tex;
 }
 
 uint32_t query_one(Context *c, ffxApiHeader *h) {
@@ -348,7 +401,14 @@ uint32_t query_one(Context *c, ffxApiHeader *h) {
   }
   case kSwapQueryTexture: {
     auto *q = reinterpret_cast<QueryTexture *>(h);
-    if (q->pOutTexture) *q->pOutTexture = {};
+    if (!q->pOutTexture) return RET_PARAMETER;
+    *q->pOutTexture = {};
+    ID3D12Resource *t = interp_texture(c);
+    if (!t) return RET_ERROR;
+    const D3D12_RESOURCE_DESC d = desc_of(t);
+    q->pOutTexture->resource = t;
+    q->pOutTexture->description = {2 /* texture 2D */, g_backbuffer_ffx_format, (uint32_t)d.Width, d.Height, 1, 1, 0, 2 /* UAV */};
+    q->pOutTexture->state = 2; // unordered access
     return RET_OK;
   }
   default:
@@ -450,6 +510,7 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
       c->flags = f->flags;
       log("create: frame generation, flags %#x, display %ux%u, max render %ux%u, back buffer format %u", f->flags,
           f->displaySize.width, f->displaySize.height, f->maxRenderSize.width, f->maxRenderSize.height, f->backBufferFormat);
+      g_backbuffer_ffx_format = f->backBufferFormat;
     } else if (h->type == kSwapWrap) {
       // Our swap chain does the frame generation itself: the game keeps presenting with its own.
       auto *w = reinterpret_cast<SwapWrap *>(h);
@@ -515,6 +576,7 @@ __declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAlloca
   if (c->fence && c->fence_next > 1 && c->fence->GetCompletedValue() < c->fence_next - 1)
     c->fence->SetEventOnCompletion(c->fence_next - 1, nullptr);
   if (c->list) c->list->Release();
+  if (c->interp_tex) c->interp_tex->Release();
   for (auto *a : c->allocs) if (a) a->Release();
   if (c->fence) c->fence->Release();
   if (c->queue) c->queue->Release();

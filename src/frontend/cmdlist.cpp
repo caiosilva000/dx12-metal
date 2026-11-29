@@ -571,6 +571,42 @@ void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT6
   c->size = bytes;
 }
 
+void STDMETHODCALLTYPE CommandList::ResolveSubresource(ID3D12Resource *pDst, UINT dst_sub, ID3D12Resource *pSrc, UINT src_sub,
+                                                       DXGI_FORMAT format) {
+  ResolveSubresourceRegion(pDst, dst_sub, 0, 0, pSrc, src_sub, nullptr, format, D3D12_RESOLVE_MODE_AVERAGE);
+}
+
+void STDMETHODCALLTYPE CommandList::ResolveSubresourceRegion(ID3D12Resource *pDst, UINT dst_sub, UINT dx, UINT dy,
+                                                             ID3D12Resource *pSrc, UINT src_sub, D3D12_RECT *rect,
+                                                             DXGI_FORMAT, D3D12_RESOLVE_MODE mode) {
+  auto *dst = static_cast<Resource *>(pDst);
+  auto *src = static_cast<Resource *>(pSrc);
+  if (!dst || !src) return;
+  if (mode != D3D12_RESOLVE_MODE_AVERAGE && mode != D3D12_RESOLVE_MODE_MIN && mode != D3D12_RESOLVE_MODE_MAX) {
+    static int n;
+    if (n++ < 5) D3D12MTL_ERR("ResolveSubresourceRegion: mode %d is not implemented", (int)mode);
+    return;
+  }
+  auto *c = emit<d3dmtl_cmd_resolve>(D3DMTL_CMD_RESOLVE);
+  c->src = src->handle();
+  c->dst = dst->handle();
+  src->subresource(src_sub, &c->src_level, &c->src_slice);
+  dst->subresource(dst_sub, &c->dst_level, &c->dst_slice);
+  const auto &sd = src->desc();
+  if (rect) {
+    c->src_x = rect->left;
+    c->src_y = rect->top;
+    c->width = rect->right - rect->left;
+    c->height = rect->bottom - rect->top;
+  } else {
+    c->width = std::max<uint32_t>(1, (uint32_t)(sd.Width >> c->src_level));
+    c->height = std::max<uint32_t>(1, sd.Height >> c->src_level);
+  }
+  c->dst_x = dx;
+  c->dst_y = dy;
+  c->mode = mode == D3D12_RESOLVE_MODE_MIN ? D3DMTL_RESOLVE_MIN : mode == D3D12_RESOLVE_MODE_MAX ? D3DMTL_RESOLVE_MAX : D3DMTL_RESOLVE_AVERAGE;
+}
+
 void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT dx, UINT dy, UINT dz,
                                                       const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *box) {
   auto *dst = static_cast<Resource *>(pDst->pResource);

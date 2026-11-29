@@ -319,7 +319,10 @@ greenhouse with thousands of plant meshes.
 
 Starts and reaches its user agreement screen (~117 fps in menus), with no patch for the game.
 It needed `WriteBufferImmediate`, a pipeline library, rect clears, MSAA 8x mapped to 4x, and
-dual-source blending limited to one render target. Gameplay is not tested yet.
+dual-source blending limited to one render target. Since then: vertex shader inputs missing from
+the input layout read 0 (its vehicle pipelines were dropped before), and `ResolveSubresource`
+works. Gameplay is not tested yet. Its DLSS goes through NVIDIA Streamline, which needs NVAPI
+first, so DLSS → MetalFX does not reach Cyberpunk yet.
 
 ### Other D3D12 games
 
@@ -478,6 +481,7 @@ It holds one `NAME=value` per line and is kept when the tools are reinstalled.
 | `D3D12METAL_HUD=1` | off | Metal performance HUD (fps, GPU time, memory). |
 | `D3D12METAL_RETINA=1` | off | Gives the game real Retina pixels (for example 3456×2234) instead of points. Four times the pixels. |
 | `D3D12METAL_MODE=dx11` | per tool | Use Protium's DXMT (Direct3D 11) runtime instead. |
+| `export D3D12MTL_FG_MIN_FPS=20` | off | MetalFX frame generation pauses while fewer than this many real frames a second are rendered (resumes above 1.15×). |
 | `export D3D12MTL_RAM_PERCENT=70` | 80 | How much of the Mac's RAM the game may keep in GPU allocations before the layer trims. |
 
 For Unreal Engine games, the tool also writes Mac-friendly cvars into the game's `Engine.ini`
@@ -574,7 +578,7 @@ ones:
 
 | Suite | Command | Runs |
 |---|---|---|
-| Native macOS | `make test` | 12 programs (13 runs) against `libd3d12mtl.dylib` with `MTL_DEBUG_LAYER=1`: clears and readback, triangle, compute, textures, mesh, compatibility, ExecuteIndirect, formats (typed buffers incl. unaligned views, BC1, layered rendering, UAV clears), null descriptors, geometry shaders, deferred clears, 64-bit atomic emulation. |
+| Native macOS | `make test` | 21 programs (22 runs) against `libd3d12mtl.dylib` with `MTL_DEBUG_LAYER=1`: clears and readback, triangle, compute, textures, mesh, compatibility, ExecuteIndirect, formats (typed buffers incl. unaligned views, BC1, layered rendering, UAV clears), null descriptors, geometry shaders, deferred clears, 64-bit atomic emulation, wave ops, encoders continued across lists, heap aliasing, background pipelines, UAV counters, bindless, vertex inputs missing from the layout, MSAA resolve. |
 | Windows arm64 in Wine | `make -f wine.mk test` | the same programs as Windows executables, plus windowed presentation (300 frames) |
 | Windows x86-64 in Wine + FEX | `make -f x64.mk test` | as above, the way real games run |
 | Draw-cost benchmark | `build/m5_drawbench [N]` | N tiny direct draws, then N ExecuteIndirect draws. Prints wall time per draw; with `D3D12MTL_LOG=1 D3D12MTL_PROFILE=1 D3D12MTL_PROFILE_MS=0.01` also GPU time. |

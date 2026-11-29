@@ -991,6 +991,42 @@ NSUInteger metal_sample_count(id<MTLDevice> dev, uint32_t n) {
   return c;
 }
 
+// The component type (1 uint, 2 sint, 3 float; 0 unknown) of a vertex shader input named
+// SEMANTICn, from the container's input signature (ISG1 for DXIL, ISGN for DXBC).
+static int input_component_type(const void *ptr, uint64_t size, const std::string &name) {
+  const uint8_t *p = (const uint8_t *)ptr;
+  if (!p || size < 32 || memcmp(p, "DXBC", 4)) return 0;
+  uint32_t parts;
+  memcpy(&parts, p + 28, 4);
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off, psize;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 8ull > size) continue;
+    const bool isg1 = !memcmp(p + off, "ISG1", 4);
+    if (!isg1 && memcmp(p + off, "ISGN", 4)) continue;
+    memcpy(&psize, p + off + 4, 4);
+    const uint8_t *q = p + off + 8;
+    if (off + 8ull + psize > size || psize < 8) return 0;
+    uint32_t count, eoff;
+    memcpy(&count, q, 4);
+    memcpy(&eoff, q + 4, 4);
+    const uint32_t esize = isg1 ? 32 : 24, base = isg1 ? 4 : 0; // ISG1 starts with the stream
+    for (uint32_t k = 0; k < count && eoff + (k + 1ull) * esize <= psize; k++) {
+      const uint8_t *el = q + eoff + k * esize + base;
+      uint32_t noff, sidx, ctype;
+      memcpy(&noff, el, 4);
+      memcpy(&sidx, el + 4, 4);
+      memcpy(&ctype, el + 12, 4);
+      if (noff >= psize) continue;
+      std::string sem((const char *)q + noff, strnlen((const char *)q + noff, psize - noff));
+      sem += std::to_string(sidx);
+      if (sem.size() == name.size() && !strncasecmp(sem.c_str(), name.c_str(), sem.size())) return (int)ctype;
+    }
+  }
+  return 0;
+}
+
+
 uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -1124,8 +1160,19 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       for (uint32_t k = 0; k < a->num_elements && !e; k++)
         if (in.first == std::string(els[k].semantic) + std::to_string(els[k].semantic_index)) e = &els[k];
       if (!e) {
-        set_error(a->error, sizeof(a->error), "vertex shader input " + in.first + " is not in the input layout");
-        return D3DMTL_E_INVALIDARG;
+        // D3D12 reads 0 for an input the layout lacks (Cyberpunk's vehicle shaders rely on it):
+        // the attribute reads one constant element of a zero buffer bound after the vertex buffers.
+        NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS;
+        int ct = input_component_type((const void *)(uintptr_t)a->vs, a->vs_size, in.first);
+        vd.attributes[attr].format = ct == 1 ? MTLVertexFormatUInt4 : ct == 2 ? MTLVertexFormatInt4 : MTLVertexFormatFloat4;
+        vd.attributes[attr].offset = 0;
+        vd.attributes[attr].bufferIndex = buf;
+        vd.layouts[buf].stride = MTLBufferLayoutStrideDynamic;
+        vd.layouts[buf].stepFunction = MTLVertexStepFunctionConstant;
+        vd.layouts[buf].stepRate = 0;
+        static std::atomic<int> logged{0};
+        if (logged++ < 20) BLOG("vertex shader input %s is not in the input layout: reads 0 (type %d)", in.first.c_str(), ct);
+        continue;
       }
       NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + e->slot;
       vd.attributes[attr].format = (MTLVertexFormat)e->vertex_format;

@@ -2585,3 +2585,61 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     SHEX token stream's `dcl_uav_typed/raw/structured` (opcodes 156–158).
   - Lies of P: of 2001 shaders, 291 declare UAVs and 1710 do not, 0 unknown.
   - This matters for pass merging and for async-PSO mode 2.
+
+## 2026-11-29: Cyberpunk pipelines: vertex inputs missing from the input layout read 0; ResolveSubresource
+
+- Cyberpunk's vehicle shaders declare `VEHICLE_DMG_NORMAL0`, which their input layout lacks. D3D12
+  reads 0 for such an input; we made the pipeline a placeholder (those draws vanished).
+  - Now every missing input is a vertex attribute that reads one constant element
+    (`MTLVertexStepFunctionConstant`) of a 64-byte zero buffer bound at buffer index 6 + 16, after
+    the 16 vertex buffer slots (argument table now 23 buffers).
+  - Its format follows the input signature's component type (ISG1 for DXIL, ISGN for DXBC):
+    `UInt4`, `Int4` or `Float4`. Metal refuses a float format on an integer attribute.
+  - `tests/m4_missinginput`: a float and a uint input missing; the picture is exactly 0.5 grey.
+- `ResolveSubresource` and `ResolveSubresourceRegion` (AVERAGE, MIN, MAX) were stubs; Cyberpunk calls
+  the first.
+  - New command `D3DMTL_CMD_RESOLVE`: a render pass that loads the multisampled source and stores
+    it with `MTLStoreActionMultisampleResolve`. Depth uses the resolve filter (Sample0, Min, Max).
+  - The pass resolves into the destination when it is a render target of the same format, covering
+    the whole pass. Otherwise it resolves into a cached scratch texture and a blit copies the region.
+  - `tests/m4_resolve`: 4x MSAA with a diagonal edge, resolved into a render target, into a texture
+    without render-target use, and a 16x16 region into (8, 8). Edge pixels are averaged.
+- DLSS by default for Cyberpunk: not possible yet. Cyberpunk reaches DLSS through Streamline
+  (`sl.interposer.dll`, `sl.dlss.dll`, `sl.common.dll`). Streamline asks NVAPI for the adapter, the
+  driver version and the architecture before it loads any NGX feature. Wine has no NVAPI on this
+  path, so Streamline never gets to our `nvngx.dll`. The same NVAPI layer is what DLSS-G
+  (`nvngx_dlssg.dll` → `MTL4FXFrameInterpolator`) needs. Both are left as one larger job: an NVAPI
+  emulation (`nvapi64.dll`) reporting an Ada GPU, HAGS on and Reflex.
+
+## 2026-11-29: Lies of P frame generation crashed since the interpolation list; fixed (interpolation texture)
+
+- Symptom: with FSR 3 frame generation on, Lies of P crashed the moment gameplay began (an access
+  violation reading 0x88; UE's crash reporter blamed our `d3d12.dll`). Four A/B runs in a row
+  never reached gameplay.
+- `D3D12MTL_CRASH_INFO=1` gave the exact place: `CommandList::CopyTextureRegion`, a texture copy
+  whose destination resource is null.
+- Cause: since the FFX swap chain hands out a real interpolation command list (for Expedition 33,
+  2026-11-28), Lies of P's FSR 3 plugin also asks for the **interpolation texture** (query 0x30004)
+  and copies into it. We answered "OK" with a null resource.
+- Fix (`src/ffx_metalfx/upscaler.cpp`): the query returns a real texture like the back buffer
+  (sRGB formats as UNORM, UAV and render-target use, reported in the unordered-access state). It is
+  made again when the back buffer's size or format changes. Its content is not used: our frame
+  generation happens at present (`MTL4FXFrameInterpolator`).
+- `tests/m4_ffx_fg` part 4: the texture has the back buffer's size, a copy into it recorded in the
+  interpolation list runs, and the next query returns the same texture.
+- Note: `tools/run_game.sh` does not refresh the swapped FFX DLL in the game folder; the Steam
+  tool does. After `make -f x64.mk install`, copy it by hand for `run_game.sh` tests.
+- Result: Lies of P FG plays again: ~40 fps shown, ~20 rendered (warm Mac after hours of tests),
+  correct picture, no crash.
+
+## 2026-11-29: frame generation: previous frame without a copy; a minimum-fps guard
+
+- `present.mm`: the interpolator's previous colour is now the previous frame's own texture when
+  it is still a different texture of the same size and format (the game's swap chain rotates its
+  buffers), not a copy of it made each frame. `D3D12MTL_FG_PREV_COPY=1` brings the copy back.
+  - Lies of P, FSR 3 FG through MetalFX, alternating runs: without the copy 39.7 / 39.5 fps shown
+    (20.7 / 20.0 rendered), with it 39.3 / 39.5 (20.0 / 20.0). GPU 2245–2251 ms busy per 2 s in
+    all four. Within noise: one 1728×1117 copy is too small to show. Kept (it costs nothing).
+- `D3D12MTL_FG_MIN_FPS=N` (off by default): frame generation pauses while fewer than N real frames
+  a second are rendered and resumes above 1.15 N. Generated frames from a slow base look worse
+  than none (bigger motion between frames). The log says when it pauses and resumes.

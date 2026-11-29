@@ -341,6 +341,11 @@ public:
   void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ,
                                            const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox) override;
   void STDMETHODCALLTYPE CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) override;
+  void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource,
+                                            UINT SrcSubresource, DXGI_FORMAT Format) override;
+  void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY,
+                                                  ID3D12Resource *pSrcResource, UINT SrcSubresource, D3D12_RECT *pSrcRect,
+                                                  DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode) override;
 
   // Graphics state and draws
   void STDMETHODCALLTYPE SetPipelineState(ID3D12PipelineState *pPipelineState) override;

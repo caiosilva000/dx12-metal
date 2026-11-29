@@ -93,6 +93,8 @@ static_assert(tx::TypeCube == MTLTextureTypeCube && tx::TypeCubeArray == MTLText
 static_assert(tx::Type2DMultisampleArray == MTLTextureType2DMultisampleArray);
 
 namespace {
+bool has_depth(MTLPixelFormat f);
+bool has_stencil(MTLPixelFormat f);
 
 // Metal Shader Converter's fixed bind points (metal_irconverter_runtime.h, 4.0.3).
 constexpr NSUInteger kIRDescriptorHeapBindPoint = 0;
@@ -774,7 +776,7 @@ private:
     switch (h->op) { // work that could read an attachment stored earlier
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT:
     case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
-    case D3DMTL_CMD_COPY_TEX_TO_TEX: work_stamp_++; break;
+    case D3DMTL_CMD_COPY_TEX_TO_TEX: case D3DMTL_CMD_RESOLVE: work_stamp_++; break;
     case D3DMTL_CMD_CLEAR_RTV: case D3DMTL_CMD_CLEAR_DSV:
       if (profile_on() && !stored_.empty()) { // a whole clear of a stored attachment
         void *t = h->op == D3DMTL_CMD_CLEAR_RTV ? (void *)(uintptr_t)reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)->texture
@@ -859,6 +861,7 @@ private:
                 destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, c->dst_z)];
       break;
     }
+    case D3DMTL_CMD_RESOLVE: resolve(reinterpret_cast<const d3dmtl_cmd_resolve *>(h)); break;
     case D3DMTL_CMD_SET_PSO: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
       gfx_.pso = reinterpret_cast<GraphicsPipeline *>((uintptr_t)c->pso);
@@ -1036,6 +1039,70 @@ private:
       [enc endEncoding];
     }
     return true;
+  }
+
+  // ResolveSubresource(Region): a render pass that loads the multisampled source and stores it with
+  // MultisampleResolve. The resolve target must be a render target of the source's format, covering
+  // the whole pass; otherwise the pass resolves into a scratch texture and a blit copies the region.
+  void resolve(const d3dmtl_cmd_resolve *c) {
+    id<MTLTexture> src = borrow<id<MTLTexture>>(c->src), dst = borrow<id<MTLTexture>>(c->dst);
+    if (!src || !dst || !c->width || !c->height) return;
+    if (src.sampleCount <= 1) { // not multisampled: a copy
+      [compute() copyFromTexture:src sourceSlice:c->src_slice sourceLevel:c->src_level sourceOrigin:MTLOriginMake(c->src_x, c->src_y, 0)
+                      sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:dst destinationSlice:c->dst_slice
+                destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, 0)];
+      return;
+    }
+    const NSUInteger sw = std::max<NSUInteger>(1, src.width >> c->src_level), sh = std::max<NSUInteger>(1, src.height >> c->src_level);
+    const bool whole = !c->src_x && !c->src_y && c->width == sw && c->height == sh && !c->dst_x && !c->dst_y &&
+                       std::max<NSUInteger>(1, dst.width >> c->dst_level) == sw && std::max<NSUInteger>(1, dst.height >> c->dst_level) == sh;
+    const bool direct = whole && (dst.usage & MTLTextureUsageRenderTarget) && dst.pixelFormat == src.pixelFormat &&
+                        (dst.textureType == MTLTextureType2D || dst.textureType == MTLTextureType2DArray);
+    id<MTLTexture> target = dst;
+    if (!direct) {
+      auto &t = queue_->resolve_scratch[{(uint32_t)src.pixelFormat, (uint32_t)sw, (uint32_t)sh}];
+      if (!t) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:sw height:sh mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        t = [queue_->device->mtl newTextureWithDescriptor:td];
+        if (!t) return;
+        queue_->device->add(t);
+        queue_->device->commit_residency();
+      }
+      target = t;
+    }
+    end_encoder();
+    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    const bool depth = has_depth(src.pixelFormat), stencil_only = !depth && has_stencil(src.pixelFormat);
+    MTLRenderPassAttachmentDescriptor *at = depth ? (MTLRenderPassAttachmentDescriptor *)pass.depthAttachment
+                                            : stencil_only ? (MTLRenderPassAttachmentDescriptor *)pass.stencilAttachment
+                                                           : (MTLRenderPassAttachmentDescriptor *)pass.colorAttachments[0];
+    at.texture = src;
+    at.level = c->src_level;
+    at.slice = c->src_slice;
+    at.loadAction = MTLLoadActionLoad;
+    at.storeAction = MTLStoreActionMultisampleResolve;
+    at.resolveTexture = target;
+    at.resolveLevel = direct ? c->dst_level : 0;
+    at.resolveSlice = direct ? c->dst_slice : 0;
+    if (depth)
+      pass.depthAttachment.depthResolveFilter = c->mode == D3DMTL_RESOLVE_MIN ? MTLMultisampleDepthResolveFilterMin
+                                              : c->mode == D3DMTL_RESOLVE_MAX ? MTLMultisampleDepthResolveFilterMax
+                                                                              : MTLMultisampleDepthResolveFilterSample0;
+    pass.renderTargetWidth = sw;
+    pass.renderTargetHeight = sh;
+    id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+    apply_pending_barrier(enc);
+    [enc endEncoding];
+    if (!direct) // the next encoder's queue barrier orders the copy after the pass
+      [compute() copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(c->src_x, c->src_y, 0)
+                      sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:dst destinationSlice:c->dst_slice
+                destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, 0)];
+    static std::atomic<int> logged{0};
+    if (logged++ < 5)
+      BLOG("resolve: %lux%lu format %lu, %lu samples -> %s", (unsigned long)c->width, (unsigned long)c->height,
+           (unsigned long)src.pixelFormat, (unsigned long)src.sampleCount, direct ? "the target directly" : "scratch + copy");
   }
 
   void clear_uav(const d3dmtl_cmd_clear_uav *c) {
@@ -1517,6 +1584,8 @@ private:
     for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++)
       if (gfx_.vbs[i].va)
         [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
+    // Vertex shader inputs that the input layout lacks read this buffer (shader.mm).
+    [queue_->args setAddress:queue_->zero_vb.gpuAddress attributeStride:16 atIndex:kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS];
     return true;
   }
 
@@ -2588,7 +2657,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!q) return D3DMTL_E_FAIL;
   [q addResidencySet:d->residency];
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-  atd.maxBufferBindCount = kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS;
+  atd.maxBufferBindCount = kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS + 1; // + the zero buffer
   atd.supportAttributeStrides = YES; // D3D12 vertex strides are per binding
   NSError *err = nil;
   id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
@@ -2609,6 +2678,9 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->ei_stats = [d->mtl newBufferWithLength:Queue::kEiSlots * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
   memset(Q->ei_stats.contents, 0, Queue::kEiSlots * 16);
   d->add(Q->ei_stats);
+  Q->zero_vb = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+  memset(Q->zero_vb.contents, 0, 64);
+  d->add(Q->zero_vb);
   Q->timeline = [d->mtl newSharedEvent];
   Q->timeline.signaledValue = 0;
   {

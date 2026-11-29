@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <map>
+#include <tuple>
 #include <mutex>
 #include <condition_variable>
 #include <memory>
@@ -125,6 +127,8 @@ struct Queue {
   // asked for and the active count, written by the pre-pass kernel; read when the GPU stalls.
   static constexpr uint32_t kEiSlots = 4096;
   id<MTLBuffer> ei_stats;
+  std::map<std::tuple<uint32_t, uint32_t, uint32_t>, id<MTLTexture>> resolve_scratch; // format, width, height
+  id<MTLBuffer> zero_vb; // read by vertex shader inputs the input layout lacks (they read 0, as in D3D12)
   struct EiSlot { uint64_t submit; uint32_t pso, kind, max_count; };
   EiSlot ei_info[kEiSlots] = {};
   uint32_t ei_next = 0;
