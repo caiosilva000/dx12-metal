@@ -99,7 +99,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | GI voxel thử nghiệm thay GI màn hình của UE5 |
-| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal, kèm các dòng của dx12-metal: fps, MetalFX (Temporal/Off), độ phân giải vào -> ra, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
+| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal, kèm các dòng của dx12-metal: số pipeline đang biên dịch, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
 | `-dxm-retina` | Độ phân giải Retina thật |
 | `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho dx12-metal |
 | `-dxm-profile` | Ghi thống kê GPU vào log mỗi 2 giây |

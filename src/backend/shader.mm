@@ -1467,6 +1467,9 @@ int async_pso_mode() {
 
 std::atomic<uint64_t> g_async_psos{0}, g_async_late{0}, g_async_waits{0}, g_async_wait_us{0}, g_async_skips{0};
 
+std::atomic<uint32_t> g_pso_in_flight{0}; // pipelines queued or compiling in the pool (HUD)
+uint32_t pso_in_flight() { return g_pso_in_flight.load(); }
+
 namespace {
 class PsoPool {
 public:
@@ -1488,9 +1491,11 @@ public:
               jobs_.pop_front();
             }
             @autoreleasepool { job(); }
+            g_pso_in_flight--;
           }
         });
     }
+    g_pso_in_flight++;
     jobs_.push_back(std::move(f));
     cv_.notify_one();
   }

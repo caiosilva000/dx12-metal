@@ -614,7 +614,7 @@ struct HudLine {
   std::string value;  // right
   uint32_t value_color = UINT32_MAX; // 0xAABBGGRR (the HUD's shader unpacks it with unpack_unorm4x8_to_float); ~0 = default
 };
-constexpr uint32_t kHudGreen = 0xFF59C734u, kHudRed = 0xFF3A45FFu;
+constexpr uint32_t kHudGreen = 0xFF59C734u, kHudRed = 0xFF3A45FFu, kHudOrange = 0xFF0A9FFFu;
 
 // Shows `lines` in this order: lines that are gone are removed, new ones inserted after their
 // predecessor, values and colours updated.
@@ -645,6 +645,7 @@ void hud_set_lines(const std::vector<HudLine> &lines) {
       [hud.keys addObject:want[i]];
     }
     const bool colors = hud.modern && [hud.service respondsToSelector:@selector(updateMetricColor:nameColor:valueColor:)];
+    const bool names = hud.modern && [hud.service respondsToSelector:@selector(updateMetricName:name:)];
     const bool label_metric = hud.modern && [hud.service respondsToSelector:@selector(updateLabelMetric:label:)];
     for (size_t i = 0; i < lines.size(); i++) {
       // The older HUD has no name column: name and value in one label.
@@ -656,6 +657,9 @@ void hud_set_lines(const std::vector<HudLine> &lines) {
       if (colors)
         ((void (*)(id, SEL, id, uint32_t, uint32_t))objc_msgSend)(hud.service, @selector(updateMetricColor:nameColor:valueColor:), hud.keys[i],
                                                                   UINT32_MAX, lines[i].value_color);
+      if (names) // names can change (the upscale mode)
+        ((void (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(updateMetricName:name:), hud.keys[i],
+                                                  [NSString stringWithUTF8String:lines[i].name.c_str()]);
     }
   }
 }
@@ -677,17 +681,21 @@ void hud_tick(SwapChain *S, bool generated) {
   const bool fg_active = gen_fps > 0.5 && !S->fg_paused;
   char b[96];
   std::vector<HudLine> lines;
-  snprintf(b, sizeof(b), "%.0f fps", real_fps + (fg_active ? gen_fps : 0));
-  lines.push_back({"io.github.dx12-metal.api", "D3D12 -> Metal 4", b});
+  // Pipelines waiting for or in background compilation (the cause of hitches in new places).
+  const uint32_t compiling = pso_in_flight();
+  if (compiling) snprintf(b, sizeof(b), "%u compiling", compiling);
+  lines.push_back({"io.github.dx12-metal.api", "D3D12 -> Metal 4", compiling ? b : "Ready", compiling ? kHudOrange : UINT32_MAX});
   const uint64_t up = g_hud_up.load();
   const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
   lines.push_back({"io.github.dx12-metal.mfx", "MetalFX", upscaling ? "Temporal" : "Off"});
-  if (upscaling)
-    snprintf(b, sizeof(b), "%llux%llu -> %llux%llu", (unsigned long long)(up & 0xffff), (unsigned long long)((up >> 16) & 0xffff),
-             (unsigned long long)((up >> 32) & 0xffff), (unsigned long long)(up >> 48));
-  else
-    snprintf(b, sizeof(b), "%ux%u (native)", S->width, S->height);
-  lines.push_back({"io.github.dx12-metal.res", "Resolution", b});
+  // The upscale mode, named by the render scale as DLSS/FSR presets go, and the input size.
+  const unsigned in_w = upscaling ? (unsigned)(up & 0xffff) : S->width, in_h = upscaling ? (unsigned)((up >> 16) & 0xffff) : S->height;
+  const unsigned out_w = upscaling ? (unsigned)((up >> 32) & 0xffff) : S->width;
+  const double scale = out_w ? (double)in_w / out_w : 1.0;
+  const char *mode = !upscaling ? "Native" : scale >= 0.99 ? "Native AA" : scale >= 0.72 ? "Ultra Quality" : scale >= 0.62 ? "Quality"
+                   : scale >= 0.54 ? "Balanced" : scale >= 0.42 ? "Performance" : "Ultra Performance";
+  snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
+  lines.push_back({"io.github.dx12-metal.res", mode, b});
   lines.push_back({"io.github.dx12-metal.fg", "MetalFX Frame Gen", fg_active ? "Active" : S->fg_paused ? "Paused" : "Inactive",
                    fg_active ? kHudGreen : kHudRed});
   if (fg_active) {

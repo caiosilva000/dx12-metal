@@ -2803,3 +2803,10 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   `updateMetricColor:nameColor:valueColor:`.
 - Colours are `0xAABBGGRR`: the HUD's shader unpacks them with `unpack_unorm4x8_to_float`
   (a string in the dylib). `~0` keeps the default colour.
+- Second pass at the user's request:
+  - The fps value is gone; the HUD's own FPS line has it. `D3D12 -> Metal 4` now shows the
+    pipelines queued or compiling in the background (`pso_in_flight()`, orange) or "Ready".
+  - The resolution line is named after the upscale mode, from the render scale:
+    - Native (no upscale), Native AA (≥ 0.99), Ultra Quality (≥ 0.72), Quality (≥ 0.62);
+    - Balanced (≥ 0.54), Performance (≥ 0.42), else Ultra Performance.
+    - Its value is the input size only. The name is changed with `updateMetricName:name:`.
