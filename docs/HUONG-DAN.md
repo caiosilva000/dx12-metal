@@ -92,6 +92,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | Flag | Tác dụng |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
+| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Game Unreal: làm nét sau upscale, mặc định 0.5 (MetalFX mềm hơn DLSS; 0.5 nét hơn mà không lấp lánh thêm) |
 | `-dxm-no-dlssg` | Ẩn DLSS Frame Generation. Mặc định nó có sẵn với game dùng NVIDIA Streamline (ví dụ Expedition 33) khi dùng DLSS; khung chèn do MetalFX làm. Bật nó trong menu đồ hoạ của game |
 | `-dxm-no-nvapi` | Không đặt `nvapi64.dll` của dx12-metal (Streamline và Reflex sẽ tắt) |
 | `-dxm-dlss` / `-dxm-no-dlss` | Báo GPU NVIDIA để game mở DLSS; DLSS được làm bằng MetalFX. **Mặc định bật** với game Unreal có `nvngx_dlss.dll`; khi đó không thay file FSR của game nữa. Thiết lập đồ hoạ của game được giữ nguyên |

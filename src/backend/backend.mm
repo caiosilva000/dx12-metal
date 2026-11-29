@@ -645,6 +645,13 @@ class Replayer {
 public:
   Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
       : sum_(sum ? sum : &own_sum_), queue_(q), cb_(cb), up_(up) {}
+  // Chunked commits (D3D12MTL_CHUNK_US, see queue_submit): between encoders, once this much CPU time
+  // went into the command buffer, `flush` commits it and returns a new one, so the GPU starts on
+  // that work while the rest of the submit is still being encoded.
+  std::function<id<MTL4CommandBuffer>(id<MTL4CommandBuffer>)> flush;
+  id<MTL4CommandBuffer> command_buffer() const { return cb_; }
+  double chunk_us = -1, chunk_t0 = 0;
+  uint32_t chunk_encoders = 0;
   SubmitSummary own_sum_;
   SubmitSummary *sum_;
   uint32_t noattach_w_ = 0, noattach_h_ = 0; // current pass has no attachments: its size
@@ -735,6 +742,14 @@ public:
       cur_op_ = h->op;
       dispatch(h);
       p += h->size;
+      if (chunk_us >= 0 && kind_ == Kind::None && sum_->encoders != chunk_encoders) {
+        const double now = CACurrentMediaTime();
+        if ((now - chunk_t0) * 1e6 >= chunk_us) {
+          cb_ = flush(cb_);
+          chunk_t0 = now;
+          chunk_encoders = sum_->encoders;
+        }
+      }
     }
     flush_clears();
     if (profile_on()) {
@@ -2996,6 +3011,7 @@ std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 void dump_ei(Queue *q, uint64_t first, uint64_t last);
 void dump_notes(Queue *q, uint64_t submit);
 std::atomic<uint64_t> g_hud_draws{0}, g_hud_dispatches{0}, g_hud_encoders{0}, g_hud_gpu_us{0};
+std::atomic<uint64_t> g_gap_us{0}, g_gap_cpu_us{0}, g_gap_n{0}, g_chunks{0};
 MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
   MTL4CommitOptions *o = [MTL4CommitOptions new];
   uint64_t submit = q->submits + 1;
@@ -3010,9 +3026,24 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     g_hud_dispatches += sum->dispatches;
     g_hud_encoders += sum->encoders;
   }
+  const double committed = CACurrentMediaTime(); // the same clock as the feedback's GPU times
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
     if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0)
       g_hud_gpu_us += (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e6);
+    // GPU idle gaps (all queues together): from the latest end seen to this start. A gap is the
+    // CPU's when this work was committed after the GPU had gone idle (part of it: commit - last end).
+    {
+      static std::mutex &m = *new std::mutex;
+      static double last_end = 0;
+      std::lock_guard<std::mutex> g(m);
+      if (last_end > 0 && fb.GPUStartTime > last_end && fb.GPUStartTime - last_end < 1.0) {
+        const double gap = fb.GPUStartTime - last_end;
+        g_gap_us += (uint64_t)(gap * 1e6);
+        g_gap_n++;
+        if (committed > last_end) g_gap_cpu_us += (uint64_t)(std::min(gap, committed - last_end) * 1e6);
+      }
+      last_end = std::max(last_end, fb.GPUEndTime);
+    }
     if (profile_on()) profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
     static std::atomic<int> errors{0}, slow{0};
     if (!fb.error && fb.GPUEndTime - fb.GPUStartTime > 1.0 && slow++ < 20) {
@@ -3155,8 +3186,32 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     auto *streams = reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams);
     double tr = CACurrentMediaTime();
     Replayer r(q, cb, up, &sum); // one for the whole submit: a compute encoder may span lists
+    // Chunked commits: the GPU waited for whole submits to be encoded (Expedition 33: ~26 submits a
+    // frame, ~0.4 ms idle after each while the next was being encoded). After every chunk_us of
+    // encoding, at an encoder boundary, the command buffer so far is committed; queue barriers order
+    // the chunks like encoders of one buffer. Their allocators are kept until this submit's timeline
+    // value. Default 0 (every encoder boundary): E33 13.30 vs 13.00 fps off (A/B twice), GPU idle
+    // 14.6 -> 13.6 ms a frame; 100 and 500 us gained less. D3D12MTL_CHUNK_US=-1 turns it off.
+    static const double chunk_us = getenv("D3D12MTL_CHUNK_US") ? atof(getenv("D3D12MTL_CHUNK_US")) : 0.0;
+    if (chunk_us >= 0) {
+      r.chunk_us = chunk_us;
+      r.chunk_t0 = CACurrentMediaTime();
+      r.flush = [q](id<MTL4CommandBuffer> done) -> id<MTL4CommandBuffer> {
+        [done endCommandBuffer];
+        q->device->commit_residency();
+        id<MTL4CommandBuffer> cbs[] = {done};
+        [q->mtl commit:cbs count:1 options:commit_options_impl(q)];
+        g_chunks++;
+        id<MTL4CommandAllocator> next_alloc = q->acquire_allocator();
+        q->allocators.push_back({next_alloc, q->submits + 1}); // free once this whole submit is done
+        id<MTL4CommandBuffer> next = [q->device->mtl newCommandBuffer];
+        [next beginCommandBufferWithAllocator:next_alloc];
+        return next;
+      };
+    }
     for (uint32_t i = 0; i < a->count; i++)
       r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size, i + 1 < a->count);
+    cb = r.command_buffer(); // the last chunk
     g_replay_us += (uint64_t)((CACurrentMediaTime() - tr) * 1e6);
   } // Uploader returns its chunks tagged with this submit's timeline value
   double tc = CACurrentMediaTime();
@@ -3618,6 +3673,13 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 
 namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
+
+uint64_t gpu_chunks() { return g_chunks.exchange(0); }
+void gpu_gap_stats(uint64_t *gap_us, uint64_t *cpu_us, uint64_t *n) {
+  *gap_us = g_gap_us.exchange(0);
+  *cpu_us = g_gap_cpu_us.exchange(0);
+  *n = g_gap_n.exchange(0);
+}
 
 void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, uint64_t *gpu_us) {
   *draws = g_hud_draws.exchange(0);

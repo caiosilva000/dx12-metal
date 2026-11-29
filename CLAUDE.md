@@ -85,6 +85,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
 | `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
 | `-dxm-no-nvapi` | with DLSS: no `nvapi64.dll` (Streamline stays off) |
+| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default 0.5) |
 | `-dxm-no-dlssg` | hide DLSS frame generation (Streamline, made by MetalFX; offered by default with DLSS) |
 | `-dxm-hud` | Metal HUD, plus our lines (shader tasks, FEX JIT ms/s via `fex-<pid>-stats`, CPU %, draws/dispatches, GPU passes + %, MetalFX mode, upscale mode + input size, FG Active/Inactive in colour, base -> output fps) via the private `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
@@ -171,7 +172,7 @@ Flags (after `%command%` in Steam Launch Options):
 - DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
-1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
+1. GPU idle ~14 ms/frame in E33 (DLAA): the game's ~19 fence waits a frame (GPU->CPU->GPU round trips). Commits are now chunked at encoder boundaries (+2.3 %). Next: faster fence wake-ups. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
 2. Cyberpunk: DLSS and DLSS-G through the NVAPI path (needs the player to accept its user agreement once).

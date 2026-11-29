@@ -2850,3 +2850,38 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     (Streamline's generated present is still dropped).
   - The HUD shows "MetalFX Frame Gen: Needs DLSS" in orange.
   - `D3D12MTL_DLSSG_MV=sl` generates from Streamline's vectors anyway.
+
+## 2026-11-29: shimmer, sharpening, GPU idle time (Expedition 33, DLSS Native AA 1728×1117)
+
+- **Measuring shimmer.** Standing still, full screenshots in pairs about 0.15 s apart.
+  `ppmstat` (scratch tool) reports two numbers over the centre 60 %:
+  - sharpness: variance of the Laplacian of luma;
+  - shimmer: mean |Δluma| between the two shots.
+- **MetalFX jitter sign** (`D3D12MTL_MFX_JITTER_SIGN`):
+  - +1 (as is): sharpness 3345–3811 and 2878–3053 (two runs), shimmer 8.6–11.7;
+  - −1: sharpness 2620–2874, shimmer 10.1–14.8.
+  - The sign is right. The remaining softness of hair is MetalFX's own (dithered hair needs the
+    temporal resolve).
+- **Sharpening after the upscale** (`r.Tonemapper.Sharpen`):
+  - off: sharpness ~3500, shimmer 3.4–5.1;
+  - 0.5: ~6150, shimmer 3.6–4.6;
+  - 1.0: ~8100–9600, shimmer 5.0–6.7.
+  - The Steam tool now sets 0.5 for Unreal games (`D3D12METAL_SHARPEN`, `-dxm-sharpen=N`,
+    `-dxm-no-sharpen`). The value is rewritten on each launch.
+- **Why the GPU is not at 100 %.** HUD: GPU 70.6 ms in an 84 ms frame. New profile lines
+  (`D3D12MTL_PROFILE=1`):
+  - `gpu idle`: gaps between the end of the latest submit and the start of the next. ~14.5 ms a
+    frame in ~26 gaps; ~70 % of it the next work was committed after the GPU had gone idle.
+  - `fence waits` (frontend): the game waits on the CPU for the GPU ~240 times a second (~19 a
+    frame), 3.5 ms each.
+  - Per thread, the busiest game thread is at 30–49 % of a core, so this is not a CPU limit. It is
+    the game's own GPU→CPU→GPU round trips, plus our encoding of the next submit after each.
+- **Chunked commits.** `queue_submit` now commits the command buffer at every encoder boundary while
+  it encodes the rest (`D3D12MTL_CHUNK_US`, default 0).
+  - E33, alternating A/B: 13.32 / 13.28 fps against 13.03 / 12.97 off, GPU idle 13.6 against 14.6 ms.
+  - 100 µs: 13.15 / 12.93. 500 µs: 12.98 / 12.95.
+  - All unit tests pass with chunks at every boundary, with it off, and at 500 µs.
+- The rest of the idle time is the game's waits (UE's fence round trips). Left: faster wake-ups
+  (signal the game's event from the GPU notification instead of the waiter thread).
+- DLSS-G with TSR stays blocked ("Needs DLSS"). No other source of motion vectors with the
+  characters' motion was found; Streamline's lack it.

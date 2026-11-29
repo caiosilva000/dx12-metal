@@ -19,6 +19,7 @@ verb=${1:-}; shift || true
 #                                        DLSS with MetalFX; the FSR -> MetalFX swap is then not used
 #   -dxm-no-nvapi                        with DLSS: leave out our nvapi64.dll (NVIDIA Streamline)
 #   -dxm-no-dlssg                        with DLSS: do not offer DLSS frame generation (made by MetalFX)
+#   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
@@ -54,6 +55,8 @@ for a in "$@"; do
         -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
         -dxm-dlssg) export D3D12MTL_DLSSG=1 ;;
         -dxm-no-dlssg) export D3D12MTL_DLSSG=0 ;;
+        -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
+        -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
@@ -170,6 +173,10 @@ case $verb in
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
+                # Sharpening after the upscale (D3D12METAL_SHARPEN, default 0.5; -dxm-no-sharpen = 0): MetalFX's
+                # output is softer than DLSS's. Expedition 33 at native, standing still: 0.5 gave +75 % edge
+                # contrast with no more frame-to-frame shimmer; 1.0 gave 2.5x but shimmered visibly more.
+                kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-0.5}"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
                     nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
@@ -207,7 +214,7 @@ case $verb in
                 # option off undoes it); the rest are only added once.
                 if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
                 for kv in $kvs; do
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode)
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue

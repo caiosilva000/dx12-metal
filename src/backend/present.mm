@@ -968,6 +968,14 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
       BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms, sync %u); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
            S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, a->sync_interval, su / 1000.0 / S->fps_n,
            (unsigned long long)sn, (unsigned long long)zf, zf ? zw / 1000.0 / zf : 0.0);
+      {
+        uint64_t gu, gc, gn;
+        gpu_gap_stats(&gu, &gc, &gn);
+        BLOG("gpu idle: %.1f ms over %.1f s in %llu gaps (%.1f ms per frame); %.1f ms of it waiting for work the CPU committed late; "
+             "%llu early chunk commits",
+             gu / 1000.0, now - S->fps_t0, (unsigned long long)gn, gu / 1000.0 / std::max<uint64_t>(1, S->fps_n), gc / 1000.0,
+             (unsigned long long)gpu_chunks());
+      }
       BLOG("cpu: replay %.1f ms, end+commit %.1f ms, residency commits %llu (%.1f ms), throttle waits %.1f ms over %.1f s",
            g_replay_us.exchange(0) / 1000.0, g_commit_us.exchange(0) / 1000.0,
            (unsigned long long)g_residency_commits.exchange(0), g_residency_us.exchange(0) / 1000.0, g_throttle_us.exchange(0) / 1000.0,

@@ -566,7 +566,7 @@ private:
   void waiter_loop();
   std::mutex wait_lock_;
   std::condition_variable wait_cv_;
-  std::multimap<UINT64, HANDLE> waits_;
+  std::multimap<UINT64, std::pair<HANDLE, UINT64>> waits_; // value -> event, when asked (QPC ticks)
   std::thread waiter_;
   bool stop_ = false;
 #endif

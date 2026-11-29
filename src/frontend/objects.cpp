@@ -1,5 +1,6 @@
 // d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
 // Resources, descriptor heaps, fences, command queues.
+#include <atomic>
 #include "frontend.hpp"
 #include "../common/formats.hpp"
 
@@ -306,7 +307,7 @@ Fence::~Fence() {
     wait_cv_.notify_all();
     waiter_.join();
   }
-  for (auto &w : waits_) CloseHandle(w.second);
+  for (auto &w : waits_) CloseHandle(w.second.first);
 #endif
   if (event_) {
     d3dmtl_handle_arg a = {event_};
@@ -327,6 +328,29 @@ bool Fence::wait(UINT64 value, UINT64 timeout_ms) {
   return backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &a) == D3DMTL_OK;
 }
 
+#ifdef _WIN32
+// D3D12MTL_PROFILE=1: how often the game waits on the CPU for the GPU (a fence event not yet
+// reached when asked), and for how long until we set the event. Logged every 5 s.
+static void note_fence_wait(UINT64 asked) {
+  static const bool on = [] { char v[4]; return GetEnvironmentVariableA("D3D12MTL_PROFILE", v, sizeof(v)) && v[0] == '1'; }();
+  if (!on) return;
+  static std::atomic<uint64_t> n{0}, ticks{0}, last{0};
+  LARGE_INTEGER now, f;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&f);
+  n++;
+  ticks += (uint64_t)now.QuadPart - asked;
+  uint64_t l = last.load();
+  if (!l) last.compare_exchange_strong(l, (uint64_t)now.QuadPart);
+  else if ((uint64_t)now.QuadPart - l > (uint64_t)f.QuadPart * 5 && last.compare_exchange_strong(l, (uint64_t)now.QuadPart)) {
+    const uint64_t cn = n.exchange(0), ct = ticks.exchange(0);
+    D3D12MTL_ERR("fence waits: %llu in %.1f s (CPU waiting for the GPU), %.2f ms each, %.1f ms a second", (unsigned long long)cn,
+                 ((uint64_t)now.QuadPart - l) / (double)f.QuadPart, cn ? ct * 1000.0 / f.QuadPart / cn : 0.0,
+                 ct * 1000.0 / f.QuadPart / (((uint64_t)now.QuadPart - l) / (double)f.QuadPart));
+  }
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEvent) {
   if (!hEvent) return wait(Value, UINT64_MAX) ? S_OK : E_FAIL;
 #ifdef _WIN32
@@ -339,8 +363,10 @@ HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEven
   HANDLE ev = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), hEvent, GetCurrentProcess(), &ev, 0, FALSE, DUPLICATE_SAME_ACCESS)) return E_FAIL;
   {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
     std::lock_guard<std::mutex> g(wait_lock_);
-    waits_.emplace(Value, ev);
+    waits_.emplace(Value, std::make_pair(ev, (UINT64)t.QuadPart));
     if (!waiter_.joinable()) waiter_ = std::thread([this] { waiter_loop(); });
   }
   wait_cv_.notify_one();
@@ -367,8 +393,9 @@ void Fence::waiter_loop() {
     UINT64 done = GetCompletedValue();
     lk.lock();
     while (!waits_.empty() && waits_.begin()->first <= done) {
-      SetEvent(waits_.begin()->second);
-      CloseHandle(waits_.begin()->second);
+      SetEvent(waits_.begin()->second.first);
+      CloseHandle(waits_.begin()->second.first);
+      note_fence_wait(waits_.begin()->second.second);
       waits_.erase(waits_.begin());
     }
   }
