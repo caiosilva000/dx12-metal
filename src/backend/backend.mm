@@ -982,7 +982,9 @@ private:
     case D3DMTL_CMD_METALFX_INTERPOLATE: metalfx_interpolate(reinterpret_cast<const d3dmtl_cmd_metalfx_interpolate *>(h)); break;
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
-      fg_record(c, borrow<id<MTLTexture>>(c->depth), borrow<id<MTLTexture>>(c->motion));
+      id<MTLTexture> depth = borrow<id<MTLTexture>>(c->depth), motion = borrow<id<MTLTexture>>(c->motion);
+      if ((c->flags & D3DMTL_MFX_FG_MOTION_RESAMPLE) && depth && motion) motion = resample_motion(c, depth, motion);
+      fg_record(c, depth, motion);
       break;
     }
     default:
@@ -2231,6 +2233,51 @@ private:
     pending_vis_ = MTL4VisibilityOptionDevice;
   }
 
+  // Output-size motion vectors -> depth's size (D3DMTL_MFX_FG_MOTION_RESAMPLE), into one of two
+  // textures of our own used in turn (the interpolation reads it at the next present).
+  id<MTLTexture> resample_motion(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion) {
+    Device *d = queue_->device;
+    if (!queue_->resample_motion || !queue_->tex_args) return motion;
+    id<MTLTexture> __strong &t = queue_->mv_resampled[queue_->mv_resampled_next++ & 1];
+    if (!t || t.width != depth.width || t.height != depth.height || t.pixelFormat != motion.pixelFormat) {
+      if (t) d->remove(t);
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:motion.pixelFormat width:depth.width
+                                                                                  height:depth.height mipmapped:NO];
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      td.storageMode = MTLStorageModePrivate;
+      t = [d->mtl newTextureWithDescriptor:td];
+      if (!t) return motion;
+      d->add(t);
+      d->commit_residency();
+      BLOG("frame generation: motion %lux%lu resampled to depth's %lux%lu (content %ux%u)", (unsigned long)motion.width,
+           (unsigned long)motion.height, (unsigned long)depth.width, (unsigned long)depth.height, c->render_w, c->render_h);
+    }
+    struct { float rx, ry; uint32_t cw, ch; } r;
+    r.cw = c->render_w ? std::min<uint32_t>(c->render_w, (uint32_t)depth.width) : (uint32_t)depth.width;
+    r.ch = c->render_h ? std::min<uint32_t>(c->render_h, (uint32_t)depth.height) : (uint32_t)depth.height;
+    r.rx = (float)motion.width / (float)r.cw;
+    r.ry = (float)motion.height / (float)r.ch;
+    void *cpu = nullptr;
+    uint64_t va = up_.alloc(sizeof(r), 16, &cpu);
+    memcpy(cpu, &r, sizeof(r));
+    flush_clears();
+    end_encoder();
+    id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    apply_pending_barrier(enc);
+    [enc setComputePipelineState:queue_->resample_motion];
+    [queue_->tex_args setTexture:motion.gpuResourceID atIndex:0];
+    [queue_->tex_args setTexture:t.gpuResourceID atIndex:1];
+    [queue_->tex_args setAddress:va atIndex:0];
+    [enc setArgumentTable:queue_->tex_args];
+    [enc dispatchThreads:MTLSizeMake(t.width, t.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [enc endEncoding];
+    sum_->encoders++;
+    pending_after_ = MTLStageDispatch;
+    pending_before_ = MTLStageAll;
+    pending_vis_ = MTL4VisibilityOptionDevice;
+    return t;
+  }
+
   // MetalFX frame interpolation into a given texture (DLSS frame generation: our NGX core records it
   // into the list Streamline's sl.dlss_g evaluates). Interpolators are kept per configuration.
   void metalfx_interpolate(const d3dmtl_cmd_metalfx_interpolate *c) {
@@ -2763,6 +2810,20 @@ NSString *const kEiPrepareSource = @
 "  float2 m = src.read(g).xy;\n"
 "  if (!all(isfinite(m)) || any(abs(m) > 1.0e4f)) m = float2(0.0f);\n"
 "  dst.write(float4(m, 0.0f, 0.0f), g);\n"
+"}\n"
+"// Output-size motion vectors (the DLSS upscaler's) at depth's size for frame interpolation: each\n"
+"// depth pixel takes the vector under its centre; units stay the same (the caller scales them).\n"
+"struct Resample { float2 ratio; uint2 content; };\n"
+"kernel void resample_motion(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],\n"
+"                            constant Resample &r [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;\n"
+"  float2 m = float2(0.0f);\n"
+"  if (g.x < r.content.x && g.y < r.content.y) {\n"
+"    uint2 s = min(uint2((float2(g) + 0.5f) * r.ratio), uint2(src.get_width() - 1, src.get_height() - 1));\n"
+"    m = src.read(s).xy;\n"
+"    if (!all(isfinite(m))) m = float2(0.0f);\n"
+"  }\n"
+"  dst.write(float4(m, 0.0f, 0.0f), g);\n"
 "}\n";
 
 id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, NSString *name = @"ei_prepare") {
@@ -2805,8 +2866,10 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
   if (!(Q->sanitize_motion = ei_prepare_pipeline(d, @"sanitize_motion"))) return D3DMTL_E_FAIL;
+  if (!(Q->resample_motion = ei_prepare_pipeline(d, @"resample_motion"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *tex = [MTL4ArgumentTableDescriptor new];
   tex.maxTextureBindCount = 2;
+  tex.maxBufferBindCount = 1;
   Q->tex_args = [d->mtl newArgumentTableWithDescriptor:tex error:&err];
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;

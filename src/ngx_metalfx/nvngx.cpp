@@ -241,11 +241,10 @@ Result __cdecl optimal_settings(Params *p) {
 }
 
 // DLSS frame generation (feature 11, through Streamline's sl.dlss_g) with MetalFX's frame
-// interpolator: experimental, D3D12MTL_DLSSG=1 (the Steam tool's -dxm-dlssg). Generated frames
-// still show holes and smearing on some frames in Expedition 33. Streamline needs our NVAPI
-// (src/nvapi) to get this far.
+// interpolator: offered unless D3D12MTL_DLSSG=0 (the Steam tool's -dxm-no-dlssg); the player turns
+// it on in the game. Streamline needs our NVAPI (src/nvapi) to get this far.
 bool dlssg_explore() {
-  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSSG"); return e && e[0] == '1'; }();
+  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSSG"); return !e || e[0] != '0'; }();
   return on;
 }
 void dump_params(const char *what, Params *p) {
@@ -331,6 +330,17 @@ static D3D12_RESOURCE_DESC desc_of(ID3D12Resource *r) { // mingw's headers retur
 // The previous UI-less frame is our own copy. Without HUDLess the back buffer is interpolated.
 // D3D12MTL_DLSSG_COPY=1: the interpolated frame is a copy of the real one (no MetalFX).
 ID3D12Resource *g_fg_prev;       // the previous frame's colour input
+// The DLSS upscaler's inputs of the latest frame (evaluate): frame generation takes its depth and
+// motion vectors, which carry the characters' own motion (Streamline's did not, in Expedition 33).
+struct SrInputs {
+  ID3D12Resource *depth, *motion;
+  float mv_scale_x, mv_scale_y;
+  unsigned render_w, render_h, out_w, out_h;
+  bool display_res_mv;
+  uint64_t serial;
+};
+SrInputs g_sr = {};
+uint64_t g_sr_used = 0;
 uint64_t g_fg_prev_frames;       // evaluations since g_fg_prev was made
 LARGE_INTEGER g_fg_last;
 
@@ -489,8 +499,8 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
                (p->i("DLSSG.DepthInverted") ? D3DMTL_MFX_DEPTH_REVERSED : 0);
     // D3D12MTL_DLSSG_NO_COPY=1 hands over Streamline's textures as they are.
     static const bool no_copy = getenv("D3D12MTL_DLSSG_NO_COPY") && getenv("D3D12MTL_DLSSG_NO_COPY")[0] == '1';
-    fp.depth = no_copy ? depth : frame_copy(list, depth, (int)(n & 1), 0);
-    fp.motion = no_copy ? mvec : frame_copy(list, mvec, (int)(n & 1), 1);
+    fp.depth = depth; // copied below unless the DLSS upscaler's are used
+    fp.motion = mvec;
     fp.render_w = p->ui("DLSSG.DepthSubrectWidth");
     fp.render_h = p->ui("DLSSG.DepthSubrectHeight");
     const D3D12_RESOURCE_DESC md = desc_of(mvec);
@@ -507,6 +517,33 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
     fp.near_plane = getenv("D3D12MTL_DLSSG_NEAR") ? (float)atof(getenv("D3D12MTL_DLSSG_NEAR")) : 3.402823466e38f;
     fp.far_plane = getenv("D3D12MTL_DLSSG_FAR") ? (float)atof(getenv("D3D12MTL_DLSSG_FAR")) : 1.0f;
     fp.fov_y = p->f("DLSSG.CameraFOV", 1.0f);
+    // The DLSS upscaler's depth and motion of this frame when there was one (D3D12MTL_DLSSG_MV=sl:
+    // Streamline's always). Its vectors are output-size pixels (x its MV scale), resampled to depth's
+    // size by the back end; in depth's pixels they are x render / output.
+    static const bool sl_mv = getenv("D3D12MTL_DLSSG_MV") && !strcmp(getenv("D3D12MTL_DLSSG_MV"), "sl");
+    SrInputs sr;
+    {
+      std::lock_guard<std::mutex> g(g_lock);
+      sr = g_sr;
+    }
+    if (!sl_mv && sr.depth && sr.motion && sr.serial != g_sr_used && sr.out_w && sr.out_h) {
+      g_sr_used = sr.serial;
+      fp.depth = frame_copy(list, sr.depth, (int)(n & 1), 0);
+      fp.motion = frame_copy(list, sr.motion, (int)(n & 1), 1);
+      fp.render_w = sr.render_w;
+      fp.render_h = sr.render_h;
+      const float kx = sr.display_res_mv ? (float)sr.render_w / (float)sr.out_w : 1.0f;
+      const float ky = sr.display_res_mv ? (float)sr.render_h / (float)sr.out_h : 1.0f;
+      static const float ssign = getenv("D3D12MTL_DLSSG_SR_MV_SIGN") ? (float)atof(getenv("D3D12MTL_DLSSG_SR_MV_SIGN")) : 1.0f;
+      fp.mv_scale_x = ssign * sr.mv_scale_x * kx;
+      fp.mv_scale_y = ssign * sr.mv_scale_y * ky;
+      if (sr.display_res_mv) fp.flags |= D3DMTL_MFX_FG_MOTION_RESAMPLE;
+      if (n < 2 || n % 600 == 0) log("frame generation: the DLSS upscaler's depth and motion (render %ux%u, output %ux%u, mv scale %.3f %.3f)",
+                                     sr.render_w, sr.render_h, sr.out_w, sr.out_h, fp.mv_scale_x, fp.mv_scale_y);
+    } else if (!no_copy) {
+      fp.depth = frame_copy(list, depth, (int)(n & 1), 0);
+      fp.motion = frame_copy(list, mvec, (int)(n & 1), 1);
+    }
     const bool ok = list->SetPrivateData(kFgGuid, sizeof(fp), &fp) == S_OK;
     if (n < 2 || n % 600 == 0)
       log("frame generation (at present): prepare %s: render %ux%u, mv scale %.1f %.1f, dt %.1f ms, fov %.3f, reset %d", ok ? "ok" : "REFUSED",
@@ -628,6 +665,11 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
         m.render_w, m.render_h, m.out_w, m.out_h, m.jitter_x, m.jitter_y, m.mv_scale_x, m.mv_scale_y, m.pre_exposure,
         f.flags, p->ui("DLSS.Input.Color.Subrect.Base.X"), p->ui("DLSS.Input.Color.Subrect.Base.Y"),
         (void *)m.exposure, p->i("Reset"));
+  }
+  {
+    std::lock_guard<std::mutex> g(g_lock); // for frame generation (evaluate_fg)
+    g_sr = {m.depth, m.motion, m.mv_scale_x, m.mv_scale_y, m.render_w, m.render_h, m.out_w, m.out_h,
+            (m.flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0, g_sr.serial + 1};
   }
   static const GUID record = D3DMTL_METALFX_GUID_INIT;
   return SUCCEEDED(list->SetPrivateData(record, sizeof(m), &m)) ? kSuccess : kFail;

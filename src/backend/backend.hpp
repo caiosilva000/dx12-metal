@@ -121,7 +121,9 @@ struct Queue {
   id<MTL4ArgumentTable> args;
   std::mutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
-  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, write_immediate, sanitize_motion;
+  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, write_immediate, sanitize_motion, resample_motion;
+  id<MTLTexture> mv_resampled[2];  // frame generation: output-size motion at depth's size, used in turn
+  uint32_t mv_resampled_next = 0;
   id<MTL4ArgumentTable> tex_args;  // 2 textures (sanitize_motion)
   id<MTLTexture> mv_scratch;       // sanitised motion vectors for frame interpolation
   id<MTL4ArgumentTable> aux_args;

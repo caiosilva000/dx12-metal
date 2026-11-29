@@ -43,7 +43,6 @@ static NgxResult vtable_get_i(void *params, const char *name, int *out) {
 }
 
 int main() {
-  _putenv("D3D12MTL_DLSSG=1"); // DLSS frame generation is experimental (opt-in); the NGX core reads the CRT environment
   // 1. The signature filter (dxgi.dll installs it when the program loads it or makes a factory).
   IDXGIFactory1 *factory = nullptr;
   HR(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory));

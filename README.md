@@ -518,7 +518,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
 | `-dxm-lumen` / `-dxm-no-lumen` | UE5 Lumen in light settings instead of screen-space GI (about −10 % fps) |
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
-| `-dxm-dlssg` | experimental: with DLSS → MetalFX, games on NVIDIA Streamline (Expedition 33) offer **DLSS frame generation**, made by MetalFX's frame interpolator. Some generated frames still show holes and smearing |
+| `-dxm-no-dlssg` | hide **DLSS frame generation**. With DLSS → MetalFX, games on NVIDIA Streamline (Expedition 33) offer it by default; the generated frames are made by MetalFX's frame interpolator, at present, from the DLSS upscaler's depth and motion vectors |
 | `-dxm-no-nvapi` | with DLSS → MetalFX: leave out dx12-metal's `nvapi64.dll` (NVIDIA Streamline: Reflex, DLSS frame generation) |
 | `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
 | `-dxm-retina` | real Retina pixels |

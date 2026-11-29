@@ -85,7 +85,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
 | `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
 | `-dxm-no-nvapi` | with DLSS: no `nvapi64.dll` (Streamline stays off) |
-| `-dxm-dlssg` | experimental DLSS frame generation (Streamline) made by MetalFX (`D3D12MTL_DLSSG=1`) |
+| `-dxm-no-dlssg` | hide DLSS frame generation (Streamline, made by MetalFX; offered by default with DLSS) |
 | `-dxm-hud` | Metal HUD |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
@@ -126,10 +126,11 @@ Flags (after `%command%` in Steam Launch Options):
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
-- DLSS frame generation (`-dxm-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our core. Both outputs
-  get the back buffer. A FG prepare (depth and motion copied that moment, MV × (−0.5 w, +0.5 h), near FLT_MAX / far 1,
-  jitter 0) with `D3DMTL_MFX_FG_SKIP_ONE` drops Streamline's generated present. The real present makes the MetalFX
-  frame as for FSR FG. `D3D12MTL_DLSSG_MODE=list` interpolates in the list instead (`D3DMTL_METALFX_INTERP_GUID`).
+- DLSS frame generation (default with DLSS, `-dxm-no-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our
+  core. Both outputs get the back buffer. A FG prepare with `D3DMTL_MFX_FG_SKIP_ONE` drops Streamline's generated
+  present; the real present makes the MetalFX frame as for FSR FG. Depth and motion are **the DLSS upscaler's** of the
+  frame (copied; output-size vectors resampled to depth size, `D3DMTL_MFX_FG_MOTION_RESAMPLE`). Streamline's own vectors
+  lack the character's motion; they are only used without DLSS upscaling (× −0.5 w, +0.5 h).
 - The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
@@ -151,6 +152,8 @@ Flags (after `%command%` in Steam Launch Options):
   would make E33 re-benchmark its settings (Epic + 1280×800); the tool now renames the saved
   hardware profile to the new vendor, and turns a saved FSR choice into DLSS.
 - **E33 frame generation (`-dxm-vendor-amd`, FG on):** greenhouse 20.5 fps shown, 10.2 rendered.
+- **E33 DLSS frame generation (default with DLSS; turn FG on in the game):** test view 30–39 fps shown, 15–19.5 rendered;
+  generated frames clean (6 of 6 while turning).
   The "stuck Load game?" of 2026-11-29 was the key script (the dialog needs one more Enter).
 
 ## Measured and rejected (do not redo)
@@ -171,9 +174,7 @@ Flags (after `%command%` in Steam Launch Options):
 1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
-2. DLSS-G quality (`-dxm-dlssg`, experimental): runs in E33 through the present-time MetalFX path; most generated frames
-   are clean, an occasional one loses the character to the background. Next: the character's own motion in
-   Streamline's vectors (try the DLSS upscaler's vectors). Screenshots: `gen/` holds generated frames. Then Cyberpunk.
+2. Cyberpunk: DLSS and DLSS-G through the NVAPI path (needs the player to accept its user agreement once).
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.

@@ -2750,3 +2750,23 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Next suspect: the motion of the character itself (skinned mesh velocity, `r.SkinCache.Mode=0`)
   in Streamline's vectors. The DLSS upscaler's output-size vectors are good (sharp real frames) and
   could feed frame generation instead.
+
+## 2026-11-29: DLSS frame generation with the DLSS upscaler's motion vectors: clean; offered by default
+
+- The remaining bad generated frames (the character replaced by the background) came from
+  Streamline's motion vectors, also with DLSS upscaling on. They lack the character's own motion.
+  The DLSS upscaler's inputs of the same frame are good: its real frames are sharp.
+- Now the NGX core keeps the latest DLSS evaluate's depth and motion (and its MV scale, sizes,
+  output-size flag). Frame generation uses them when there was a DLSS evaluate since the last one.
+  `D3D12MTL_DLSSG_MV=sl` forces Streamline's vectors.
+  - The vectors are output-size pixels. MetalFX's interpolator wants motion at depth's size. With
+    `D3DMTL_MFX_FG_MOTION_RESAMPLE`, the back end resamples them at record time into one of two
+    textures of its own (kernel `resample_motion`, nearest; non-finite → 0).
+  - The scale becomes MV scale × render/output (0.77 at 986×616 → 1280×800). Sign as given
+    (`D3D12MTL_DLSSG_SR_MV_SIGN` to try).
+- **E33** (DLSS upscaling, turning in the greenhouse view): 6 of 6 generated frames clean,
+  including the character, like the FSR FG path. 30–33 fps shown, 15–16 rendered (warm Mac).
+  With TSR there is no DLSS evaluate, so Streamline's vectors are used (most frames clean, some
+  lose the character).
+- So DLSS frame generation is **offered by default** with DLSS → MetalFX. The player turns it on in
+  the game's menu. `-dxm-no-dlssg` (`D3D12MTL_DLSSG=0`) hides it.

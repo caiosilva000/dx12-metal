@@ -468,6 +468,10 @@ struct d3dmtl_cmd_header {
    DLSS frame generation (Streamline) presents its own generated frame, then the real one; ours is
    made at the real one's present, so theirs is dropped. */
 #define D3DMTL_MFX_FG_SKIP_ONE 64u
+/* With a frame generation prepare: the motion texture is larger than depth (output-size vectors, as
+   the DLSS upscaler takes them); it is resampled to depth's size at record time. render_w/h give the
+   content in depth, motion's content is its whole texture. */
+#define D3DMTL_MFX_FG_MOTION_RESAMPLE 128u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle depth, motion;

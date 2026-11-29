@@ -18,7 +18,7 @@ verb=${1:-}; shift || true
 #                                        games that ship nvngx_dlss.dll): report an NVIDIA GPU and answer
 #                                        DLSS with MetalFX; the FSR -> MetalFX swap is then not used
 #   -dxm-no-nvapi                        with DLSS: leave out our nvapi64.dll (NVIDIA Streamline)
-#   -dxm-dlssg                           with DLSS: offer DLSS frame generation, made by MetalFX (experimental)
+#   -dxm-no-dlssg                        with DLSS: do not offer DLSS frame generation (made by MetalFX)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
