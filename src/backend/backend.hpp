@@ -272,6 +272,8 @@ void peek_present(); // backend.mm, D3D12MTL_PEEK_DIR
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);
 void pso_stats(uint64_t *pipelines, uint64_t *compile_us);
+// For the Metal HUD lines (present.mm): the latest MetalFX upscale (input -> output size, when).
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
 // present.mm
 uint32_t adapter_info(d3dmtl_device_create *a);
 uint32_t swapchain_create(d3dmtl_swapchain_create *a);

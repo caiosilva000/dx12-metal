@@ -37,7 +37,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | **Mặc định:** Nanite bật (giả lập trên M1), upscale MetalFX bật | *(để trống)* |
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
-| Hiện fps và tải GPU trên màn hình | `%command% -dxm-hud` |
+| Hiện fps, tải GPU và thông số dx12-metal trên màn hình | `%command% -dxm-hud` |
 | Dùng FSR gốc của game thay MetalFX (game không có DLSS) | `%command% -dxm-no-metalfx` |
 | Tắt MetalFX qua DLSS (**mặc định bật** với game Unreal có DLSS: chọn DLSS trong game là dùng MetalFX) | `%command% -dxm-no-dlss` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
@@ -99,7 +99,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | GI voxel thử nghiệm thay GI màn hình của UE5 |
-| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal |
+| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal, kèm các dòng của dx12-metal: fps thật và fps do MetalFX tạo, độ phân giải upscale, trạng thái frame gen, shader đang biên dịch, bộ nhớ GPU, GPU đang báo cho game |
 | `-dxm-retina` | Độ phân giải Retina thật |
 | `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho dx12-metal |
 | `-dxm-profile` | Ghi thống kê GPU vào log mỗi 2 giây |

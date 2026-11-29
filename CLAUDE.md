@@ -86,7 +86,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
 | `-dxm-no-nvapi` | with DLSS: no `nvapi64.dll` (Streamline stays off) |
 | `-dxm-no-dlssg` | hide DLSS frame generation (Streamline, made by MetalFX; offered by default with DLSS) |
-| `-dxm-hud` | Metal HUD |
+| `-dxm-hud` | Metal HUD, plus our lines (fps real/generated, upscale sizes, FG, compiling, memory) via the private `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |

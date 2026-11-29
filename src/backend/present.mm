@@ -23,6 +23,8 @@
 #import <QuartzCore/QuartzCore.h>
 #import <MetalFX/MetalFX.h>
 #include <dlfcn.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <cstring>
 #include <map>
 #include <algorithm>
@@ -568,7 +570,131 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   return true;
 }
 
-uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
+// ---- Metal HUD lines of our own (MTL_HUD_ENABLED=1, the Steam tool's -dxm-hud) ----
+// Apple's performance HUD takes extra labels through a private class: MTLHUDService on macOS 27,
+// _CADeveloperHUDProperties before. Lines go below the HUD's graph; they are refreshed twice a
+// second. If the class or a selector is missing, nothing is added. D3D12MTL_HUD_LINES=0 turns
+// them off.
+namespace {
+std::atomic<uint64_t> g_hud_up{0};       // in_w | in_h << 16 | out_w << 32 | out_h << 48
+std::atomic<double> g_hud_up_time{0};
+struct Hud {
+  id service = nil;
+  bool modern = false, tried = false;
+  NSMutableArray<NSString *> *keys = nil;
+  double last = 0;
+  uint64_t calls = 0, calls_at_last = 0, gen_at_last = 0, pso_at_last = 0, msc_at_last = 0;
+};
+Hud &hud = *new Hud;
+std::mutex &hud_lock = *new std::mutex;
+
+bool hud_init() {
+  if (hud.tried) return hud.service != nil;
+  hud.tried = true;
+  const char *e = getenv("MTL_HUD_ENABLED"), *l = getenv("D3D12MTL_HUD_LINES");
+  if (!e || e[0] != '1' || (l && l[0] == '0')) return false;
+  hud.modern = [NSProcessInfo processInfo].operatingSystemVersion.majorVersion >= 27;
+  Class cls = objc_lookUpClass(hud.modern ? "MTLHUDService" : "_CADeveloperHUDProperties");
+  if (!cls || ![cls respondsToSelector:@selector(instance)]) { BLOG("HUD lines: no HUD service class"); return false; }
+  id svc = ((id (*)(id, SEL))objc_msgSend)((id)cls, @selector(instance));
+  SEL add = hud.modern ? @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:) : @selector(addLabel:after:);
+  if (!svc || ![svc respondsToSelector:add] || ![svc respondsToSelector:@selector(updateLabel:value:)]) {
+    BLOG("HUD lines: the HUD service lacks the selectors we use");
+    return false;
+  }
+  hud.service = svc;
+  hud.keys = [NSMutableArray array];
+  BLOG("HUD lines: on (%s)", hud.modern ? "MTLHUDService" : "_CADeveloperHUDProperties");
+  return true;
+}
+
+void hud_set_lines(const std::vector<std::string> &lines) {
+  @autoreleasepool {
+    while (hud.keys.count < lines.size()) {
+      NSString *prev = hud.keys.count ? hud.keys.lastObject : @"com.apple.hud-graph.default";
+      NSString *key = [NSString stringWithFormat:@"io.github.dx12-metal.line%lu", (unsigned long)hud.keys.count];
+      BOOL ok;
+      if (hud.modern)
+        ok = ((BOOL (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
+            hud.service, @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:), key, prev, @"", @"",
+            UINT32_MAX, UINT32_MAX, 1u, 0ull);
+      else
+        ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(addLabel:after:), key, prev);
+      static int logged;
+      if (logged++ < 8) BLOG("HUD lines: line %lu added: %s", (unsigned long)hud.keys.count, ok ? "yes" : "no");
+      [hud.keys addObject:key];
+    }
+    while (hud.keys.count > lines.size()) {
+      if ([hud.service respondsToSelector:@selector(remove:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(hud.service, @selector(remove:), hud.keys.lastObject);
+      [hud.keys removeLastObject];
+    }
+    for (size_t i = 0; i < lines.size(); i++)
+      ((void (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(updateLabel:value:), hud.keys[i],
+                                                [NSString stringWithUTF8String:lines[i].c_str()]);
+  }
+}
+
+// Once per present: refreshes the lines twice a second.
+void hud_tick(SwapChain *S, bool generated) {
+  std::lock_guard<std::mutex> g(hud_lock);
+  if (!hud_init()) return;
+  hud.calls++; // real frames: one present call each
+  const double now = CACurrentMediaTime();
+  if (hud.last == 0) { hud.last = now; hud.calls_at_last = hud.calls; hud.gen_at_last = S->fg_generated; return; }
+  if (now - hud.last < 0.5) return;
+  const double dt = now - hud.last;
+  const uint64_t gen = S->fg_generated;
+  const double real_fps = (hud.calls - hud.calls_at_last) / dt, gen_fps = gen >= hud.gen_at_last ? (gen - hud.gen_at_last) / dt : 0;
+  hud.calls_at_last = hud.calls;
+  hud.gen_at_last = gen;
+  hud.last = now;
+  uint64_t pn, pu, mh, mm, mu;
+  pso_stats(&pn, &pu);
+  msc_stats(&mh, &mm, &mu);
+  const uint64_t new_psos = pn - hud.pso_at_last, new_shaders = mm - hud.msc_at_last;
+  hud.pso_at_last = pn;
+  hud.msc_at_last = mm;
+  std::vector<std::string> lines;
+  char b[160];
+  const char *vendor = getenv("D3D12MTL_VENDOR_ID");
+  const unsigned v = vendor ? (unsigned)strtoul(vendor, nullptr, 0) : 0x106b;
+  snprintf(b, sizeof(b), "dx12-metal  D3D12 -> Metal 4%s", v == 0x10de ? "  (GPU shown as NVIDIA)" : v == 0x1002 ? "  (GPU shown as AMD)" : "");
+  lines.push_back(b);
+  if (gen_fps > 0.5)
+    snprintf(b, sizeof(b), "%.0f fps shown  %.0f rendered + %.0f MetalFX frames", real_fps + gen_fps, real_fps, gen_fps);
+  else
+    snprintf(b, sizeof(b), "%.0f fps  %.1f ms", real_fps, real_fps > 0 ? 1000.0 / real_fps : 0.0);
+  lines.push_back(b);
+  const uint64_t up = g_hud_up.load();
+  if (up && now - g_hud_up_time.load() < 1.0)
+    snprintf(b, sizeof(b), "MetalFX upscale %llux%llu -> %llux%llu (%.0f%%)", (unsigned long long)(up & 0xffff),
+             (unsigned long long)((up >> 16) & 0xffff), (unsigned long long)((up >> 32) & 0xffff), (unsigned long long)(up >> 48),
+             (up >> 32 & 0xffff) ? 100.0 * (double)(up & 0xffff) / (double)((up >> 32) & 0xffff) : 0.0);
+  else
+    snprintf(b, sizeof(b), "upscale: none (native %ux%u)", S->width, S->height);
+  lines.push_back(b);
+  lines.push_back(S->fg_paused ? "MetalFX frame generation: paused (D3D12MTL_FG_MIN_FPS)"
+                  : generated   ? "MetalFX frame generation: on"
+                                : "MetalFX frame generation: off");
+  if (new_shaders || new_psos)
+    snprintf(b, sizeof(b), "compiling: %llu shaders, %llu pipelines in the last %.1f s", (unsigned long long)new_shaders,
+             (unsigned long long)new_psos, dt);
+  else
+    snprintf(b, sizeof(b), "compiling: none (%llu pipelines so far)", (unsigned long long)pn);
+  lines.push_back(b);
+  snprintf(b, sizeof(b), "GPU memory %.2f GB", S->device->mtl.currentAllocatedSize / 1073741824.0);
+  lines.push_back(b);
+  hud_set_lines(lines);
+}
+} // namespace
+
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+  g_hud_up.store((uint64_t)(in_w & 0xffff) | (uint64_t)(in_h & 0xffff) << 16 | (uint64_t)(out_w & 0xffff) << 32 | (uint64_t)(out_h & 0xffff) << 48);
+  g_hud_up_time.store(CACurrentMediaTime());
+}
+
+static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *generated) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
   Queue *q = que(a->queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(a->texture);
@@ -578,7 +704,7 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   FgFrame fgf;
   const bool fg_on = fg_take(&fgf) && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
   if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
-  if (fg_on && fg_present(S, q, src, fgf)) return D3DMTL_OK;
+  if (fg_on && fg_present(S, q, src, fgf)) { *generated = true; return D3DMTL_OK; }
   if (!fg_on) S->fg_have_prev = false;
 
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
@@ -769,6 +895,13 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
     }
   }
   return D3DMTL_OK;
+}
+
+uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
+  bool generated = false;
+  uint32_t r = swapchain_present_impl(a, &generated);
+  if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) hud_tick(S, generated);
+  return r;
 }
 
 void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion) { fg_record_impl(c, depth, motion); }

@@ -2770,3 +2770,24 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   lose the character).
 - So DLSS frame generation is **offered by default** with DLSS → MetalFX. The player turns it on in
   the game's menu. `-dxm-no-dlssg` (`D3D12MTL_DLSSG=0`) hides it.
+
+## 2026-11-29: our own lines in the Metal HUD
+
+- DXMT shows its own lines in Apple's Metal performance HUD through a private class. We do the
+  same, in our own code (`present.mm`, `hud_tick`):
+  - on macOS 27, `MTLHUDService.instance` with
+    `insertMetric:after:name:unit:nameColor:valueColor:visualType:options:`, `updateLabel:value:`
+    and `remove:`;
+  - before that, `_CADeveloperHUDProperties` with `addLabel:after:`.
+  - The first line goes after `com.apple.hud-graph.default`. Each selector is checked with
+    `respondsToSelector:`; if one is missing, nothing is added.
+- Six lines, refreshed twice a second, only with `MTL_HUD_ENABLED=1` (`-dxm-hud`):
+  1. dx12-metal and the vendor the game is shown;
+  2. fps: real, and MetalFX-generated when frame generation runs;
+  3. the MetalFX upscale's input → output size and its percentage;
+  4. frame generation: on, off or paused;
+  5. shaders and pipelines compiled in the last half second;
+  6. Metal's allocated GPU memory.
+- `D3D12MTL_HUD_LINES=0` hides them.
+- Lies of P: the HUD service accepted all lines ("added: yes" in the log). Not seen on screen by
+  us: `screencapture` has no screen-recording permission here.

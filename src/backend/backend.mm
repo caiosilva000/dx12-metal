@@ -2205,6 +2205,9 @@ private:
       }
       if (!fence) fence = [d->mtl newFence];
     }
+    hud_note_upscale((uint32_t)std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width),
+                     (uint32_t)std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height), (uint32_t)output.width,
+                     (uint32_t)output.height);
     sc.colorTexture = color;
     sc.depthTexture = depth;
     sc.motionTexture = motion;

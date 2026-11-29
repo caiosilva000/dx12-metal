@@ -520,7 +520,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
 | `-dxm-no-dlssg` | hide **DLSS frame generation**. With DLSS → MetalFX, games on NVIDIA Streamline (Expedition 33) offer it by default; the generated frames are made by MetalFX's frame interpolator, at present, from the DLSS upscaler's depth and motion vectors |
 | `-dxm-no-nvapi` | with DLSS → MetalFX: leave out dx12-metal's `nvapi64.dll` (NVIDIA Streamline: Reflex, DLSS frame generation) |
-| `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
+| `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD, with dx12-metal's own lines under its graph: fps (real and MetalFX-generated), MetalFX upscale sizes, frame generation state, shaders and pipelines compiling, GPU memory, the GPU vendor the game is shown (`D3D12MTL_HUD_LINES=0` hides them) |
 | `-dxm-retina` | real Retina pixels |
 | `-dxm-no-hdr` | SDR only. On an HDR screen (MacBook Pro XDR) games are offered HDR10 and scRGB, shown with macOS EDR |
 | `-dxm-vendor-amd` | report an AMD GPU, for games that offer frame generation by GPU vendor (Expedition 33: FSR frame generation through MetalFX, ~2× frames shown). The game may reset its graphics settings once |
