@@ -144,10 +144,19 @@ private:
 // application barrier, then with no application barrier in between: 2 render->render, 3 render->compute,
 // 4 compute->render, 5 compute->compute. Only 2-5 could drop the full queue barrier (narrow barriers).
 std::atomic<uint32_t> g_enc_start[6];
-std::atomic<uint32_t> g_lists_continued; // command lists that went on in the previous list's compute encoder
+std::atomic<uint32_t> g_lists_continued;
+// Render-pass merge headroom (D3D12MTL_PROFILE): a list ended in a render pass and the next list's
+// first pass has the same attachments with no clear and no application barrier before it.
+std::atomic<uint32_t> g_render_list_ends, g_render_merge_candidates, g_render_lists_continued;
+std::atomic<uint32_t> g_render_kept, g_render_not_kept_uav, g_render_block_op[64]; // why render passes did not continue // command lists that went on in the previous list's compute encoder
 // D3D12MTL_LIST_MERGE=0: every command list ends its encoders (as before 2026-11-29).
 bool list_merge() {
   static const bool on = !getenv("D3D12MTL_LIST_MERGE") || atoi(getenv("D3D12MTL_LIST_MERGE")) != 0;
+  return on;
+}
+// D3D12MTL_LIST_MERGE=2: compute encoders only (render passes end with their list, as before).
+bool render_list_merge() {
+  static const bool on = list_merge() && !(getenv("D3D12MTL_LIST_MERGE") && atoi(getenv("D3D12MTL_LIST_MERGE")) == 2);
   return on;
 }
 // Store-action headroom (D3D12MTL_PROFILE): attachments stored at the end of a pass, and how many of
@@ -640,7 +649,52 @@ public:
 
   // keep_compute: another command list of the same submit follows; a compute encoder still open at
   // the end stays open for it (see below).
+  // Whether a command list can go on in the render pass the previous list left open: before its first
+  // draw it only sets state, binds exactly the same targets, and has no barrier, clear, copy, dispatch
+  // or ExecuteIndirect (whose pre-pass would end the pass anyway).
+  bool list_continues_pass(const uint8_t *p, const uint8_t *end) const {
+    bool targets = false;
+    while (p < end) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(*h) || p + h->size > end) return false;
+      switch (h->op) {
+      case D3DMTL_CMD_SET_RENDER_TARGETS:
+        if (!same_targets(*reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h), gfx_.rts)) { g_render_block_op[63]++; return false; }
+        targets = true;
+        break;
+      case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
+      case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+      case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
+      case D3DMTL_CMD_SET_STENCIL_REF:
+        break;
+      case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED:
+        if (!targets) g_render_block_op[62]++;
+        return targets;
+      default:
+        g_render_block_op[std::min<uint32_t>(h->op, 61)]++;
+        return false;
+      }
+      p += h->size;
+    }
+    return false;
+  }
+
   void stream(const uint8_t *p, uint64_t size, bool keep_compute = false) {
+    // A render pass left open by the previous list of this submit goes on when this list just draws
+    // into the same targets: no tile store and reload of every attachment, no new encoder. Draws of
+    // one pass are ordered in submission (raster) order, and nothing ran between the two lists; the
+    // previous pass wrote no UAV (else it was ended). Lies of P: ~7 such list boundaries a frame.
+    bool cont_render = false;
+    if (kind_ == Kind::Render) {
+      cont_render = list_continues_pass(p, p + size);
+      if (cont_render) {
+        g_render_lists_continued++;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) BLOG("command lists now continue a render pass across lists of one submit");
+      }
+      else end_encoder();
+    }
+    const d3dmtl_cmd_set_render_targets kept_rts = gfx_.rts;
     // A compute encoder left open by the previous list of this submit goes on: an in-encoder barrier
     // orders this list after all of it, and everything before that encoder was ordered by the queue
     // barrier it began with. Starting a new encoder instead costs ~20-25 us of GPU time on M1
@@ -661,6 +715,11 @@ public:
     gfx_ = {};
     cmp_ = {};
     heaps_ = {};
+    if (cont_render) {
+      gfx_.rts = kept_rts;
+      gfx_.rts_dirty = false;
+      continuing_pass_ = true; // SET_RENDER_TARGETS with the same targets keeps the pass
+    }
 
     const uint8_t *end = p + size;
     while (p < end) {
@@ -676,7 +735,14 @@ public:
       p += h->size;
     }
     flush_clears();
-    if (!(keep_compute && kind_ == Kind::Compute && list_merge())) end_encoder();
+    if (profile_on()) {
+      last_list_render_ = kind_ == Kind::Render;
+      if (last_list_render_) { last_list_rts_ = gfx_.rts; g_render_list_ends++; }
+    }
+    const bool keep = keep_compute && list_merge() &&
+                      (kind_ == Kind::Compute || (kind_ == Kind::Render && render_list_merge() && !pass_uav_ && (gfx_.rts.num_rts || gfx_.rts.dsv.texture)));
+    if (profile_on() && kind_ == Kind::Render && keep_compute) (keep ? g_render_kept : g_render_not_kept_uav)++;
+    if (!keep) end_encoder();
   }
 
 private:
@@ -806,7 +872,7 @@ private:
     case D3DMTL_CMD_SET_RENDER_TARGETS: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
       // The same targets again while their pass is open: nothing changes (see the barrier case)
-      if (kind_ == Kind::Render && !gfx_.rts_dirty && pass_merge() && same_targets(*c, gfx_.rts)) break;
+      if (kind_ == Kind::Render && !gfx_.rts_dirty && (pass_merge() || continuing_pass_) && same_targets(*c, gfx_.rts)) break;
       gfx_.rts = *c;
       gfx_.rts_dirty = true;
       break;
@@ -1239,6 +1305,13 @@ private:
   }
 
   bool begin_render_pass() {
+    if (profile_on() && encoders_ == 0 && last_list_render_ && !app_barrier_ && pclears_.empty()) {
+      const auto &a = last_list_rts_, &b = gfx_.rts;
+      bool same = a.num_rts == b.num_rts && !memcmp(&a.dsv, &b.dsv, sizeof(a.dsv)) &&
+                  !memcmp(a.rt, b.rt, sizeof(a.rt[0]) * std::min<uint32_t>(a.num_rts, D3DMTL_MAX_RTS));
+      if (same) g_render_merge_candidates++;
+    }
+    if (encoders_ == 0) last_list_render_ = false;
     end_encoder();
     pass_uav_ = false;
     // Pending clears of this pass's attachments become its load actions; the others are
@@ -2130,6 +2203,7 @@ private:
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
     if (kind_ == Kind::Render) [render_ endEncoding];
+    continuing_pass_ = false;
     if (kind_ == Kind::Render && profile_on()) {
       for (void *t : cur_att_) stored_[t] = work_stamp_;
       g_att_stored += (uint32_t)cur_att_.size();
@@ -2228,6 +2302,9 @@ private:
   d3dmtl_cmd_set_descriptor_heaps heaps_ = {};
   uint32_t encoders_ = 0; // encoders begun in this command list
   bool app_barrier_ = false, last_render_ = false; // for g_enc_start
+  bool last_list_render_ = false;                   // render-merge headroom
+  bool continuing_pass_ = false;                    // this pass came from the previous command list
+  d3dmtl_cmd_set_render_targets last_list_rts_ = {};
   uint64_t work_stamp_ = 0;                         // store-action headroom
   std::vector<void *> cur_att_;
   std::unordered_map<void *, uint64_t> stored_;
@@ -2620,6 +2697,14 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
     BLOG("profile: encoders began: first of list %u, after an app barrier %u; with none: render->render %u, render->compute %u, "
          "compute->render %u, compute->compute %u; lists continuing a compute encoder %u", e[0], e[1], e[2], e[3], e[4], e[5],
          g_lists_continued.exchange(0));
+    BLOG("profile: lists ending in a render pass %u; next list's first pass on the same attachments, no clear, no barrier: %u; "
+         "lists continuing a render pass %u", g_render_list_ends.exchange(0), g_render_merge_candidates.exchange(0),
+         g_render_lists_continued.exchange(0));
+    std::string blocked;
+    for (int i = 0; i < 64; i++)
+      if (uint32_t n = g_render_block_op[i].exchange(0)) blocked += " op" + std::to_string(i) + "=" + std::to_string(n);
+    BLOG("profile: render passes kept open at a list end %u, ended (UAV or no targets) %u; next list blocked by%s",
+         g_render_kept.exchange(0), g_render_not_kept_uav.exchange(0), blocked.c_str());
     BLOG("profile: attachments stored %u; cleared later in the same list with no work in between %u, with work in between %u",
          g_att_stored.exchange(0), g_att_store_then_clear.exchange(0), g_att_store_then_clear_later.exchange(0));
   }

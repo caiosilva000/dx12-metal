@@ -563,7 +563,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
     if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
               (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
-              ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
+              ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") +
+              ((getenv("D3D12MTL_A64_EARLYZ") && getenv("D3D12MTL_A64_EARLYZ")[0] == '1') ? " earlyz" : "") + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
     if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;
@@ -1196,11 +1197,83 @@ uint32_t pso_destroy(d3dmtl_handle_arg *a) {
 }
 
 // Whether a DXIL container's PSV0 part lists a UAV binding (true when it cannot tell).
+// Shader model 5 (DXBC) has no PSV0 part: its RDEF part lists the bound resources (D3D_SHADER_INPUT_TYPE:
+// 4 RWTyped, 6 RWStructured, 8 RWByteAddress, 9 Append, 10 Consume, 11 RWStructured with counter).
+// Returns -1 when it cannot tell.
+// Shipping shaders are often stripped of RDEF: then the SHEX/SHDR token stream's declarations tell
+// (dcl_uav_typed 156, dcl_uav_raw 157, dcl_uav_structured 158; custom data 53 carries its length).
+static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts) {
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 8ull > size || (memcmp(p + off, "SHEX", 4) && memcmp(p + off, "SHDR", 4))) continue;
+    uint32_t psize;
+    memcpy(&psize, p + off + 4, 4);
+    if (off + 8ull + psize > size || psize < 8) return -1;
+    const uint8_t *q = p + off + 8;
+    uint32_t len;
+    memcpy(&len, q + 4, 4); // dwords, version and length tokens included
+    if (len * 4ull > psize) return -1;
+    for (uint32_t k = 2; k < len;) {
+      uint32_t tok;
+      memcpy(&tok, q + 4 * k, 4);
+      const uint32_t op = tok & 0x7ff;
+      uint32_t n = (tok >> 24) & 0x7f;
+      if (op == 53) { // customdata: length in the next token
+        if (k + 1 >= len) return -1;
+        memcpy(&n, q + 4 * (k + 1), 4);
+      }
+      if (op >= 156 && op <= 158) return 1;
+      if (!n) return -1;
+      k += n;
+    }
+    return 0;
+  }
+  return -1;
+}
+
+static int dxbc_rdef_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts) {
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 8ull > size || memcmp(p + off, "RDEF", 4)) continue;
+    uint32_t psize;
+    memcpy(&psize, p + off + 4, 4);
+    const uint8_t *q = p + off + 8;
+    if (off + 8ull + psize > size || psize < 28) return -1;
+    uint32_t count, roff;
+    memcpy(&count, q + 8, 4);
+    memcpy(&roff, q + 12, 4);
+    const uint8_t minor = q[16], major = q[17]; // RDEF header: cb count, cb offset, bind count, bind offset, minor, major, type
+    const uint32_t esize = major > 5 || (major == 5 && minor >= 1) ? 40 : 32; // SM 5.1 adds space and id
+    if ((uint64_t)roff + (uint64_t)count * esize > psize) return -1;
+    for (uint32_t k = 0; k < count; k++) {
+      uint32_t type;
+      memcpy(&type, q + roff + k * esize + 4, 4);
+      if (type == 4 || (type >= 6 && type != 7 && type <= 11)) return 1;
+    }
+    return 0;
+  }
+  return -1;
+}
+
 bool dxil_declares_uav(const void *ptr, uint64_t size) {
   const uint8_t *p = (const uint8_t *)ptr;
   if (!p || size < 32 || memcmp(p, "DXBC", 4)) return true;
   uint32_t parts;
   memcpy(&parts, p + 28, 4);
+  // DXBC (no PSV0): the RDEF part (dxilconv's DXIL has PSV0, the game's bytecode is what we get here)
+  bool has_psv = false;
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 4ull <= size && !memcmp(p + off, "PSV0", 4)) has_psv = true;
+  }
+  if (!has_psv) {
+    int r = dxbc_rdef_declares_uav(p, size, parts);
+    if (r < 0) r = dxbc_shex_declares_uav(p, size, parts);
+    if (r >= 0) return r == 1;
+  }
   for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
     uint32_t off;
     memcpy(&off, p + 32 + 4 * i, 4);

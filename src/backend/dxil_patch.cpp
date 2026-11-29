@@ -174,6 +174,7 @@ int rewrite(std::string &ir, std::string &err) {
   // with its terminator. Measured slower in Expedition 33 (17.3 vs 17.9 fps), so off by default.
   static const bool branchy = getenv("D3D12MTL_A64_BRANCH") && getenv("D3D12MTL_A64_BRANCH")[0] == '1';
   static const bool exact = getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1';
+  static const bool earlyz = getenv("D3D12MTL_A64_EARLYZ") && getenv("D3D12MTL_A64_EARLYZ")[0] == '1';
   static const std::regex label_re(R"(^; <label>:(\d+).*)");
   std::string cur_orig = "0";
   std::map<std::string, std::string> last_block; // original block number -> block ending with its terminator
@@ -252,12 +253,23 @@ int rewrite(std::string &ir, std::string &err) {
       out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
       out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
       out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
+      std::string blk = p.substr(1); // "a64e.N."
+      // D3D12MTL_A64_EARLYZ=1: a plain load of the depth word first; a surface strictly farther than
+      // what it reads skips all three atomics. The word only grows, so a stale read is lower than the
+      // truth and can only fail to skip, never skip wrongly. Equal depth still goes on (ties: the larger id).
+      if (earlyz) {
+        out.push_back("  " + p + "ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " + h +
+                      ", i32 " + p + "hi, i32 undef, i8 1, i32 4)");
+        out.push_back("  " + p + "cur = extractvalue %dx.types.ResRet.i32 " + p + "ld, 0");
+        out.push_back("  " + p + "far = icmp ult i32 " + p + "vh, " + p + "cur");
+        out.push_back("  br i1 " + p + "far, label %" + blk + "z, label %" + blk + "a");
+        out.push_back(blk + "a:");
+      }
       out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
                     "hi, i32 undef, i32 undef, i32 " + p + "vh)");
       out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
       out.push_back("  " + p + "ge = icmp uge i32 " + p + "vh, " + p + "oh");
       out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
-      std::string blk = p.substr(1); // "a64e.N."
       if (branchy) {
         out.push_back("  br i1 " + p + "ge, label %" + blk + "w, label %" + blk + "j");
         out.push_back(blk + "w:");
@@ -271,6 +283,11 @@ int rewrite(std::string &ir, std::string &err) {
         out.push_back("  br label %" + blk + "j");
         out.push_back(blk + "j:");
         last_block[cur_orig] = blk + "j";
+      }
+      if (earlyz) {
+        out.push_back("  br label %" + blk + "z");
+        out.push_back(blk + "z:");
+        last_block[cur_orig] = blk + "z";
       }
       // The original numbered value stays defined (LLVM IR text numbers unnamed values in order).
       out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
@@ -350,6 +367,10 @@ int rewrite(std::string &ir, std::string &err) {
     if (std::regex_match(l, rm, std::regex(R"(^declare i64 @dx\.op\.atomicBinOp\.i64\(.*\) (#\d+))"))) attr_rw = rm[1];
     if (std::regex_match(l, rm, std::regex(R"(^declare %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(.*\) (#\d+))"))) attr_ro = rm[1];
   }
+  bool have_ro = false;
+  for (const std::string &l : out)
+    if (std::regex_match(l, rm, std::regex(R"(^declare %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(.*\) (#\d+))"))) have_ro = true;
+  if (!have_ro) attr_ro = attr_rw;
   std::string text;
   for (const std::string &l : out) text += l + "\n";
   std::string decls;
@@ -364,6 +385,13 @@ int rewrite(std::string &ir, std::string &err) {
   size_t at = text.find("\ndeclare ");
   if (at == std::string::npos) { err = "no declarations in the module"; return -1; }
   text.insert(at + 1, decls);
+  // A shader with no texture or buffer loads of its own lacks the result type of rawBufferLoad
+  // (D3D12MTL_A64_EARLYZ loads the depth word).
+  if (text.find("@dx.op.rawBufferLoad.i32(i32 139") != std::string::npos && text.find("%dx.types.ResRet.i32 = type") == std::string::npos) {
+    size_t t = text.find("%dx.types.Handle = type");
+    if (t == std::string::npos) { err = "no %dx.types.Handle type to put ResRet.i32 next to"; return -1; }
+    text.insert(t, "%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }\n");
+  }
   ir.swap(text);
   return atomics;
 }

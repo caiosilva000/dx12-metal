@@ -2562,3 +2562,26 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   - A run with the probe installed showed 7.8 fps (the wrapper on every allocation): ignore it.
 - So the transient allocator works now but gains nothing here and costs memory on a 16 GB Mac.
   `-dxm-transient` stays opt-in.
+
+## 2026-11-29: render passes continuing across command lists: built, tested, ~no opportunity in our games
+
+- `D3D12MTL_LIST_MERGE=1` (default) now also keeps a render pass open into the next list of the
+  same submit when that list only sets state, binds the same targets and draws first: no barrier,
+  clear, copy, dispatch or ExecuteIndirect before its first draw. The previous pass must also
+  write no UAV. `=2` merges compute encoders only.
+- `tests/m4_listmerge_render`: 4 lists draw into one target with different viewports, scissors and
+  pipelines (one additive) and no barriers. The middle third is overwritten by a later list, so the
+  order across lists shows. Correct under the Metal debug layer, with the merge on and off.
+- **Measured opportunity** (`D3D12MTL_PROFILE=1`, new counters):
+  - Expedition 33: 325 lists per 2 s end in a render pass. 0 times does the next list draw into
+    the same targets first.
+  - Lies of P: 364 lists per 2 s end in a render pass. 272 of those passes write UAVs (they must
+    end), 24 were kept open but the next list begins with a barrier, and the rest have no targets.
+    **0 merges.** The first counter (204–459 "candidates") ignored UAVs and barriers.
+  - A/B in Lies of P is within noise (22–31 fps both ways, GPU 99 % busy).
+- **Fixed along the way: UAV detection for shader model 5 (DXBC) pipelines.**
+  - `dxil_declares_uav` read only DXIL's PSV0 part and said "yes" for every DXBC shader.
+  - Shipping DXBC is often stripped to ISGN/OSGN/SHEX, so it now reads RDEF when present, else the
+    SHEX token stream's `dcl_uav_typed/raw/structured` (opcodes 156–158).
+  - Lies of P: of 2001 shaders, 291 declare UAVs and 1710 do not, 0 unknown.
+  - This matters for pass merging and for async-PSO mode 2.

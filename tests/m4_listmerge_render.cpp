@@ -1,0 +1,114 @@
+// M4 render passes continuing across command lists of one ExecuteCommandLists (D3D12MTL_LIST_MERGE):
+// four lists draw into the same render target with different viewports, scissors and pipelines and
+// no barriers between them (only the first clears, only the last copies). The middle third is drawn
+// green by list 1 and white by list 3, so the order across lists shows; list 2 blends additively.
+#include "test_common.hpp"
+#include "triangle_ps.h"
+#include "triangle_vs.h"
+
+#include <utility>
+
+int main() {
+  Gpu g;
+  HR(g.init());
+  D3D12_ROOT_PARAMETER param = {};
+  param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  param.Constants = {0, 0, 4};
+  ID3D12RootSignature *root = make_root_signature(g.dev, {1, &param, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = root;
+  pd.VS = {triangle_vs, triangle_vs_len};
+  pd.PS = {triangle_ps, triangle_ps_len};
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pd.SampleMask = UINT_MAX;
+  pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pd.RasterizerState.DepthClipEnable = TRUE;
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pd.NumRenderTargets = 1;
+  pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  pd.SampleDesc.Count = 1;
+  ID3D12PipelineState *opaque = nullptr, *add = nullptr;
+  HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&opaque));
+  auto &bt = pd.BlendState.RenderTarget[0];
+  bt.BlendEnable = TRUE;
+  bt.SrcBlend = bt.DestBlend = bt.SrcBlendAlpha = bt.DestBlendAlpha = D3D12_BLEND_ONE;
+  bt.BlendOp = bt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+  HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&add));
+
+  const UINT W = 192, H = 64;
+  D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  ID3D12Resource *rt = nullptr;
+  HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&rt));
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  ID3D12DescriptorHeap *rtvs = nullptr;
+  HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtvs));
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rtvs);
+  g.dev->CreateRenderTargetView(rt, nullptr, rtv);
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+  UINT64 total = 0;
+  g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
+  ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+
+  const int LISTS = 5;
+  ID3D12CommandAllocator *allocs[LISTS];
+  ID3D12GraphicsCommandList *lists[LISTS];
+  struct Draw { ID3D12PipelineState *pso; int third; float tint[4]; };
+  const Draw draws[4] = {{opaque, 0, {1, 0, 0, 1}}, {opaque, 1, {0, 1, 0, 1}}, {add, 2, {0, 0, 1, 1}}, {opaque, 1, {1, 1, 1, 1}}};
+  for (int l = 0; l < LISTS; l++) {
+    HR(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&allocs[l]));
+    HR(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs[l], nullptr, __uuidof(ID3D12GraphicsCommandList),
+                                (void **)&lists[l]));
+    ID3D12GraphicsCommandList *c = lists[l];
+    if (l < 4) {
+      const Draw &d = draws[l];
+      c->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+      if (l == 0) {
+        const float black[4] = {0, 0, 0, 1};
+        c->ClearRenderTargetView(rtv, black, 0, nullptr);
+      }
+      D3D12_VIEWPORT vp = {(float)(d.third * W / 3), 0, (float)(W / 3), (float)H, 0, 1};
+      D3D12_RECT sc = {(LONG)(d.third * W / 3), 0, (LONG)((d.third + 1) * W / 3), (LONG)H};
+      c->RSSetViewports(1, &vp);
+      c->RSSetScissorRects(1, &sc);
+      c->SetPipelineState(d.pso);
+      c->SetGraphicsRootSignature(root);
+      c->SetGraphicsRoot32BitConstants(0, 4, d.tint, 0);
+      c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      c->DrawInstanced(3, 1, 0, 0);
+    } else {
+      D3D12_RESOURCE_BARRIER b = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      c->ResourceBarrier(1, &b);
+      D3D12_TEXTURE_COPY_LOCATION dst = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      dst.PlacedFootprint = fp;
+      D3D12_TEXTURE_COPY_LOCATION src = {rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      c->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+      c->ResourceBarrier(1, &b);
+    }
+    HR(c->Close());
+  }
+  const uint8_t want[3][4] = {{255, 0, 0, 255}, {255, 255, 255, 255}, {0, 0, 255, 255}};
+  uint32_t bad = 0;
+  for (int run = 0; run < 5; run++) {
+    g.queue->ExecuteCommandLists(LISTS, reinterpret_cast<ID3D12CommandList *const *>(lists));
+    g.flush();
+    const uint8_t *m = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&m));
+    for (UINT y = 0; y < H; y++)
+      for (UINT x = 0; x < W; x++) {
+        const uint8_t *p = m + fp.Offset + y * fp.Footprint.RowPitch + x * 4;
+        bad += memcmp(p, want[x * 3 / W], 4) != 0;
+      }
+    rb->Unmap(0, nullptr);
+  }
+  CHECK(bad == 0, "4 lists drawing into one target without barriers: red | white (list 3 over list 1's green) | blue "
+        "(%u of %u pixels wrong in 5 runs)", bad, 5 * W * H);
+  for (int l = 0; l < LISTS; l++) { lists[l]->Release(); allocs[l]->Release(); }
+  rb->Release(); rtvs->Release(); rt->Release(); add->Release(); opaque->Release(); root->Release();
+  g.release();
+  return finish("m4_listmerge_render");
+}
