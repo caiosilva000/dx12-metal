@@ -65,7 +65,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## Defaults (Steam tool, as of 2026-11-28)
 On by default:
-- MetalFX upscaling (`D3D12METAL_METALFX`)
+- MetalFX upscaling: through the game's DLSS setting for Unreal games that ship DLSS
+  (`D3D12METAL_DLSS`, reports vendor 0x10DE), else through the FSR DLL swap (`D3D12METAL_METALFX`)
 - Nanite, emulated on M1 (`D3D12METAL_NANITE`)
 - virtual shadow maps
 - screen-space GI
@@ -80,8 +81,8 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-lumen` | Lumen in light settings |
 | `-dxm-ssgi-voxel` | voxel GI |
 | `-dxm-skincache` | GPU skin cache back on |
-| `-dxm-no-metalfx` | the game's own FSR |
-| `-dxm-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE) |
+| `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
+| `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
 | `-dxm-hud` | Metal HUD |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
@@ -126,14 +127,17 @@ Flags (after `%command%` in Steam Launch Options):
 - **Load:** GPU 100 %, CPU ~3.4 of 10 cores. Clocks are not lowered by the translation layers.
 - **Per-frame costs (light view):** base pass ~11.5 ms, translucency/copies ~3.8, depth pre-pass
   3.5, translucency lighting volume 3, SSGI 2.5.
-- **Nanite emulated:** busy view 17.5 fps with the right picture, but about half the loads freeze
-  or quit (bad streaming page data). Open.
+- **Nanite emulated:** busy view 17.5 fps with the right picture. The Expedition 33 crash
+  (out-of-range page requests for new meshes, unchecked in the shipping build) is filtered in
+  d3d12.so (`D3D12MTL_NANITE_FIX`, known build only). Measured: 7 of 9 sessions crashed before;
+  with the filter, 8 requests dropped and 0 crashes, including 15 min of continuous camera turns.
 - **Lumen light:** −10 %. **Lumen full:** −25 %, and 8 fps in the busy view.
 - **Lies of P:** ~27–31 fps on a cool Mac, ~22 after hours of tests; MetalFX upscaling +8 % over its FSR 3 (22.6/22.9 vs 21.1/21.0, alternating runs); MetalFX frame generation 45–49 shown, 23–25 rendered.
 - **MetalFX is the default for every game** (the user's decision); do not switch games back to FSR.
-- **DLSS → MetalFX (`-dxm-dlss`):** Lies of P 31 → 37 fps at the title (vs no upscaler), ~27 in game,
+- **DLSS → MetalFX (default for UE games with DLSS since 2026-11-29, the user's choice):** Lies of P 31 → 37 fps at the title (vs no upscaler), ~27 in game,
   sharp while turning. Expedition 33 plays with it (greenhouse 11 fps, as FSR). A vendor change
-  makes E33 re-benchmark its settings once (Epic + 1280×800), so the flag stays opt-in.
+  would make E33 re-benchmark its settings (Epic + 1280×800); the tool now renames the saved
+  hardware profile to the new vendor, and turns a saved FSR choice into DLSS.
 - **E33 frame generation (`-dxm-vendor-amd`, FG on):** greenhouse 20.5 fps shown, 10.2 rendered.
   The "stuck Load game?" of 2026-11-29 was the key script (the dialog needs one more Enter).
 
@@ -153,7 +157,7 @@ Flags (after `%command%` in Steam Launch Options):
 
 ## Open work, roughly by value
 1. Narrow barriers per command list (expected +5–15 % GPU; risky; unit tests first).
-2. Nanite stability (garbage streaming pages, freezes on load).
+2. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 3. Encode Metal in parallel at `Close()`, like MoltenVK's prefill (CPU-bound scenes, FG headroom).
 4. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
 5. Load/store `DontCare` by looking ahead in the command stream.

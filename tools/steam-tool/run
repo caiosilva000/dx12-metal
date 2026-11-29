@@ -13,9 +13,10 @@ verb=${1:-}; shift || true
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
 # switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
-#   -dxm-metalfx / -dxm-no-metalfx       MetalFX upscaler (FFX API games) on / off
-#   -dxm-dlss / -dxm-no-dlss             MetalFX behind the game's DLSS setting: report an NVIDIA GPU
-#                                        and answer DLSS with MetalFX (games that ship nvngx_dlss.dll)
+#   -dxm-metalfx / -dxm-no-metalfx       MetalFX behind FSR (FFX API games without DLSS) on / off
+#   -dxm-dlss / -dxm-no-dlss             MetalFX behind the game's DLSS setting (default for Unreal
+#                                        games that ship nvngx_dlss.dll): report an NVIDIA GPU and answer
+#                                        DLSS with MetalFX; the FSR -> MetalFX swap is then not used
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
@@ -209,10 +210,41 @@ case $verb in
                 done
             fi
         fi
-        # MetalFX upscaling (D3D12METAL_METALFX=1): games on AMD's FidelityFX API (FSR 3.1/4, e.g.
-        # Expedition 33) load amd_fidelityfx_upscaler_dx12.dll from their own folder; ours does the
-        # upscale with MetalFX's temporal scaler (src/ffx_metalfx). The game's own file is kept
-        # as .orig and put back when the option is off.
+        # MetalFX behind DLSS (the default for games that ship NVIDIA's DLSS; -dxm-no-dlss or
+        # D3D12METAL_DLSS=0 turns it off): games built with the DLSS SDK load an "NGX core" nvngx.dll
+        # from their own folder and only offer DLSS on an NVIDIA GPU. Ours (src/ngx_metalfx) answers
+        # DLSS Super Resolution with MetalFX's temporal scaler; the GPU is reported as NVIDIA (vendor
+        # 0x10DE); our dxgi.dll lets the game's signature check accept our core and read the signer
+        # from the game's own NVIDIA-signed nvngx_dlss.dll (D3D12MTL_NGX_SIGNED_FILE).
+        # Default only for Unreal games (tested: Expedition 33, Lies of P); -dxm-dlss forces it for others.
+        # -dxm-vendor-amd (frame generation through FSR) keeps the FSR path instead.
+        dlss_active=0
+        if [ "$mode" = dx12 ]; then
+            game_dir=$exe_dir; root=$exe_dir
+            if [ -n "${ue_exe:-}" ]; then game_dir=$(dirname "$ue_exe"); root=$(dirname "$(dirname "$(dirname "$game_dir")")"); fi
+            ngx="$game_dir/nvngx.dll"
+            ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
+            dlss_want=${D3D12METAL_DLSS:-}
+            if [ -z "$dlss_want" ]; then
+                dlss_want=0
+                [ -n "${ue_exe:-}" ] && [ "${D3D12MTL_VENDOR_ID:-}" != 0x1002 ] && dlss_want=1
+            fi
+            signed=""
+            if [ "$dlss_want" = 1 ] && [ -f "$ours" ]; then
+                signed=$(find "$root" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
+            fi
+            if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
+                cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
+                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
+                dlss_active=1
+            elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
+                rm -f "$ngx"
+            fi
+        fi
+        # MetalFX behind FSR (D3D12METAL_METALFX=1): only when DLSS -> MetalFX is not in use (games
+        # without DLSS, or -dxm-vendor-amd for frame generation). Games on AMD's FidelityFX API load
+        # amd_fidelityfx_*_dx12.dll from their own folder; ours does the upscale with MetalFX's temporal
+        # scaler (src/ffx_metalfx). The game's own file is kept as .orig and put back otherwise.
         if [ "$mode" = dx12 ] && [ -n "${ue_exe:-}" ]; then
             # Every FidelityFX API DLL of the game (FSR 3.1/4 upscaler, frame generation, or the
             # single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced by ours: upscaling with MetalFX's
@@ -220,36 +252,13 @@ case $verb in
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
             for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
                 ffx="$(dirname "$ue_exe")/$name"
-                if [ "${D3D12METAL_METALFX:-1}" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
+                if [ "${D3D12METAL_METALFX:-1}" = 1 ] && [ "$dlss_active" = 0 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
                     LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
                     cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
                 elif [ -f "$ffx.orig" ]; then
                     mv -f "$ffx.orig" "$ffx"
                 fi
             done
-        fi
-        # MetalFX behind DLSS (D3D12METAL_DLSS=1, -dxm-dlss): games built with NVIDIA's DLSS SDK load
-        # an "NGX core" nvngx.dll from their own folder and only offer DLSS on an NVIDIA GPU. Ours
-        # (src/ngx_metalfx) answers DLSS Super Resolution with MetalFX's temporal scaler; the GPU is
-        # reported as NVIDIA (vendor 0x10DE); our dxgi.dll lets the game's signature check accept our
-        # core and read the signer from the game's own NVIDIA-signed nvngx_dlss.dll
-        # (D3D12MTL_NGX_SIGNED_FILE). A game that changes its hardware profile with the vendor may run
-        # its settings benchmark once more (Expedition 33 picked Epic settings).
-        if [ "$mode" = dx12 ]; then
-            game_dir=$exe_dir; root=$exe_dir
-            if [ -n "${ue_exe:-}" ]; then game_dir=$(dirname "$ue_exe"); root=$(dirname "$(dirname "$(dirname "$game_dir")")"); fi
-            ngx="$game_dir/nvngx.dll"
-            ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
-            signed=""
-            if [ "${D3D12METAL_DLSS:-0}" = 1 ] && [ -f "$ours" ]; then
-                signed=$(find "$root" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
-            fi
-            if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
-                cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
-                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
-            elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
-                rm -f "$ngx"
-            fi
         fi
         # A reported GPU vendor is part of Unreal's hardware profile name (Expedition 33:
         # UserConfigHardwareProfile=UnknownARMCPU6569930 + the vendor ID in decimal). A new name makes
@@ -259,6 +268,9 @@ case $verb in
             gus="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini"
             vend=$((${D3D12MTL_VENDOR_ID:-0x106B}))
             [ -f "$gus" ] && perl -pi -e 's/^(UserConfigHardwareProfile=\w*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
+            # With DLSS -> MetalFX, the game's FSR files are its own again (real FSR, slower here):
+            # a saved FSR choice becomes DLSS, so MetalFX stays the upscaler (Expedition 33's key).
+            [ "$dlss_active" = 1 ] && [ -f "$gus" ] && perl -pi -e 's/^(CurrentSelectedUpscaler=)FFX\w*(\r?)$/${1}DLSS${2}/' "$gus"
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
@@ -281,7 +293,7 @@ case $verb in
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
-            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
+            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} dlss=${dlss_active:-0} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} ssgi_voxel=${D3D12METAL_SSGI_VOXEL:-0} hud=${D3D12METAL_HUD:-0}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null

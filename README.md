@@ -66,8 +66,8 @@ In the game's **Properties… → General → Launch Options** box. Steam on mac
 | More fps with Nanite (cascaded shadows) | `%command% -dxm-fast-shadows` |
 | **The game freezes while loading** (the Nanite emulation is still experimental) | `%command% -dxm-no-nanite` |
 | An fps / GPU overlay | `%command% -dxm-hud` |
-| The game's own FSR instead of MetalFX | `%command% -dxm-no-metalfx` |
-| **MetalFX through the game's DLSS setting** (games that ship DLSS; then pick DLSS in the game) | `%command% -dxm-dlss` |
+| The game's own FSR instead of MetalFX (games without DLSS) | `%command% -dxm-no-metalfx` |
+| The game's DLSS setting is MetalFX **by default** (Unreal games that ship DLSS; pick DLSS in the game). Turn it off | `%command% -dxm-no-dlss` |
 | Softer, more natural light (Lumen in light settings: about −10 % fps) | `%command% -dxm-lumen` |
 | Experimental voxel GI | `%command% -dxm-ssgi-voxel` |
 | Performance log for bug reports | `%command% -dxm-hud -dxm-profile` |
@@ -187,7 +187,7 @@ Each feature below is our own work. The format is: problem → idea → how it w
     NVIDIA-signed `nvngx_dlss.dll`.
   - Unreal's DLSS plugin sends motion vectors at output resolution; MetalFX on macOS 27 takes them
     as they are (`outputResolutionMotionVectorsEnabled`).
-  - The Steam tool (`-dxm-dlss`) puts `nvngx.dll` next to the game, reports vendor 0x10DE, and
+  - The Steam tool (by default for Unreal games that ship DLSS; `-dxm-dlss` for others) puts `nvngx.dll` next to the game, reports vendor 0x10DE, and
     removes the file again without the flag.
 - **Result:** Lies of P and Expedition 33 offer DLSS and play with it. Lies of P: 31 → 37 fps at
   the title, ~27 fps in game, a sharp picture while the camera turns. Expedition 33: loads saves and
@@ -469,8 +469,8 @@ It holds one `NAME=value` per line and is kept when the tools are reinstalled.
 
 | Option | Default | Effect |
 |---|---|---|
-| `D3D12METAL_METALFX=1` | **on** (`=0` or `-dxm-no-metalfx`: off) | Puts dx12-metal's `amd_fidelityfx_upscaler_dx12.dll` into the game folder, for games on AMD's FidelityFX API such as Expedition 33. The game's "FSR" then upscales with **MetalFX's temporal scaler**, which is faster on Apple GPUs. The original file is kept as `.orig` and restored when the option is off. |
-| `D3D12METAL_DLSS=1` | off (`-dxm-dlss`: on) | Puts dx12-metal's `nvngx.dll` (an NGX core) next to the game and reports an NVIDIA GPU, so the game's **DLSS** setting works and upscales with **MetalFX**. Only for games that ship `nvngx_dlss.dll`; removed again when the option is off. |
+| `D3D12METAL_METALFX=1` | **on** for games **without** DLSS → MetalFX (`=0` or `-dxm-no-metalfx`: off) | Puts dx12-metal's `amd_fidelityfx_upscaler_dx12.dll` into the game folder, for games on AMD's FidelityFX API such as Expedition 33. The game's "FSR" then upscales with **MetalFX's temporal scaler**, which is faster on Apple GPUs. The original file is kept as `.orig` and restored when the option is off. |
+| `D3D12METAL_DLSS=1` | **on** for Unreal games that ship `nvngx_dlss.dll` (`=0` or `-dxm-no-dlss`: off; `-dxm-dlss`: also other engines) | Puts dx12-metal's `nvngx.dll` (an NGX core) next to the game and reports an NVIDIA GPU, so the game's **DLSS** setting upscales with **MetalFX**. The FSR swap below is then not used (the game's own FSR files come back), and a saved FSR choice in Expedition 33 becomes DLSS. `-dxm-vendor-amd` (frame generation) keeps the FSR path. |
 | `D3D12METAL_NANITE=1` | **on** (`=0` or `-dxm-no-nanite`: off) | UE5: Nanite on, with 64-bit atomics emulated by a DXIL rewrite on M1 (M2 and later use their own). Fuller picture and faster busy scenes, but it can freeze while loading (see Known problems). |
 | `D3D12METAL_FAST_SHADOWS=1` | off | UE5: cascaded shadow maps with PCF instead of virtual shadow maps. Pairs with Nanite; a small gain without it, but some shadows are lost. |
 | `D3D12METAL_LUMEN=1` | off | UE5: Lumen in light settings (global distance field, sparser probes, SSR) instead of screen-space GI. Softer light for ~10 % fps. |
@@ -509,7 +509,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | Flag | Effect |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | MetalFX upscaler on or off (FFX API games such as Expedition 33) |
-| `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting: reports an NVIDIA GPU and answers DLSS with MetalFX (games that ship `nvngx_dlss.dll`). A game may redo its settings benchmark once when the GPU vendor changes. |
+| `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (default for Unreal games that ship `nvngx_dlss.dll`): reports an NVIDIA GPU and answers DLSS with MetalFX. The tool keeps the game's graphics settings across the vendor change. |
 | `-dxm-nanite` / `-dxm-no-nanite` | UE5 Nanite through 64-bit atomic emulation |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
 | `-dxm-lumen` / `-dxm-no-lumen` | UE5 Lumen in light settings instead of screen-space GI (about −10 % fps) |
@@ -626,9 +626,14 @@ docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); doc
 
 ## Known problems
 
-- **Nanite on M1 is unstable.** Nanite is on by default; about half the runs freeze or quit while
-  loading. Use `-dxm-no-nanite` if that happens. Some runs also show garbage triangles in the sky. Nanite's streaming reads bad
-  page data from the GPU; the root cause is still open.
+- **Nanite on M1 (emulated).** Nanite is on by default.
+  - Expedition 33 used to quit in most sessions with camera turns. Now it plays for 15 min of
+    turning without a quit.
+  - The cause: Unreal's streaming sometimes gets a page request that is out of range for a new
+    mesh, and the shipping build does not range-check it.
+  - d3d12.so drops such requests before the game reads them. This is on only for the known game
+    build; `D3D12MTL_NANITE_FIX=0` turns it off.
+  - Use `-dxm-no-nanite` if a game still freezes while loading.
 - **Busy scenes are geometry-bound.** In Expedition 33, with Nanite off, the fallback meshes and
   thousands of draws keep the GPU busy whatever the resolution.
 - **First launch is slow:** every shader goes through MSC (and DXC for rewrites). Expedition 33 and

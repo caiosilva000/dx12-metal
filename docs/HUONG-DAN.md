@@ -38,8 +38,8 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
 | Hiện fps và tải GPU trên màn hình | `%command% -dxm-hud` |
-| Dùng FSR gốc của game thay MetalFX | `%command% -dxm-no-metalfx` |
-| **Bật MetalFX qua tuỳ chọn DLSS của game** (game có DLSS; rồi chọn DLSS trong game) | `%command% -dxm-dlss` |
+| Dùng FSR gốc của game thay MetalFX (game không có DLSS) | `%command% -dxm-no-metalfx` |
+| Tắt MetalFX qua DLSS (**mặc định bật** với game Unreal có DLSS: chọn DLSS trong game là dùng MetalFX) | `%command% -dxm-no-dlss` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
 | GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
@@ -68,7 +68,7 @@ Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ ngu
 | Tuỳ chọn | Tác dụng |
 |---|---|
 | `D3D12METAL_METALFX=1` | **Bật mặc định.** Thay bộ upscale FSR của game (game dùng AMD FidelityFX như Expedition 33) bằng **MetalFX** của Apple. Nhanh hơn khoảng 10%, hình nét. File gốc của game được giữ thành `.orig` và được trả lại khi bạn tắt tuỳ chọn. |
-| `D3D12METAL_NANITE=1` | **Bật mặc định.** Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), nhưng **chưa ổn định**: khoảng một nửa số lần bị treo hoặc thoát khi đang tải. Khi đó dùng `-dxm-no-nanite`. |
+| `D3D12METAL_NANITE=1` | **Bật mặc định.** Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), Lỗi crash khi xoay camera ở Expedition 33 đã được chặn (xoay liên tục 15 phút không thoát). Nếu game vẫn treo lúc tải, dùng `-dxm-no-nanite`. |
 | `D3D12METAL_FAST_SHADOWS=1` | Bóng đổ CSM nhẹ hơn. Nên đi kèm Nanite. Không có Nanite thì chỉ nhanh hơn ~6% và mất một số bóng. |
 | `D3D12METAL_LUMEN=1` | Lumen bản nhẹ thay GI màn hình: ánh sáng mềm hơn, chậm hơn khoảng 10%. |
 | `D3D12METAL_SSGI_VOXEL=1` | Thử nghiệm: thay GI màn hình của UE5 bằng GI voxel. Tốc độ và hình gần như như cũ. |
@@ -91,7 +91,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | Flag | Tác dụng |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
-| `-dxm-dlss` / `-dxm-no-dlss` | Báo GPU NVIDIA để game mở DLSS; DLSS được làm bằng MetalFX (game có `nvngx_dlss.dll`). Lần đầu game có thể tự chạy lại benchmark và đổi thiết lập đồ hoạ |
+| `-dxm-dlss` / `-dxm-no-dlss` | Báo GPU NVIDIA để game mở DLSS; DLSS được làm bằng MetalFX. **Mặc định bật** với game Unreal có `nvngx_dlss.dll`; khi đó không thay file FSR của game nữa. Thiết lập đồ hoạ của game được giữ nguyên |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
@@ -154,7 +154,7 @@ Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn đư�
 ## Giới hạn hiện tại
 
 - Chưa có ray tracing (DXR).
-- Nanite trên M1 chỉ chạy qua giả lập và chưa ổn định. Từ M2 trở lên GPU có sẵn atomic 64-bit.
+- Nanite trên M1 chỉ chạy qua giả lập. Từ M2 trở lên GPU có sẵn atomic 64-bit.
 - Video cắt cảnh có thể bị màu tím: FFmpeg của Protium thiếu bộ giải mã H.264.
 - Frame generation của Expedition 33 cần `-dxm-vendor-amd`. Lần đầu đổi GPU, game có thể tự đặt lại
   đồ hoạ (Epic, 1280×800): hãy chọn lại Low trong menu.

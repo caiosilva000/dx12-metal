@@ -2296,3 +2296,25 @@ Runs: same save, Apple vendor, Nanite emulated, load + 2 min of camera turns (`k
     table per scan plus a per-resource cache brought it back (14.0 fps).
   - `D3D12MTL_NANITE_FIX=0` turns it off. `D3D12MTL_NANITE_MGR=<hex>` names a manager by hand for
     another build.
+
+## 2026-11-29: DLSS -> MetalFX is the default for Unreal games that ship DLSS (user's decision)
+
+- Steam tool:
+  - `D3D12METAL_DLSS` now defaults to on when the game is an Unreal game (`ue_exe` found) and
+    ships `nvngx_dlss.dll`, unless `-dxm-vendor-amd` is given.
+  - When DLSS -> MetalFX is active, the FSR DLL swap is not used: the game's own FFX DLLs come
+    back from `.orig`.
+  - The saved hardware profile is renamed to the reported vendor, so the game keeps its settings.
+  - A saved `CurrentSelectedUpscaler=FFX…` (Expedition 33) becomes `DLSS`, so MetalFX stays the
+    upscaler.
+- Kept on purpose:
+  - the FSR path for games without DLSS;
+  - `-dxm-vendor-amd`, because Expedition 33's frame generation runs through FFX (MetalFX
+    interpolation) and the game offers it only to AMD/NVIDIA/Intel, and NVIDIA's own frame
+    generation (DLSS-G through Streamline) is not provided.
+- Other engines (Cyberpunk: REDengine, Streamline + NVAPI) are not switched by default: `-dxm-dlss`
+  forces it.
+- Faster Nanite verification: one save load, then 15 min of camera turns in one session, instead
+  of many 7-minute runs that each spent ~3 min starting. The filter logs every request it drops.
+  Before the filter, nearly every such request crashed the game, so the dropped count is direct
+  evidence.
