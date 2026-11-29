@@ -2810,3 +2810,19 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     - Native (no upscale), Native AA (≥ 0.99), Ultra Quality (≥ 0.72), Quality (≥ 0.62);
     - Balanced (≥ 0.54), Performance (≥ 0.42), else Ultra Performance.
     - Its value is the input size only. The name is changed with `updateMetricName:name:`.
+- Third pass (user's layout):
+  - The lines are now anchored after the HUD's own "Frame Interval" metric
+    (`com.apple.hud-stat.present-interval`). DXMT's anchor `com.apple.hud-graph.default` is no
+    metric of the HUD, and anchored there the lines got a "Custom Metrics" header.
+    `D3D12MTL_HUD_AFTER` picks another anchor. Not yet seen on screen.
+  - Lines:
+    - `D3D12 -> Metal 4` | shader tasks;
+    - `FEX` | ms/s spent translating x86 to ARM;
+    - `CPU` | the process's CPU use in % of all cores (`getrusage`);
+    - `Per frame` | draws, then a second row with dispatches;
+    - `GPU` | passes per frame and % busy;
+    - then MetalFX, the upscale mode, frame generation, base -> output.
+  - FEX statistics come from FEX's shared-memory stats (`fex-<pid>-stats`, `FEX_PROFILESTATS=1`).
+    The Steam tool sets it with `-dxm-hud`. Lies of P, with and without it: the same fps (no
+    measurable cost).
+  - The GPU % sums commit feedback GPU time (`MTL4CommitFeedback`) per second.

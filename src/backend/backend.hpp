@@ -273,7 +273,9 @@ void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);
 void pso_stats(uint64_t *pipelines, uint64_t *compile_us);
 // For the Metal HUD lines (present.mm): the latest MetalFX upscale (input -> output size, when).
-uint32_t pso_in_flight(); // pipelines queued or compiling in the background (shader.mm)
+uint32_t pso_in_flight();
+// Work since the last call (HUD): draws, dispatches, encoders, GPU busy time of all submits (µs).
+void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, uint64_t *gpu_us); // pipelines queued or compiling in the background (shader.mm)
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
 // present.mm
 uint32_t adapter_info(d3dmtl_device_create *a);

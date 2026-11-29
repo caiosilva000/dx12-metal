@@ -299,7 +299,8 @@ case $verb in
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
-        [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1
+        # With it, FEX keeps its live statistics (x86 code translated to ARM, SMC, SIGBUS) for our HUD lines.
+        [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-1}
         # Nanite (on by default; D3D12METAL_NANITE=0 or -dxm-no-nanite turns it off). On M1 (no 64-bit atomics) it is emulated
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
         [ "${D3D12METAL_NANITE:-1}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1

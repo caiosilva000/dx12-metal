@@ -2995,6 +2995,7 @@ std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 
 void dump_ei(Queue *q, uint64_t first, uint64_t last);
 void dump_notes(Queue *q, uint64_t submit);
+std::atomic<uint64_t> g_hud_draws{0}, g_hud_dispatches{0}, g_hud_encoders{0}, g_hud_gpu_us{0};
 MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
   MTL4CommitOptions *o = [MTL4CommitOptions new];
   uint64_t submit = q->submits + 1;
@@ -3004,7 +3005,14 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     if (submit > 300) summaries.erase(summaries.begin(), summaries.lower_bound({q, submit - 300}));
   }
   SubmitSummary copy = sum ? *sum : SubmitSummary{};
+  if (sum) { // HUD: work per frame
+    g_hud_draws += sum->draws;
+    g_hud_dispatches += sum->dispatches;
+    g_hud_encoders += sum->encoders;
+  }
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+    if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0)
+      g_hud_gpu_us += (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e6);
     if (profile_on()) profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
     static std::atomic<int> errors{0}, slow{0};
     if (!fb.error && fb.GPUEndTime - fb.GPUStartTime > 1.0 && slow++ < 20) {
@@ -3610,6 +3618,13 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 
 namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
+
+void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, uint64_t *gpu_us) {
+  *draws = g_hud_draws.exchange(0);
+  *dispatches = g_hud_dispatches.exchange(0);
+  *encoders = g_hud_encoders.exchange(0);
+  *gpu_us = g_hud_gpu_us.exchange(0);
+}
 
 void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
