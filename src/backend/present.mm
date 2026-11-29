@@ -1245,6 +1245,10 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
              "%llu early chunk commits",
              gu / 1000.0, now - S->fps_t0, (unsigned long long)gn, gu / 1000.0 / std::max<uint64_t>(1, S->fps_n), gc / 1000.0,
              (unsigned long long)gpu_chunks());
+        double wa, ww;
+        uint64_t wn;
+        fence_wake_stats(&wa, &ww, &wn);
+        if (wn) BLOG("fence wake-ups: %llu CPU waits saw the GPU's signal %.0f us late on average (worst %.0f us)", (unsigned long long)wn, wa, ww);
       }
       BLOG("cpu: replay %.1f ms, end+commit %.1f ms, residency commits %llu (%.1f ms), throttle waits %.1f ms over %.1f s",
            g_replay_us.exchange(0) / 1000.0, g_commit_us.exchange(0) / 1000.0,

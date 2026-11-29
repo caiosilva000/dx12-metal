@@ -3012,6 +3012,60 @@ void dump_ei(Queue *q, uint64_t first, uint64_t last);
 void dump_notes(Queue *q, uint64_t submit);
 std::atomic<uint64_t> g_hud_draws{0}, g_hud_dispatches{0}, g_hud_encoders{0}, g_hud_gpu_us{0};
 std::atomic<uint64_t> g_gap_us{0}, g_gap_cpu_us{0}, g_gap_n{0}, g_chunks{0};
+
+// D3D12MTL_PROFILE: how long the CPU takes to see a game fence the GPU has reached. For every queue
+// signal we note the last command buffer committed before it; its GPU end time (feedback) is when
+// the fence was reached. CPU waits that blocked note when they woke. Matched every 5 s.
+namespace wake_prof {
+struct Sig { uint64_t event, value; Queue *q; uint64_t submit; };
+struct Wake { uint64_t event, value; double at; };
+std::mutex &lock = *new std::mutex;
+std::vector<Sig> &sigs = *new std::vector<Sig>;
+std::vector<Wake> &wakes = *new std::vector<Wake>;
+std::map<std::pair<Queue *, uint64_t>, double> &ends = *new std::map<std::pair<Queue *, uint64_t>, double>;
+void note_signal(uint64_t event, uint64_t value, Queue *q) {
+  std::lock_guard<std::mutex> g(lock);
+  if (sigs.size() < 200000) sigs.push_back({event, value, q, q->submits});
+}
+void note_end(Queue *q, uint64_t submit, double end) {
+  std::lock_guard<std::mutex> g(lock);
+  if (ends.size() < 400000) ends[{q, submit}] = end;
+}
+void note_wake(uint64_t event, uint64_t value, double at) {
+  std::lock_guard<std::mutex> g(lock);
+  if (wakes.size() < 100000) wakes.push_back({event, value, at});
+}
+// Average and worst latency in microseconds of the wakes so far; clears what it used.
+void take(double *avg_us, double *worst_us, uint64_t *n) {
+  std::lock_guard<std::mutex> g(lock);
+  double sum = 0, worst = 0;
+  uint64_t cnt = 0;
+  std::map<uint64_t, std::vector<const Sig *>> by_event;
+  for (const Sig &x : sigs) by_event[x.event].push_back(&x);
+  for (const Wake &w : wakes) {
+    auto it = by_event.find(w.event);
+    if (it == by_event.end()) continue;
+    const Sig *best = nullptr;
+    for (const Sig *x : it->second)
+      if (x->value >= w.value && (!best || x->value < best->value)) best = x;
+    if (!best) continue;
+    auto e = ends.find({best->q, best->submit});
+    if (e == ends.end()) continue;
+    const double lat = w.at - e->second;
+    if (lat < 0 || lat > 0.1) continue; // another signal reached it first; ignore
+    sum += lat;
+    worst = std::max(worst, lat);
+    cnt++;
+  }
+  *avg_us = cnt ? sum / cnt * 1e6 : 0;
+  *worst_us = worst * 1e6;
+  *n = cnt;
+  sigs.clear();
+  wakes.clear();
+  ends.clear();
+}
+} // namespace wake_prof
+
 MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
   MTL4CommitOptions *o = [MTL4CommitOptions new];
   uint64_t submit = q->submits + 1;
@@ -3044,7 +3098,10 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
       }
       last_end = std::max(last_end, fb.GPUEndTime);
     }
-    if (profile_on()) profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
+    if (profile_on()) {
+      profile_record(fb.GPUEndTime - fb.GPUStartTime, copy);
+      wake_prof::note_end(q, submit, fb.GPUEndTime);
+    }
     static std::atomic<int> errors{0}, slow{0};
     if (!fb.error && fb.GPUEndTime - fb.GPUStartTime > 1.0 && slow++ < 20) {
       std::string what;
@@ -3293,6 +3350,7 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   note_sync(q, a->event, a->value, false);
+  if (profile_on()) wake_prof::note_signal(a->event, a->value, q);
   if (nanite_mgr()) {
     struct Priv { id<MTLSharedEvent> ev; uint64_t n; std::atomic<int> inflight{0}; };
     static std::map<Queue *, Priv> &privs = *new std::map<Queue *, Priv>;
@@ -3603,7 +3661,10 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
       }
     return D3DMTL_OK;
   }
-  return [e waitUntilSignaledValue:a->value timeoutMS:timeout] ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
+  const bool blocked = profile_on() && e.signaledValue < a->value;
+  const bool ok = [e waitUntilSignaledValue:a->value timeoutMS:timeout];
+  if (ok && blocked) wake_prof::note_wake(a->event, a->value, CACurrentMediaTime());
+  return ok ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
 }
 
 uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
@@ -3675,6 +3736,7 @@ namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
 
 uint64_t gpu_chunks() { return g_chunks.exchange(0); }
+void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n) { wake_prof::take(avg_us, worst_us, n); }
 void gpu_gap_stats(uint64_t *gap_us, uint64_t *cpu_us, uint64_t *n) {
   *gap_us = g_gap_us.exchange(0);
   *cpu_us = g_gap_cpu_us.exchange(0);

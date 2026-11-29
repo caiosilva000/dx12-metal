@@ -2904,3 +2904,17 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   is shared, not idle), and removing the drawable wait changed nothing (one game-queue run had no
   wait either at the same fps). Kept as opt-in, off by default; m1c_window now runs 100 frames with FG.
 - The remaining GPU idle is the game's fence round trips (roadmap: faster fence wake-ups).
+
+## 2026-11-30: fence wake-ups are not the bottleneck
+- `tests/bench/fence_bench.cpp` (x86-64, Wine): ExecuteCommandLists + Signal + wait, idle GPU.
+  Event + WaitForSingleObject 99-136 us per round trip (worst 0.5-0.8 ms), SetEventOnCompletion(null)
+  154 us, GetCompletedValue spin 234-273 us. Native Metal (commit + waitUntilSignaledValue) 354 us on
+  the same Mac, so our path adds little.
+- In game (`D3D12MTL_PROFILE=1`, new "fence wake-ups" line: GPU end time of the last command buffer
+  before each queue signal vs. the time a blocked CPU wait returned): Expedition 33, DLSS Performance,
+  no FG, 19 fps: ~340 blocking waits a second (18 a frame), seen 106-109 us after the GPU reached
+  them (worst 1.4-1.7 ms). That is ~2 ms of a 52 ms frame; even a zero-latency wake-up could give
+  at most ~4 %, below the run-to-run noise (~10 %). Not pursued.
+- The GPU idle (13 ms/frame, 7.4 ms of it "committed late") is the game's own CPU work between its
+  waits and our encoding at ExecuteCommandLists ("CPU in submits" 6.9 ms/frame, on the game's submit
+  thread). The lever left is encoding at Close() on the game's recording threads.

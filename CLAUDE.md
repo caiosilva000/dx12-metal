@@ -171,12 +171,15 @@ Flags (after `%command%` in Steam Launch Options):
 - UE gives no `DiscardResource` / render-pass hints, so load/store savings need look-ahead.
 - Frame generation on its own queue / worker thread (`D3D12MTL_FG_QUEUE=1`): no gain on M1 (the interpolator,
   7.5 ms, slows to 14 ms when overlapping the game; 2026-11-30).
+- Faster fence wake-ups: the CPU sees a GPU fence ~0.1 ms after it is reached (18 waits a frame, ~4 % at most).
 - DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
-1. GPU idle ~14 ms/frame in E33 (DLAA): the game's ~19 fence waits a frame (GPU->CPU->GPU round trips). Commits are now chunked at encoder boundaries (+2.3 %). Next: faster fence wake-ups. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
-   compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
-   encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
+1. GPU idle ~13 ms/frame in E33: the game's CPU work between its ~18 fence waits a frame, plus our encoding at
+   ExecuteCommandLists (6.9 ms/frame on its submit thread). Fence wake-ups are fast (~0.1 ms, measured, not worth
+   more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
+   threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
+   compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
 2. Cyberpunk: DLSS and DLSS-G through the NVAPI path (needs the player to accept its user agreement once).
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a

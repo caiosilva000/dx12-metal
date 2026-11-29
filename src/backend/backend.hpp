@@ -277,6 +277,7 @@ uint32_t pso_in_flight();
 // Work since the last call (HUD): draws, dispatches, encoders, GPU busy time of all submits (µs).
 // GPU idle gaps since the last call (µs), the part where the next work was committed late (µs), count.
 uint64_t gpu_chunks(); // early commits of submits being encoded, since the last call
+void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n);
 void gpu_gap_stats(uint64_t *gap_us, uint64_t *cpu_us, uint64_t *n);
 void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, uint64_t *gpu_us); // pipelines queued or compiling in the background (shader.mm)
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
