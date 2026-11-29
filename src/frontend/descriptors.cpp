@@ -214,12 +214,27 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
   memset(d, 0, sizeof(*d));
   if (!res) return;
   auto *r = static_cast<Resource *>(res);
-  if (counter) D3D12MTL_ERR("UAV counters (append/consume) are not implemented yet");
 
   if (r->is_buffer()) {
     if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return;
     write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
                       desc->Buffer.StructureByteStride, desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true);
+    // UAV counter (append/consume buffers, IncrementCounter/DecrementCounter): Metal Shader Converter
+    // reads the counter as element textureViewOffsetInElements of an R32Uint texture buffer bound as
+    // the descriptor's texture view (metal_irconverter_runtime.h, IRRuntimeCreateAppendBufferView).
+    // D3D12 keeps it in another buffer at CounterOffsetInBytes (4096-aligned): a one-element R32Uint
+    // view of that buffer goes into the descriptor.
+    if (counter && desc->Buffer.StructureByteStride) {
+      auto *cr = static_cast<Resource *>(counter);
+      uint64_t id = 0;
+      uint32_t eo = 0;
+      if (cr->is_buffer() && cr->typed_view(mtlfmt::R32Uint, 4, desc->Buffer.CounterOffsetInBytes / 4, 1, true, &id, &eo)) {
+        d->texture_view_id = id;
+        d->metadata = (d->metadata & 0xffffffffull) | ((uint64_t)(eo & 0xff) << 32); // not a typed buffer
+      } else {
+        D3D12MTL_ERR("UAV counter: no view of the counter buffer at offset %llu", (unsigned long long)desc->Buffer.CounterOffsetInBytes);
+      }
+    }
     UavInfo u;
     bool typed = !desc->Buffer.StructureByteStride && !(desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
     uint32_t elem = desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride

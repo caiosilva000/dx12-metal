@@ -2493,3 +2493,23 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
       signed plugin;
     - CPU decoding of a 1080p cutscene is cheap here.
   - Sources and build: `~/projects/gst-src`.
+
+## 2026-11-29: UAV counters (append/consume) implemented; large bindless tables verified (roadmap module 3)
+
+- **UAV counters.**
+  - Until now `CreateUnorderedAccessView` ignored `pCounterResource` and logged "not implemented".
+  - Metal Shader Converter reads a UAV's counter as element `textureViewOffsetInElements` of an
+    R32Uint texture buffer bound as the descriptor's texture view
+    (`IRRuntimeCreateAppendBufferView` in `metal_irconverter_runtime.h`).
+  - D3D12 keeps the counter in another buffer at `CounterOffsetInBytes` (4096-aligned). The UAV
+    descriptor now gets a one-element R32Uint view of that buffer (`Resource::typed_view`): its
+    resource id as the texture view, its element offset in the metadata, typed bit clear.
+  - `tests/m4_uavcounter`: 65,536 threads, AppendStructuredBuffer and IncrementCounter on two
+    UAVs whose counters share one buffer (offsets 0 and 4096). Counters 21846 and 13108 as
+    expected, every record present once, over 3 runs with the counters reset by a copy.
+    Passes under the Metal debug layer.
+- **Large and unbounded descriptor tables need no change.**
+  - Heaps are shared buffers sized by `NumDescriptors`, and MSC takes unbounded ranges.
+  - `tests/m4_bindless`: 300,001 descriptors. 65,536 threads read one-element SRVs spread over the
+    whole heap, through an unbounded range with `NonUniformResourceIndex` and through SM 6.6
+    `ResourceDescriptorHeap[]`: 0 wrong in both.
