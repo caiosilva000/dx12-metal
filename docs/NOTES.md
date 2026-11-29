@@ -2791,3 +2791,15 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - `D3D12MTL_HUD_LINES=0` hides them.
 - Lies of P: the HUD service accepted all lines ("added: yes" in the log). Not seen on screen by
   us: `screencapture` has no screen-recording permission here.
+- Layout reworked after a look at the real screen (2026-11-29). Lines with one string had it split
+  across the HUD's two columns. Each line now has a name (left) and a value (right):
+  - `D3D12 -> Metal 4`: the fps shown;
+  - `MetalFX`: Temporal or Off;
+  - `Resolution`: input -> output, or native;
+  - `MetalFX Frame Gen`: Active (green), Inactive or Paused (red);
+  - `Base -> Output`: real -> shown fps, only while frame generation runs.
+- API, from `libMTLHud.dylib`'s method list: names are set with
+  `insertMetric:after:name:...`, values with `updateLabelMetric:label:`, colours with
+  `updateMetricColor:nameColor:valueColor:`.
+- Colours are `0xAABBGGRR`: the HUD's shader unpacks them with `unpack_unorm4x8_to_float`
+  (a string in the dylib). `~0` keeps the default colour.

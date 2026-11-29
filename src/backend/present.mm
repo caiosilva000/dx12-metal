@@ -608,30 +608,55 @@ bool hud_init() {
   return true;
 }
 
-void hud_set_lines(const std::vector<std::string> &lines) {
+struct HudLine {
+  const char *key;    // stays the same while the line is shown
+  std::string name;   // left
+  std::string value;  // right
+  uint32_t value_color = UINT32_MAX; // 0xAABBGGRR (the HUD's shader unpacks it with unpack_unorm4x8_to_float); ~0 = default
+};
+constexpr uint32_t kHudGreen = 0xFF59C734u, kHudRed = 0xFF3A45FFu;
+
+// Shows `lines` in this order: lines that are gone are removed, new ones inserted after their
+// predecessor, values and colours updated.
+void hud_set_lines(const std::vector<HudLine> &lines) {
   @autoreleasepool {
-    while (hud.keys.count < lines.size()) {
-      NSString *prev = hud.keys.count ? hud.keys.lastObject : @"com.apple.hud-graph.default";
-      NSString *key = [NSString stringWithFormat:@"io.github.dx12-metal.line%lu", (unsigned long)hud.keys.count];
-      BOOL ok;
-      if (hud.modern)
-        ok = ((BOOL (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
-            hud.service, @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:), key, prev, @"", @"",
-            UINT32_MAX, UINT32_MAX, 1u, 0ull);
-      else
-        ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(addLabel:after:), key, prev);
-      static int logged;
-      if (logged++ < 8) BLOG("HUD lines: line %lu added: %s", (unsigned long)hud.keys.count, ok ? "yes" : "no");
-      [hud.keys addObject:key];
-    }
-    while (hud.keys.count > lines.size()) {
+    NSMutableArray<NSString *> *want = [NSMutableArray array];
+    for (auto &l : lines) [want addObject:[NSString stringWithUTF8String:l.key]];
+    // Remove lines no longer wanted (and everything after the first mismatch, to keep the order).
+    NSUInteger keep = 0;
+    while (keep < hud.keys.count && keep < want.count && [hud.keys[keep] isEqualToString:want[keep]]) keep++;
+    while (hud.keys.count > keep) {
       if ([hud.service respondsToSelector:@selector(remove:)])
         ((void (*)(id, SEL, id))objc_msgSend)(hud.service, @selector(remove:), hud.keys.lastObject);
       [hud.keys removeLastObject];
     }
-    for (size_t i = 0; i < lines.size(); i++)
-      ((void (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(updateLabel:value:), hud.keys[i],
-                                                [NSString stringWithUTF8String:lines[i].c_str()]);
+    for (NSUInteger i = hud.keys.count; i < lines.size(); i++) {
+      NSString *prev = i ? hud.keys[i - 1] : @"com.apple.hud-graph.default";
+      NSString *name = [NSString stringWithUTF8String:lines[i].name.c_str()];
+      BOOL ok;
+      if (hud.modern)
+        ok = ((BOOL (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
+            hud.service, @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:), want[i], prev, name, @"",
+            UINT32_MAX, lines[i].value_color, 1u, 0ull);
+      else
+        ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(addLabel:after:), want[i], prev);
+      static int logged;
+      if (logged++ < 8) BLOG("HUD lines: \"%s\" added: %s", lines[i].name.c_str(), ok ? "yes" : "no");
+      [hud.keys addObject:want[i]];
+    }
+    const bool colors = hud.modern && [hud.service respondsToSelector:@selector(updateMetricColor:nameColor:valueColor:)];
+    const bool label_metric = hud.modern && [hud.service respondsToSelector:@selector(updateLabelMetric:label:)];
+    for (size_t i = 0; i < lines.size(); i++) {
+      // The older HUD has no name column: name and value in one label.
+      NSString *v = [NSString stringWithUTF8String:(hud.modern ? lines[i].value : lines[i].name + "  " + lines[i].value).c_str()];
+      if (label_metric)
+        ((void (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(updateLabelMetric:label:), hud.keys[i], v);
+      else
+        ((void (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(updateLabel:value:), hud.keys[i], v);
+      if (colors)
+        ((void (*)(id, SEL, id, uint32_t, uint32_t))objc_msgSend)(hud.service, @selector(updateMetricColor:nameColor:valueColor:), hud.keys[i],
+                                                                  UINT32_MAX, lines[i].value_color);
+    }
   }
 }
 
@@ -649,42 +674,26 @@ void hud_tick(SwapChain *S, bool generated) {
   hud.calls_at_last = hud.calls;
   hud.gen_at_last = gen;
   hud.last = now;
-  uint64_t pn, pu, mh, mm, mu;
-  pso_stats(&pn, &pu);
-  msc_stats(&mh, &mm, &mu);
-  const uint64_t new_psos = pn - hud.pso_at_last, new_shaders = mm - hud.msc_at_last;
-  hud.pso_at_last = pn;
-  hud.msc_at_last = mm;
-  std::vector<std::string> lines;
-  char b[160];
-  const char *vendor = getenv("D3D12MTL_VENDOR_ID");
-  const unsigned v = vendor ? (unsigned)strtoul(vendor, nullptr, 0) : 0x106b;
-  snprintf(b, sizeof(b), "dx12-metal  D3D12 -> Metal 4%s", v == 0x10de ? "  (GPU shown as NVIDIA)" : v == 0x1002 ? "  (GPU shown as AMD)" : "");
-  lines.push_back(b);
-  if (gen_fps > 0.5)
-    snprintf(b, sizeof(b), "%.0f fps shown  %.0f rendered + %.0f MetalFX frames", real_fps + gen_fps, real_fps, gen_fps);
-  else
-    snprintf(b, sizeof(b), "%.0f fps  %.1f ms", real_fps, real_fps > 0 ? 1000.0 / real_fps : 0.0);
-  lines.push_back(b);
+  const bool fg_active = gen_fps > 0.5 && !S->fg_paused;
+  char b[96];
+  std::vector<HudLine> lines;
+  snprintf(b, sizeof(b), "%.0f fps", real_fps + (fg_active ? gen_fps : 0));
+  lines.push_back({"io.github.dx12-metal.api", "D3D12 -> Metal 4", b});
   const uint64_t up = g_hud_up.load();
-  if (up && now - g_hud_up_time.load() < 1.0)
-    snprintf(b, sizeof(b), "MetalFX upscale %llux%llu -> %llux%llu (%.0f%%)", (unsigned long long)(up & 0xffff),
-             (unsigned long long)((up >> 16) & 0xffff), (unsigned long long)((up >> 32) & 0xffff), (unsigned long long)(up >> 48),
-             (up >> 32 & 0xffff) ? 100.0 * (double)(up & 0xffff) / (double)((up >> 32) & 0xffff) : 0.0);
+  const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
+  lines.push_back({"io.github.dx12-metal.mfx", "MetalFX", upscaling ? "Temporal" : "Off"});
+  if (upscaling)
+    snprintf(b, sizeof(b), "%llux%llu -> %llux%llu", (unsigned long long)(up & 0xffff), (unsigned long long)((up >> 16) & 0xffff),
+             (unsigned long long)((up >> 32) & 0xffff), (unsigned long long)(up >> 48));
   else
-    snprintf(b, sizeof(b), "upscale: none (native %ux%u)", S->width, S->height);
-  lines.push_back(b);
-  lines.push_back(S->fg_paused ? "MetalFX frame generation: paused (D3D12MTL_FG_MIN_FPS)"
-                  : generated   ? "MetalFX frame generation: on"
-                                : "MetalFX frame generation: off");
-  if (new_shaders || new_psos)
-    snprintf(b, sizeof(b), "compiling: %llu shaders, %llu pipelines in the last %.1f s", (unsigned long long)new_shaders,
-             (unsigned long long)new_psos, dt);
-  else
-    snprintf(b, sizeof(b), "compiling: none (%llu pipelines so far)", (unsigned long long)pn);
-  lines.push_back(b);
-  snprintf(b, sizeof(b), "GPU memory %.2f GB", S->device->mtl.currentAllocatedSize / 1073741824.0);
-  lines.push_back(b);
+    snprintf(b, sizeof(b), "%ux%u (native)", S->width, S->height);
+  lines.push_back({"io.github.dx12-metal.res", "Resolution", b});
+  lines.push_back({"io.github.dx12-metal.fg", "MetalFX Frame Gen", fg_active ? "Active" : S->fg_paused ? "Paused" : "Inactive",
+                   fg_active ? kHudGreen : kHudRed});
+  if (fg_active) {
+    snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);
+    lines.push_back({"io.github.dx12-metal.fgfps", "Base -> Output", b});
+  }
   hud_set_lines(lines);
 }
 } // namespace
