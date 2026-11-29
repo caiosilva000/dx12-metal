@@ -114,7 +114,12 @@ struct Queue {
   uint64_t submits = 0;
   // Command buffers committed and finished (feedback) on this queue: how much work the GPU has queued.
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
-  std::atomic<bool> waited_since_commit{false}; // a GPU event wait (queue_wait) was queued since the last commit
+  std::atomic<bool> waited_since_commit{false};
+  // D3D12MTL_PASS_PROFILE (live): GPU timestamps after every encoder, with what the encoder ran.
+  id<MTL4CounterHeap> ts_heap;
+  std::vector<std::string> ts_labels;
+  uint32_t ts_next = 0;
+  bool ts_failed = false; // a GPU event wait (queue_wait) was queued since the last commit
   struct Pooled { id<MTL4CommandAllocator> alloc; uint64_t done_at; };
   std::vector<Pooled> allocators;
   struct Chunk { id<MTLBuffer> buf; uint64_t done_at; };
@@ -283,6 +288,7 @@ uint64_t gpu_chunks(); // early commits of submits being encoded, since the last
 double live_value(const char *name, double def);
 std::string live_tag();
 uint64_t gpu_gap_encode_us();
+std::string pass_profile_report(double frames);
 void gpu_wait_counts(uint64_t *met, uint64_t *pending);
 void gpu_gap_kinds(uint64_t *wait_us, uint64_t *present_us, uint64_t *other_us);
 void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n);

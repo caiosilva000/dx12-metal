@@ -2937,3 +2937,13 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   and using them, so the run's arguments are final). Expedition 33 (DLSS Performance, no FG):
   **19.31 -> 25.00 fps**, picture unchanged, no GPU errors. m3_indirect covers a run with changing
   root constants.
+- With frame generation on (DLSS-G, same live A/B): 17.93 -> 22.04 real fps (+23 %).
+- Pass profile (`D3D12MTL_PASS_PROFILE=1`, live; ~3 % cost): a GPU timestamp (cb level, counter heap
+  of at most 4096 entries on M1) after every encoder, labelled with its pipeline (#id, entry points)
+  and copies, MetalFX upscale separately; the top 25 by GPU time a frame go to the log every 5 s.
+  E33 now (DLSS Performance): ~25.5 ms of encoders a frame, flat: base pass 2.7 ms, encoders without a
+  pipeline 2.7 ms (17), ReflectionTemporalReprojection 2.3, MetalFX upscale 1.5, buffer copies 1.3 (9),
+  Nanite RasterBinBuild 0.9-2.3, Lumen scene lighting 0.9.
+- An indirect draw that begins a render pass now begins it first, its pre-pass hoisted with the
+  pass's others (`D3D12MTL_EI_HOIST_FIRST`, default 1; it had an encoder of its own, ~100 a frame in
+  some views): 24.99 -> 25.24 fps (+1 %, every window higher).

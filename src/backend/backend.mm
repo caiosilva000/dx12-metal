@@ -642,10 +642,40 @@ void nanite_scan_done() {
   }
 }
 
+std::atomic<uint64_t> g_ei_unhoisted{0}; // indirect draws whose pre-pass got an encoder of its own
+constexpr uint32_t kTsCap = 4096; // the most a counter heap may hold on M1
+thread_local std::vector<uint32_t> t_ts_pending;
+bool pass_profile_on(Queue *) {
+  return live_value("D3D12MTL_PASS_PROFILE", 0) != 0;
+}
+
 class Replayer {
 public:
   Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
-      : sum_(sum ? sum : &own_sum_), queue_(q), cb_(cb), up_(up) {}
+      : sum_(sum ? sum : &own_sum_), queue_(q), cb_(cb), up_(up) {
+    if (tsprof_) ts_mark("start");
+  }
+  // Pass profile: a timestamp after each encoder (cb level), labelled with what ran in it; the
+  // indices go to the next commit on this thread (pass_profile_take).
+  const bool tsprof_ = pass_profile_on(nullptr);
+  std::string ts_what_;
+  void ts_mark(const std::string &label) {
+    Queue *q = queue_;
+    if (q->ts_failed) return;
+    if (!q->ts_heap) {
+      MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
+      hd.type = MTL4CounterHeapTypeTimestamp;
+      hd.count = kTsCap;
+      NSError *err = nil;
+      q->ts_heap = [q->device->mtl newCounterHeapWithDescriptor:hd error:&err];
+      q->ts_labels.assign(kTsCap, std::string());
+      if (!q->ts_heap) { BERR("pass profile: no counter heap (%s)", err.localizedDescription.UTF8String); q->ts_failed = true; return; }
+    }
+    const uint32_t i = q->ts_next++ % kTsCap;
+    q->ts_labels[i] = label;
+    [cb_ writeTimestampIntoHeap:q->ts_heap atIndex:i];
+    t_ts_pending.push_back(i);
+  }
   // Chunked commits (D3D12MTL_CHUNK_US, see queue_submit): between encoders, once this much CPU time
   // went into the command buffer, `flush` commits it and returns a new one, so the GPU starts on
   // that work while the rest of the submit is still being encoded.
@@ -750,6 +780,7 @@ public:
         if ((now - chunk_t0) * 1e6 >= chunk_us &&
             (chunk_adapt < 0 || queue_->commits_issued.load() - queue_->commits_done.load() <= (uint64_t)chunk_adapt)) {
           cb_ = flush(cb_);
+          if (tsprof_) ts_mark("start");
           chunk_t0 = now;
           chunk_encoders = sum_->encoders;
         }
@@ -848,6 +879,7 @@ private:
     }
     case D3DMTL_CMD_CLEAR_RTV: clear_rtv(reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)); break;
     case D3DMTL_CMD_COPY_BUFFER: {
+      if (tsprof_ && ts_what_.find("copy buffer") == std::string::npos) ts_what_ += " copy buffer";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_buffer *>(h);
       if (nanite_check()) nanite_note_copy(queue_, borrow<id<MTLBuffer>>(c->dst), c->dst_offset, c->size);
       [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->src) sourceOffset:c->src_offset
@@ -855,6 +887,7 @@ private:
       break;
     }
     case D3DMTL_CMD_COPY_TEX_TO_BUF: {
+      if (tsprof_ && ts_what_.find("copy tex->buf") == std::string::npos) ts_what_ += " copy tex->buf";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
       [compute() copyFromTexture:borrow<id<MTLTexture>>(c->texture) sourceSlice:c->slice sourceLevel:c->level
                     sourceOrigin:MTLOriginMake(c->x, c->y, c->z) sourceSize:MTLSizeMake(c->width, c->height, c->depth)
@@ -863,6 +896,7 @@ private:
       break;
     }
     case D3DMTL_CMD_COPY_BUF_TO_TEX: {
+      if (tsprof_ && ts_what_.find("copy buf->tex") == std::string::npos) ts_what_ += " copy buf->tex";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
       [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->buffer) sourceOffset:c->buffer_offset
               sourceBytesPerRow:c->bytes_per_row sourceBytesPerImage:c->bytes_per_image
@@ -872,6 +906,7 @@ private:
       break;
     }
     case D3DMTL_CMD_COPY_TEX_TO_TEX: {
+      if (tsprof_ && ts_what_.find("copy tex->tex") == std::string::npos) ts_what_ += " copy tex->tex";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_tex *>(h);
       [compute() copyFromTexture:borrow<id<MTLTexture>>(c->src) sourceSlice:c->src_slice sourceLevel:c->src_level
                     sourceOrigin:MTLOriginMake(c->src_x, c->src_y, c->src_z)
@@ -1782,6 +1817,8 @@ private:
   // Valid because D3D12 needs a barrier between writing indirect arguments and using them.
   std::vector<HoistedEi> hoisted_c_;
   size_t hoisted_c_pos_ = 0;
+  const d3dmtl_cmd_execute_indirect *hoist_first_ = nullptr; // an indirect draw that begins its pass
+  const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
     hoisted_c_.clear();
@@ -1851,6 +1888,7 @@ private:
     uint32_t rsize = gfx_.root_size;
     struct Item { const d3dmtl_cmd_execute_indirect *c; uint64_t root; uint32_t rsize; };
     std::vector<Item> items;
+    if (hoist_first_ && hoist_first_->max_count && hoist_first_->args_va) items.push_back({hoist_first_, root, rsize});
     bool stop = false;
     for (const uint8_t *p = next_; p < end_ && !stop;) {
       auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
@@ -1926,6 +1964,15 @@ private:
     uint64_t root_base = 0;
 
     const HoistedEi *pre = nullptr;
+    // An indirect draw that begins a render pass: begin it now, with this draw's pre-pass hoisted
+    // with the others (D3D12MTL_EI_HOIST_FIRST, live, default 1). Before, its pre-pass got a compute
+    // encoder of its own (~100 a frame in Expedition 33).
+    if (!dispatch && ei_hoist_first_ && (kind_ != Kind::Render || gfx_.rts_dirty) && gfx_.pso && !gfx_.pso->async &&
+        !gfx_.pso->placeholder && !skipped(gfx_.pso)) {
+      hoist_first_ = c;
+      begin_render_pass();
+      hoist_first_ = nullptr;
+    }
     // Hoisted pre-passes are met in order: a cursor, not a search (a search per ExecuteIndirect was
     // quadratic: ~3 us of CPU per command with 20,000 in a pass).
     if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty) {
@@ -1986,6 +2033,7 @@ private:
         [enc setArgumentTable:queue_->args];
         cmp_.pso_dirty = true;
       } else {
+        g_ei_unhoisted++;
         end_encoder();
         id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
         apply_pending_barrier(enc);
@@ -2325,6 +2373,7 @@ private:
     [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit]; // the stages a compute encoder has
     [before endEncoding];
     [sc encodeToCommandBuffer:cb_];
+    if (tsprof_) ts_mark("MetalFX upscale");
     sum_->encoders++;
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
     pending_after_ = pending_before_ = MTLStageAll;
@@ -2540,6 +2589,11 @@ private:
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
     if (kind_ == Kind::Render) [render_ endEncoding];
+    if (tsprof_ && kind_ != Kind::None) {
+      const Pipeline *ps = kind_ == Kind::Compute ? cmp_.pso : gfx_.pso;
+      ts_mark(std::string(kind_ == Kind::Compute ? "C #" : "R #") + std::to_string(ps ? ps->id : 0) + " " + (ps ? ps->name.substr(0, 40) : "") + ts_what_);
+    }
+    ts_what_.clear();
     continuing_pass_ = false;
     if (kind_ == Kind::Render && profile_on()) {
       for (void *t : cur_att_) stored_[t] = work_stamp_;
@@ -3146,6 +3200,31 @@ void take(double *avg_us, double *worst_us, uint64_t *n) {
 }
 } // namespace wake_prof
 
+
+// Pass profile aggregation: GPU time between consecutive timestamps of a command buffer, by the
+// label of the encoder that ended at the later one. Reported by pass_profile_report().
+std::mutex &g_pp_lock = *new std::mutex;
+std::map<std::string, std::pair<double, uint64_t>> &g_pp = *new std::map<std::string, std::pair<double, uint64_t>>;
+double g_pp_total = 0;
+void pass_profile_add(Queue *q, const std::vector<uint32_t> &idx) {
+  static const double freq = (double)[q->device->mtl queryTimestampFrequency];
+  std::vector<uint64_t> t(idx.size());
+  for (size_t k = 0; k < idx.size(); k++) {
+    NSData *d = [q->ts_heap resolveCounterRange:NSMakeRange(idx[k], 1)];
+    t[k] = d.length >= 8 ? *(const uint64_t *)d.bytes : 0;
+  }
+  std::lock_guard<std::mutex> g(g_pp_lock);
+  for (size_t k = 1; k < idx.size(); k++) {
+    if (!t[k] || !t[k - 1] || t[k] < t[k - 1]) continue;
+    const double s = (t[k] - t[k - 1]) / freq;
+    if (s > 0.5) continue;
+    auto &e = g_pp[q->ts_labels[idx[k]]];
+    e.first += s;
+    e.second++;
+    g_pp_total += s;
+  }
+}
+
 // When the CPU began encoding the command buffer committed next on this thread (queue_submit sets
 // it; each chunk commit moves it on). Splits the GPU idle gaps into our encoding and the rest.
 thread_local double t_encode_start = 0;
@@ -3175,8 +3254,11 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
   }
   const double committed = CACurrentMediaTime(); // the same clock as the feedback's GPU times
   q->commits_issued++;
+  std::vector<uint32_t> ts_idx;
+  ts_idx.swap(t_ts_pending);
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
     q->commits_done++;
+    if (ts_idx.size() >= 2 && q->ts_heap) pass_profile_add(q, ts_idx);
     if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0)
       g_hud_gpu_us += (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e6);
     // GPU idle gaps (all queues together): from the latest end seen to this start. A gap is the
@@ -3903,6 +3985,24 @@ uint64_t gpu_chunks() { return g_chunks.exchange(0); }
 void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n) { wake_prof::take(avg_us, worst_us, n); }
 double live_value(const char *name, double def) { return live_value_impl(name, def); }
 std::string live_tag() { return live_tag_impl(); }
+std::string pass_profile_report(double frames) {
+  if (const uint64_t u = g_ei_unhoisted.exchange(0)) BLOG("indirect draws with a pre-pass encoder of their own: %.1f a frame", u / std::max(1.0, frames));
+  std::lock_guard<std::mutex> g(g_pp_lock);
+  if (g_pp.empty()) return "";
+  std::vector<std::pair<double, std::string>> v;
+  for (auto &e : g_pp) v.push_back({e.second.first, e.first + " x" + std::to_string((unsigned long long)(e.second.second / std::max(1.0, frames)))});
+  std::sort(v.rbegin(), v.rend());
+  char b[256];
+  snprintf(b, sizeof(b), "pass profile: %.2f ms of encoders a frame; top:", g_pp_total * 1000 / std::max(1.0, frames));
+  std::string r = b;
+  for (size_t i = 0; i < v.size() && i < 25; i++) {
+    snprintf(b, sizeof(b), "\n  %6.2f ms  %s", v[i].first * 1000 / std::max(1.0, frames), v[i].second.c_str());
+    r += b;
+  }
+  g_pp.clear();
+  g_pp_total = 0;
+  return r;
+}
 uint64_t gpu_gap_encode_us() { return g_gap_encode_us.exchange(0); }
 void gpu_wait_counts(uint64_t *met, uint64_t *pending) { *met = g_waits_met.exchange(0); *pending = g_waits_pending.exchange(0); }
 void gpu_gap_kinds(uint64_t *wait_us, uint64_t *present_us, uint64_t *other_us) {

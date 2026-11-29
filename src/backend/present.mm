@@ -1255,6 +1255,10 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
              kw / 1000.0 / std::max<uint64_t>(1, S->fps_n), kp / 1000.0 / std::max<uint64_t>(1, S->fps_n),
              ko / 1000.0 / std::max<uint64_t>(1, S->fps_n), wm / (double)std::max<uint64_t>(1, S->fps_n),
              wp / (double)std::max<uint64_t>(1, S->fps_n));
+        {
+          std::string pp = pass_profile_report((double)S->fps_n);
+          if (!pp.empty()) BLOG("%s", pp.c_str());
+        }
         double wa, ww;
         uint64_t wn;
         fence_wake_stats(&wa, &ww, &wn);
