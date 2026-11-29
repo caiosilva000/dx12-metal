@@ -226,8 +226,9 @@ int main() {
   }
 
   // 5. DLSS frame generation as Streamline's sl.dlss_g drives it: the upscaled frame (flat colour)
-  // is the back buffer and the UI-less frame; two evaluations; the real output is the back buffer
-  // and the second interpolated output (MetalFX) is the same flat colour.
+  // is the back buffer and the UI-less frame; two evaluations. By default the frame is generated at
+  // present (a frame generation prepare is recorded; both outputs are the real frame, Streamline's
+  // own present is dropped), so the interpolated output must hold the flat colour.
   if (hfg) {
     ID3D12Resource *real = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12Resource *interp = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -271,7 +272,7 @@ int main() {
     readback->Unmap(0, nullptr);
     bool ok = true;
     for (int c = 0; c < 3; c++) ok = ok && fabsf(fg_px[c] - flat[c]) < 0.08f;
-    CHECK(ok, "MetalFX interpolated frame %.3f %.3f %.3f (expected %.2f %.2f %.2f)", fg_px[0], fg_px[1], fg_px[2], flat[0], flat[1], flat[2]);
+    CHECK(ok, "interpolated output %.3f %.3f %.3f (expected %.2f %.2f %.2f)", fg_px[0], fg_px[1], fg_px[2], flat[0], flat[1], flat[2]);
     CHECK(D3D12_ReleaseFeature(hfg) == kNgxOk, "release frame generation");
     mv->Release();
     interp->Release();

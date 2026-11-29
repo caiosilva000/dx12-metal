@@ -9,6 +9,7 @@
 #include "../dxgi/dxgi_common.hpp"
 
 #include <algorithm>
+#include <atomic>
 
 namespace d3d12mtl {
 
@@ -85,6 +86,14 @@ public:
 
   HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override {
     if (flags & DXGI_PRESENT_TEST) return S_OK;
+    if (take_skip_present()) { // a frame Streamline generated: not shown (ours is made at the next present)
+      static std::atomic<int> logged{0};
+      if (!logged++) D3D12MTL_ERR("DLSS frame generation: Streamline's generated frames are dropped; MetalFX makes them at present");
+      index_ = (index_ + 1) % desc_.BufferCount;
+      present_count_++;
+      if (latency_event_) SetEvent(latency_event_);
+      return S_OK;
+    }
     d3dmtl_swapchain_present a = {};
     a.swapchain = handle_;
     a.queue = queue_->handle();

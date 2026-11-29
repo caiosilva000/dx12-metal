@@ -2717,3 +2717,36 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   - `m4_ngx` part 5 (x64): feature 11 evaluated twice as sl.dlss_g does; the interpolated output
     has the input colour.
 - Frame pacing of the two presents is left to sl.dlss_g; not measured.
+
+## 2026-11-29: DLSS frame generation moved to the present-time MetalFX path; Streamline's motion vectors decoded
+
+- **FSR FG path checked with screenshots** (E33, `-dxm-vendor-amd`): generated frames at the same
+  place while turning were clean. That path interpolates at present (`present.mm`) from FFX
+  "prepare" data.
+- **DLSS-G now uses the same path** (default; `D3D12MTL_DLSSG_MODE=list` keeps the old in-list
+  interpolation).
+  - The NGX evaluate copies the back buffer to both outputs.
+  - It records a frame generation prepare with `D3DMTL_MFX_FG_SKIP_ONE`. The frontend sees that
+    flag at record time (CPU) and drops the next Present, which is Streamline's present of its
+    generated frame.
+  - The real frame's present then shows a MetalFX frame, and the real one half a frame later.
+  - Checked with `D3D12MTL_DLSSG_MARK=1`: no displayed frame carried the mark of Streamline's
+    generated frame.
+- **Streamline's motion vectors** (× `DLSSG.MvecScale`) behave as clip-space deltas: to pixels,
+  ×(−0.5·width, +0.5·height). Turning generated frames, factor (x, y):
+  - (−0.5, +0.5): clean;
+  - (+0.5, −0.5) and (+1, −1): holes everywhere;
+  - (−1, +1): a white, see-through character;
+  - (−1, −1) and (+1, +1): smeared.
+  - Override: `D3D12MTL_DLSSG_MV_SX` / `_SY`.
+- Near/far as the FSR plugin gives them (FLT_MAX / 1, inverted infinite depth); jitter 0 (the
+  colour is upscaled).
+- **Depth and motion are copied at evaluate time** (two sets, in turn). Some generated frames had
+  used the next frame's depth or motion. `D3D12MTL_DLSSG_NO_COPY=1` turns the copy off.
+- **Result:** most generated frames while turning are clean or show light ghosting at flower edges.
+  An occasional frame still loses the character's head to the vines behind it (1 of 6 sampled).
+  31–33 fps shown, 16 rendered on a Mac warm from hours of runs (38/19 earlier in the day).
+  Still opt-in (`-dxm-dlssg`).
+- Next suspect: the motion of the character itself (skinned mesh velocity, `r.SkinCache.Mode=0`)
+  in Streamline's vectors. The DLSS upscaler's output-size vectors are good (sharp real frames) and
+  could feed frame generation instead.

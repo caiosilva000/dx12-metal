@@ -301,7 +301,7 @@ std::map<unsigned, Feature> &g_features = *new std::map<unsigned, Feature>;
 unsigned g_next_id = 1;
 Params *g_global_params;   // NVSDK_NGX_D3D12_GetParameters (the deprecated shared object)
 
-const GUID kInterpGuid = D3DMTL_METALFX_INTERP_GUID_INIT;
+const GUID kInterpGuid = D3DMTL_METALFX_INTERP_GUID_INIT, kFgGuid = D3DMTL_METALFX_FG_GUID_INIT;
 
 bool is_d3d12mtl(ID3D12GraphicsCommandList *list) {
   static const GUID probe = D3DMTL_METALFX_PROBE_INIT;
@@ -343,6 +343,80 @@ void copy_whole(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Reso
   D3D12_TEXTURE_COPY_LOCATION d = {dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, s = {src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
   D3D12_BOX box = {0, 0, 0, (UINT)std::min<UINT64>(dd.Width, sd.Width), std::min(dd.Height, sd.Height), 1};
   list->CopyTextureRegion(&d, 0, 0, 0, &s, &box);
+}
+
+// Depth and motion vectors of the frame, copied when sl.dlss_g evaluates: the game (or Streamline)
+// writes the next frame's into the same textures before our present-time interpolation runs, which
+// made some generated frames use mismatched inputs. Two sets, used in turn.
+ID3D12Resource *g_fg_copies[2][2]; // [set][0 depth, 1 motion]
+
+ID3D12Resource *frame_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *src, int set, int which) {
+  ID3D12Resource *&dst = g_fg_copies[set][which];
+  const D3D12_RESOURCE_DESC sd = desc_of(src);
+  if (dst) {
+    const D3D12_RESOURCE_DESC dd = desc_of(dst);
+    if (dd.Width != sd.Width || dd.Height != sd.Height || dd.Format != sd.Format) {
+      dst->Release();
+      dst = nullptr;
+    }
+  }
+  if (!dst) {
+    ID3D12Device *dev = nullptr;
+    if (FAILED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) return src;
+    D3D12_RESOURCE_DESC d = sd;
+    d.Alignment = 0;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              __uuidof(ID3D12Resource), (void **)&dst);
+    dev->Release();
+    log("frame generation: %s copy %d: %llux%u format %u (hr %#x)", which ? "motion" : "depth", set, (unsigned long long)sd.Width,
+        sd.Height, (unsigned)sd.Format, (unsigned)hr);
+    if (FAILED(hr)) { dst = nullptr; return src; }
+  }
+  list->CopyResource(dst, src);
+  return dst;
+}
+
+// Streamline's motion vectors (times DLSSG.MvecScale) to MetalFX's pixels: they behave as clip-space
+// deltas, so half the size per unit, x turned and y kept (y up). Chosen from generated frames of
+// Expedition 33 while turning: (-0.5, +0.5) clean; (+0.5, -0.5) and (+1, -1) holes everywhere;
+// (-1, +1) a white, see-through character; (-1, -1) and (+1, +1) smeared. D3D12MTL_DLSSG_MV_SX / _SY
+// override the factors.
+float mv_sx() { static const float v = getenv("D3D12MTL_DLSSG_MV_SX") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SX")) : -0.5f; return v; }
+float mv_sy() { static const float v = getenv("D3D12MTL_DLSSG_MV_SY") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SY")) : 0.5f; return v; }
+
+void mark_generated(ID3D12GraphicsCommandList *list, ID3D12Resource *interp, bool interpolated) {
+  // D3D12MTL_DLSSG_MARK=1 (debugging): a 24x24 magenta square at the top left of generated frames
+  // (R10G10B10A2 or 8-bit RGBA back buffers), to tell them apart in screenshots.
+  static const bool mark = getenv("D3D12MTL_DLSSG_MARK") && getenv("D3D12MTL_DLSSG_MARK")[0] == '1';
+  static ID3D12Resource *mark_buf;
+  if (mark && interpolated) {
+    if (!mark_buf) {
+      ID3D12Device *dev = nullptr;
+      if (SUCCEEDED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) {
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC bd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256 * 24, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   __uuidof(ID3D12Resource), (void **)&mark_buf))) {
+          uint32_t *m = nullptr;
+          const DXGI_FORMAT f = desc_of(interp).Format;
+          const uint32_t px = f == DXGI_FORMAT_R10G10B10A2_UNORM ? 0xC00003FFu | (1023u << 20) : 0xFFFF00FFu; // magenta
+          if (SUCCEEDED(mark_buf->Map(0, nullptr, (void **)&m))) {
+            for (int i = 0; i < 64 * 24; i++) m[i] = px;
+            mark_buf->Unmap(0, nullptr);
+          }
+        }
+        dev->Release();
+      }
+    }
+    if (mark_buf) {
+      D3D12_TEXTURE_COPY_LOCATION d = {interp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      D3D12_TEXTURE_COPY_LOCATION s = {mark_buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      s.PlacedFootprint.Footprint = {desc_of(interp).Format, 24, 24, 1, 256};
+      list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+    }
+  }
 }
 
 Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
@@ -400,6 +474,47 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
     reset = true;
   }
 
+  // Default: the frame is made at present, by the same MetalFX path as FSR frame generation
+  // (present.mm), which gave clean frames in Expedition 33 where interpolating here did not. Both
+  // outputs are the real frame; Streamline's present of OutputInterpolated is dropped
+  // (D3DMTL_MFX_FG_SKIP_ONE) and the real one's present shows a generated frame, then the real one.
+  // D3D12MTL_DLSSG_MODE=list interpolates here instead.
+  static const bool in_list = getenv("D3D12MTL_DLSSG_MODE") && !strcmp(getenv("D3D12MTL_DLSSG_MODE"), "list");
+  if (!in_list && !copy_only && depth && mvec) {
+    copy_whole(list, real, bb);
+    copy_whole(list, interp, bb);
+    d3dmtl_metalfx_fg_params fp = {};
+    fp.version = D3DMTL_METALFX_VERSION;
+    fp.flags = D3DMTL_MFX_FG_ENABLED | D3DMTL_MFX_FG_SKIP_ONE | (reset ? D3DMTL_MFX_RESET : 0) |
+               (p->i("DLSSG.DepthInverted") ? D3DMTL_MFX_DEPTH_REVERSED : 0);
+    // D3D12MTL_DLSSG_NO_COPY=1 hands over Streamline's textures as they are.
+    static const bool no_copy = getenv("D3D12MTL_DLSSG_NO_COPY") && getenv("D3D12MTL_DLSSG_NO_COPY")[0] == '1';
+    fp.depth = no_copy ? depth : frame_copy(list, depth, (int)(n & 1), 0);
+    fp.motion = no_copy ? mvec : frame_copy(list, mvec, (int)(n & 1), 1);
+    fp.render_w = p->ui("DLSSG.DepthSubrectWidth");
+    fp.render_h = p->ui("DLSSG.DepthSubrectHeight");
+    const D3D12_RESOURCE_DESC md = desc_of(mvec);
+    const float mw = (float)(p->ui("DLSSG.MVecsSubrectWidth") ? p->ui("DLSSG.MVecsSubrectWidth") : (unsigned)md.Width);
+    const float mh = (float)(p->ui("DLSSG.MVecsSubrectHeight") ? p->ui("DLSSG.MVecsSubrectHeight") : md.Height);
+    fp.mv_scale_x = mv_sx() * p->f("DLSSG.MvecScaleX", 1.0f) * mw;
+    fp.mv_scale_y = mv_sy() * p->f("DLSSG.MvecScaleY", 1.0f) * mh;
+    static const float jscale = getenv("D3D12MTL_DLSSG_JITTER") ? (float)atof(getenv("D3D12MTL_DLSSG_JITTER")) : 0.0f;
+    fp.jitter_x = jscale * p->f("DLSSG.JitterOffsetX");
+    fp.jitter_y = jscale * p->f("DLSSG.JitterOffsetY");
+    fp.frame_time_ms = dt_ms > 0 && dt_ms < 250 ? dt_ms : 0;
+    // Unreal's FSR plugin hands the FSR path near = FLT_MAX, far = 1 (inverted infinite depth), and
+    // that path is the clean one; the same here unless D3D12MTL_DLSSG_NEAR / _FAR are set.
+    fp.near_plane = getenv("D3D12MTL_DLSSG_NEAR") ? (float)atof(getenv("D3D12MTL_DLSSG_NEAR")) : 3.402823466e38f;
+    fp.far_plane = getenv("D3D12MTL_DLSSG_FAR") ? (float)atof(getenv("D3D12MTL_DLSSG_FAR")) : 1.0f;
+    fp.fov_y = p->f("DLSSG.CameraFOV", 1.0f);
+    const bool ok = list->SetPrivateData(kFgGuid, sizeof(fp), &fp) == S_OK;
+    if (n < 2 || n % 600 == 0)
+      log("frame generation (at present): prepare %s: render %ux%u, mv scale %.1f %.1f, dt %.1f ms, fov %.3f, reset %d", ok ? "ok" : "REFUSED",
+          fp.render_w, fp.render_h, fp.mv_scale_x, fp.mv_scale_y, fp.frame_time_ms, fp.fov_y, reset);
+    mark_generated(list, interp, ok); // D3D12MTL_DLSSG_MARK=1: shows whether Streamline's own frame is ever presented
+    return kSuccess;
+  }
+
   bool interpolated = false;
   if (!copy_only && g_fg_prev && depth && mvec && g_fg_prev_frames > 0) {
     d3dmtl_metalfx_interp_params ip = {};
@@ -416,13 +531,8 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
     const D3D12_RESOURCE_DESC md = desc_of(mvec);
     const float mw = (float)(p->ui("DLSSG.MVecsSubrectWidth") ? p->ui("DLSSG.MVecsSubrectWidth") : (unsigned)md.Width);
     const float mh = (float)(p->ui("DLSSG.MVecsSubrectHeight") ? p->ui("DLSSG.MVecsSubrectHeight") : md.Height);
-    // Streamline's vectors times MvecScale are in normalised screen units; MetalFX wants pixels, and
-    // the other direction: in Expedition 33 the generated frames had holes and smeared edges with
-    // the sign kept, far fewer with it turned (screenshots of marked generated frames, 2026-11-29).
-    // D3D12MTL_DLSSG_MV_SIGN=1 keeps it.
-    static const float sign = getenv("D3D12MTL_DLSSG_MV_SIGN") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SIGN")) : -1.0f;
-    ip.mv_scale_x = sign * p->f("DLSSG.MvecScaleX", 1.0f) * mw;
-    ip.mv_scale_y = sign * p->f("DLSSG.MvecScaleY", 1.0f) * mh;
+    ip.mv_scale_x = mv_sx() * p->f("DLSSG.MvecScaleX", 1.0f) * mw;
+    ip.mv_scale_y = mv_sy() * p->f("DLSSG.MvecScaleY", 1.0f) * mh;
     // The colour inputs are the upscaled frames (no jitter left in them): jitter 0 gave the cleanest
     // generated frames (0 / +1 / -1 compared). D3D12MTL_DLSSG_JITTER=<scale> passes Streamline's.
     static const float jscale = getenv("D3D12MTL_DLSSG_JITTER") ? (float)atof(getenv("D3D12MTL_DLSSG_JITTER")) : 0.0f;
@@ -441,37 +551,7 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
           ip.near_plane, ip.far_plane, ip.fov_y, reset);
   }
   if (!interpolated) copy_whole(list, interp, bb); // first frame, or no MetalFX: repeat the real frame
-  // D3D12MTL_DLSSG_MARK=1 (debugging): a 24x24 magenta square at the top left of generated frames
-  // (R10G10B10A2 or 8-bit RGBA back buffers), to tell them apart in screenshots.
-  static const bool mark = getenv("D3D12MTL_DLSSG_MARK") && getenv("D3D12MTL_DLSSG_MARK")[0] == '1';
-  static ID3D12Resource *mark_buf;
-  if (mark && interpolated) {
-    if (!mark_buf) {
-      ID3D12Device *dev = nullptr;
-      if (SUCCEEDED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) {
-        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD};
-        D3D12_RESOURCE_DESC bd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256 * 24, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
-                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
-        if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                   __uuidof(ID3D12Resource), (void **)&mark_buf))) {
-          uint32_t *m = nullptr;
-          const DXGI_FORMAT f = desc_of(interp).Format;
-          const uint32_t px = f == DXGI_FORMAT_R10G10B10A2_UNORM ? 0xC00003FFu | (1023u << 20) : 0xFFFF00FFu; // magenta
-          if (SUCCEEDED(mark_buf->Map(0, nullptr, (void **)&m))) {
-            for (int i = 0; i < 64 * 24; i++) m[i] = px;
-            mark_buf->Unmap(0, nullptr);
-          }
-        }
-        dev->Release();
-      }
-    }
-    if (mark_buf) {
-      D3D12_TEXTURE_COPY_LOCATION d = {interp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-      D3D12_TEXTURE_COPY_LOCATION s = {mark_buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-      s.PlacedFootprint.Footprint = {desc_of(interp).Format, 24, 24, 1, 256};
-      list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
-    }
-  }
+  mark_generated(list, interp, interpolated);
   copy_whole(list, real, bb);
   if (g_fg_prev) {
     list->CopyResource(g_fg_prev, color);

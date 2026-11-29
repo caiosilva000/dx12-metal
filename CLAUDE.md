@@ -126,9 +126,10 @@ Flags (after `%command%` in Steam Launch Options):
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
-- DLSS frame generation (`-dxm-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our core; it writes
-  `DLSSG.OutputReal` (back buffer copy) and `DLSSG.OutputInterpolated` (MetalFX interpolation of `DLSSG.HUDLess`
-  + `DLSSG.UI` overlay, motion vectors negated, jitter 0) through `D3DMTL_METALFX_INTERP_GUID`.
+- DLSS frame generation (`-dxm-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our core. Both outputs
+  get the back buffer. A FG prepare (depth and motion copied that moment, MV × (−0.5 w, +0.5 h), near FLT_MAX / far 1,
+  jitter 0) with `D3DMTL_MFX_FG_SKIP_ONE` drops Streamline's generated present. The real present makes the MetalFX
+  frame as for FSR FG. `D3D12MTL_DLSSG_MODE=list` interpolates in the list instead (`D3DMTL_METALFX_INTERP_GUID`).
 - The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
@@ -170,10 +171,9 @@ Flags (after `%command%` in Steam Launch Options):
 1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
-2. DLSS-G quality (`-dxm-dlssg`, experimental): runs in E33 (sl.dlss_g → our NGX feature 11 → `MTL4FXFrameInterpolator`,
-   ~39 shown / 19.5 rendered), but some generated frames show holes and a smeared or white character. Suspects: inputs
-   overwritten before the interpolation runs (Streamline's queue), depth linearisation, UI overlay. Mark generated
-   frames with `D3D12MTL_DLSSG_MARK=1` and compare. Then Cyberpunk's DLSS (same NVAPI path).
+2. DLSS-G quality (`-dxm-dlssg`, experimental): runs in E33 through the present-time MetalFX path; most generated frames
+   are clean, an occasional one loses the character to the background. Next: the character's own motion in
+   Streamline's vectors (try the DLSS upscaler's vectors). Screenshots: `gen/` holds generated frames. Then Cyberpunk.
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
