@@ -2826,3 +2826,13 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     The Steam tool sets it with `-dxm-hud`. Lies of P, with and without it: the same fps (no
     measurable cost).
   - The GPU % sums commit feedback GPU time (`MTL4CommitFeedback`) per second.
+- Fourth pass (from the user's photo):
+  - The "Custom Metrics" header stays even with the Frame Interval anchor. It is the HUD's title
+    for client metrics (element `client`). No setting renames it; left as it is.
+  - Apple's own MetalFX section (input/target resolution, exposure, jitter...) is hidden with
+    `MTL_HUD_HIDE_METALFX_METRICS=1`. The Steam tool sets it with `-dxm-hud`; our lines already
+    show the MetalFX mode and sizes.
+  - Other HUD environment switches found in `libMTLHud.dylib`:
+    - `MTL_HUD_ELEMENTS` (e.g. `device,memory,fps,gputime,frameinterval,frameintervalgraph,thermal,client`);
+    - `MTL_HUD_HIDE_GPTK_METRICS`, `MTL_HUD_ALIGNMENT`, `MTL_HUD_SCALE`, `MTL_HUD_OPACITY`.
+  - "CPU usage" and "GPU usage" are now next to each other; draws/dispatches follow.

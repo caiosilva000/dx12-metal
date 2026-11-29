@@ -777,7 +777,7 @@ void hud_tick(SwapChain *S, bool generated) {
       static const unsigned cores = std::max(1u, (unsigned)[NSProcessInfo processInfo].activeProcessorCount);
       const double pct = (cpu_s - hud.cpu_last) / dt / cores * 100.0;
       snprintf(b, sizeof(b), "%.0f%%", std::max(0.0, pct));
-      lines.push_back({"io.github.dx12-metal.cpu", "CPU", b, pct > 90 ? kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.dx12-metal.cpu", "CPU usage", b, pct > 90 ? kHudOrange : UINT32_MAX});
     }
     hud.cpu_last = cpu_s;
   }
@@ -785,13 +785,13 @@ void hud_tick(SwapChain *S, bool generated) {
   uint64_t draws, dispatches, encoders, gpu_us;
   hud_gpu_stats(&draws, &dispatches, &encoders, &gpu_us);
   const double frames = std::max(1.0, real_fps * dt);
+  const double busy = gpu_us / 1e6 / dt;
+  snprintf(b, sizeof(b), "%.0f passes  %.0f%%", encoders / frames, std::min(100.0, busy * 100));
+  lines.push_back({"io.github.dx12-metal.gpu", "GPU usage", b, busy > 0.95 ? kHudOrange : UINT32_MAX});
   snprintf(b, sizeof(b), "%.0f draws", draws / frames);
   lines.push_back({"io.github.dx12-metal.work", "Per frame", b});
   snprintf(b, sizeof(b), "%.0f dispatches", dispatches / frames);
   lines.push_back({"io.github.dx12-metal.work2", "", b});
-  const double busy = gpu_us / 1e6 / dt;
-  snprintf(b, sizeof(b), "%.0f passes  %.0f%%", encoders / frames, std::min(100.0, busy * 100));
-  lines.push_back({"io.github.dx12-metal.gpu", "GPU", b, busy > 0.95 ? kHudOrange : UINT32_MAX});
   const uint64_t up = g_hud_up.load();
   const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
   lines.push_back({"io.github.dx12-metal.mfx", "MetalFX", upscaling ? "Temporal" : "Off"});
