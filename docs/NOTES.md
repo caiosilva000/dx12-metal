@@ -2266,3 +2266,33 @@ Runs: same save, Apple vendor, Nanite emulated, load + 2 min of camera turns (`k
     pointer: the memory at it begins with a vtable (`0x146E6CF98`). So the list being read was
     already freed and reused;
   - the `FResources` behind it (`rsi`) was mostly zeros.
+- **The bad request, caught** (`D3D12MTL_NANITE_CHECK=1 D3D12MTL_NANITE_MGR=1494d3968`: the
+  streaming manager's address from the crash registers; the exe has no ASLR). Each request is checked
+  against the game's resource table, read with `vm_read_overwrite`. In 2 of 8 runs exactly one
+  request in a readback was out of range, and both runs crashed right after:
+  - `{id 0x2f, page 120, 6 pages}` for a resource of 16 pages;
+  - `{id 0xf0, page 45, 6 pages}` for a resource of 2 pages. Its neighbour is a valid
+    `{0xf0, page 1}`, and no other request in the buffer has the same page field, so this is not
+    two lanes sharing a slot.
+- How Unreal makes IDs (disassembly at `+0x3B7ED21`): `RuntimeResourceID = generation8 << 17 | slot`.
+  The 8-bit generation is bumped on every allocation of the slot. Both bad requests have
+  generation 0, so the resource is new and its ID is not a recycled one.
+- So the GPU computed page ranges for a freshly added resource from hierarchy data that is not
+  its own. That points to the range's previous owner, or to an upload that had not landed yet.
+- `tests/m4_waveappend`: Unreal's wave-aggregated append (`WaveInterlockedAddScalar_`) in
+  divergent loops gives every record its own slot here (8 frames × ~600k records), so the
+  translation of the wave ops is not the cause.
+- **The fix (on by default for this build of the game):** d3d12.so filters Nanite's request
+  readbacks before the game may read them. Requests whose page range is outside their resource
+  get the ID `~0`, which Unreal itself skips.
+  - It turns on only when the game's code matches: 22 bytes at `0x143B7FE08` (the start of the
+    request processing). The manager is then at `0x1494D3968`. Any other build leaves it off.
+  - Ordering: each copy into a CPU-visible buffer is noted. While such a copy is unfiltered, the
+    queue's fence signals go through a private event: the queue signals it after all earlier work,
+    and a listener (QoS user-interactive) filters the finished readbacks, then sets the game's
+    fence from the CPU. Later signals follow the same path until it drains, so none overtakes it.
+  - Cost: the first version read the game's table with ~4 `vm_read` calls per request
+    (~9000 requests a frame), which took the busy view from 13.9 to 10.4 fps. One read of the
+    table per scan plus a per-resource cache brought it back (14.0 fps).
+  - `D3D12MTL_NANITE_FIX=0` turns it off. `D3D12MTL_NANITE_MGR=<hex>` names a manager by hand for
+    another build.

@@ -337,27 +337,11 @@ All numbers are from Expedition 33 on the M1 Pro (16 GB), Low preset, 1728×1117
 upscaling from 59 %. They come from `D3D12MTL_PROFILE_MS` (GPU time per submit), the Metal HUD and
 `ioreg` GPU utilisation.
 
-### A light view (~28 ms per frame, ~36 fps), GPU 100 % busy, CPU ~3.4 of 10 cores
+Each bar is one frame of GPU time; the colours are the passes, with their milliseconds and share
+(chart: `tools/gpu_time_chart.py`). The GPU is 100 % busy and the CPU uses ~3.4 of 10 cores. The
+busy view is bound by geometry.
 
-```mermaid
-pie showData title GPU time per frame, light view (ms)
-  "Base pass (G-buffer)" : 11.5
-  "Translucency, scene-colour copies" : 3.8
-  "Depth pre-pass" : 3.5
-  "Translucency lighting volume" : 3.0
-  "Lighting channels, stencil copies" : 2.5
-  "Screen-space GI" : 2.5
-  "Shadows, post, MetalFX, rest" : 1.2
-```
-
-### The busy view (~77 ms per frame, ~13 fps): geometry
-
-```mermaid
-pie showData title GPU time per frame, busy greenhouse view (ms)
-  "Base-pass submits (2,100-2,700 draws each)" : 46.4
-  "Translucency, lighting volume" : 6.5
-  "Everything else" : 24
-```
+![GPU time per frame](docs/img/gpu_time.svg)
 
 ### Bottlenecks
 

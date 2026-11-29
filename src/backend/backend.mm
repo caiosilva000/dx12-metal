@@ -436,7 +436,12 @@ int nanite_check_mode() {
   static const int m = getenv("D3D12MTL_NANITE_CHECK") ? std::max(1, atoi(getenv("D3D12MTL_NANITE_CHECK"))) : 0;
   return m;
 }
-bool nanite_check() { return nanite_check_mode() != 0; }
+uint64_t nanite_mgr();
+// Scan readbacks: asked for (D3D12MTL_NANITE_CHECK), or for a game with a known Nanite fix.
+bool nanite_check() {
+  static const bool on = nanite_check_mode() != 0 || nanite_mgr() != 0;
+  return on;
+}
 struct NaniteCopy { Queue *q; uint64_t submit; id<MTLBuffer> buf; const uint8_t *contents; uint64_t offset, size; };
 std::mutex &nanite_lock = *new std::mutex;
 std::vector<NaniteCopy> &nanite_copies = *new std::vector<NaniteCopy>;
@@ -456,31 +461,87 @@ template <class T> bool peek_mem(uint64_t addr, T *out) {
   return addr && vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(T), (vm_address_t)out, &got) == KERN_SUCCESS &&
          got == sizeof(T);
 }
+// Games whose Nanite streaming manager we know (address of the global object, and code bytes that must
+// match, so another build of the game leaves the fix off). Expedition 33: the request processing at
+// 0x143B7FE00 starts "mov rdx, [rcx+0x540]; mov rbp, rcx; mov ecx, 0x3FFFF; cmp [rdx], ecx; cmovb ecx,
+// [rdx]; test ecx, ecx" (the mapped readback, the request count clamp).
+struct NaniteProfile { const char *game; uint64_t code; uint8_t bytes[22]; uint64_t mgr; };
+const NaniteProfile kNaniteProfiles[] = {
+    {"Clair Obscur: Expedition 33 (Steam build of 2026-11)", 0x143b7fe08,
+     {0x48, 0x8b, 0x91, 0x40, 0x05, 0x00, 0x00, 0x48, 0x8b, 0xe9, 0xb9, 0xff, 0xff, 0x03, 0x00, 0x39, 0x0a, 0x0f, 0x42, 0x0a, 0x85, 0xc9},
+     0x1494d3968},
+};
+// D3D12MTL_NANITE_MGR=<hex> names the manager by hand; D3D12MTL_NANITE_FIX=0 turns the known-game fix off.
 uint64_t nanite_mgr() {
-  static const uint64_t a = getenv("D3D12MTL_NANITE_MGR") ? strtoull(getenv("D3D12MTL_NANITE_MGR"), nullptr, 16) : 0;
+  static const uint64_t a = [] {
+    if (const char *e = getenv("D3D12MTL_NANITE_MGR")) return (uint64_t)strtoull(e, nullptr, 16);
+    if (const char *e = getenv("D3D12MTL_NANITE_FIX"); e && e[0] == '0') return (uint64_t)0;
+    for (const NaniteProfile &p : kNaniteProfiles) {
+      uint8_t got[sizeof(p.bytes)];
+      vm_size_t n = 0;
+      if (vm_read_overwrite(mach_task_self(), (vm_address_t)p.code, sizeof(got), (vm_address_t)got, &n) != KERN_SUCCESS ||
+          n != sizeof(got) || memcmp(got, p.bytes, sizeof(got)))
+        continue;
+      BLOG("Nanite request filter on for %s: out-of-range page requests are dropped before the game reads them", p.game);
+      return p.mgr;
+    }
+    return (uint64_t)0;
+  }();
   return a;
 }
-// Page count of a resource, or -1 when the request's ID names none (stale), -2 when unreadable.
-int64_t nanite_pages(uint32_t id) {
-  uint64_t mgr = nanite_mgr(), table = 0;
-  uint32_t n = 0;
-  if (!peek_mem(mgr + 0x10, &table) || !peek_mem(mgr + 0x18, &n)) return -2;
-  uint32_t slot = id & 0x1ffff;
-  if (slot >= n) return -1;
-  struct { uint64_t res; uint32_t id, base; } e;
-  if (!peek_mem(table + slot * 24ull, &e)) return -2;
-  if (e.id != id || !e.res) return -1;
-  uint32_t pages = 0;
-  if (!peek_mem(e.res + 0x70, &pages)) return -2;
-  return pages;
+// The game's resource table, read once per scan (one vm_read for the table, one per resource seen):
+// a read per request cost ~20 ms a frame on the path of the game's fences.
+struct NaniteTable {
+  struct Entry { uint64_t res; uint32_t id, base; uint64_t more; }; // 24 bytes, as the game's
+  static_assert(sizeof(Entry) == 24, "the game's resource table entry");
+  std::vector<Entry> entries;
+  std::unordered_map<uint32_t, int64_t> pages;
+  bool ok = false;
+  void load() {
+    entries.clear();
+    pages.clear();
+    uint64_t mgr = nanite_mgr(), table = 0;
+    uint32_t n = 0;
+    ok = peek_mem(mgr + 0x10, &table) && peek_mem(mgr + 0x18, &n) && n <= 0x20000;
+    if (!ok || !n) return;
+    entries.resize(n);
+    vm_size_t got = 0;
+    ok = vm_read_overwrite(mach_task_self(), (vm_address_t)table, n * sizeof(Entry), (vm_address_t)entries.data(), &got) ==
+             KERN_SUCCESS && got == n * sizeof(Entry);
+  }
+  // Page count of a resource, or -1 when the request's ID names none (stale), -2 when unreadable.
+  int64_t page_count(uint32_t id) {
+    if (!ok) return -2;
+    uint32_t slot = id & 0x1ffff;
+    if (slot >= entries.size()) return -1;
+    const Entry &e = entries[slot];
+    if (e.id != id || !e.res) return -1;
+    auto it = pages.find(id);
+    if (it != pages.end()) return it->second;
+    uint32_t n = 0;
+    int64_t r = peek_mem(e.res + 0x70, &n) ? (int64_t)n : -2;
+    pages[id] = r;
+    return r;
+  }
+};
+NaniteTable &nanite_table = *new NaniteTable; // under nanite_lock
+int64_t nanite_pages(uint32_t id) { return nanite_table.page_count(id); }
+
+// A readback copy of this queue's that has been submitted but not filtered yet.
+bool nanite_pending(Queue *q) {
+  std::lock_guard<std::mutex> g(nanite_lock);
+  for (const NaniteCopy &c : nanite_copies)
+    if (c.q == q && c.submit <= q->submits) return true;
+  return false;
 }
 
 void nanite_scan_done() {
   std::lock_guard<std::mutex> g(nanite_lock);
-  static uint64_t scans, bad_total;
+  static uint64_t scans, bad_total, defused_total;
   for (size_t i = 0; i < nanite_copies.size();) {
     NaniteCopy &c = nanite_copies[i];
     if (c.q->timeline.signaledValue < c.submit) { i++; continue; }
+    if (nanite_mgr()) nanite_table.load();
     const uint32_t *w = (const uint32_t *)(c.contents + c.offset);
     uint32_t count = nanite_check_mode() == 2 ? 0 : std::min<uint32_t>(w[0], (uint32_t)(c.size / 12) - 1);
     uint32_t bad = 0, zero_pages = 0, stale = 0, same = 0;
@@ -513,6 +574,8 @@ void nanite_scan_done() {
                  nanite_mgr() ? (long long)nanite_pages(f[0]) : -3ll);
         }
         bad++;
+        // Defuse it: Unreal skips requests whose resource ID is ~0 (its own "no request" value).
+        if (pages >= 0) const_cast<uint32_t *>(e)[0] = 0xffffffffu, defused_total++;
       }
     }
     pv.assign(w, w + 3 * (size_t)(count + 1));
@@ -2683,7 +2746,41 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   note_sync(q, a->event, a->value, false);
-  [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  if (nanite_mgr()) {
+    struct Priv { id<MTLSharedEvent> ev; uint64_t n; std::atomic<int> inflight{0}; };
+    static std::map<Queue *, Priv> &privs = *new std::map<Queue *, Priv>;
+    static std::mutex &privs_lock = *new std::mutex;
+    Priv *pv;
+    {
+      std::lock_guard<std::mutex> g2(privs_lock);
+      pv = &privs[q];
+    }
+    // Deferred only after a request readback (about once a frame) and while such a deferred signal
+    // is still on its way, so that a later direct signal cannot overtake it.
+    if (pv->inflight.load() == 0 && !nanite_pending(q)) {
+      [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+      if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
+      return D3DMTL_OK;
+    }
+    // The Nanite fix: the game must not see this fence before its request readbacks are filtered.
+    // The queue signals a private event after all earlier work (its waits included); a listener
+    // filters the finished readbacks and then signals the game's fence from the CPU.
+    static MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
+        initWithDispatchQueue:dispatch_queue_create("d3d12mtl.nanite",
+                                                    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))];
+    if (!pv->ev) pv->ev = [q->device->mtl newSharedEvent];
+    pv->inflight++;
+    const uint64_t n = ++pv->n, v = a->value;
+    id<MTLSharedEvent> game = borrow<id<MTLSharedEvent>>(a->event);
+    [q->mtl signalEvent:pv->ev value:n];
+    [pv->ev notifyListener:listener atValue:n block:^(id<MTLSharedEvent>, uint64_t) {
+      nanite_scan_done();
+      if (game.signaledValue < v) game.signaledValue = v;
+      pv->inflight--;
+    }];
+  } else {
+    [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+  }
   if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
   return D3DMTL_OK;
 }
