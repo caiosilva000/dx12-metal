@@ -684,37 +684,40 @@ struct HudLine {
 };
 constexpr uint32_t kHudGreen = 0xFF59C734u, kHudRed = 0xFF3A45FFu, kHudOrange = 0xFF0A9FFFu;
 
-// Shows `lines` in this order: lines that are gone are removed, new ones inserted after their
-// predecessor, values and colours updated.
+// Shows `lines` in this order: from the first line that differs (by key), the old ones are removed
+// and the rest inserted again. The HUD refuses an identifier it had before, so re-inserted lines get
+// a fresh identifier (key + "#" + a counter).
 void hud_set_lines(const std::vector<HudLine> &lines) {
   @autoreleasepool {
-    NSMutableArray<NSString *> *want = [NSMutableArray array];
-    for (auto &l : lines) [want addObject:[NSString stringWithUTF8String:l.key]];
-    // Remove lines no longer wanted (and everything after the first mismatch, to keep the order).
-    NSUInteger keep = 0;
-    while (keep < hud.keys.count && keep < want.count && [hud.keys[keep] isEqualToString:want[keep]]) keep++;
+    static std::vector<std::string> &bases = *new std::vector<std::string>;
+    static uint64_t generation = 0;
+    size_t keep = 0;
+    while (keep < bases.size() && keep < lines.size() && bases[keep] == lines[keep].key) keep++;
     while (hud.keys.count > keep) {
       if ([hud.service respondsToSelector:@selector(remove:)])
         ((void (*)(id, SEL, id))objc_msgSend)(hud.service, @selector(remove:), hud.keys.lastObject);
       [hud.keys removeLastObject];
+      bases.pop_back();
     }
-    for (NSUInteger i = hud.keys.count; i < lines.size(); i++) {
-      // The first line goes after the HUD's own "Frame Interval" line, in its section (anchored on a key
-      // the HUD does not have, the lines get a "Custom Metrics" section). D3D12MTL_HUD_AFTER changes it.
+    for (size_t i = hud.keys.count; i < lines.size(); i++) {
+      // The first line goes after the HUD's own "Frame Interval" line (the lines still get Apple's
+      // "Custom Metrics" title). D3D12MTL_HUD_AFTER changes the anchor.
       static NSString *anchor = getenv("D3D12MTL_HUD_AFTER") ? [NSString stringWithUTF8String:getenv("D3D12MTL_HUD_AFTER")]
                                                              : @"com.apple.hud-stat.present-interval";
       NSString *prev = i ? hud.keys[i - 1] : anchor;
+      NSString *key = [NSString stringWithFormat:@"%s#%llu", lines[i].key, (unsigned long long)generation++];
       NSString *name = [NSString stringWithUTF8String:lines[i].name.c_str()];
       BOOL ok;
       if (hud.modern)
         ok = ((BOOL (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
-            hud.service, @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:), want[i], prev, name, @"",
+            hud.service, @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:), key, prev, name, @"",
             UINT32_MAX, lines[i].value_color, 1u, 0ull);
       else
-        ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(addLabel:after:), want[i], prev);
+        ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(hud.service, @selector(addLabel:after:), key, prev);
       static int logged;
-      if (logged++ < 8) BLOG("HUD lines: \"%s\" added: %s", lines[i].name.c_str(), ok ? "yes" : "no");
-      [hud.keys addObject:want[i]];
+      if (logged++ < 24 || !ok) BLOG("HUD lines: \"%s\" added: %s", lines[i].name.c_str(), ok ? "yes" : "no");
+      [hud.keys addObject:key];
+      bases.push_back(lines[i].key);
     }
     const bool colors = hud.modern && [hud.service respondsToSelector:@selector(updateMetricColor:nameColor:valueColor:)];
     const bool names = hud.modern && [hud.service respondsToSelector:@selector(updateMetricName:name:)];
@@ -758,6 +761,7 @@ void hud_tick(SwapChain *S, bool generated) {
   snprintf(b, sizeof(b), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
   lines.push_back({"io.github.dx12-metal.api", "D3D12 -> Metal 4", b, compiling ? kHudOrange : UINT32_MAX});
   // FEX: time spent translating x86 code to ARM, per second.
+  // (Lines keep their place from the first refresh: "-" until there is a value.)
   FexStats fx;
   if (fex_read(&fx)) {
     if (hud.fex_have_last) {
@@ -765,7 +769,8 @@ void hud_tick(SwapChain *S, bool generated) {
                                 ? (fx.jit_cycles - hud.fex_last.jit_cycles) * 1000.0 / (double)cycle_frequency() / dt : 0;
       snprintf(b, sizeof(b), "%.0f ms/s", jit_ms);
       lines.push_back({"io.github.dx12-metal.fex", "FEX", b, jit_ms > 50 ? kHudOrange : UINT32_MAX});
-    }
+    } else
+      lines.push_back({"io.github.dx12-metal.fex", "FEX", "-"});
     hud.fex_last = fx;
     hud.fex_have_last = true;
   }
@@ -778,7 +783,8 @@ void hud_tick(SwapChain *S, bool generated) {
       const double pct = (cpu_s - hud.cpu_last) / dt / cores * 100.0;
       snprintf(b, sizeof(b), "%.0f%%", std::max(0.0, pct));
       lines.push_back({"io.github.dx12-metal.cpu", "CPU usage", b, pct > 90 ? kHudOrange : UINT32_MAX});
-    }
+    } else
+      lines.push_back({"io.github.dx12-metal.cpu", "CPU usage", "-"});
     hud.cpu_last = cpu_s;
   }
   // GPU work per real frame and the GPU's busy share.

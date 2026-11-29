@@ -2836,3 +2836,10 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     - `MTL_HUD_ELEMENTS` (e.g. `device,memory,fps,gputime,frameinterval,frameintervalgraph,thermal,client`);
     - `MTL_HUD_HIDE_GPTK_METRICS`, `MTL_HUD_ALIGNMENT`, `MTL_HUD_SCALE`, `MTL_HUD_OPACITY`.
   - "CPU usage" and "GPU usage" are now next to each other; draws/dispatches follow.
+- Bug from the user's photo: GPU usage, Per frame, MetalFX and the upscale mode lines were missing.
+  - Cause: on the first refresh FEX and CPU had no value yet, so their lines did not exist. When
+    they appeared in the middle, the later lines were removed and inserted again under the same
+    identifiers, and the HUD refuses an identifier it had before.
+  - Fix: FEX and CPU are there from the first refresh ("-"). A re-inserted line gets a fresh
+    identifier (`key#n`).
+  - The same E33 log shows DLSS frame generation at 23 -> 46 fps.
