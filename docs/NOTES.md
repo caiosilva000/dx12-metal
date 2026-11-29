@@ -2532,3 +2532,33 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Not the layer's calls, then. Most likely an alignment or heap-type condition inside that
   first-fit. Next step: break on `+0x20A70D0` with the request in the registers (a breakpoint
   through the crash handler's vectored exception, or `int3` patching) to see which request fails.
+
+## 2026-11-29: the transient allocator crash found and fixed: MTLHeaps were not 64 KB-aligned
+
+- **Probe** (`D3D12MTL_PROBE_E33_TRANSIENT=1`, `src/dxgi/probe_transient.hpp`, Expedition 33's build
+  only, checked byte for byte):
+  - The call at `+0x29F6CF4` is redirected to a 135-byte x86-64 wrapper. dxgi.dll is ARM64X, so
+    the wrapper is machine code copied next to the game, and FEX runs it.
+  - The wrapper records the arguments, calls Unreal's transient heap allocator, and on null calls
+    an ARM64EC logger through its entry thunk.
+- **The failing request**: 128 MB with 64 KB alignment, into an *empty* 128 MB heap.
+  - Unreal's first fit aligns the absolute address (heap base + offset).
+  - The heap's base, the whole-heap placed buffer, was `0x161D918000`, which is 32 KB past a
+    64 KB boundary.
+  - 32 KB of padding plus 128 MB did not fit, so the allocator returned null.
+  - In a fresh test process MTLHeaps happened to start 64 KB-aligned (`0x1500000000`); in the game
+    they did not.
+- **Fix** (backend `heap_create`): each MTLHeap is 64 KB larger. A probe buffer reads its base,
+  and every placed buffer or texture goes `pad = (-base) mod 64 KB` further in, so D3D12 offset 0
+  is 64 KB-aligned as on Windows. `tests/m4_heapalias` part 4: whole-heap buffers in 6 heaps,
+  created between odd-sized buffers, are all 64 KB-aligned.
+- **Expedition 33** with `D3D12MTL_HEAP_ALIAS=1` and the transient allocator on, busy view, 2 min of
+  turns:
+  - **plays, correct picture, no crash**;
+  - 12.08 fps and GPU 84 % busy, the same as without;
+  - Metal 4.55 GB against 4.06 GB, footprint 11.3 GB against 9.7 GB (Unreal keeps 128 MB heaps
+    cached);
+  - 40,620 pages swapped out during the run.
+  - A run with the probe installed showed 7.8 fps (the wrapper on every allocation): ignore it.
+- So the transient allocator works now but gains nothing here and costs memory on a 16 GB Mac.
+  `-dxm-transient` stays opt-in.

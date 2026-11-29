@@ -5,6 +5,7 @@
 //  2. Two textures with the same description at the same offset share memory: a clear of one is
 //     what the other reads.
 //  3. A texture placed after them, at the offset GetResourceAllocationInfo gives, does not disturb them.
+//  4. Offset 0 of a heap is 64 KB-aligned in GPU address space (Unreal's transient allocator needs it).
 #include "test_common.hpp"
 
 #include <cstring>
@@ -120,6 +121,28 @@ int main() {
   trb->Unmap(0, nullptr);
   CHECK(badpx == 0, "a texture reads the clear of its alias at the same offset, and the next texture did not "
         "overwrite it (%u of %u pixels wrong)", badpx, W * H);
+
+  // 4. Offset 0 of a heap is 64 KB-aligned in GPU address space, as in D3D12 (Unreal's transient
+  // allocator aligns heap address + offset; an MTLHeap can start 32 KB-aligned). Odd-sized buffers
+  // first, so the heaps do not happen to start aligned.
+  ID3D12Resource *odd[6];
+  uint32_t misaligned = 0;
+  for (int i = 0; i < 6; i++) {
+    odd[i] = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 4096 * (2 * i + 3), D3D12_RESOURCE_STATE_COMMON);
+    D3D12_HEAP_DESC hd2 = hd;
+    hd2.SizeInBytes = (UINT64)(i + 1) * MB;
+    ID3D12Heap *h2 = nullptr;
+    HR(g.dev->CreateHeap(&hd2, __uuidof(ID3D12Heap), (void **)&h2));
+    D3D12_RESOURCE_DESC whole = bd;
+    whole.Width = hd2.SizeInBytes; // a buffer over the whole heap, as Unreal places one
+    ID3D12Resource *w = nullptr;
+    HR(g.dev->CreatePlacedResource(h2, 0, &whole, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void **)&w));
+    if (!w || w->GetGPUVirtualAddress() % 65536) misaligned++;
+    if (w) w->Release();
+    h2->Release();
+  }
+  for (auto *o : odd) o->Release();
+  CHECK(misaligned == 0, "a whole-heap buffer at offset 0 is 64 KB-aligned in 6 heaps (%u not)", misaligned);
 
   trb->Release();
   rtvs->Release();

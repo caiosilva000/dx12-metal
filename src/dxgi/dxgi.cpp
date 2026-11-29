@@ -9,6 +9,7 @@
 #include "dxgi_common.hpp"
 #include "ngx_trust.hpp"
 #include "crash_info.hpp"
+#include "probe_transient.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -484,6 +485,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     DisableThreadLibraryCalls(instance);
     ngx_trust_patch(false);
     crash_info::install();
+    probe_transient::install(); // D3D12MTL_PROBE_E33_TRANSIENT=1 only (debugging)
   }
   return TRUE;
 }

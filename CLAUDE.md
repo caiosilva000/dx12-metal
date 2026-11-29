@@ -162,8 +162,8 @@ Flags (after `%command%` in Steam Launch Options):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
 2. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
-3. Transient allocator with MTLHeap aliasing (`D3D12MTL_HEAP_ALIAS`, works for normal placed
-   resources): E33 crashes while loading when Unreal's transient allocation returns null.
+3. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
+   64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
 4. Encode Metal in parallel at `Close()` (CPU-bound scenes, FG headroom; E33 is GPU-bound on M1).
 5. Store DontCare: no safe case without discard hints; with the transient allocator Unreal sends
    DiscardResource, which could become DontCare.

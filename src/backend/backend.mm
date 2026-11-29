@@ -2939,15 +2939,39 @@ void placed_fallback(const char *what, uint64_t size, uint64_t offset, uint64_t 
 
 // ID3D12Heap -> MTLHeap of placement type: placed resources go to their D3D12 offsets and alias as
 // in D3D12. Untracked: our barriers order the GPU work. The heap is resident as a whole.
+// D3D12 heaps start 64 KB-aligned in GPU address space (Unreal's transient allocator aligns absolute
+// addresses: heap address + offset). An MTLHeap may start only 16/32 KB-aligned (Expedition 33:
+// ...918000), and a 128 MB request then did not fit its fresh 128 MB heap (+32 KB of padding): the
+// allocator returned null and the game crashed. So every heap gets 64 KB more, and placed resources
+// go `pad` bytes further in, so that D3D12 offset 0 is 64 KB-aligned.
+std::mutex &heap_pad_lock = *new std::mutex;
+std::unordered_map<void *, uint64_t> &heap_pads = *new std::unordered_map<void *, uint64_t>;
+uint64_t heap_pad(id<MTLHeap> h) {
+  std::lock_guard<std::mutex> g(heap_pad_lock);
+  auto it = heap_pads.find((__bridge void *)h);
+  return it == heap_pads.end() ? 0 : it->second;
+}
+
 uint32_t heap_create(d3dmtl_heap_create *a) {
   Device *d = dev(a->device);
   MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
   hd.type = MTLHeapTypePlacement;
-  hd.size = a->size;
+  hd.size = a->size + 65536;
   hd.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
   id<MTLHeap> h = [d->mtl newHeapWithDescriptor:hd];
   if (!h) return D3DMTL_E_OUTOFMEMORY;
+  uint64_t pad = 0;
+  {
+    MTLResourceOptions o = (hd.storageMode == MTLStorageModeShared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate) |
+                           MTLResourceHazardTrackingModeUntracked;
+    id<MTLBuffer> probe = [h newBufferWithLength:256 options:o offset:0];
+    if (probe) pad = (65536 - probe.gpuAddress % 65536) % 65536;
+  }
+  {
+    std::lock_guard<std::mutex> g(heap_pad_lock);
+    heap_pads[(__bridge void *)h] = pad;
+  }
   d->add(h);
   a->heap = retain(h);
   return D3DMTL_OK;
@@ -2962,7 +2986,7 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
   if (a->heap) { // a placed resource: in the heap at its offset (its memory may alias other resources')
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
     if (heap.storageMode == ((opts & MTLResourceStorageModeShared) ? MTLStorageModeShared : MTLStorageModePrivate))
-      b = [heap newBufferWithLength:a->size options:opts offset:a->heap_offset];
+      b = [heap newBufferWithLength:a->size options:opts offset:a->heap_offset + heap_pad(heap)];
     if (b) a->placed = 1;
     else placed_fallback("buffer", a->size, a->heap_offset, heap.size);
   }
@@ -3065,7 +3089,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   a->placed = 0;
   if (in_heap) {
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
-    if (heap.storageMode == td.storageMode) t = [heap newTextureWithDescriptor:td offset:a->heap_offset];
+    if (heap.storageMode == td.storageMode) t = [heap newTextureWithDescriptor:td offset:a->heap_offset + heap_pad(heap)];
     if (t) {
       a->placed = 1;
       a->resource_id = t.gpuResourceID._impl;

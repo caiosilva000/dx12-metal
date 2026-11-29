@@ -20,8 +20,8 @@ verb=${1:-}; shift || true
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
-#   -dxm-transient                       experimental: UE's transient allocator on, placed resources
-#                                        aliasing in MTLHeaps (D3D12MTL_HEAP_ALIAS)
+#   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
+#                                        MTLHeaps (D3D12MTL_HEAP_ALIAS): same fps, more memory (E33)
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
 #   -dxm-ssgi-voxel                      experimental voxel GI in place of UE5's SSGI
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
