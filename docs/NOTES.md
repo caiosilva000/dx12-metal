@@ -2947,3 +2947,7 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - An indirect draw that begins a render pass now begins it first, its pre-pass hoisted with the
   pass's others (`D3D12MTL_EI_HOIST_FIRST`, default 1; it had an encoder of its own, ~100 a frame in
   some views): 24.99 -> 25.24 fps (+1 %, every window higher).
+- Pass profile with op tags (E33, after the batching, 24 fps with the profile on): HWRasterize 2.8 ms
+  (x2), base pass 2.7, ReflectionTemporalReprojection 2.3, MetalFX upscale 1.7, the batched indirect
+  dispatch run 1.7 (was 7.7), Lumen scene lighting 0.8, Nanite RasterBinBuild 0.8, FILL_U64 alone
+  0.6 ms in 12 encoders. Flat: no single pass left worth a large fix on our side.

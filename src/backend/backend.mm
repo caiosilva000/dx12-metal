@@ -659,6 +659,7 @@ public:
   // indices go to the next commit on this thread (pass_profile_take).
   const bool tsprof_ = pass_profile_on(nullptr);
   std::string ts_what_;
+  uint64_t ts_ops_ = 0; // command ops replayed while this encoder was open
   void ts_mark(const std::string &label) {
     Queue *q = queue_;
     if (q->ts_failed) return;
@@ -771,6 +772,7 @@ public:
       next_ = p + h->size;
       end_ = end;
       cur_op_ = h->op;
+      if (tsprof_ && h->op < 64) ts_ops_ |= 1ull << h->op;
       dispatch(h);
       p += h->size;
       if (chunk_us >= 0 && kind_ == Kind::None && sum_->encoders != chunk_encoders) {
@@ -2591,9 +2593,16 @@ private:
     if (kind_ == Kind::Render) [render_ endEncoding];
     if (tsprof_ && kind_ != Kind::None) {
       const Pipeline *ps = kind_ == Kind::Compute ? cmp_.pso : gfx_.pso;
-      ts_mark(std::string(kind_ == Kind::Compute ? "C #" : "R #") + std::to_string(ps ? ps->id : 0) + " " + (ps ? ps->name.substr(0, 40) : "") + ts_what_);
+      std::string ops;
+      for (int b = 0; b < 64; b++)
+        if (ts_ops_ & (1ull << b) && b != D3DMTL_CMD_BARRIER && b != D3DMTL_CMD_SET_COMPUTE_PSO && b != D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS &&
+            b != D3DMTL_CMD_SET_DESCRIPTOR_HEAPS && b != D3DMTL_CMD_SET_ROOT_ARGS && b != D3DMTL_CMD_SET_PSO)
+          ops += (ops.empty() ? " ops " : ",") + std::to_string(b);
+      ts_mark(std::string(kind_ == Kind::Compute ? "C #" : "R #") + std::to_string(ps ? ps->id : 0) + " " + (ps ? ps->name.substr(0, 40) : "") + ts_what_ +
+              (kind_ == Kind::Compute ? ops : ""));
     }
     ts_what_.clear();
+    ts_ops_ = 0;
     continuing_pass_ = false;
     if (kind_ == Kind::Render && profile_on()) {
       for (void *t : cur_att_) stored_[t] = work_stamp_;

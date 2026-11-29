@@ -138,6 +138,9 @@ Flags (after `%command%` in Steam Launch Options):
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
+- **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**
+  19.3 → 25.2 fps after batching indirect dispatch pre-passes; with DLSS-G 17.9 → 22.0 real (~44 shown).
+  GPU ~25.5 ms of encoders a frame, flat (pass profile); idle ~20 %, mostly the game's CPU work.
 - **Light views:** 35–40 fps. **Busy greenhouse view:** ~13 fps, GPU-bound on geometry (Nanite
   fallback meshes).
 - **Load:** GPU 100 %, CPU ~3.4 of 10 cores. Clocks are not lowered by the translation layers.
@@ -177,7 +180,10 @@ Flags (after `%command%` in Steam Launch Options):
 - DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
-1. GPU idle ~13 ms/frame in E33: the game's CPU work between its ~18 fence waits a frame, plus our encoding at
+1. Use the pass profile (`D3D12MTL_PASS_PROFILE=1`) to pick GPU targets: HWRasterize (Nanite HW raster,
+   ~2.8 ms), base pass 2.7, ReflectionTemporalReprojection 2.3, the batched indirect run 1.7, MetalFX 1.7,
+   FILL_U64 (atomic64 emulation clears) 0.6 ms in 12.
+   GPU idle ~13 ms/frame in E33 (before the +29 %): the game's CPU work between its ~18 fence waits a frame, plus our encoding at
    ExecuteCommandLists (6.9 ms/frame on its submit thread). Fence wake-ups are fast (~0.1 ms, measured, not worth
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
