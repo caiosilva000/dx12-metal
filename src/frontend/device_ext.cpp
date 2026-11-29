@@ -51,6 +51,9 @@ Heap::~Heap() {
 }
 
 HRESULT Heap::init() {
+  if (getenv_any("D3D12MTL_TRACE_PLACED"))
+    D3D12MTL_ERR("heap %p: %llu bytes, type %u, flags %#x, alignment %llu", (void *)this, (unsigned long long)desc_.SizeInBytes,
+                 desc_.Properties.Type, (unsigned)desc_.Flags, (unsigned long long)desc_.Alignment);
   if (!heap_alias()) return S_OK;
   const D3D12_HEAP_PROPERTIES &p = desc_.Properties;
   bool cpu_visible = p.Type == D3D12_HEAP_TYPE_UPLOAD || p.Type == D3D12_HEAP_TYPE_READBACK ||
@@ -88,6 +91,8 @@ HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource(ID3D12Heap *heap, UINT64 
                                                        REFIID riid, void **ppv) {
   if (!heap || !desc) return E_INVALIDARG;
   Heap *h = static_cast<Heap *>(heap);
+  // D3D12MTL_TRACE_PLACED=1 (debugging): every placed resource, its heap and the result.
+  static const bool trace = getenv_any("D3D12MTL_TRACE_PLACED") != nullptr;
   static bool once;
   if (!once) {
     once = true;
@@ -96,7 +101,13 @@ HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource(ID3D12Heap *heap, UINT64 
   const D3D12_HEAP_DESC &hd = h->desc();
   Placement place;
   if (h->mtl_heap()) place = {h->mtl_heap(), offset, heap};
-  return create_object<Resource>(riid, ppv, this, hd.Properties, hd.Flags, *desc, place);
+  HRESULT hr = create_object<Resource>(riid, ppv, this, hd.Properties, hd.Flags, *desc, place);
+  if (trace)
+    D3D12MTL_ERR("placed: heap %p (%llu bytes, flags %#x) offset %llu: dim %u %llux%ux%u fmt %u mips %u flags %#x -> %#lx",
+                 (void *)heap, (unsigned long long)hd.SizeInBytes, (unsigned)hd.Flags, (unsigned long long)offset, desc->Dimension,
+                 (unsigned long long)desc->Width, desc->Height, desc->DepthOrArraySize, desc->Format, desc->MipLevels,
+                 (unsigned)desc->Flags, (unsigned long)hr);
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource1(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC1 *desc,
@@ -156,6 +167,11 @@ D3D12_RESOURCE_ALLOCATION_INFO Device::allocation_info(UINT n, const D3D12_RESOU
       }
     }
     size = align_up(std::max<UINT64>(size, 1), align);
+    static const bool trace = getenv_any("D3D12MTL_TRACE_PLACED") != nullptr;
+    if (trace)
+      D3D12MTL_ERR("allocation info: dim %u %llux%ux%u fmt %u mips %u flags %#x align %llu -> %llu bytes, alignment %llu", d.Dimension,
+                   (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.Format, d.MipLevels, (unsigned)d.Flags,
+                   (unsigned long long)d.Alignment, (unsigned long long)size, (unsigned long long)align);
     UINT64 offset = align_up(total.SizeInBytes, align);
     if (each) each[i] = {offset, align, size};
     total.SizeInBytes = offset + size;

@@ -2513,3 +2513,22 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
   - `tests/m4_bindless`: 300,001 descriptors. 65,536 threads read one-element SRVs spread over the
     whole heap, through an unbounded range with `NonUniformResourceIndex` and through SM 6.6
     `ResourceDescriptorHeap[]`: 0 wrong in both.
+
+## 2026-11-29: the transient allocator crash, narrowed (not fixed)
+
+`D3D12MTL_TRACE_PLACED=1` (new) logs every CreateHeap, CreatePlacedResource and
+GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocator on:
+- 13 heaps (2 × 128 MB with flags 0x1000 = all resource types, 2 × 32 MB buffers-only,
+  9 × 64 MB non-RT textures), and 561 placed resources. **Every placed resource succeeded**,
+  including the 128 MB placed buffer Unreal puts over a whole heap.
+- No fallback to separate memory. Metal's texture sizes match D3D12's (1728×1120 RGBA16F UAV:
+  15,532,032 bytes, alignment 64 KB).
+- The null comes from Unreal's own transient heap allocator:
+  - `+0x20A74A0` tries each heap with room (first fit, `+0x20A70D0`).
+  - Otherwise it gets a new heap from `+0x20A6B70`, sized max(minimum, next power of two of the
+    request), and allocates there.
+  - That allocation fails too, so the caller (`+0x29F6C00`, size rounded to 64 KB, alignment
+    64 KB) returns null and `+0x2B56EE6` reads it.
+- Not the layer's calls, then. Most likely an alignment or heap-type condition inside that
+  first-fit. Next step: break on `+0x20A70D0` with the request in the registers (a breakpoint
+  through the crash handler's vectored exception, or `int3` patching) to see which request fails.
