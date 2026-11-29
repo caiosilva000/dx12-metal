@@ -2885,3 +2885,22 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   (signal the game's event from the GPU notification instead of the waiter thread).
 - DLSS-G with TSR stays blocked ("Needs DLSS"). No other source of motion vectors with the
   characters' motion was found; Streamline's lack it.
+
+## 2026-11-30: frame generation and the GPU (Expedition 33, DLSS Performance + DLSS-G, M1 Pro)
+- User report: GPU not at 100 % with frame generation (HUD 89 %). Measured with the same settings:
+  without FG 19.2 fps and the game queue idle 25 %; with FG 16.0 real fps and idle 27 %. FG does not
+  add idle; it adds GPU work.
+- The MetalFX interpolator alone (`fgbench`, 1728x1117 output, 864x559 depth/motion): 7.5 ms on
+  M1 Pro (RGBA16F; 8.0 ms RGB10A2; 8.3 ms with full-size inputs; 5.1 ms at 864x559 output).
+- Removed the copy of the back buffer into DLSSG.OutputInterpolated: Streamline's present of it is
+  dropped (SKIP_ONE), so it is now written only when the prepare is refused. m4_ngx checks OutputReal.
+- Tried: frame generation on its own Metal queue (`D3D12MTL_FG_QUEUE=1`): the game queue copies colour,
+  depth and motion into a 3-slot ring; interpolation, drawable blits and presents run on the FG queue,
+  which waits for the copy with an event (never the other way round; ring reuse is checked on the CPU).
+  Optionally on a worker thread (`D3D12MTL_FG_ASYNC`, default 1 within queue mode), as the game's
+  present thread waited ~11 ms per real frame for drawables. A/B, 2 runs each (real fps):
+  own queue 17.4 / 17.4 vs game queue 17.7 / 18.0; own queue + worker 16.2 / 17.4 vs 16.3 / 17.9.
+  No gain: the FG queue's GPU time went 7.9 ms -> 14-15 ms when it overlaps the game's work (the GPU
+  is shared, not idle), and removing the drawable wait changed nothing (one game-queue run had no
+  wait either at the same fps). Kept as opt-in, off by default; m1c_window now runs 100 frames with FG.
+- The remaining GPU idle is the game's fence round trips (roadmap: faster fence wake-ups).

@@ -227,7 +227,8 @@ int main() {
   // 5. DLSS frame generation as Streamline's sl.dlss_g drives it: the upscaled frame (flat colour)
   // is the back buffer and the UI-less frame; two evaluations. By default the frame is generated at
   // present (a frame generation prepare is recorded; both outputs are the real frame, Streamline's
-  // own present is dropped), so the interpolated output must hold the flat colour.
+  // own present is dropped), so the real output must hold the flat colour. OutputInterpolated is
+  // left alone: its present is dropped (it is written only when the prepare is refused).
   if (hfg) {
     ID3D12Resource *real = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ID3D12Resource *interp = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -250,11 +251,11 @@ int main() {
       Parameter_SetF(fgp, "DLSSG.CameraFOV", 1.0f);
       CHECK(D3D12_EvaluateFeature(g.list, hfg, fgp, nullptr) == kNgxOk, "frame generation evaluate %d", frame);
       if (frame == 1) {
-        D3D12_RESOURCE_BARRIER b = transition(interp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_RESOURCE_BARRIER b = transition(real, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         g.list->ResourceBarrier(1, &b);
         D3D12_TEXTURE_COPY_LOCATION dst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
         dst.PlacedFootprint = fp;
-        D3D12_TEXTURE_COPY_LOCATION src = {interp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        D3D12_TEXTURE_COPY_LOCATION src = {real, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
         g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
       }
       g.submit_and_wait();
@@ -271,7 +272,7 @@ int main() {
     readback->Unmap(0, nullptr);
     bool ok = true;
     for (int c = 0; c < 3; c++) ok = ok && fabsf(fg_px[c] - flat[c]) < 0.08f;
-    CHECK(ok, "interpolated output %.3f %.3f %.3f (expected %.2f %.2f %.2f)", fg_px[0], fg_px[1], fg_px[2], flat[0], flat[1], flat[2]);
+    CHECK(ok, "real output %.3f %.3f %.3f (expected %.2f %.2f %.2f)", fg_px[0], fg_px[1], fg_px[2], flat[0], flat[1], flat[2]);
     CHECK(D3D12_ReleaseFeature(hfg) == kNgxOk, "release frame generation");
     mv->Release();
     interp->Release();

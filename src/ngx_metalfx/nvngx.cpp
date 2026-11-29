@@ -492,8 +492,7 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   // D3D12MTL_DLSSG_MODE=list interpolates here instead.
   static const bool in_list = getenv("D3D12MTL_DLSSG_MODE") && !strcmp(getenv("D3D12MTL_DLSSG_MODE"), "list");
   if (!in_list && !copy_only && depth && mvec) {
-    copy_whole(list, real, bb);
-    copy_whole(list, interp, bb);
+    copy_whole(list, real, bb); // (OutputInterpolated is copied only if the prepare is refused: its present is dropped)
     d3dmtl_metalfx_fg_params fp = {};
     fp.version = D3DMTL_METALFX_VERSION;
     fp.flags = D3DMTL_MFX_FG_ENABLED | D3DMTL_MFX_FG_SKIP_ONE | (reset ? D3DMTL_MFX_RESET : 0) |
@@ -555,6 +554,7 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
       fp.motion = frame_copy(list, mvec, (int)(n & 1), 1);
     }
     const bool ok = list->SetPrivateData(kFgGuid, sizeof(fp), &fp) == S_OK;
+    if (!ok) copy_whole(list, interp, bb); // Streamline presents it then
     if (n < 2 || n % 600 == 0)
       log("frame generation (at present): prepare %s: render %ux%u, mv scale %.1f %.1f, dt %.1f ms, fov %.3f, reset %d", ok ? "ok" : "REFUSED",
           fp.render_w, fp.render_h, fp.mv_scale_x, fp.mv_scale_y, fp.frame_time_ms, fp.fov_y, reset);

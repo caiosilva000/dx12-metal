@@ -6,6 +6,9 @@
 // RENDER_TARGET->PRESENT barrier, ExecuteCommandLists, Present(1, 0).
 //
 // Checks: every Present returns S_OK, GetCurrentBackBufferIndex alternates, frames complete.
+// Frames 100-199 run with MetalFX frame generation (our private FG GUID on the list, zero depth and
+// motion): each presents a generated frame and the real one (with D3D12MTL_FG_QUEUE=1 through the
+// frame generation queue and its worker thread); the last frames are normal again, so the present probe still checks the last.
 // Prints the average frame time (about 16.7 ms on a 60 Hz display with vsync).
 // D3D12MTL_TEST_HOLD_MS=n keeps the last frame on screen for n ms (to look at or screenshot it).
 #include <windows.h>
@@ -19,6 +22,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "../include/d3d12mtl_abi.h"
+#include "../include/d3d12mtl_metalfx.h"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
 
@@ -164,6 +169,22 @@ int main() {
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence));
   UINT64 fence_value = 0;
 
+  // Frame generation inputs: depth and motion at half size, zero (committed resources start zeroed)
+  ID3D12Resource *fg_depth = nullptr, *fg_motion = nullptr;
+  {
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC rd = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W / 2, H / 2, 1, 1, DXGI_FORMAT_D32_FLOAT, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    HR(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&fg_depth));
+    rd.Format = DXGI_FORMAT_R16G16_FLOAT;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    HR(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&fg_motion));
+  }
+  const GUID fg_guid = D3DMTL_METALFX_FG_GUID_INIT;
+  UINT fg_refused = 0;
+
   LARGE_INTEGER freq, t0, t1;
   QueryPerformanceFrequency(&freq);
   QueryPerformanceCounter(&t0);
@@ -196,6 +217,22 @@ int main() {
     list->DrawInstanced(3, 1, 0, 0);
     b = transition(bufs[i], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
     list->ResourceBarrier(1, &b);
+    if (f >= 100 && f < 200) {
+      d3dmtl_metalfx_fg_params fp = {};
+      fp.version = D3DMTL_METALFX_VERSION;
+      fp.flags = D3DMTL_MFX_FG_ENABLED | (f == 100 ? D3DMTL_MFX_RESET : 0);
+      fp.depth = fg_depth;
+      fp.motion = fg_motion;
+      fp.render_w = W / 2;
+      fp.render_h = H / 2;
+      fp.mv_scale_x = W / 2;
+      fp.mv_scale_y = H / 2;
+      fp.frame_time_ms = 16.7f;
+      fp.near_plane = 0.1f;
+      fp.far_plane = 1000.0f;
+      fp.fov_y = 1.0f;
+      if (list->SetPrivateData(fg_guid, sizeof(fp), &fp) != S_OK) fg_refused++;
+    }
     list->Close();
 
     ID3D12CommandList *lists[] = {list};
@@ -209,6 +246,7 @@ int main() {
   double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart;
 
   CHECK(present_fail == 0, "%u frames presented, %u Present failures", FRAMES, present_fail);
+  CHECK(fg_refused == 0, "frame generation prepares accepted (%u refused)", fg_refused);
   CHECK(index_wrong == 0, "GetCurrentBackBufferIndex alternated correctly (%u wrong)", index_wrong);
   CHECK(fence->GetCompletedValue() == fence_value, "all frames completed on the GPU");
   printf("info: %.1f ms per frame (%.1f fps) with Present(1)\n", ms / FRAMES, FRAMES * 1000.0 / ms);
@@ -224,6 +262,8 @@ int main() {
   }
 
   for (UINT i = 0; i < N; i++) { bufs[i]->Release(); allocs[i]->Release(); }
+  fg_depth->Release();
+  fg_motion->Release();
   {
     // ResizeBuffers through IDXGISwapChain4, on a swap chain from the legacy CreateSwapChain
     // (FidelityFX frame generation creates its swap chain that way), then through sc itself
