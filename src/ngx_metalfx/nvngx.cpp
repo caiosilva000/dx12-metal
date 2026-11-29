@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -27,6 +28,9 @@
 #include <string>
 
 #include "d3d12mtl_abi.h"
+// llvm-mingw's d3d12.h declares no __uuidof for these
+__CRT_UUID_DECL(ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7)
+__CRT_UUID_DECL(ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad)
 #include "d3d12mtl_metalfx.h"
 
 namespace {
@@ -52,7 +56,7 @@ struct FeatureDiscoveryInfo { int SDKVersion; int FeatureID; /* identifier, path
 
 void log(const char *fmt, ...) {
   static int n;
-  if (n++ > 1000) return;
+  if (n++ > 20000) return;
   char b[512];
   va_list ap;
   va_start(ap, fmt);
@@ -236,6 +240,27 @@ Result __cdecl optimal_settings(Params *p) {
   return kSuccess;
 }
 
+// DLSS frame generation (feature 11, through Streamline's sl.dlss_g) with MetalFX's frame
+// interpolator: experimental, D3D12MTL_DLSSG=1 (the Steam tool's -dxm-dlssg). Generated frames
+// still show holes and smearing on some frames in Expedition 33. Streamline needs our NVAPI
+// (src/nvapi) to get this far.
+bool dlssg_explore() {
+  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSSG"); return e && e[0] == '1'; }();
+  return on;
+}
+void dump_params(const char *what, Params *p) {
+  std::lock_guard<std::mutex> g(p->lock);
+  log("%s: %zu parameters", what, p->values.size());
+  for (auto &kv : p->values) {
+    const Value &v = kv.second;
+    switch (v.kind) {
+    case Kind::Ptr: log("  %s = ptr %p", kv.first.c_str(), v.p); break;
+    case Kind::F: case Kind::D: log("  %s = %g", kv.first.c_str(), v.d); break;
+    default: log("  %s = %lld (%#llx)", kv.first.c_str(), v.i, v.ull); break;
+    }
+  }
+}
+
 Result __cdecl get_stats(Params *p) {
   if (p) p->set_ull("SizeInBytes", 0);
   return kSuccess;
@@ -250,7 +275,13 @@ void populate(Params *p) {
   // Not provided: ray reconstruction, DLSS frame generation, image super resolution.
   p->set_i("SuperSamplingDenoising.Available", 0);
   p->set_i("SuperSamplingDenoising.FeatureInitResult", (int)kFeatureNotSupported);
-  p->set_i("FrameGeneration.Available", 0);
+  p->set_i("FrameGeneration.Available", dlssg_explore() ? 1 : 0);
+  if (dlssg_explore()) {
+    p->set_i("FrameGeneration.NeedsUpdatedDriver", 0);
+    p->set_i("FrameGeneration.FeatureInitResult", (int)kSuccess);
+    p->set_ui("FrameGeneration.MinDriverVersionMajor", 0);
+    p->set_ui("FrameGeneration.MinDriverVersionMinor", 0);
+  }
   p->set_i("FrameInterpolation.Available", 0);
   p->set_i("ImageSuperResolution.Available", 0);
   p->set_i("DeepDVC.Available", 0);
@@ -270,6 +301,8 @@ std::map<unsigned, Feature> &g_features = *new std::map<unsigned, Feature>;
 unsigned g_next_id = 1;
 Params *g_global_params;   // NVSDK_NGX_D3D12_GetParameters (the deprecated shared object)
 
+const GUID kInterpGuid = D3DMTL_METALFX_INTERP_GUID_INIT;
+
 bool is_d3d12mtl(ID3D12GraphicsCommandList *list) {
   static const GUID probe = D3DMTL_METALFX_PROBE_INIT;
   uint32_t one = 1;
@@ -278,6 +311,173 @@ bool is_d3d12mtl(ID3D12GraphicsCommandList *list) {
 
 Result init(const char *how, ID3D12Device *device) {
   log("init (%s): device %p; DLSS Super Resolution is MetalFX", how, (void *)device);
+  return kSuccess;
+}
+
+static D3D12_RESOURCE_DESC desc_of(ID3D12Resource *r) { // mingw's headers return it through a pointer
+  D3D12_RESOURCE_DESC d;
+#if defined(_MSC_VER) || !defined(_WIN32)
+  d = r->GetDesc();
+#else
+  r->GetDesc(&d);
+#endif
+  return d;
+}
+
+// DLSS frame generation (Streamline's sl.dlss_g): it presents DLSSG.OutputInterpolated, then
+// DLSSG.OutputReal. OutputReal is the back buffer (the game's frame with its UI). OutputInterpolated
+// is made by MetalFX's frame interpolator from the previous and the current UI-less frames
+// (DLSSG.HUDLess), depth and motion vectors, with the UI (DLSSG.UI, colour + alpha) laid over it.
+// The previous UI-less frame is our own copy. Without HUDLess the back buffer is interpolated.
+// D3D12MTL_DLSSG_COPY=1: the interpolated frame is a copy of the real one (no MetalFX).
+ID3D12Resource *g_fg_prev;       // the previous frame's colour input
+uint64_t g_fg_prev_frames;       // evaluations since g_fg_prev was made
+LARGE_INTEGER g_fg_last;
+
+void copy_whole(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Resource *src) {
+  const D3D12_RESOURCE_DESC sd = desc_of(src), dd = desc_of(dst);
+  if (dd.Width == sd.Width && dd.Height == sd.Height && dd.Format == sd.Format) {
+    list->CopyResource(dst, src);
+    return;
+  }
+  D3D12_TEXTURE_COPY_LOCATION d = {dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, s = {src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+  D3D12_BOX box = {0, 0, 0, (UINT)std::min<UINT64>(dd.Width, sd.Width), std::min(dd.Height, sd.Height), 1};
+  list->CopyTextureRegion(&d, 0, 0, 0, &s, &box);
+}
+
+Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
+  auto *bb = (ID3D12Resource *)p->p("DLSSG.Backbuffer");
+  auto *real = (ID3D12Resource *)p->p("DLSSG.OutputReal");
+  auto *interp = (ID3D12Resource *)p->p("DLSSG.OutputInterpolated");
+  auto *hudless = (ID3D12Resource *)p->p("DLSSG.HUDLess");
+  auto *ui = (ID3D12Resource *)p->p("DLSSG.UI");
+  auto *depth = (ID3D12Resource *)p->p("DLSSG.Depth");
+  auto *mvec = (ID3D12Resource *)p->p("DLSSG.MVecs");
+  if (!bb || !real || !interp) {
+    static int logged;
+    if (logged++ < 5) log("frame generation: no back buffer or outputs (%p, %p, %p)", (void *)bb, (void *)real, (void *)interp);
+    return kInvalidParameter;
+  }
+  // Experiments: D3D12MTL_DLSSG_BB=1 interpolates the back buffer (with its UI), D3D12MTL_DLSSG_NO_UI=1
+  // leaves the UI overlay out.
+  static const bool use_bb = getenv("D3D12MTL_DLSSG_BB") && getenv("D3D12MTL_DLSSG_BB")[0] == '1';
+  static const bool no_ui = getenv("D3D12MTL_DLSSG_NO_UI") && getenv("D3D12MTL_DLSSG_NO_UI")[0] == '1';
+  if (use_bb) hudless = nullptr;
+  ID3D12Resource *color = hudless ? hudless : bb;
+  if (!hudless || no_ui) ui = nullptr; // the back buffer already has it
+  LARGE_INTEGER now, freq;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&freq);
+  const float dt_ms = g_fg_last.QuadPart ? (float)((now.QuadPart - g_fg_last.QuadPart) * 1000.0 / (double)freq.QuadPart) : 0.0f;
+  g_fg_last = now;
+
+  static const bool copy_only = [] { const char *e = getenv("D3D12MTL_DLSSG_COPY"); return e && e[0] == '1'; }();
+  // The previous colour: our copy, made again when the colour input changes size or format.
+  const D3D12_RESOURCE_DESC cd = desc_of(color);
+  bool reset = p->i("DLSSG.Reset") != 0;
+  if (g_fg_prev) {
+    const D3D12_RESOURCE_DESC pd = desc_of(g_fg_prev);
+    if (pd.Width != cd.Width || pd.Height != cd.Height || pd.Format != cd.Format) {
+      g_fg_prev->Release();
+      g_fg_prev = nullptr;
+    }
+  }
+  if (!g_fg_prev) {
+    ID3D12Device *dev = nullptr;
+    if (SUCCEEDED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) {
+      D3D12_RESOURCE_DESC d = cd;
+      d.Flags = D3D12_RESOURCE_FLAG_NONE;
+      d.Alignment = 0;
+      d.MipLevels = 1;
+      D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+      HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                __uuidof(ID3D12Resource), (void **)&g_fg_prev);
+      log("frame generation: previous-colour texture %llux%u format %u (hr %#x); colour from %s, UI %s", (unsigned long long)cd.Width,
+          cd.Height, (unsigned)cd.Format, (unsigned)hr, hudless ? "DLSSG.HUDLess" : "the back buffer", ui ? "DLSSG.UI" : "none");
+      dev->Release();
+    }
+    g_fg_prev_frames = 0;
+    reset = true;
+  }
+
+  bool interpolated = false;
+  if (!copy_only && g_fg_prev && depth && mvec && g_fg_prev_frames > 0) {
+    d3dmtl_metalfx_interp_params ip = {};
+    ip.version = D3DMTL_METALFX_VERSION;
+    ip.flags = (reset ? D3DMTL_MFX_RESET : 0) | (p->i("DLSSG.DepthInverted") ? D3DMTL_MFX_DEPTH_REVERSED : 0);
+    ip.prev_color = g_fg_prev;
+    ip.color = color;
+    ip.depth = depth;
+    ip.motion = mvec;
+    ip.ui = ui;
+    ip.output = interp;
+    ip.depth_w = p->ui("DLSSG.DepthSubrectWidth");
+    ip.depth_h = p->ui("DLSSG.DepthSubrectHeight");
+    const D3D12_RESOURCE_DESC md = desc_of(mvec);
+    const float mw = (float)(p->ui("DLSSG.MVecsSubrectWidth") ? p->ui("DLSSG.MVecsSubrectWidth") : (unsigned)md.Width);
+    const float mh = (float)(p->ui("DLSSG.MVecsSubrectHeight") ? p->ui("DLSSG.MVecsSubrectHeight") : md.Height);
+    // Streamline's vectors times MvecScale are in normalised screen units; MetalFX wants pixels, and
+    // the other direction: in Expedition 33 the generated frames had holes and smeared edges with
+    // the sign kept, far fewer with it turned (screenshots of marked generated frames, 2026-11-29).
+    // D3D12MTL_DLSSG_MV_SIGN=1 keeps it.
+    static const float sign = getenv("D3D12MTL_DLSSG_MV_SIGN") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SIGN")) : -1.0f;
+    ip.mv_scale_x = sign * p->f("DLSSG.MvecScaleX", 1.0f) * mw;
+    ip.mv_scale_y = sign * p->f("DLSSG.MvecScaleY", 1.0f) * mh;
+    // The colour inputs are the upscaled frames (no jitter left in them): jitter 0 gave the cleanest
+    // generated frames (0 / +1 / -1 compared). D3D12MTL_DLSSG_JITTER=<scale> passes Streamline's.
+    static const float jscale = getenv("D3D12MTL_DLSSG_JITTER") ? (float)atof(getenv("D3D12MTL_DLSSG_JITTER")) : 0.0f;
+    ip.jitter_x = jscale * p->f("DLSSG.JitterOffsetX");
+    ip.jitter_y = jscale * p->f("DLSSG.JitterOffsetY");
+    ip.delta_time_ms = dt_ms > 0 && dt_ms < 250 ? dt_ms : 0;
+    ip.near_plane = getenv("D3D12MTL_DLSSG_NEAR") ? (float)atof(getenv("D3D12MTL_DLSSG_NEAR")) : p->f("DLSSG.CameraNear", 0.1f);
+    ip.far_plane = getenv("D3D12MTL_DLSSG_FAR") ? (float)atof(getenv("D3D12MTL_DLSSG_FAR")) : p->f("DLSSG.CameraFar", 10000.0f);
+    ip.fov_y = p->f("DLSSG.CameraFOV", 1.0f);
+    ip.aspect = p->f("DLSSG.CameraAspectRatio");
+    if (ip.depth_w == 0) { const D3D12_RESOURCE_DESC dd = desc_of(depth); ip.depth_w = (uint32_t)dd.Width; ip.depth_h = dd.Height; }
+    interpolated = list->SetPrivateData(kInterpGuid, sizeof(ip), &ip) == S_OK;
+    if (n < 2 || (n % 600 == 0))
+      log("frame generation: interpolate %s: depth %ux%u, mv scale %.1f %.1f, jitter %.3f %.3f, dt %.1f ms, near %g far %g fov %.3f, reset %d",
+          interpolated ? "ok" : "REFUSED", ip.depth_w, ip.depth_h, ip.mv_scale_x, ip.mv_scale_y, ip.jitter_x, ip.jitter_y, ip.delta_time_ms,
+          ip.near_plane, ip.far_plane, ip.fov_y, reset);
+  }
+  if (!interpolated) copy_whole(list, interp, bb); // first frame, or no MetalFX: repeat the real frame
+  // D3D12MTL_DLSSG_MARK=1 (debugging): a 24x24 magenta square at the top left of generated frames
+  // (R10G10B10A2 or 8-bit RGBA back buffers), to tell them apart in screenshots.
+  static const bool mark = getenv("D3D12MTL_DLSSG_MARK") && getenv("D3D12MTL_DLSSG_MARK")[0] == '1';
+  static ID3D12Resource *mark_buf;
+  if (mark && interpolated) {
+    if (!mark_buf) {
+      ID3D12Device *dev = nullptr;
+      if (SUCCEEDED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) {
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD};
+        D3D12_RESOURCE_DESC bd = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256 * 24, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                                  D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+        if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   __uuidof(ID3D12Resource), (void **)&mark_buf))) {
+          uint32_t *m = nullptr;
+          const DXGI_FORMAT f = desc_of(interp).Format;
+          const uint32_t px = f == DXGI_FORMAT_R10G10B10A2_UNORM ? 0xC00003FFu | (1023u << 20) : 0xFFFF00FFu; // magenta
+          if (SUCCEEDED(mark_buf->Map(0, nullptr, (void **)&m))) {
+            for (int i = 0; i < 64 * 24; i++) m[i] = px;
+            mark_buf->Unmap(0, nullptr);
+          }
+        }
+        dev->Release();
+      }
+    }
+    if (mark_buf) {
+      D3D12_TEXTURE_COPY_LOCATION d = {interp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      D3D12_TEXTURE_COPY_LOCATION s = {mark_buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      s.PlacedFootprint.Footprint = {desc_of(interp).Format, 24, 24, 1, 256};
+      list->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+    }
+  }
+  copy_whole(list, real, bb);
+  if (g_fg_prev) {
+    list->CopyResource(g_fg_prev, color);
+    g_fg_prev_frames++;
+  }
+  if (n == 0) log("frame generation: back buffer %llux%u format %u", (unsigned long long)desc_of(bb).Width, desc_of(bb).Height, (unsigned)desc_of(bb).Format);
   return kSuccess;
 }
 
@@ -290,6 +490,14 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
     if (it == g_features.end()) return kFeatureNotFound;
     f = it->second;
     it->second.evaluations++;
+  }
+  if (f.flags == -11) { // DLSS frame generation
+    if (f.evaluations < 3 || f.evaluations % 600 == 0) {
+      char what[64];
+      snprintf(what, sizeof(what), "evaluate: DLSS frame generation #%llu", (unsigned long long)f.evaluations);
+      dump_params(what, p);
+    }
+    return evaluate_fg(list, p, f.evaluations);
   }
   static int checked = -1;
   if (checked < 0) {
@@ -415,7 +623,8 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_GetFeatureRequirements(IUnknown *adapter, cons
                                                          FeatureRequirement *out) {
   if (!info || !out) return kInvalidParameter;
   memset(out, 0, sizeof(*out));
-  out->FeatureSupported = info->FeatureID == kFeatureSuperSampling ? 0 : kSupportAdapterUnsupported;
+  out->FeatureSupported = info->FeatureID == kFeatureSuperSampling || (info->FeatureID == kFeatureFrameGeneration && dlssg_explore())
+                              ? 0 : kSupportAdapterUnsupported;
   out->MinHWArchitecture = 0;
   snprintf(out->MinOSVersion, sizeof(out->MinOSVersion), "10.0.0");
   log("feature requirements: feature %d -> %s", info->FeatureID, out->FeatureSupported ? "unsupported" : "supported");
@@ -425,6 +634,19 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_GetFeatureRequirements(IUnknown *adapter, cons
 // ---- features ----
 NGX_EXPORT Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *list, int feature, Params *p, Handle **out) {
   if (!p || !out) return kInvalidParameter;
+  if (feature == kFeatureFrameGeneration && dlssg_explore()) {
+    dump_params("create: DLSS frame generation", p);
+    Feature f;
+    f.flags = -11; // marks a frame generation feature
+    unsigned id;
+    {
+      std::lock_guard<std::mutex> g(g_lock);
+      id = g_next_id++;
+      g_features[id] = f;
+    }
+    *out = new Handle{id};
+    return kSuccess;
+  }
   if (feature != kFeatureSuperSampling) {
     log("create: feature %d not provided", feature);
     return kFeatureNotSupported;
@@ -458,6 +680,11 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_ReleaseFeature(Handle *h) {
   if (!h) return kInvalidParameter;
   {
     std::lock_guard<std::mutex> g(g_lock);
+    auto it = g_features.find(h->Id);
+    if (it != g_features.end() && it->second.flags == -11 && g_fg_prev) { // frame generation: its previous-colour copy
+      g_fg_prev->Release();
+      g_fg_prev = nullptr;
+    }
     g_features.erase(h->Id);
   }
   log("release: DLSS #%u", h->Id);

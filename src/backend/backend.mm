@@ -776,7 +776,7 @@ private:
     switch (h->op) { // work that could read an attachment stored earlier
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT:
     case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
-    case D3DMTL_CMD_COPY_TEX_TO_TEX: case D3DMTL_CMD_RESOLVE: work_stamp_++; break;
+    case D3DMTL_CMD_COPY_TEX_TO_TEX: case D3DMTL_CMD_RESOLVE: case D3DMTL_CMD_METALFX_INTERPOLATE: work_stamp_++; break;
     case D3DMTL_CMD_CLEAR_RTV: case D3DMTL_CMD_CLEAR_DSV:
       if (profile_on() && !stored_.empty()) { // a whole clear of a stored attachment
         void *t = h->op == D3DMTL_CMD_CLEAR_RTV ? (void *)(uintptr_t)reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)->texture
@@ -979,6 +979,7 @@ private:
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
+    case D3DMTL_CMD_METALFX_INTERPOLATE: metalfx_interpolate(reinterpret_cast<const d3dmtl_cmd_metalfx_interpolate *>(h)); break;
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
       fg_record(c, borrow<id<MTLTexture>>(c->depth), borrow<id<MTLTexture>>(c->motion));
@@ -2230,6 +2231,128 @@ private:
     pending_vis_ = MTL4VisibilityOptionDevice;
   }
 
+  // MetalFX frame interpolation into a given texture (DLSS frame generation: our NGX core records it
+  // into the list Streamline's sl.dlss_g evaluates). Interpolators are kept per configuration.
+  void metalfx_interpolate(const d3dmtl_cmd_metalfx_interpolate *c) {
+    Device *d = queue_->device;
+    id<MTLTexture> prev = borrow<id<MTLTexture>>(c->prev_color), color = borrow<id<MTLTexture>>(c->color),
+                   depth = borrow<id<MTLTexture>>(c->depth), motion = borrow<id<MTLTexture>>(c->motion),
+                   output = borrow<id<MTLTexture>>(c->output);
+    id<MTLTexture> ui = c->ui ? borrow<id<MTLTexture>>(c->ui) : nil;
+    if (!prev || !color || !depth || !motion || !output) return;
+    struct Key {
+      MTLPixelFormat cf, df, mf, of, uf;
+      NSUInteger iw, ih, ow, oh;
+      bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
+    } key;
+    memset(&key, 0, sizeof(key));
+    key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat, output.pixelFormat, ui ? ui.pixelFormat : MTLPixelFormatInvalid,
+           depth.width, depth.height, output.width, output.height};
+    static std::mutex &lock = *new std::mutex;
+    static auto &interps = *new std::vector<std::pair<Key, id<MTL4FXFrameInterpolator>>>;
+    static id<MTLFence> fence;
+    id<MTL4FXFrameInterpolator> fi = nil;
+    {
+      std::lock_guard<std::mutex> g(lock);
+      for (auto &e : interps)
+        if (e.first == key) fi = e.second;
+      if (!fi) {
+        MTLFXFrameInterpolatorDescriptor *fd = [MTLFXFrameInterpolatorDescriptor new];
+        fd.colorTextureFormat = key.cf;
+        fd.outputTextureFormat = key.of;
+        fd.depthTextureFormat = key.df;
+        fd.motionTextureFormat = key.mf;
+        if (ui) fd.uiTextureFormat = key.uf;
+        fd.inputWidth = key.iw;
+        fd.inputHeight = key.ih;
+        fd.outputWidth = key.ow;
+        fd.outputHeight = key.oh;
+        fi = [fd newFrameInterpolatorWithDevice:d->mtl compiler:d->compiler];
+        BERR("MetalFX: frame interpolator %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu ui %lu output %lu: %s",
+             (unsigned long)key.iw, (unsigned long)key.ih, (unsigned long)key.ow, (unsigned long)key.oh, (unsigned long)key.cf,
+             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.uf, (unsigned long)key.of, fi ? "ok" : "FAILED");
+        if (!fi) return;
+        auto missing = [](id<MTLTexture> t, MTLTextureUsage want) { return t && (t.usage & want) != want; };
+        if (missing(color, fi.colorTextureUsage) || missing(prev, fi.colorTextureUsage) || missing(depth, fi.depthTextureUsage) ||
+            missing(motion, fi.motionTextureUsage) || missing(output, fi.outputTextureUsage) || missing(ui, fi.uiTextureUsage))
+          BERR("MetalFX: interpolator texture usage missing (colour %#lx prev %#lx /%#lx depth %#lx/%#lx motion %#lx/%#lx output %#lx/%#lx)",
+               (unsigned long)color.usage, (unsigned long)prev.usage, (unsigned long)fi.colorTextureUsage, (unsigned long)depth.usage,
+               (unsigned long)fi.depthTextureUsage, (unsigned long)motion.usage, (unsigned long)fi.motionTextureUsage,
+               (unsigned long)output.usage, (unsigned long)fi.outputTextureUsage);
+        if (interps.size() >= 4) interps.erase(interps.begin());
+        interps.push_back({key, fi});
+      }
+      if (!fence) fence = [d->mtl newFence];
+    }
+    // Non-finite motion vectors (Streamline's invalid marker) become 0 in a copy of our own.
+    // D3D12MTL_DLSSG_RAW_MV=1 hands MetalFX the game's texture as it is.
+    static const bool raw_mv = getenv("D3D12MTL_DLSSG_RAW_MV") && getenv("D3D12MTL_DLSSG_RAW_MV")[0] == '1';
+    id<MTLTexture> mv = motion;
+    if (!raw_mv && queue_->sanitize_motion && queue_->tex_args) {
+      id<MTLTexture> __strong &t = queue_->mv_scratch;
+      if (!t || t.width != motion.width || t.height != motion.height || t.pixelFormat != motion.pixelFormat) {
+        if (t) d->remove(t);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:motion.pixelFormat width:motion.width
+                                                                                    height:motion.height mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fi.motionTextureUsage;
+        td.storageMode = MTLStorageModePrivate;
+        t = [d->mtl newTextureWithDescriptor:td];
+        if (t) {
+          d->add(t);
+          d->commit_residency();
+        }
+      }
+      if (t) {
+        flush_clears();
+        end_encoder();
+        id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+        apply_pending_barrier(enc);
+        [enc setComputePipelineState:queue_->sanitize_motion];
+        [queue_->tex_args setTexture:motion.gpuResourceID atIndex:0];
+        [queue_->tex_args setTexture:t.gpuResourceID atIndex:1];
+        [enc setArgumentTable:queue_->tex_args];
+        [enc dispatchThreads:MTLSizeMake(t.width, t.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [enc endEncoding];
+        sum_->encoders++;
+        pending_after_ = MTLStageDispatch;
+        pending_before_ = MTLStageAll;
+        pending_vis_ = MTL4VisibilityOptionDevice;
+        mv = t;
+      }
+    }
+    fi.colorTexture = color;
+    fi.prevColorTexture = prev;
+    fi.depthTexture = depth;
+    fi.motionTexture = mv;
+    fi.outputTexture = output;
+    fi.uiTexture = ui;
+    fi.uiTextureComposited = NO;
+    fi.motionVectorScaleX = c->mv_scale_x;
+    fi.motionVectorScaleY = c->mv_scale_y;
+    fi.jitterOffsetX = c->jitter_x;
+    fi.jitterOffsetY = c->jitter_y;
+    fi.deltaTime = c->delta_time_ms > 0 ? c->delta_time_ms / 1000.0f : 1.0f / 30.0f;
+    fi.nearPlane = c->near_plane;
+    fi.farPlane = c->far_plane;
+    fi.fieldOfView = c->fov_y * 57.29578f;
+    fi.aspectRatio = c->aspect > 0 ? c->aspect : (float)output.width / (float)output.height;
+    fi.shouldResetHistory = (c->flags & D3DMTL_MFX_RESET) != 0;
+    fi.depthReversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+    fi.contentWidth = std::min<NSUInteger>(c->depth_w ? c->depth_w : depth.width, depth.width);
+    fi.contentHeight = std::min<NSUInteger>(c->depth_h ? c->depth_h : depth.height, depth.height);
+    fi.fence = fence;
+    flush_clears();
+    end_encoder();
+    id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
+    apply_pending_barrier(before);
+    [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+    [before endEncoding];
+    [fi encodeToCommandBuffer:cb_];
+    sum_->encoders++;
+    pending_after_ = pending_before_ = MTLStageAll;
+    pending_vis_ = MTL4VisibilityOptionDevice;
+  }
+
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
     {
       const bool render = [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)];
@@ -2631,6 +2754,15 @@ NSString *const kEiPrepareSource = @
 "struct WriteImm { ulong va; uint value, pad; };\n"
 "kernel void write_immediate(device const WriteImm *w [[buffer(0)]], constant uint &n [[buffer(1)]]) {\n"
 "  for (uint i = 0; i < n; i++) *(device uint *)w[i].va = w[i].value;\n"
+"}\n"
+"// Motion vectors for MetalFX frame interpolation: Streamline marks invalid ones with FLT_MAX, which\n"
+"// is infinity in a half-float texture; MetalFX turns such pixels into holes. They become 0.\n"
+"kernel void sanitize_motion(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],\n"
+"                            uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;\n"
+"  float2 m = src.read(g).xy;\n"
+"  if (!all(isfinite(m)) || any(abs(m) > 1.0e4f)) m = float2(0.0f);\n"
+"  dst.write(float4(m, 0.0f, 0.0f), g);\n"
 "}\n";
 
 id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, NSString *name = @"ei_prepare") {
@@ -2672,6 +2804,10 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
+  if (!(Q->sanitize_motion = ei_prepare_pipeline(d, @"sanitize_motion"))) return D3DMTL_E_FAIL;
+  MTL4ArgumentTableDescriptor *tex = [MTL4ArgumentTableDescriptor new];
+  tex.maxTextureBindCount = 2;
+  Q->tex_args = [d->mtl newArgumentTableWithDescriptor:tex error:&err];
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];

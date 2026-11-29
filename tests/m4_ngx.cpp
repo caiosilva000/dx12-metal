@@ -13,6 +13,7 @@
 #include <wintrust.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cwchar>
 
 typedef unsigned int NgxResult;
@@ -42,6 +43,7 @@ static NgxResult vtable_get_i(void *params, const char *name, int *out) {
 }
 
 int main() {
+  _putenv("D3D12MTL_DLSSG=1"); // DLSS frame generation is experimental (opt-in); the NGX core reads the CRT environment
   // 1. The signature filter (dxgi.dll installs it when the program loads it or makes a factory).
   IDXGIFactory1 *factory = nullptr;
   HR(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory));
@@ -163,7 +165,10 @@ int main() {
   NgxHandle *h = nullptr;
   g.begin();
   CHECK(D3D12_CreateFeature(g.list, 1, params, &h) == kNgxOk && h, "create DLSS feature");
-  CHECK(D3D12_CreateFeature(g.list, 11, params, &h) != kNgxOk, "frame generation is not offered");
+  NgxHandle *hfg = nullptr;
+  void *fgp = nullptr;
+  CHECK(D3D12_AllocateParameters(&fgp) == kNgxOk && fgp, "frame generation parameters");
+  CHECK(D3D12_CreateFeature(g.list, 11, fgp, &hfg) == kNgxOk && hfg, "DLSS frame generation is offered (MetalFX)");
 
   const float flat[4] = {0.25f, 0.5f, 0.75f, 1.0f}, zero[4] = {};
   float out_px[4] = {};
@@ -219,6 +224,60 @@ int main() {
     CHECK(ok, "MetalFX output %.3f %.3f %.3f (expected %.2f %.2f %.2f)", out_px[0], out_px[1], out_px[2], flat[0], flat[1], flat[2]);
     CHECK(D3D12_ReleaseFeature(h) == kNgxOk, "release");
   }
+
+  // 5. DLSS frame generation as Streamline's sl.dlss_g drives it: the upscaled frame (flat colour)
+  // is the back buffer and the UI-less frame; two evaluations; the real output is the back buffer
+  // and the second interpolated output (MetalFX) is the same flat colour.
+  if (hfg) {
+    ID3D12Resource *real = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *interp = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *mv = tex(IW, IH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    for (int frame = 0; frame < 2; frame++) {
+      g.begin();
+      Parameter_SetD3d12Resource(fgp, "DLSSG.Backbuffer", output);
+      Parameter_SetD3d12Resource(fgp, "DLSSG.HUDLess", output);
+      Parameter_SetD3d12Resource(fgp, "DLSSG.Depth", depth);
+      Parameter_SetD3d12Resource(fgp, "DLSSG.MVecs", mv);
+      Parameter_SetD3d12Resource(fgp, "DLSSG.OutputReal", real);
+      Parameter_SetD3d12Resource(fgp, "DLSSG.OutputInterpolated", interp);
+      Parameter_SetUI(fgp, "DLSSG.DepthSubrectWidth", IW);
+      Parameter_SetUI(fgp, "DLSSG.DepthSubrectHeight", IH);
+      Parameter_SetF(fgp, "DLSSG.MvecScaleX", 1.0f);
+      Parameter_SetF(fgp, "DLSSG.MvecScaleY", 1.0f);
+      Parameter_SetI(fgp, "DLSSG.DepthInverted", 1);
+      Parameter_SetF(fgp, "DLSSG.CameraNear", 0.1f);
+      Parameter_SetF(fgp, "DLSSG.CameraFar", 1000.0f);
+      Parameter_SetF(fgp, "DLSSG.CameraFOV", 1.0f);
+      CHECK(D3D12_EvaluateFeature(g.list, hfg, fgp, nullptr) == kNgxOk, "frame generation evaluate %d", frame);
+      if (frame == 1) {
+        D3D12_RESOURCE_BARRIER b = transition(interp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+        dst.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION src = {interp, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      }
+      g.submit_and_wait();
+    }
+    uint16_t *m = nullptr;
+    HR(readback->Map(0, nullptr, (void **)&m));
+    const uint16_t *px = (const uint16_t *)((const uint8_t *)m + (OH / 2) * fp.Footprint.RowPitch) + (OW / 2) * 4;
+    float fg_px[4];
+    for (int c = 0; c < 4; c++) {
+      uint16_t v = px[c];
+      int e = (v >> 10) & 31, f = v & 1023;
+      fg_px[c] = e ? ldexpf(1.0f + f / 1024.0f, e - 15) : ldexpf(f / 1024.0f, -14);
+    }
+    readback->Unmap(0, nullptr);
+    bool ok = true;
+    for (int c = 0; c < 3; c++) ok = ok && fabsf(fg_px[c] - flat[c]) < 0.08f;
+    CHECK(ok, "MetalFX interpolated frame %.3f %.3f %.3f (expected %.2f %.2f %.2f)", fg_px[0], fg_px[1], fg_px[2], flat[0], flat[1], flat[2]);
+    CHECK(D3D12_ReleaseFeature(hfg) == kNgxOk, "release frame generation");
+    mv->Release();
+    interp->Release();
+    real->Release();
+  }
+  if (fgp) D3D12_DestroyParameters(fgp);
   D3D12_DestroyParameters(params);
   D3D12_DestroyParameters(caps);
   readback->Release();

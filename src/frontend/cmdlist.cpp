@@ -710,8 +710,36 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
 }
 
 HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, const void *data) {
-  static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT, kFg = D3DMTL_METALFX_FG_GUID_INIT;
+  static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT, kFg = D3DMTL_METALFX_FG_GUID_INIT,
+                    kInterp = D3DMTL_METALFX_INTERP_GUID_INIT;
   if (guid == kProbe) return D3DMTL_METALFX_PROBE_OK;
+  if (guid == kInterp) {
+    auto *f = static_cast<const d3dmtl_metalfx_interp_params *>(data);
+    if (!f || size < sizeof(*f) || f->version != D3DMTL_METALFX_VERSION || !f->prev_color || !f->color || !f->depth || !f->motion ||
+        !f->output)
+      return E_INVALIDARG;
+    auto h = [](ID3D12Resource *r) { return r ? static_cast<Resource *>(r)->handle() : (d3dmtl_handle)0; };
+    auto *c = emit<d3dmtl_cmd_metalfx_interpolate>(D3DMTL_CMD_METALFX_INTERPOLATE);
+    c->prev_color = h(f->prev_color);
+    c->color = h(f->color);
+    c->depth = h(f->depth);
+    c->motion = h(f->motion);
+    c->ui = h(f->ui);
+    c->output = h(f->output);
+    c->depth_w = f->depth_w;
+    c->depth_h = f->depth_h;
+    c->jitter_x = f->jitter_x;
+    c->jitter_y = f->jitter_y;
+    c->mv_scale_x = f->mv_scale_x;
+    c->mv_scale_y = f->mv_scale_y;
+    c->delta_time_ms = f->delta_time_ms;
+    c->near_plane = f->near_plane;
+    c->far_plane = f->far_plane;
+    c->fov_y = f->fov_y;
+    c->aspect = f->aspect;
+    c->flags = f->flags;
+    return S_OK;
+  }
   if (guid == kFg) {
     auto *f = static_cast<const d3dmtl_metalfx_fg_params *>(data);
     if (!f || size < sizeof(*f) || f->version != D3DMTL_METALFX_VERSION || !f->depth || !f->motion) return E_INVALIDARG;

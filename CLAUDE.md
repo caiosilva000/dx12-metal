@@ -54,7 +54,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `experimental/lighting_override/`: stand-alone voxel lighting experiment.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 22 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 23 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
@@ -85,6 +85,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
 | `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
 | `-dxm-no-nvapi` | with DLSS: no `nvapi64.dll` (Streamline stays off) |
+| `-dxm-dlssg` | experimental DLSS frame generation (Streamline) made by MetalFX (`D3D12MTL_DLSSG=1`) |
 | `-dxm-hud` | Metal HUD |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
@@ -125,6 +126,9 @@ Flags (after `%command%` in Steam Launch Options):
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
+- DLSS frame generation (`-dxm-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our core; it writes
+  `DLSSG.OutputReal` (back buffer copy) and `DLSSG.OutputInterpolated` (MetalFX interpolation of `DLSSG.HUDLess`
+  + `DLSSG.UI` overlay, motion vectors negated, jitter 0) through `D3DMTL_METALFX_INTERP_GUID`.
 - The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
@@ -166,7 +170,10 @@ Flags (after `%command%` in Steam Launch Options):
 1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
-2. DLSS-G (Streamline frame generation): NVAPI and HAGS work (`src/nvapi`, D3DKMT filter in dxgi); E33's `sl.dlss_g` now asks our NGX core for feature 11. Implement it on `MTL4FXFrameInterpolator` (trace its parameters with `NGX_METALFX_TRACE=1`). Then Cyberpunk's DLSS.
+2. DLSS-G quality (`-dxm-dlssg`, experimental): runs in E33 (sl.dlss_g → our NGX feature 11 → `MTL4FXFrameInterpolator`,
+   ~39 shown / 19.5 rendered), but some generated frames show holes and a smeared or white character. Suspects: inputs
+   overwritten before the interpolation runs (Streamline's queue), depth linearisation, UI overlay. Mark generated
+   frames with `D3D12MTL_DLSSG_MARK=1` and compare. Then Cyberpunk's DLSS (same NVAPI path).
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.

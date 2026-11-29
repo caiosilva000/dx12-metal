@@ -44,6 +44,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
 | Báo GPU AMD để mở frame gen ở Expedition 33 (khoảng gấp đôi số khung hình hiển thị) | `%command% -dxm-vendor-amd` |
+| Thử DLSS Frame Generation làm bằng MetalFX (thử nghiệm, khung chèn còn lỗi hình ở vài khung) | `%command% -dxm-dlssg` |
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 
@@ -91,6 +92,8 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | Flag | Tác dụng |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
+| `-dxm-dlssg` | Thử nghiệm: mở DLSS Frame Generation (game dùng NVIDIA Streamline, ví dụ Expedition 33); khung chèn do MetalFX làm. Bật nó trong menu đồ hoạ của game |
+| `-dxm-no-nvapi` | Không đặt `nvapi64.dll` của dx12-metal (Streamline và Reflex sẽ tắt) |
 | `-dxm-dlss` / `-dxm-no-dlss` | Báo GPU NVIDIA để game mở DLSS; DLSS được làm bằng MetalFX. **Mặc định bật** với game Unreal có `nvngx_dlss.dll`; khi đó không thay file FSR của game nữa. Thiết lập đồ hoạ của game được giữ nguyên |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |

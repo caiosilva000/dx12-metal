@@ -2678,3 +2678,42 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     "unsupported", so it unloads again.
   - Next: DLSS-G in the NGX core, driving `MTL4FXFrameInterpolator`. NVIDIA does not publish its
     parameter names; `NGX_METALFX_TRACE=1` will show what `sl.dlss_g` sets.
+
+## 2026-11-29: DLSS frame generation (Streamline) made by MetalFX: works, experimental (`-dxm-dlssg`)
+
+- With NVAPI in place, E33's `sl.dlss_g` asks our NGX core for feature 11. We now report it and
+  create it; each frame it calls Evaluate with ~146 parameters (`DLSSG.*`):
+  - inputs: `Backbuffer`, `HUDLess`, `UI`, `Depth`, `MVecs`, and their subrects;
+  - camera matrices, near/far/FOV, jitter, `MvecScale`, `DepthInverted`, `Reset`;
+  - outputs: `OutputReal` and `OutputInterpolated`.
+- What sl.dlss_g presents: `OutputInterpolated`, then `OutputReal`. Writing neither gave black
+  frames.
+- `OutputReal` is a copy of the back buffer.
+- `OutputInterpolated` comes from a new private MetalFX command
+  (`D3DMTL_METALFX_INTERP_GUID` → `D3DMTL_CMD_METALFX_INTERPOLATE`): `MTL4FXFrameInterpolator` with
+  our own copy of the previous `HUDLess`, the current `HUDLess`, depth, motion and `UI` (overlay,
+  not composited).
+  - Motion vectors are run through a small kernel first: non-finite values become 0. Streamline
+    marks invalid ones with FLT_MAX.
+- **Tuning by screenshots.** `D3D12MTL_DLSSG_MARK=1` puts a magenta square on generated frames, so
+  they can be told apart from real ones.
+  - Streamline's motion vectors must be **negated** for MetalFX. With the sign kept: black holes
+    everywhere and the background shows through the character.
+  - Jitter must be **0**: the colour inputs are upscaled frames. Compared 0 / +1 / −1; 0 was the
+    cleanest.
+  - The FLT_MAX filter did not change the holes (kept; it is cheap).
+- **Measured** (E33, 1280×800, DLSS Performance, warm Mac): ~39 fps shown, ~19.5 rendered. Without
+  frame generation: 20. No GPU errors.
+- **Still wrong:** some generated frames show holes and smearing. One showed the character white
+  and full of holes, while another run with the same settings looked clean. So it is
+  **experimental and off by default**: `-dxm-dlssg` (`D3D12MTL_DLSSG=1`); then turn frame
+  generation on in the game. Suspects to check next:
+  - inputs overwritten by the next frame before the interpolation runs (sl.dlss_g evaluates on its
+    own queue at present time);
+  - depth linearisation (near 0.01, far 75000);
+  - the UI overlay.
+- Tests:
+  - `m4_mfx_interp` (native): the interpolation command writes its output.
+  - `m4_ngx` part 5 (x64): feature 11 evaluated twice as sl.dlss_g does; the interpolated output
+    has the input colour.
+- Frame pacing of the two presents is left to sl.dlss_g; not measured.

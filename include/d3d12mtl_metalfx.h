@@ -40,3 +40,18 @@ struct d3dmtl_metalfx_fg_params {
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y; /* fov in radians */
 };
+
+/* Frame interpolation into a given texture, now (DLSS frame generation through Streamline: the
+ * NGX core records it into the list sl.dlss_g evaluates with):
+ * list->SetPrivateData(D3DMTL_METALFX_INTERP_GUID, sizeof(struct d3dmtl_metalfx_interp_params), &params). */
+/* {6d4e2f94-3b7a-4c55-9e1d-0a8f3c2b7d10} */
+#define D3DMTL_METALFX_INTERP_GUID_INIT {0x6d4e2f94, 0x3b7a, 0x4c55, {0x9e, 0x1d, 0x0a, 0x8f, 0x3c, 0x2b, 0x7d, 0x10}}
+struct d3dmtl_metalfx_interp_params {
+  uint32_t version;              /* D3DMTL_METALFX_VERSION */
+  uint32_t flags;                /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED */
+  struct ID3D12Resource *prev_color, *color, *depth, *motion, *ui, *output; /* ui optional: colour + alpha, not in color */
+  uint32_t depth_w, depth_h;     /* content of depth and motion (may be below their texture size) */
+  float jitter_x, jitter_y;      /* pixels */
+  float mv_scale_x, mv_scale_y;  /* motion vectors -> pixels */
+  float delta_time_ms, near_plane, far_plane, fov_y, aspect; /* fov in radians */
+};

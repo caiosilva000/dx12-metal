@@ -443,6 +443,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
   D3DMTL_CMD_WRITE_IMMEDIATE,      /* struct d3dmtl_cmd_write_immediate + count d3dmtl_write_immediate */
   D3DMTL_CMD_RESOLVE,              /* struct d3dmtl_cmd_resolve */
+  D3DMTL_CMD_METALFX_INTERPOLATE,  /* struct d3dmtl_cmd_metalfx_interpolate */
 };
 
 
@@ -470,6 +471,16 @@ struct d3dmtl_cmd_metalfx_fg_prepare {
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y;
   uint32_t flags;                  /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED, D3DMTL_MFX_FG_ENABLED */
+  uint32_t pad;
+};
+
+struct d3dmtl_cmd_metalfx_interpolate {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle prev_color, color, depth, motion, ui, output; /* ui: 0 = none */
+  uint32_t depth_w, depth_h;
+  float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
+  float delta_time_ms, near_plane, far_plane, fov_y, aspect;
+  uint32_t flags;                  /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED */
   uint32_t pad;
 };
 
