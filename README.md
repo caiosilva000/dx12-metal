@@ -551,6 +551,9 @@ ones:
 |---|---|
 | `D3D12MTL_LOG=1` | Informational log lines (the Steam tool sets it). Errors are always logged. |
 | `D3D12MTL_PROFILE=1`, `D3D12MTL_PROFILE_MS=<ms>` | Every 2 s: GPU busy time, encoders, barriers, draws, ExecuteIndirect counts. With `_MS`, also every submit slower than that, with the pipelines it used. |
+| `D3D12MTL_LIST_MERGE=0` | Every command list ends its encoders (by default a compute encoder goes on into the next list of the same submit: 2–6 % less GPU time in Expedition 33). |
+| `D3D12MTL_HEAP_ALIAS=1` | Placed resources alias in MTLHeaps (experimental; `-dxm-transient` in the Steam tool also turns Unreal's transient allocator on, which still crashes Expedition 33 while loading). |
+| `D3D12MTL_A64_EXACT=1` | 64-bit max emulation with an exchange and a fix-up: fewer ids from farther surfaces under contention, more lost ties. Off by default. |
 | `D3D12MTL_CRASH_INFO=1` | On a hardware fault (access violation and the like), write registers, module+offset, code bytes, memory at each register and return addresses to `<game log>.crash`. Costs nothing until a fault, unlike `WINEDEBUG=+seh`. |
 | `D3D12MTL_NANITE_CHECK=1` | Scan Unreal 5's Nanite page-request readbacks (CPU-visible copies of 64 KB and more) once the GPU has finished them, and log implausible page indices. |
 | `D3D12MTL_SCREENSHOT_DIR=<dir>` | Touch `<dir>/shot` to write the next presented frame as `frameN_full.ppm`. |

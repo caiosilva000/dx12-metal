@@ -191,11 +191,16 @@ private:
 
 // ---- objects ----
 
+// A placed resource's place in an ID3D12Heap that has an MTLHeap (D3D12MTL_HEAP_ALIAS).
+struct Placement { d3dmtl_handle heap = 0; uint64_t offset = 0; IUnknown *ref = nullptr; };
+
 class Resource final
     : public ComObject<DeviceChildBase<Stub_ID3D12Resource2<ID3D12Resource2>>, ID3D12Resource2, ID3D12Resource1,
                        ID3D12Resource, ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
 public:
-  Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC &desc);
+  Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC &desc,
+           const Placement &place = Placement());
+  HRESULT texture_args(d3dmtl_texture_create &a, uint32_t storage); // the backend's texture description
   ~Resource();
   HRESULT init();
   uint64_t atomic_buffer_va() const { return buffer_va_; }
@@ -253,6 +258,8 @@ private:
   uint32_t mtl_format_ = 0;
   uint64_t resource_id_ = 0;
   uint64_t buffer_va_ = 0, buffer_size_ = 0; // texture kept in a buffer (64-bit atomic emulation)
+  Placement place_;           // placed in an MTLHeap (place_.ref holds the ID3D12Heap)
+  bool placed_ = false;       // it really lives in the heap (else own memory: the fallback)
   uint32_t texture_type_ = 0; // MTLTextureType
   struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; };
   std::vector<View> views_;
@@ -620,7 +627,10 @@ class Heap final
                        ID3D12DeviceChild, ID3D12Object> {
 public:
   Heap(Device *device, const D3D12_HEAP_DESC &desc);
+  ~Heap();
+  HRESULT init();
   const D3D12_HEAP_DESC &desc() const { return desc_; }
+  d3dmtl_handle mtl_heap() const { return heap_; } // 0 without D3D12MTL_HEAP_ALIAS
 #if defined(_MSC_VER) || !defined(_WIN32)
   D3D12_HEAP_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
 #else
@@ -629,6 +639,7 @@ public:
 
 private:
   D3D12_HEAP_DESC desc_;
+  d3dmtl_handle heap_ = 0;
 };
 
 class CommandQueue final
@@ -818,6 +829,9 @@ template <class Stub> HRESULT STDMETHODCALLTYPE DeviceChildBase<Stub>::GetDevice
 }
 
 // Create a ComObject, run init(), hand out the requested interface.
+bool texture_heap_size(Device *device, const D3D12_RESOURCE_DESC &desc, uint64_t *size, uint64_t *align);
+bool heap_alias();
+
 template <class T, class... Args> HRESULT create_object(REFIID riid, void **ppv, Args &&...args) {
   if (ppv) *ppv = nullptr;
   T *obj = new T(std::forward<Args>(args)...);

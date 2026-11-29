@@ -28,39 +28,12 @@ bool has_srgb_pair(DXGI_FORMAT f) {
 } // namespace
 
 Resource::Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags,
-                   const D3D12_RESOURCE_DESC &desc)
-    : ComObject(device), heap_(heap), heap_flags_(flags), desc_(normalize_desc(desc)) {}
+                   const D3D12_RESOURCE_DESC &desc, const Placement &place)
+    : ComObject(device), heap_(heap), heap_flags_(flags), desc_(normalize_desc(desc)), place_(place) {
+  if (place_.ref) place_.ref->AddRef();
+}
 
-HRESULT Resource::init() {
-  // On Apple silicon all memory is unified. UPLOAD/READBACK (and CPU-visible custom heaps)
-  // become shared storage, DEFAULT becomes private.
-  bool cpu_visible = heap_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_.Type == D3D12_HEAP_TYPE_READBACK ||
-                     (heap_.Type == D3D12_HEAP_TYPE_CUSTOM && heap_.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
-  // D3D12MTL_SHARED_BUFFERS=1 (debugging): every buffer CPU-visible, so D3D12MTL_TRACE_PS can print them.
-  static const bool shared_buffers = getenv_any("D3D12MTL_SHARED_BUFFERS") != nullptr;
-  uint32_t storage = cpu_visible || (shared_buffers && is_buffer()) ? D3DMTL_STORAGE_SHARED : D3DMTL_STORAGE_PRIVATE;
-
-  if (is_buffer()) {
-    d3dmtl_buffer_create a = {};
-    a.device = device()->handle();
-    a.size = std::max<UINT64>(desc_.Width, 1);
-    a.storage = storage;
-    if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) {
-      D3D12MTL_ERR("buffer of %llu bytes (storage %u): backend allocation failed", (unsigned long long)a.size, storage);
-      return E_OUTOFMEMORY;
-    }
-    handle_ = a.buffer;
-    gpu_va_ = a.gpu_address;
-    dbg_register_memory(gpu_va_, a.size, (const void *)(uintptr_t)a.cpu_address);
-    cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
-    // D3D12MTL_LOG_MAPS=1 (debugging): CPU ranges of mappable buffers, to place a faulting address.
-    static const bool log_maps = getenv_any("D3D12MTL_LOG_MAPS") != nullptr;
-    if (log_maps && cpu_)
-      D3D12MTL_ERR("map %p-%p (%llu bytes, heap %u)", (void *)cpu_, (void *)(cpu_ + a.size), (unsigned long long)a.size,
-                   (unsigned)heap_.Type);
-    return S_OK;
-  }
-
+HRESULT Resource::texture_args(d3dmtl_texture_create &a, uint32_t storage) {
   FormatInfo fi = format_info(desc_.Format);
   if (!fi.mtl) {
     D3D12MTL_ERR("CreateCommittedResource: unsupported format %u", desc_.Format);
@@ -73,7 +46,6 @@ HRESULT Resource::init() {
     if (mtl_format_ == mtlfmt::R32Float) mtl_format_ = mtlfmt::Depth32Float;
     if (mtl_format_ == mtlfmt::R16Float || mtl_format_ == mtlfmt::R16Unorm) mtl_format_ = mtlfmt::Depth16Unorm;
   }
-  d3dmtl_texture_create a = {};
   a.device = device()->handle();
   a.pixel_format = mtl_format_;
   a.width = (uint32_t)desc_.Width;
@@ -117,12 +89,53 @@ HRESULT Resource::init() {
   // Textures stay private even in CPU-visible heaps: D3D12 maps those only for
   // WriteToSubresource/ReadFromSubresource, which go through copies here.
   a.storage = D3DMTL_STORAGE_PRIVATE;
+  return S_OK;
+}
+
+HRESULT Resource::init() {
+  // On Apple silicon all memory is unified. UPLOAD/READBACK (and CPU-visible custom heaps)
+  // become shared storage, DEFAULT becomes private.
+  bool cpu_visible = heap_.Type == D3D12_HEAP_TYPE_UPLOAD || heap_.Type == D3D12_HEAP_TYPE_READBACK ||
+                     (heap_.Type == D3D12_HEAP_TYPE_CUSTOM && heap_.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+  // D3D12MTL_SHARED_BUFFERS=1 (debugging): every buffer CPU-visible, so D3D12MTL_TRACE_PS can print them.
+  static const bool shared_buffers = getenv_any("D3D12MTL_SHARED_BUFFERS") != nullptr;
+  uint32_t storage = cpu_visible || (shared_buffers && is_buffer()) ? D3DMTL_STORAGE_SHARED : D3DMTL_STORAGE_PRIVATE;
+
+  if (is_buffer()) {
+    d3dmtl_buffer_create a = {};
+    a.device = device()->handle();
+    a.size = std::max<UINT64>(desc_.Width, 1);
+    a.storage = storage;
+    a.heap = place_.heap;
+    a.heap_offset = place_.offset;
+    if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) {
+      D3D12MTL_ERR("buffer of %llu bytes (storage %u): backend allocation failed", (unsigned long long)a.size, storage);
+      return E_OUTOFMEMORY;
+    }
+    handle_ = a.buffer;
+    placed_ = a.placed != 0;
+    gpu_va_ = a.gpu_address;
+    dbg_register_memory(gpu_va_, a.size, (const void *)(uintptr_t)a.cpu_address);
+    cpu_ = reinterpret_cast<uint8_t *>((uintptr_t)a.cpu_address);
+    // D3D12MTL_LOG_MAPS=1 (debugging): CPU ranges of mappable buffers, to place a faulting address.
+    static const bool log_maps = getenv_any("D3D12MTL_LOG_MAPS") != nullptr;
+    if (log_maps && cpu_)
+      D3D12MTL_ERR("map %p-%p (%llu bytes, heap %u)", (void *)cpu_, (void *)(cpu_ + a.size), (unsigned long long)a.size,
+                   (unsigned)heap_.Type);
+    return S_OK;
+  }
+
+  d3dmtl_texture_create a = {};
+  if (HRESULT hr = texture_args(a, storage); FAILED(hr)) return hr;
+  a.heap = place_.heap;
+  a.heap_offset = place_.offset;
   if (backend_call(D3DMTL_CALL_TEXTURE_CREATE, &a) != D3DMTL_OK) {
     D3D12MTL_ERR("texture %llux%u x%u, format %u, %u mips, flags %#x: backend creation failed", (unsigned long long)desc_.Width,
                  desc_.Height, desc_.DepthOrArraySize, desc_.Format, desc_.MipLevels, desc_.Flags);
     return E_OUTOFMEMORY;
   }
   handle_ = a.texture;
+  placed_ = a.placed != 0;
   resource_id_ = a.resource_id;
   buffer_va_ = a.buffer_va;
   buffer_size_ = a.buffer_size;
@@ -207,6 +220,7 @@ Resource::~Resource() {
     d3dmtl_resource_destroy a = {device()->handle(), handle_};
     backend_call(D3DMTL_CALL_RESOURCE_DESTROY, &a);
   }
+  if (place_.ref) place_.ref->Release(); // the Metal resource keeps its MTLHeap alive by itself
 }
 
 HRESULT STDMETHODCALLTYPE Resource::Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) {
@@ -449,4 +463,16 @@ HRESULT STDMETHODCALLTYPE CommandQueue::GetTimestampFrequency(UINT64 *pFrequency
   return S_OK;
 }
 
+// Size and alignment Metal needs for a texture placed in an MTLHeap (D3D12MTL_HEAP_ALIAS).
+bool texture_heap_size(Device *device, const D3D12_RESOURCE_DESC &desc, uint64_t *size, uint64_t *align) {
+  D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+  auto *r = new Resource(device, hp, D3D12_HEAP_FLAG_NONE, desc);
+  d3dmtl_texture_create a = {};
+  bool ok = SUCCEEDED(r->texture_args(a, D3DMTL_STORAGE_PRIVATE)) && backend_call(D3DMTL_CALL_TEXTURE_SIZE, &a) == D3DMTL_OK;
+  r->Release();
+  if (ok) { *size = a.heap_size; *align = a.heap_align; }
+  return ok;
+}
+
 } // namespace d3d12mtl
+

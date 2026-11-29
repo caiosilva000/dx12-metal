@@ -53,7 +53,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `experimental/lighting_override/`: stand-alone voxel lighting experiment.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 14 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 16 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
@@ -156,11 +156,15 @@ Flags (after `%command%` in Steam Launch Options):
 - DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
-1. Narrow barriers per command list (expected +5–15 % GPU; risky; unit tests first).
+1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
+   compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
+   encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
 2. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
-3. Encode Metal in parallel at `Close()`, like MoltenVK's prefill (CPU-bound scenes, FG headroom).
-4. `MTLHeap` placement aliasing, so UE's transient allocator can stay on (memory, hitches).
-5. Load/store `DontCare` by looking ahead in the command stream.
+3. Transient allocator with MTLHeap aliasing (`D3D12MTL_HEAP_ALIAS`, works for normal placed
+   resources): E33 crashes while loading when Unreal's transient allocation returns null.
+4. Encode Metal in parallel at `Close()` (CPU-bound scenes, FG headroom; E33 is GPU-bound on M1).
+5. Store DontCare: no safe case without discard hints; with the transient allocator Unreal sends
+   DiscardResource, which could become DontCare.
 6. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
 
 ## Testing in games (how it was done)

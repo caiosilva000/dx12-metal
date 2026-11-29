@@ -60,6 +60,8 @@ enum d3dmtl_call_code {
   D3DMTL_CALL_PSO_CREATE_COMPUTE, /* struct d3dmtl_compute_pso_create */
   D3DMTL_CALL_LOG,               /* struct d3dmtl_log: a log line from the PE side (GUI games have no console) */
   D3DMTL_CALL_BUFFER_VIEW_CREATE, /* struct d3dmtl_buffer_view_create: typed buffer SRV/UAV */
+  D3DMTL_CALL_HEAP_CREATE,       /* struct d3dmtl_heap_create: an MTLHeap for placed resources (destroy: RESOURCE_DESTROY) */
+  D3DMTL_CALL_TEXTURE_SIZE,      /* struct d3dmtl_texture_create: in-heap size and alignment (out: heap_size, heap_align) */
   D3DMTL_CALL_COUNT
 };
 
@@ -89,6 +91,7 @@ struct d3dmtl_device_create {
   uint64_t current_allocated;     /* out: MTLDevice.currentAllocatedSize (process-wide) */
   uint64_t total_memory;          /* out: physical RAM of the Mac */
   uint64_t process_footprint;     /* out: this process's physical footprint (all memory, GPU included) */
+  uint64_t exe_base;              /* in: where the game's executable is mapped (game-specific fixes use RVAs) */
 };
 
 enum d3dmtl_queue_type { D3DMTL_QUEUE_DIRECT, D3DMTL_QUEUE_COMPUTE, D3DMTL_QUEUE_COPY };
@@ -129,6 +132,18 @@ struct d3dmtl_buffer_create {
   d3dmtl_handle buffer;           /* out */
   uint64_t gpu_address;           /* out: MTLBuffer.gpuAddress, used as D3D12_GPU_VIRTUAL_ADDRESS */
   uint64_t cpu_address;           /* out: contents, shared storage only */
+  d3dmtl_handle heap;             /* placed resource: its MTLHeap (0 = own memory) */
+  uint64_t heap_offset;
+  uint32_t placed;                /* out: 1 when it lives in the heap (0: own memory, the fallback) */
+  uint32_t pad2;
+};
+
+struct d3dmtl_heap_create {
+  d3dmtl_handle device;
+  uint64_t size;
+  uint32_t storage;               /* enum d3dmtl_storage */
+  uint32_t pad;
+  d3dmtl_handle heap;             /* out */
 };
 
 enum d3dmtl_texture_kind { D3DMTL_TEX_1D, D3DMTL_TEX_1D_ARRAY, D3DMTL_TEX_2D, D3DMTL_TEX_2D_ARRAY,
@@ -152,6 +167,11 @@ struct d3dmtl_texture_create {
   d3dmtl_handle texture;          /* out */
   uint64_t resource_id;           /* out: MTLResourceID._impl, for descriptor heaps */
   uint64_t buffer_va, buffer_size; /* out: a texture kept in a buffer (64-bit atomic emulation), else 0 */
+  d3dmtl_handle heap;             /* placed resource: its MTLHeap (0 = own memory) */
+  uint64_t heap_offset;
+  uint64_t heap_size, heap_align; /* out of D3DMTL_CALL_TEXTURE_SIZE */
+  uint32_t placed;                /* out: 1 when it lives in the heap */
+  uint32_t pad2;
 };
 
 struct d3dmtl_resource_destroy {

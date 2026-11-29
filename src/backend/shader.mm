@@ -557,7 +557,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     if (is_dxbc_sm5(dxil, size))
       head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
     if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
-              (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") + "|"; // 2: raw buffer, 3: branch
+              (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
+              ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
     if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
     CacheEntry e;

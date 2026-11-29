@@ -32,17 +32,46 @@ constexpr UINT64 align_up(UINT64 v, UINT64 a) { return (v + a - 1) & ~(a - 1); }
 
 // ---- Heap: placed resources get their own memory for now ----
 //
-// D3D12 heaps let resources alias memory. Placed resources are created like committed ones with
-// the heap's properties (each has its own MTLBuffer/MTLTexture); aliasing of overlapping placed
-// resources is therefore not reproduced. Engines that only sub-allocate (D3D12MA) are fine.
-// TODO: MTLHeap-backed placement for real aliasing.
+// D3D12 heaps let resources alias memory. With D3D12MTL_HEAP_ALIAS=1 an ID3D12Heap is an MTLHeap of
+// placement type and placed resources go to their offsets in it, aliasing as in D3D12 (Unreal's
+// transient allocator relies on that). Otherwise (the default) placed resources are created like
+// committed ones, each with its own memory, and overlapping ones do not alias.
+bool heap_alias() {
+  static const bool on = getenv_any("D3D12MTL_HEAP_ALIAS") && getenv_any("D3D12MTL_HEAP_ALIAS")[0] == '1';
+  return on;
+}
 
 Heap::Heap(Device *device, const D3D12_HEAP_DESC &desc) : ComObject(device), desc_(desc) {}
+
+Heap::~Heap() {
+  if (heap_) {
+    d3dmtl_resource_destroy a = {device()->handle(), heap_};
+    backend_call(D3DMTL_CALL_RESOURCE_DESTROY, &a);
+  }
+}
+
+HRESULT Heap::init() {
+  if (!heap_alias()) return S_OK;
+  const D3D12_HEAP_PROPERTIES &p = desc_.Properties;
+  bool cpu_visible = p.Type == D3D12_HEAP_TYPE_UPLOAD || p.Type == D3D12_HEAP_TYPE_READBACK ||
+                     (p.Type == D3D12_HEAP_TYPE_CUSTOM && p.CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE);
+  d3dmtl_heap_create a = {};
+  a.device = device()->handle();
+  a.size = std::max<UINT64>(desc_.SizeInBytes, 65536);
+  a.storage = cpu_visible ? D3DMTL_STORAGE_SHARED : D3DMTL_STORAGE_PRIVATE;
+  if (backend_call(D3DMTL_CALL_HEAP_CREATE, &a) != D3DMTL_OK) {
+    D3D12MTL_ERR("heap of %llu bytes: MTLHeap creation failed", (unsigned long long)a.size);
+    return E_OUTOFMEMORY;
+  }
+  heap_ = a.heap;
+  return S_OK;
+}
 
 HRESULT STDMETHODCALLTYPE Device::CreateHeap(const D3D12_HEAP_DESC *desc, REFIID riid, void **ppv) {
   if (!desc) return E_INVALIDARG;
   if (ppv) *ppv = nullptr;
   auto *h = new Heap(this, *desc);
+  if (HRESULT hr = h->init(); FAILED(hr)) { h->Release(); return hr; }
   if (!ppv) { h->Release(); return S_FALSE; }
   HRESULT hr = h->QueryInterface(riid, ppv);
   h->Release();
@@ -58,10 +87,16 @@ HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource(ID3D12Heap *heap, UINT64 
                                                        D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear,
                                                        REFIID riid, void **ppv) {
   if (!heap || !desc) return E_INVALIDARG;
+  Heap *h = static_cast<Heap *>(heap);
   static bool once;
-  if (!once) { once = true; D3D12MTL_LOG("placed resources get their own memory (no aliasing yet)"); }
-  const D3D12_HEAP_DESC &hd = static_cast<Heap *>(heap)->desc();
-  return create_object<Resource>(riid, ppv, this, hd.Properties, hd.Flags, *desc);
+  if (!once) {
+    once = true;
+    D3D12MTL_LOG(h->mtl_heap() ? "placed resources alias in MTLHeaps (D3D12MTL_HEAP_ALIAS)" : "placed resources get their own memory (no aliasing)");
+  }
+  const D3D12_HEAP_DESC &hd = h->desc();
+  Placement place;
+  if (h->mtl_heap()) place = {h->mtl_heap(), offset, heap};
+  return create_object<Resource>(riid, ppv, this, hd.Properties, hd.Flags, *desc, place);
 }
 
 HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource1(ID3D12Heap *heap, UINT64 offset, const D3D12_RESOURCE_DESC1 *desc,
@@ -113,6 +148,12 @@ D3D12_RESOURCE_ALLOCATION_INFO Device::allocation_info(UINT n, const D3D12_RESOU
       GetCopyableFootprints(&d, 0, subs, 0, nullptr, nullptr, nullptr, &bytes);
       size = bytes == UINT64_MAX ? d.Width * d.Height * 16 : bytes;
       size *= std::max<UINT>(1, d.SampleDesc.Count);
+      // Placed textures go into MTLHeaps: Metal's own size and alignment (compression metadata, tiling).
+      uint64_t msize = 0, malign = 0;
+      if (heap_alias() && texture_heap_size(this, d, &msize, &malign)) {
+        size = std::max<UINT64>(size, msize);
+        align = std::max<UINT64>(align, malign);
+      }
     }
     size = align_up(std::max<UINT64>(size, 1), align);
     UINT64 offset = align_up(total.SizeInBytes, align);

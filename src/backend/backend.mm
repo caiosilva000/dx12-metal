@@ -144,6 +144,12 @@ private:
 // application barrier, then with no application barrier in between: 2 render->render, 3 render->compute,
 // 4 compute->render, 5 compute->compute. Only 2-5 could drop the full queue barrier (narrow barriers).
 std::atomic<uint32_t> g_enc_start[6];
+std::atomic<uint32_t> g_lists_continued; // command lists that went on in the previous list's compute encoder
+// D3D12MTL_LIST_MERGE=0: every command list ends its encoders (as before 2026-11-29).
+bool list_merge() {
+  static const bool on = !getenv("D3D12MTL_LIST_MERGE") || atoi(getenv("D3D12MTL_LIST_MERGE")) != 0;
+  return on;
+}
 // Store-action headroom (D3D12MTL_PROFILE): attachments stored at the end of a pass, and how many of
 // those the same command list clears at the start of a later pass with no draw, dispatch or copy in
 // between (a store nothing could read: it could have been DontCare).
@@ -472,11 +478,14 @@ template <class T> bool peek_mem(uint64_t addr, T *out) {
 // match, so another build of the game leaves the fix off). Expedition 33: the request processing at
 // 0x143B7FE00 starts "mov rdx, [rcx+0x540]; mov rbp, rcx; mov ecx, 0x3FFFF; cmp [rdx], ecx; cmovb ecx,
 // [rdx]; test ecx, ecx" (the mapped readback, the request count clamp).
+// Addresses are RVAs from the executable's load address: Wine maps it at its preferred 0x140000000
+// only when that range is free, and some runs it was not (the fix then stayed off).
 struct NaniteProfile { const char *game; uint64_t code; uint8_t bytes[22]; uint64_t mgr; };
+extern std::atomic<uint64_t> g_exe_base;
 const NaniteProfile kNaniteProfiles[] = {
-    {"Clair Obscur: Expedition 33 (Steam build of 2026-11)", 0x143b7fe08,
+    {"Clair Obscur: Expedition 33 (Steam build of 2026-11)", 0x3b7fe08,
      {0x48, 0x8b, 0x91, 0x40, 0x05, 0x00, 0x00, 0x48, 0x8b, 0xe9, 0xb9, 0xff, 0xff, 0x03, 0x00, 0x39, 0x0a, 0x0f, 0x42, 0x0a, 0x85, 0xc9},
-     0x1494d3968},
+     0x94d3968},
 };
 // D3D12MTL_NANITE_MGR=<hex> names the manager by hand; D3D12MTL_NANITE_FIX=0 turns the known-game fix off.
 uint64_t nanite_mgr() {
@@ -495,17 +504,20 @@ uint64_t nanite_mgr() {
   uint64_t a = [t]() -> uint64_t {
     if (const char *e = getenv("D3D12MTL_NANITE_MGR")) return (uint64_t)strtoull(e, nullptr, 16);
     if (const char *e = getenv("D3D12MTL_NANITE_FIX"); e && e[0] == '0') return (uint64_t)0;
+    const uint64_t base = g_exe_base.load();
+    if (!base) return (uint64_t)0; // not known yet (the device reports it)
     for (const NaniteProfile &p : kNaniteProfiles) {
       uint8_t got[sizeof(p.bytes)] = {};
       vm_size_t n = 0;
-      kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)p.code, sizeof(got), (vm_address_t)got, &n);
+      kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)(base + p.code), sizeof(got), (vm_address_t)got, &n);
       if (kr != KERN_SUCCESS || n != sizeof(got) || memcmp(got, p.bytes, sizeof(got))) {
         if (kr == KERN_SUCCESS && got[0] == p.bytes[0] && got[1] == p.bytes[1])
-          if (t < 3) BERR("Nanite request filter: %s's code at %#llx differs (another build?): left off", p.game, (unsigned long long)p.code);
+          if (t < 3) BERR("Nanite request filter: %s's code at %#llx differs (another build?): left off", p.game, (unsigned long long)(base + p.code));
         continue;
       }
-      BLOG("Nanite request filter on for %s: out-of-range page requests are dropped before the game reads them", p.game);
-      return p.mgr;
+      BLOG("Nanite request filter on for %s (executable at %#llx): out-of-range page requests are dropped before the game "
+           "reads them", p.game, (unsigned long long)base);
+      return base + p.mgr;
     }
     return (uint64_t)0;
   }();
@@ -513,8 +525,10 @@ uint64_t nanite_mgr() {
   else if (t == 0 && !getenv("D3D12MTL_NANITE_MGR")) {
     uint8_t got[4] = {};
     vm_size_t n = 0;
-    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)kNaniteProfiles[0].code, 4, (vm_address_t)got, &n);
-    BLOG("Nanite request filter: no known game yet (read %d: %02x %02x %02x %02x)", kr, got[0], got[1], got[2], got[3]);
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)(g_exe_base.load() + kNaniteProfiles[0].code), 4,
+                                         (vm_address_t)got, &n);
+    BLOG("Nanite request filter: no known game yet (executable at %#llx; read %d: %02x %02x %02x %02x)",
+         (unsigned long long)g_exe_base.load(), kr, got[0], got[1], got[2], got[3]);
   }
   return a;
 }
@@ -624,7 +638,20 @@ public:
   SubmitSummary *sum_;
   uint32_t noattach_w_ = 0, noattach_h_ = 0; // current pass has no attachments: its size
 
-  void stream(const uint8_t *p, uint64_t size) {
+  // keep_compute: another command list of the same submit follows; a compute encoder still open at
+  // the end stays open for it (see below).
+  void stream(const uint8_t *p, uint64_t size, bool keep_compute = false) {
+    // A compute encoder left open by the previous list of this submit goes on: an in-encoder barrier
+    // orders this list after all of it, and everything before that encoder was ordered by the queue
+    // barrier it began with. Starting a new encoder instead costs ~20-25 us of GPU time on M1
+    // (tests/bench/encoder_bench.mm); Expedition 33 starts about 50 lists a frame.
+    if (kind_ == Kind::Compute) {
+      const MTLStages st = MTLStageDispatch | MTLStageBlit;
+      [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      sum_->barriers++;
+      if (g_lists_continued++ == 0) BLOG("command lists now continue a compute encoder across lists of one submit");
+    }
+    encoders_ = 0;
     // D3D12 makes resource states decay/promote at ExecuteCommandLists boundaries; every
     // command list starts with a full barrier against earlier work on the queue. Coarse but
     // correct; refined in M5. Graphics state does not carry over between command lists.
@@ -649,7 +676,7 @@ public:
       p += h->size;
     }
     flush_clears();
-    end_encoder();
+    if (!(keep_compute && kind_ == Kind::Compute && list_merge())) end_encoder();
   }
 
 private:
@@ -2203,8 +2230,11 @@ private:
 
 // ---- calls ----
 
+std::atomic<uint64_t> g_exe_base{0}; // the game executable's load address (0: unknown, native tests)
+
 uint32_t device_create(d3dmtl_device_create *a) {
   if (a->abi_version != D3DMTL_ABI_VERSION) return D3DMTL_E_INVALIDARG;
+  if (a->exe_base) g_exe_base = a->exe_base;
   id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
   if (!mtl) return D3DMTL_E_FAIL;
   if (![mtl supportsFamily:MTLGPUFamilyMetal4]) {
@@ -2581,7 +2611,8 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
     uint32_t e[6];
     for (int i = 0; i < 6; i++) e[i] = g_enc_start[i].exchange(0);
     BLOG("profile: encoders began: first of list %u, after an app barrier %u; with none: render->render %u, render->compute %u, "
-         "compute->render %u, compute->compute %u", e[0], e[1], e[2], e[3], e[4], e[5]);
+         "compute->render %u, compute->compute %u; lists continuing a compute encoder %u", e[0], e[1], e[2], e[3], e[4], e[5],
+         g_lists_continued.exchange(0));
     BLOG("profile: attachments stored %u; cleared later in the same list with no work in between %u, with work in between %u",
          g_att_stored.exchange(0), g_att_store_then_clear.exchange(0), g_att_store_then_clear_later.exchange(0));
   }
@@ -2749,10 +2780,9 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     Uploader up(q);
     auto *streams = reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams);
     double tr = CACurrentMediaTime();
-    for (uint32_t i = 0; i < a->count; i++) {
-      Replayer r(q, cb, up, &sum);
-      r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size);
-    }
+    Replayer r(q, cb, up, &sum); // one for the whole submit: a compute encoder may span lists
+    for (uint32_t i = 0; i < a->count; i++)
+      r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size, i + 1 < a->count);
     g_replay_us += (uint64_t)((CACurrentMediaTime() - tr) * 1e6);
   } // Uploader returns its chunks tagged with this submit's timeline value
   double tc = CACurrentMediaTime();
@@ -2893,13 +2923,47 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
   return D3DMTL_OK;
 }
 
+void placed_fallback(const char *what, uint64_t size, uint64_t offset, uint64_t heap_size) {
+  static std::atomic<int> n{0};
+  if (n++ < 10)
+    BERR("placed %s of %llu bytes at %llu could not go into its heap of %llu bytes: own memory (no aliasing)", what,
+         (unsigned long long)size, (unsigned long long)offset, (unsigned long long)heap_size);
+}
+
+// ID3D12Heap -> MTLHeap of placement type: placed resources go to their D3D12 offsets and alias as
+// in D3D12. Untracked: our barriers order the GPU work. The heap is resident as a whole.
+uint32_t heap_create(d3dmtl_heap_create *a) {
+  Device *d = dev(a->device);
+  MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+  hd.type = MTLHeapTypePlacement;
+  hd.size = a->size;
+  hd.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
+  hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  id<MTLHeap> h = [d->mtl newHeapWithDescriptor:hd];
+  if (!h) return D3DMTL_E_OUTOFMEMORY;
+  d->add(h);
+  a->heap = retain(h);
+  return D3DMTL_OK;
+}
+
 uint32_t buffer_create(d3dmtl_buffer_create *a) {
   Device *d = dev(a->device);
   MTLResourceOptions opts = MTLResourceHazardTrackingModeUntracked |
       (a->storage == D3DMTL_STORAGE_SHARED ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate);
-  id<MTLBuffer> b = [d->mtl newBufferWithLength:a->size options:opts];
-  if (!b) return D3DMTL_E_OUTOFMEMORY;
-  d->add(b);
+  id<MTLBuffer> b = nil;
+  a->placed = 0;
+  if (a->heap) { // a placed resource: in the heap at its offset (its memory may alias other resources')
+    id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
+    if (heap.storageMode == ((opts & MTLResourceStorageModeShared) ? MTLStorageModeShared : MTLStorageModePrivate))
+      b = [heap newBufferWithLength:a->size options:opts offset:a->heap_offset];
+    if (b) a->placed = 1;
+    else placed_fallback("buffer", a->size, a->heap_offset, heap.size);
+  }
+  if (!b) {
+    b = [d->mtl newBufferWithLength:a->size options:opts];
+    if (!b) return D3DMTL_E_OUTOFMEMORY;
+    d->add(b);
+  }
   a->gpu_address = b.gpuAddress;
   a->cpu_address = a->storage == D3DMTL_STORAGE_SHARED ? (uint64_t)(uintptr_t)b.contents : 0;
   a->buffer = retain(b);
@@ -2933,6 +2997,12 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
       a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1 && a->width <= 4096) {
     NSUInteger pitch = 32768; // dxil_patch.cpp kPitchShift
     NSUInteger size = pitch * a->height;
+    if (a->heap_size == UINT64_MAX) { // size query: it gets memory of its own anyway (not placed)
+      a->heap_size = size;
+      a->heap_align = 65536;
+      return D3DMTL_OK;
+    }
+    a->placed = 0;
     id<MTLBuffer> buf = [d->mtl newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!buf) return D3DMTL_E_OUTOFMEMORY;
     td.usage = usage;
@@ -2950,10 +3020,13 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
     if (logged++ < 10) BLOG("64-bit atomic emulation: %ux%u RG32Uint UAV texture in a buffer (pitch %lu)", a->width, a->height, (unsigned long)pitch);
     return D3DMTL_OK;
   }
+  const bool size_only = a->heap_size == UINT64_MAX; // D3DMTL_CALL_TEXTURE_SIZE
+  const bool in_heap = a->heap && !size_only;
   bool added_rt = false; // render-target usage only for the zero-initialising clear
   // UAV-only textures are zero-initialised too (see zero_new_textures), which needs a render
   // pass: common colour formats get render-target usage for that.
-  if ((usage & MTLTextureUsageShaderWrite) && !(usage & MTLTextureUsageRenderTarget) && a->storage != D3DMTL_STORAGE_SHARED) {
+  if ((usage & MTLTextureUsageShaderWrite) && !(usage & MTLTextureUsageRenderTarget) && a->storage != D3DMTL_STORAGE_SHARED &&
+      !a->heap && !size_only) { // placed textures are not zeroed (D3D12 leaves them undefined; aliases share the memory)
     // Every uncompressed colour format below 130 is colour-renderable on Apple GPUs (the list of
     // a few common formats this replaced left e.g. RGBA8Uint and R16Sint UAVs holding old memory:
     // garbage that history buffers then kept for the whole run).
@@ -2975,7 +3048,26 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   static const int gpu_opt_mode = getenv("D3D12MTL_GPU_OPT") ? atoi(getenv("D3D12MTL_GPU_OPT")) : 0;
   if ((usage & MTLTextureUsageShaderWrite) && !gpu_opt && true) td.allowGPUOptimizedContents = NO;
   if (gpu_opt_mode == 2) td.allowGPUOptimizedContents = (usage & MTLTextureUsageShaderWrite) && added_rt ? NO : YES;
-  id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+  if (size_only) {
+    MTLSizeAndAlign sa = [d->mtl heapTextureSizeAndAlignWithDescriptor:td];
+    a->heap_size = sa.size;
+    a->heap_align = sa.align;
+    return D3DMTL_OK;
+  }
+  id<MTLTexture> t = nil;
+  a->placed = 0;
+  if (in_heap) {
+    id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
+    if (heap.storageMode == td.storageMode) t = [heap newTextureWithDescriptor:td offset:a->heap_offset];
+    if (t) {
+      a->placed = 1;
+      a->resource_id = t.gpuResourceID._impl;
+      a->texture = retain(t);
+      return D3DMTL_OK; // the heap is resident; no zeroing
+    }
+    placed_fallback("texture", [d->mtl heapTextureSizeAndAlignWithDescriptor:td].size, a->heap_offset, heap.size);
+  }
+  t = [d->mtl newTextureWithDescriptor:td];
   if (!t && added_rt) { // a format Metal will not render to: no zeroing clear then
     usage &= ~MTLTextureUsageRenderTarget;
     td.usage = usage;
@@ -3199,6 +3291,12 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_QUEUE_SIGNAL: return queue_signal((d3dmtl_queue_event *)params);
     case D3DMTL_CALL_QUEUE_WAIT: return queue_wait((d3dmtl_queue_event *)params);
     case D3DMTL_CALL_BUFFER_CREATE: return buffer_create((d3dmtl_buffer_create *)params);
+    case D3DMTL_CALL_HEAP_CREATE: return heap_create((d3dmtl_heap_create *)params);
+    case D3DMTL_CALL_TEXTURE_SIZE: {
+      auto *t = (d3dmtl_texture_create *)params;
+      t->heap_size = UINT64_MAX; // asks texture_create for the size only
+      return texture_create(t);
+    }
     case D3DMTL_CALL_TEXTURE_CREATE: return texture_create((d3dmtl_texture_create *)params);
     case D3DMTL_CALL_RESOURCE_DESTROY: return resource_destroy((d3dmtl_resource_destroy *)params);
     case D3DMTL_CALL_EVENT_CREATE: return event_create((d3dmtl_event_create *)params);

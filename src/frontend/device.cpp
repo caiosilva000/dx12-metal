@@ -174,6 +174,9 @@ D3D12_RESOURCE_DESC normalize_desc(const D3D12_RESOURCE_DESC &in) {
 HRESULT Device::init() {
   d3dmtl_device_create a = {};
   a.abi_version = D3DMTL_ABI_VERSION;
+#ifdef _WIN32
+  a.exe_base = (uint64_t)(uintptr_t)GetModuleHandleW(nullptr);
+#endif
   if (backend_call(D3DMTL_CALL_DEVICE_CREATE, &a) != D3DMTL_OK) return E_FAIL;
   handle_ = a.device;
   memcpy(name_, a.name, sizeof(name_));

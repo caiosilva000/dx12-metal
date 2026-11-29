@@ -116,6 +116,11 @@ struct Gpu {
     queue->Signal(fence, ++value);
     fence->SetEventOnCompletion(value, nullptr);
   }
+  // Wait for everything submitted so far.
+  void flush() {
+    queue->Signal(fence, ++value);
+    fence->SetEventOnCompletion(value, nullptr);
+  }
   ULONG release() {
     fence->Release();
     list->Release();

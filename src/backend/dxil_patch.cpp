@@ -173,6 +173,7 @@ int rewrite(std::string &ir, std::string &err) {
   // the atomic is split; phis that named it as a predecessor then name the block that now ends
   // with its terminator. Measured slower in Expedition 33 (17.3 vs 17.9 fps), so off by default.
   static const bool branchy = getenv("D3D12MTL_A64_BRANCH") && getenv("D3D12MTL_A64_BRANCH")[0] == '1';
+  static const bool exact = getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1';
   static const std::regex label_re(R"(^; <label>:(\d+).*)");
   std::string cur_orig = "0";
   std::map<std::string, std::string> last_block; // original block number -> block ending with its terminator
@@ -201,6 +202,47 @@ int rewrite(std::string &ir, std::string &err) {
     static const bool noop = getenv("D3D12MTL_A64_NOOP") && getenv("D3D12MTL_A64_NOOP")[0] == '1';
     if (noop && std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
       out.push_back("  " + m[1].str() + " = add i64 " + m[7].str() + ", 0");
+      continue;
+    }
+    // D3D12MTL_A64_EXACT=1 (option, off by default): the winner of the high word exchanges its ids in, then reads
+    // the high word again; if a nearer surface won meanwhile and our ids are still there, a
+    // compare-exchange puts back what we replaced (the other winner's ids, when its exchange came
+    // first). Ties take the larger id with a max. Still no loops. tests/m4_atomic64 (32 writers per
+    // pixel at once): ids from a farther surface 267 -> 193 of 2560 pixels, but lost ties 32 -> 179
+    // (an exchange can overwrite a tie's larger id). Chains of three winners still go wrong: exact
+    // results need a lock or a loop, which risks a GPU hang.
+    if (exact && std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
+      std::string p = "%a64e." + std::to_string(k++) + ".", h = m[2], v = m[7], blk = p.substr(1);
+      offset(p, m[4], m[5]);
+      auto op = [&](const std::string &name, int code, const std::string &addr, const std::string &val) {
+        out.push_back("  " + p + name + " = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 " +
+                      std::to_string(code) + ", i32 " + addr + ", i32 undef, i32 undef, i32 " + val + ")");
+      };
+      out.push_back("  " + p + "hi = add i32 " + p + "lo, 4");
+      out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
+      out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
+      out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
+      op("oh", 7, p + "hi", p + "vh");                                   // UMax on the depth word
+      out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
+      out.push_back("  " + p + "eq = icmp eq i32 " + p + "vh, " + p + "oh");
+      out.push_back("  br i1 " + p + "gt, label %" + blk + "w, label %" + blk + "t");
+      out.push_back(blk + "w:");                                         // we raised the depth
+      op("prev", 8, p + "lo", p + "vl");                                 // Exchange our ids in
+      op("now", 2, p + "hi", "0");                                       // read the depth again (Or 0)
+      out.push_back("  " + p + "lost = icmp ne i32 " + p + "now, " + p + "vh");
+      out.push_back("  br i1 " + p + "lost, label %" + blk + "r, label %" + blk + "j");
+      out.push_back(blk + "r:");                                         // a nearer surface won meanwhile
+      out.push_back("  " + p + "cas = call i32 @dx.op.atomicCompareExchange.i32(i32 79, %dx.types.Handle " + h + ", i32 " + p +
+                    "lo, i32 undef, i32 undef, i32 " + p + "vl, i32 " + p + "prev)");
+      out.push_back("  br label %" + blk + "j");
+      out.push_back(blk + "t:");                                         // equal depth: the larger id
+      out.push_back("  br i1 " + p + "eq, label %" + blk + "e, label %" + blk + "j");
+      out.push_back(blk + "e:");
+      op("max", 7, p + "lo", p + "vl");
+      out.push_back("  br label %" + blk + "j");
+      out.push_back(blk + "j:");
+      last_block[cur_orig] = blk + "j";
+      out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
       continue;
     }
     if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
@@ -250,7 +292,8 @@ int rewrite(std::string &ir, std::string &err) {
     if (l.find("@dx.op.") == std::string::npos || l.find("annotateHandle") != std::string::npos) continue;
     for (const std::string &h : handles)
       if (l.find(h + ",") != std::string::npos || l.find(h + ")") != std::string::npos) {
-        bool ok = l.find("@dx.op.atomicBinOp.i32(") != std::string::npos || l.find("@dx.op.rawBufferLoad.i32(") != std::string::npos;
+        bool ok = l.find("@dx.op.atomicBinOp.i32(") != std::string::npos || l.find("@dx.op.rawBufferLoad.i32(") != std::string::npos ||
+                  l.find("@dx.op.atomicCompareExchange.i32(") != std::string::npos;
         if (!ok) { err = "64-bit UAV texture used by: " + l.substr(0, 160); return -1; }
       }
   }
@@ -312,6 +355,9 @@ int rewrite(std::string &ir, std::string &err) {
   std::string decls;
   if (text.find("declare i32 @dx.op.atomicBinOp.i32(") == std::string::npos)
     decls += "declare i32 @dx.op.atomicBinOp.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) " + attr_rw + "\n";
+  if (text.find("declare i32 @dx.op.atomicCompareExchange.i32(") == std::string::npos &&
+      text.find("@dx.op.atomicCompareExchange.i32(i32 79") != std::string::npos)
+    decls += "declare i32 @dx.op.atomicCompareExchange.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32) " + attr_rw + "\n";
   if (text.find("declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(") == std::string::npos &&
       text.find("@dx.op.rawBufferLoad.i32(i32 139") != std::string::npos)
     decls += "declare %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32, %dx.types.Handle, i32, i32, i8, i32) " + attr_ro + "\n";

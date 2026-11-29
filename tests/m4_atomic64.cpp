@@ -49,6 +49,11 @@ int main() {
     uint64_t v = ((uint64_t)(hash32(i) % 50u + 1u) << 32) | (uint64_t)(i + 1u);
     if (v > want[py * W + px]) want[py * W + px] = v;
   }
+  // The depth (high word) a writer id (low word) came with: a wrong id that belongs to the winning
+  // depth is a tie lost to a smaller id (harmless: same surface depth); one from a farther surface
+  // puts another triangle at that pixel.
+  auto depth_of = [&](uint32_t id) -> uint32_t { return id && id <= N ? hash32(id - 1) % 50u + 1u : 0; };
+  UINT farther = 0;
   UINT bad_runs = 0, bad_px = 0, bad_hi = 0;
   uint64_t first_bad = 0, first_want = 0;
   for (int run = 0; run < 20; run++) {
@@ -82,6 +87,7 @@ int main() {
         const uint32_t *p = reinterpret_cast<const uint32_t *>(m + fp.Offset + y * fp.Footprint.RowPitch + x * 8);
         uint64_t got = (uint64_t)p[1] << 32 | p[0];
         if (got >> 32 != want[y * W + x] >> 32) bad_hi++;
+        if (got != want[y * W + x] && depth_of((uint32_t)got) != (uint32_t)(want[y * W + x] >> 32)) farther++;
         if (got != want[y * W + x]) {
           if (!bad && !bad_runs) { first_bad = got; first_want = want[y * W + x]; }
           bad++;
@@ -95,6 +101,7 @@ int main() {
   CHECK(bad_px * 5 < 20 * W * H, "emulated 64-bit InterlockedMax, whole value: %u of %u pixels differ (%.1f %%; first: got "
         "%016llx, want %016llx)", bad_px, 20 * W * H, 100.0 * bad_px / (20 * W * H), (unsigned long long)first_bad,
         (unsigned long long)first_want);
+  printf("      pixels whose id came from a farther surface: %u of %u\n", farther, 20 * W * H);
   readback->Release();
   heap->Release();
   cheap->Release();

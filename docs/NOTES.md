@@ -2363,3 +2363,39 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
   whether the game is known. In one run that check failed and the filter stayed off for the whole
   session (the game crashed in the old way). It now checks again every 0.5 s, for up to 5 minutes,
   until the game matches.
+- **Continuing a compute encoder across command lists (on by default, `D3D12MTL_LIST_MERGE=0` turns it off).**
+  - One Replayer now serves a whole submit. A compute encoder open at the end of a list stays
+    open for the next list. The list boundary becomes an in-encoder barrier
+    (Dispatch|Blit → Dispatch|Blit): everything before that encoder was already ordered by the
+    queue barrier the encoder began with.
+  - `tests/m4_listmerge`: 8 lists in one ExecuteCommandLists, each reading the other buffer in
+    reverse. With the in-encoder barrier removed, 10 of 10 runs are wrong (~200k of 1M elements),
+    so the test does catch a missing order. With it, 0 of 10.
+  - Expedition 33, busy view, 2-minute sessions: about 470 lists per 2 s continue an encoder (~20 a
+    frame). GPU time per frame was 66.8 and 69.4 ms with it, 71.0 ms without; 12.74 and 12.38 fps
+    with it, 12.12 without. That is a 2–6 % gain, the size the microbenchmark predicts.
+- **Exact 64-bit max emulation (roadmap task 5):** `D3D12MTL_A64_EXACT=1` makes the high-word
+  winner exchange its ids in, read the depth again, and compare-exchange the old ids back if a
+  nearer surface won meanwhile.
+  - `tests/m4_atomic64` now counts ids that came from a farther surface. Those fell from 267 to
+    193 of 2560 pixels at 32 writers per pixel. Lost ties (harmless) rose, and chains of three
+    winners still go wrong.
+  - Exact results need a lock or a loop, which risks a GPU hang. Kept as an option, off by default.
+- **Placed resources in MTLHeaps (roadmap task 3), `D3D12MTL_HEAP_ALIAS=1`:**
+  - An ID3D12Heap becomes an `MTLHeapTypePlacement` heap (untracked, resident as a whole).
+  - Buffers and textures go to their D3D12 offsets.
+  - `GetResourceAllocationInfo` reports Metal's size and alignment for textures
+    (`heapTextureSizeAndAlignWithDescriptor`, through the new `D3DMTL_CALL_TEXTURE_SIZE`).
+  - Placed textures are not zeroed, because a zeroing clear would wipe aliases.
+  - `tests/m4_heapalias`: buffers and textures at the same offset share memory, and a neighbour
+    placed at the reported offset does not overlap.
+  - Expedition 33 with aliasing and the transient allocator off: loads and plays (12 fps).
+  - **With the transient allocator on** (`-dxm-transient`, no `-rdgtransientallocator=0`):
+    - Unreal calls DiscardResource 10,000+ times, so discard hints (task 2) would matter then.
+    - The game crashes while loading: Unreal's transient allocation (`+0x29F6C00` → `+0x20A74A0`,
+      64 KB alignment) returns null, and `+0x2B56EE6` reads it.
+    - Not solved. The Steam tool flag stays experimental and is off by default.
+- **The Nanite filter could miss the game:** Wine maps the executable at its preferred
+  0x140000000 only when that range is free. In some runs it was elsewhere, the absolute addresses
+  missed, and the game crashed in the old way. The device now reports `GetModuleHandle(nullptr)`
+  (`d3dmtl_device_create.exe_base`), and the profile holds RVAs.
