@@ -140,6 +140,16 @@ private:
 // ---- command stream replay ----
 
 // What a submit did, for the GPU error log: counts and the pipelines used (D3D12MTL_TRACE_SYNC).
+// Why each encoder of a command list began (D3D12MTL_PROFILE): 0 first of its list, 1 after an
+// application barrier, then with no application barrier in between: 2 render->render, 3 render->compute,
+// 4 compute->render, 5 compute->compute. Only 2-5 could drop the full queue barrier (narrow barriers).
+std::atomic<uint32_t> g_enc_start[6];
+// Store-action headroom (D3D12MTL_PROFILE): attachments stored at the end of a pass, and how many of
+// those the same command list clears at the start of a later pass with no draw, dispatch or copy in
+// between (a store nothing could read: it could have been DontCare).
+std::atomic<uint32_t> g_att_stored, g_att_store_then_clear, g_att_store_then_clear_later;
+bool profile_on();
+
 struct SubmitSummary {
   uint32_t draws = 0, dispatches = 0, indirect = 0;
   uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0, merged_barriers = 0;
@@ -438,10 +448,7 @@ int nanite_check_mode() {
 }
 uint64_t nanite_mgr();
 // Scan readbacks: asked for (D3D12MTL_NANITE_CHECK), or for a game with a known Nanite fix.
-bool nanite_check() {
-  static const bool on = nanite_check_mode() != 0 || nanite_mgr() != 0;
-  return on;
-}
+bool nanite_check() { return nanite_check_mode() != 0 || nanite_mgr() != 0; }
 struct NaniteCopy { Queue *q; uint64_t submit; id<MTLBuffer> buf; const uint8_t *contents; uint64_t offset, size; };
 std::mutex &nanite_lock = *new std::mutex;
 std::vector<NaniteCopy> &nanite_copies = *new std::vector<NaniteCopy>;
@@ -473,20 +480,42 @@ const NaniteProfile kNaniteProfiles[] = {
 };
 // D3D12MTL_NANITE_MGR=<hex> names the manager by hand; D3D12MTL_NANITE_FIX=0 turns the known-game fix off.
 uint64_t nanite_mgr() {
-  static const uint64_t a = [] {
+  // Checked again every half second for the first minutes until it matches: the first call comes
+  // early (the first queue signal), and a failed check must not turn the fix off for the session.
+  static std::atomic<uint64_t> found{0};
+  static std::atomic<int> tries{0};
+  static std::atomic<double> last{0};
+  uint64_t f = found.load(std::memory_order_relaxed);
+  if (f) return f;
+  if (tries.load(std::memory_order_relaxed) > 600) return 0; // five minutes: not a known game
+  double now = CACurrentMediaTime();
+  if (now - last.load() < 0.5) return 0;
+  last = now;
+  int t = tries++;
+  uint64_t a = [t]() -> uint64_t {
     if (const char *e = getenv("D3D12MTL_NANITE_MGR")) return (uint64_t)strtoull(e, nullptr, 16);
     if (const char *e = getenv("D3D12MTL_NANITE_FIX"); e && e[0] == '0') return (uint64_t)0;
     for (const NaniteProfile &p : kNaniteProfiles) {
-      uint8_t got[sizeof(p.bytes)];
+      uint8_t got[sizeof(p.bytes)] = {};
       vm_size_t n = 0;
-      if (vm_read_overwrite(mach_task_self(), (vm_address_t)p.code, sizeof(got), (vm_address_t)got, &n) != KERN_SUCCESS ||
-          n != sizeof(got) || memcmp(got, p.bytes, sizeof(got)))
+      kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)p.code, sizeof(got), (vm_address_t)got, &n);
+      if (kr != KERN_SUCCESS || n != sizeof(got) || memcmp(got, p.bytes, sizeof(got))) {
+        if (kr == KERN_SUCCESS && got[0] == p.bytes[0] && got[1] == p.bytes[1])
+          if (t < 3) BERR("Nanite request filter: %s's code at %#llx differs (another build?): left off", p.game, (unsigned long long)p.code);
         continue;
+      }
       BLOG("Nanite request filter on for %s: out-of-range page requests are dropped before the game reads them", p.game);
       return p.mgr;
     }
     return (uint64_t)0;
   }();
+  if (a) found = a;
+  else if (t == 0 && !getenv("D3D12MTL_NANITE_MGR")) {
+    uint8_t got[4] = {};
+    vm_size_t n = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)kNaniteProfiles[0].code, 4, (vm_address_t)got, &n);
+    BLOG("Nanite request filter: no known game yet (read %d: %02x %02x %02x %02x)", kr, got[0], got[1], got[2], got[3]);
+  }
   return a;
 }
 // The game's resource table, read once per scan (one vm_read for the table, one per resource seen):
@@ -649,10 +678,28 @@ private:
   };
 
   void dispatch(const d3dmtl_cmd_header *h) {
+    switch (h->op) { // work that could read an attachment stored earlier
+    case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT:
+    case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
+    case D3DMTL_CMD_COPY_TEX_TO_TEX: work_stamp_++; break;
+    case D3DMTL_CMD_CLEAR_RTV: case D3DMTL_CMD_CLEAR_DSV:
+      if (profile_on() && !stored_.empty()) { // a whole clear of a stored attachment
+        void *t = h->op == D3DMTL_CMD_CLEAR_RTV ? (void *)(uintptr_t)reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)->texture
+                                                : (void *)(uintptr_t)reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h)->dsv.texture;
+        auto it = stored_.find(t);
+        if (it != stored_.end()) {
+          (it->second == work_stamp_ ? g_att_store_then_clear : g_att_store_then_clear_later)++;
+          stored_.erase(it);
+        }
+      }
+      break;
+    default: break;
+    }
     if (!pclears_.empty() && !keeps_pending_clears(h)) flush_clears();
     switch (h->op) {
     case D3DMTL_CMD_BARRIER: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
+      app_barrier_ = true;
       // A barrier inside the current encoder orders its earlier and later commands; work of
       // earlier encoders is already ordered by the queue barrier every encoder starts with.
       // Ending the encoder instead (as before) cost a render pass's tile load/store and a full
@@ -1270,6 +1317,25 @@ private:
       peek_level_ = gfx_.rts.rt[0].level;
       peek_slice_ = gfx_.rts.rt[0].slice;
       peek_names_ = "[tex " + std::to_string((uint64_t)gfx_.rts.rt[0].texture % 100000) + "] ";
+    }
+    if (profile_on()) {
+      auto check = [&](id<MTLTexture> t, MTLLoadAction la) {
+        if (!t || la != MTLLoadActionClear) return;
+        auto it = stored_.find((__bridge void *)t);
+        if (it == stored_.end()) return;
+        (it->second == work_stamp_ ? g_att_store_then_clear : g_att_store_then_clear_later)++;
+        stored_.erase(it);
+      };
+      cur_att_.clear();
+      for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++)
+        if (pass.colorAttachments[i].texture) {
+          check(pass.colorAttachments[i].texture, pass.colorAttachments[i].loadAction);
+          cur_att_.push_back((__bridge void *)pass.colorAttachments[i].texture);
+        }
+      if (pass.depthAttachment.texture) {
+        check(pass.depthAttachment.texture, pass.depthAttachment.loadAction);
+        cur_att_.push_back((__bridge void *)pass.depthAttachment.texture);
+      }
     }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
     sum_->render_encoders++;
@@ -1989,6 +2055,13 @@ private:
   }
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
+    {
+      const bool render = [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)];
+      int why = !encoders_ ? 0 : app_barrier_ ? 1 : 2 + (last_render_ ? 0 : 2) + (render ? 0 : 1);
+      g_enc_start[why]++;
+      app_barrier_ = false;
+      last_render_ = render;
+    }
     // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
     // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
     // draws that follow on the same render target, render-target writes between passes), and work
@@ -2023,6 +2096,11 @@ private:
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
     if (kind_ == Kind::Render) [render_ endEncoding];
+    if (kind_ == Kind::Render && profile_on()) {
+      for (void *t : cur_att_) stored_[t] = work_stamp_;
+      g_att_stored += (uint32_t)cur_att_.size();
+      cur_att_.clear();
+    }
     if (kind_ == Kind::Render && peek_tex_) peek_copy();
     compute_ = nil;
     render_ = nil;
@@ -2115,6 +2193,10 @@ private:
   ComputeState cmp_;
   d3dmtl_cmd_set_descriptor_heaps heaps_ = {};
   uint32_t encoders_ = 0; // encoders begun in this command list
+  bool app_barrier_ = false, last_render_ = false; // for g_enc_start
+  uint64_t work_stamp_ = 0;                         // store-action headroom
+  std::vector<void *> cur_att_;
+  std::unordered_map<void *, uint64_t> stored_;
   MTLStages pending_after_ = 0, pending_before_ = 0;
   MTL4VisibilityOptions pending_vis_ = MTL4VisibilityOptionNone;
 };
@@ -2496,6 +2578,12 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
       if (n) why += std::string(" ") + (i < 27 ? names[i] : "op" + std::to_string(i)) + "=" + std::to_string(n);
     }
     BLOG("profile: render passes ended by%s", why.c_str());
+    uint32_t e[6];
+    for (int i = 0; i < 6; i++) e[i] = g_enc_start[i].exchange(0);
+    BLOG("profile: encoders began: first of list %u, after an app barrier %u; with none: render->render %u, render->compute %u, "
+         "compute->render %u, compute->compute %u", e[0], e[1], e[2], e[3], e[4], e[5]);
+    BLOG("profile: attachments stored %u; cleared later in the same list with no work in between %u, with work in between %u",
+         g_att_stored.exchange(0), g_att_store_then_clear.exchange(0), g_att_store_then_clear_later.exchange(0));
   }
   BLOG("profile %.1fs: %llu submits, GPU %.1f ms busy (%.0f%%), %llu encoders (%llu render), %llu barriers, %llu draws, "
        "%llu dispatches, %llu ExecuteIndirect (%llu commands), %llu clears as load actions; slowest submit %.1f ms: %s",

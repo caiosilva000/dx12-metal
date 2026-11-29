@@ -2318,3 +2318,48 @@ Runs: same save, Apple vendor, Nanite emulated, load + 2 min of camera turns (`k
   of many 7-minute runs that each spent ~3 min starting. The filter logs every request it drops.
   Before the filter, nearly every such request crashed the game, so the dropped count is direct
   evidence.
+
+## 2026-11-29: roadmap check (barriers, store actions, encoders), measured before building
+
+Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new counters), per 2 s
+(about 24 frames):
+- **Encoders:** 4739 (about 197 a frame, 70 of them render passes). GPU busy 87 %.
+- **What began each encoder:**
+
+  | reason | count |
+  |---|---|
+  | first of a command list | 1198 |
+  | after an application barrier | 1858 |
+  | no application barrier: render → render | 240 |
+  | no application barrier: render → compute | 313 |
+  | no application barrier: compute → render | 830 (mostly our hoisted ExecuteIndirect pre-passes) |
+  | no application barrier: compute → compute | 277 |
+
+- **Store actions:**
+  - 2499 attachments stored.
+  - 0 of them cleared later in the same list with no work in between.
+  - 23 cleared with work in between. That work could have read them through descriptors, which
+    the command stream does not show.
+  - Unreal sends no `DiscardResource`. **A store → DontCare look-ahead has nothing safe to
+    remove: not built.**
+- **Microbenchmark** (`tests/bench/encoder_bench.mm`), 200 small compute dispatches:
+
+  | | per dispatch |
+  |---|---|
+  | separate encoders, no barrier | 27–41 µs |
+  | separate encoders, full queue barrier | 33–54 µs |
+  | separate encoders, dispatch→dispatch queue barrier | 36–54 µs |
+  | **one encoder, in-encoder barriers** | **7–31 µs** |
+
+  - A queue barrier adds only 6–16 µs.
+  - The encoder itself is the cost: on M1 each encoder start costs about 20–25 µs more than a
+    dispatch inside one encoder.
+  - So **narrow barriers (roadmap task 1) can win at most ~70 × 10 µs ≈ 0.7 ms of an 82 ms frame**,
+    with the GPU-hang risk seen before. Not built.
+  - The lever is fewer compute encoders. For example, continue a compute encoder across command
+    lists of one submit (about 50 lists a frame start one), with an in-encoder barrier for the
+    list boundary.
+- **Bug found while measuring:** the Nanite request filter decided once, at the first queue signal,
+  whether the game is known. In one run that check failed and the filter stayed off for the whole
+  session (the game crashed in the old way). It now checks again every 0.5 s, for up to 5 minutes,
+  until the game matches.
