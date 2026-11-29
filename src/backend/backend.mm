@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <mach/mach.h>
 #include <atomic>
 
 using namespace d3d12mtl::backend;
@@ -424,6 +425,105 @@ std::string view_residency(Device *d, uint64_t rid) {
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
 
+// D3D12MTL_NANITE_CHECK=1 (debugging): Unreal 5's Nanite streaming reads its GPU page requests back
+// ({count, pad, pad} then 12-byte {RuntimeResourceID, PageIndex << 3 | NumPages, Priority}) and does
+// not range-check PageIndex in shipping builds: a garbage request crashes Expedition 33. Copies into
+// CPU-visible buffers of 64 KB or more are scanned once the GPU has finished them; requests whose page
+// index is implausible are logged with their neighbours.
+// Experiment modes: 2 keeps the buffer referenced until the copy is done but reads nothing; 3 reads
+// the requests without keeping a reference.
+int nanite_check_mode() {
+  static const int m = getenv("D3D12MTL_NANITE_CHECK") ? std::max(1, atoi(getenv("D3D12MTL_NANITE_CHECK"))) : 0;
+  return m;
+}
+bool nanite_check() { return nanite_check_mode() != 0; }
+struct NaniteCopy { Queue *q; uint64_t submit; id<MTLBuffer> buf; const uint8_t *contents; uint64_t offset, size; };
+std::mutex &nanite_lock = *new std::mutex;
+std::vector<NaniteCopy> &nanite_copies = *new std::vector<NaniteCopy>;
+void nanite_note_copy(Queue *q, id<MTLBuffer> dst, uint64_t offset, uint64_t size) {
+  if (dst.storageMode != MTLStorageModeShared || size < 65536 || size % 12) return;
+  std::lock_guard<std::mutex> g(nanite_lock);
+  if (nanite_copies.size() < 256)
+    nanite_copies.push_back({q, q->submits + 1, nanite_check_mode() == 3 ? nil : dst, (const uint8_t *)dst.contents, offset, size});
+}
+// D3D12MTL_NANITE_MGR=<address> (with the check on): the game's Nanite streaming manager, to check each
+// request against the resource it names. Layout read from Expedition 33's code (UE 5.4): +0x10 resource
+// table, +0x18 its size; 24-byte entries {FResources *, RuntimeResourceID, first page}; FResources +0x70
+// page count, +0x88 root page count. Memory is read with vm_read_overwrite (a bad pointer fails, it
+// does not crash).
+template <class T> bool peek_mem(uint64_t addr, T *out) {
+  vm_size_t got = 0;
+  return addr && vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(T), (vm_address_t)out, &got) == KERN_SUCCESS &&
+         got == sizeof(T);
+}
+uint64_t nanite_mgr() {
+  static const uint64_t a = getenv("D3D12MTL_NANITE_MGR") ? strtoull(getenv("D3D12MTL_NANITE_MGR"), nullptr, 16) : 0;
+  return a;
+}
+// Page count of a resource, or -1 when the request's ID names none (stale), -2 when unreadable.
+int64_t nanite_pages(uint32_t id) {
+  uint64_t mgr = nanite_mgr(), table = 0;
+  uint32_t n = 0;
+  if (!peek_mem(mgr + 0x10, &table) || !peek_mem(mgr + 0x18, &n)) return -2;
+  uint32_t slot = id & 0x1ffff;
+  if (slot >= n) return -1;
+  struct { uint64_t res; uint32_t id, base; } e;
+  if (!peek_mem(table + slot * 24ull, &e)) return -2;
+  if (e.id != id || !e.res) return -1;
+  uint32_t pages = 0;
+  if (!peek_mem(e.res + 0x70, &pages)) return -2;
+  return pages;
+}
+
+void nanite_scan_done() {
+  std::lock_guard<std::mutex> g(nanite_lock);
+  static uint64_t scans, bad_total;
+  for (size_t i = 0; i < nanite_copies.size();) {
+    NaniteCopy &c = nanite_copies[i];
+    if (c.q->timeline.signaledValue < c.submit) { i++; continue; }
+    const uint32_t *w = (const uint32_t *)(c.contents + c.offset);
+    uint32_t count = nanite_check_mode() == 2 ? 0 : std::min<uint32_t>(w[0], (uint32_t)(c.size / 12) - 1);
+    uint32_t bad = 0, zero_pages = 0, stale = 0, same = 0;
+    // Slots that hold exactly what they held at the previous scan of this buffer were not written
+    // this time (priorities change every frame): with the counter counting them, two lanes shared a slot.
+    static std::map<const void *, std::vector<uint32_t>> &prev = *new std::map<const void *, std::vector<uint32_t>>;
+    std::vector<uint32_t> &pv = prev[c.contents + c.offset];
+    for (uint32_t k = 0; k < count; k++) {
+      const uint32_t *e = w + 3 + k * 3;
+      if (e[0] == 0xffffffffu) continue;
+      uint32_t page = e[1] >> 3, num = e[1] & 7;
+      if (num == 0) zero_pages++;
+      if (pv.size() >= (size_t)(k + 2) * 3 && !memcmp(&pv[(k + 1) * 3], e, 12)) same++; // (a still camera repeats them too)
+      int64_t pages = nanite_mgr() ? nanite_pages(e[0]) : -3;
+      if (pages == -1) stale++;
+      if (page > (1u << 16) || (pages >= 0 && page + std::max(num, 1u) > pages)) {
+        if (bad_total + bad < 40) {
+          const uint32_t *p = k ? e - 3 : e;
+          BERR("nanite check: submit %llu buffer %p+%llu count %u: request %u = {id %#x, page %u, pages %u, prio %#x} "
+               "for a resource of %lld pages; "
+               "previous {%#x %#x %#x}; header {%#x %#x %#x}",
+               (unsigned long long)c.submit, (__bridge void *)c.buf, (unsigned long long)c.offset, w[0], k, e[0], page, num, e[2], (long long)pages,
+               p[0], p[1], p[2], w[0], w[1], w[2]);
+        }
+        // Another request with the same page field: the lane this record's page index came from.
+        for (uint32_t j = 0; j < count && bad_total + bad < 40; j++) {
+          const uint32_t *f = w + 3 + j * 3;
+          if (j != k && f[1] == e[1])
+            BERR("nanite check:   same page field in request %u: {id %#x, prio %#x}, resource of %lld pages", j, f[0], f[2],
+                 nanite_mgr() ? (long long)nanite_pages(f[0]) : -3ll);
+        }
+        bad++;
+      }
+    }
+    pv.assign(w, w + 3 * (size_t)(count + 1));
+    bad_total += bad;
+    if (++scans % 500 == 1 || bad)
+      BLOG("nanite check: %llu scans, last: %u requests, %u implausible, %u with no pages, %u for unknown resources, %u unchanged "
+           "slots (size %llu)", (unsigned long long)scans, count, bad, zero_pages, stale, same, (unsigned long long)c.size);
+    nanite_copies.erase(nanite_copies.begin() + (long)i);
+  }
+}
+
 class Replayer {
 public:
   Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
@@ -525,6 +625,7 @@ private:
     case D3DMTL_CMD_CLEAR_RTV: clear_rtv(reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)); break;
     case D3DMTL_CMD_COPY_BUFFER: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_buffer *>(h);
+      if (nanite_check()) nanite_note_copy(queue_, borrow<id<MTLBuffer>>(c->dst), c->dst_offset, c->size);
       [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->src) sourceOffset:c->src_offset
                        toBuffer:borrow<id<MTLBuffer>>(c->dst) destinationOffset:c->dst_offset size:c->size];
       break;
@@ -2514,6 +2615,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   q->allocators.push_back({alloc, q->submits});
   q->trim_chunks();
   reap_graves(q->device);
+  if (nanite_check()) nanite_scan_done();
   if (sync_all()) [q->timeline waitUntilSignaledValue:q->submits timeoutMS:20000];
   if (trace_sync_impl()) BLOG("queue %p submit %llu (%u lists)", (void *)q, (unsigned long long)q->submits, a->count);
   return D3DMTL_OK;

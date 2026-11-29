@@ -8,6 +8,7 @@
 // replaces Wine's, so Wine's d3d11 does not work in a Wine install that has it).
 #include "dxgi_common.hpp"
 #include "ngx_trust.hpp"
+#include "crash_info.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -482,6 +483,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     DisableThreadLibraryCalls(instance);
     ngx_trust_patch(false);
+    crash_info::install();
   }
   return TRUE;
 }

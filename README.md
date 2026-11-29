@@ -567,6 +567,8 @@ ones:
 |---|---|
 | `D3D12MTL_LOG=1` | Informational log lines (the Steam tool sets it). Errors are always logged. |
 | `D3D12MTL_PROFILE=1`, `D3D12MTL_PROFILE_MS=<ms>` | Every 2 s: GPU busy time, encoders, barriers, draws, ExecuteIndirect counts. With `_MS`, also every submit slower than that, with the pipelines it used. |
+| `D3D12MTL_CRASH_INFO=1` | On a hardware fault (access violation and the like), write registers, module+offset, code bytes, memory at each register and return addresses to `<game log>.crash`. Costs nothing until a fault, unlike `WINEDEBUG=+seh`. |
+| `D3D12MTL_NANITE_CHECK=1` | Scan Unreal 5's Nanite page-request readbacks (CPU-visible copies of 64 KB and more) once the GPU has finished them, and log implausible page indices. |
 | `D3D12MTL_SCREENSHOT_DIR=<dir>` | Touch `<dir>/shot` to write the next presented frame as `frameN_full.ppm`. |
 | `D3D12MTL_SKIP=<a>\|<b>\|=<exact>` | Skip draws and dispatches whose shader entry name contains `a` or `b`, or is exactly `exact`. Use it to bisect visual bugs or measure a pass's cost. |
 | `D3D12MTL_DUMP_DIR=<dir>`, `D3D12MTL_DUMP_MATCH=<name>` | Write the DXIL of matching shaders (`<pso>_<entry>.<stage>.dxil`). |

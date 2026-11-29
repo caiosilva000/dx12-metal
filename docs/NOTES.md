@@ -2249,3 +2249,20 @@ Runs: same save, Apple vendor, Nanite emulated, load + 2 min of camera turns (`k
   - That function reads `table[index]` (8-byte entries at `this+0x3F0`). It faults when the
     base is invalid, for example a resource that is registered but whose root pages are not
     installed yet.
+- **Counting correctly matters.** Some crashes leave the process alive: the game's crash handler
+  (`RtlQueryProcessDebugInformation` in the log) hangs, which looks like a freeze. A run counts as a
+  crash when it quits, runs the crash handler, or overflows its stack. Results so far (2 min of
+  camera turns each):
+
+  | configuration | crashed |
+  |---|---|
+  | Steam tool Engine.ini (pool 256 or default), or its GI/shadow/pool half | 7 of 9 |
+  | no Engine.ini | 0 of 3 |
+  | Steam tool Engine.ini + `D3D12MTL_NANITE_CHECK=1` | 0 of 4 |
+
+- **`D3D12MTL_CRASH_INFO=1`** (new, dxgi.dll) caught the crash:
+  - an access violation at `+0x3B8078E`, on the streaming thread;
+  - the dependency index read from the page's dependency list was `0x7C369C80`. That is a heap
+    pointer: the memory at it begins with a vtable (`0x146E6CF98`). So the list being read was
+    already freed and reused;
+  - the `FResources` behind it (`rsi`) was mostly zeros.

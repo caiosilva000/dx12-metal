@@ -53,7 +53,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `experimental/lighting_override/`: stand-alone voxel lighting experiment.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 13 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 14 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
