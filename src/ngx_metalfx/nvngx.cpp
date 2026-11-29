@@ -341,6 +341,7 @@ struct SrInputs {
 };
 SrInputs g_sr = {};
 uint64_t g_sr_used = 0;
+uint32_t g_fg_without_sr = 0; // frame generation evaluations in a row without a DLSS upscale
 uint64_t g_fg_prev_frames;       // evaluations since g_fg_prev was made
 LARGE_INTEGER g_fg_last;
 
@@ -528,6 +529,7 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
     }
     if (!sl_mv && sr.depth && sr.motion && sr.serial != g_sr_used && sr.out_w && sr.out_h) {
       g_sr_used = sr.serial;
+      g_fg_without_sr = 0;
       fp.depth = frame_copy(list, sr.depth, (int)(n & 1), 0);
       fp.motion = frame_copy(list, sr.motion, (int)(n & 1), 1);
       fp.render_w = sr.render_w;
@@ -540,6 +542,14 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
       if (sr.display_res_mv) fp.flags |= D3DMTL_MFX_FG_MOTION_RESAMPLE;
       if (n < 2 || n % 600 == 0) log("frame generation: the DLSS upscaler's depth and motion (render %ux%u, output %ux%u, mv scale %.3f %.3f)",
                                      sr.render_w, sr.render_h, sr.out_w, sr.out_h, fp.mv_scale_x, fp.mv_scale_y);
+    } else if (!sl_mv && ++g_fg_without_sr > 2) {
+      // No DLSS upscale for a few frames (TSR, or another upscaler): Streamline's vectors lack the
+      // characters' own motion and the generated frames show the background through them. Only
+      // real frames are shown (Streamline's generated present is still dropped); the HUD says
+      // "Needs DLSS". D3D12MTL_DLSSG_MV=sl generates from Streamline's vectors anyway.
+      fp.flags = (fp.flags & ~D3DMTL_MFX_FG_ENABLED) | D3DMTL_MFX_FG_BLOCKED;
+      static int told;
+      if (!told++) log("frame generation: no DLSS upscale in use, so no generated frames (choose DLSS as the upscaler)");
     } else if (!no_copy) {
       fp.depth = frame_copy(list, depth, (int)(n & 1), 0);
       fp.motion = frame_copy(list, mvec, (int)(n & 1), 1);

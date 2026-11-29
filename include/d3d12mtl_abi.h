@@ -472,6 +472,10 @@ struct d3dmtl_cmd_header {
    the DLSS upscaler takes them); it is resampled to depth's size at record time. render_w/h give the
    content in depth, motion's content is its whole texture. */
 #define D3DMTL_MFX_FG_MOTION_RESAMPLE 128u
+/* With a frame generation prepare: generation was asked for but its inputs are not good enough (DLSS
+   frame generation without the DLSS upscaler's motion vectors): only real frames are shown, and the
+   HUD says why. */
+#define D3DMTL_MFX_FG_BLOCKED 256u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle depth, motion;

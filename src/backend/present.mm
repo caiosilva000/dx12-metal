@@ -86,6 +86,7 @@ struct SwapChain {
   // copy. With a single buffer (src == the last one) fg_prev holds a copy as before.
   id<MTLTexture> fg_prev_src;
   bool fg_paused = false; // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
+  double fg_blocked_at = 0; // frame generation asked for without good inputs (DLSS-G without a DLSS upscale)
   id<MTLFence> fg_fence;
   MTLPixelFormat fg_key_color = MTLPixelFormatInvalid, fg_key_depth = MTLPixelFormatInvalid, fg_key_motion = MTLPixelFormatInvalid;
   NSUInteger fg_key_in_w = 0, fg_key_in_h = 0, fg_key_out_w = 0, fg_key_out_h = 0;
@@ -809,8 +810,10 @@ void hud_tick(SwapChain *S, bool generated) {
                    : scale >= 0.54 ? "Balanced" : scale >= 0.42 ? "Performance" : "Ultra Performance";
   snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
   lines.push_back({"io.github.dx12-metal.res", mode, b});
-  lines.push_back({"io.github.dx12-metal.fg", "MetalFX Frame Gen", fg_active ? "Active" : S->fg_paused ? "Paused" : "Inactive",
-                   fg_active ? kHudGreen : kHudRed});
+  const bool fg_blocked = !fg_active && S->fg_blocked_at > 0 && now - S->fg_blocked_at < 1.0;
+  lines.push_back({"io.github.dx12-metal.fg", "MetalFX Frame Gen",
+                   fg_active ? "Active" : fg_blocked ? "Needs DLSS" : S->fg_paused ? "Paused" : "Inactive",
+                   fg_active ? kHudGreen : fg_blocked ? kHudOrange : kHudRed});
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);
     lines.push_back({"io.github.dx12-metal.fgfps", "Base -> Output", b});
@@ -838,7 +841,9 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
 
   // MetalFX frame generation: a prepare arrived since the last present and FG is on.
   FgFrame fgf;
-  const bool fg_on = fg_take(&fgf) && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
+  const bool fg_taken = fg_take(&fgf);
+  if (fg_taken && (fgf.p.flags & D3DMTL_MFX_FG_BLOCKED)) S->fg_blocked_at = CACurrentMediaTime(); // HUD: "Needs DLSS"
+  const bool fg_on = fg_taken && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
   if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
   if (fg_on && fg_present(S, q, src, fgf)) { *generated = true; return D3DMTL_OK; }
   if (!fg_on) S->fg_have_prev = false;

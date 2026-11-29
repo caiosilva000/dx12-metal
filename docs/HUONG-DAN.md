@@ -44,7 +44,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
 | Báo GPU AMD để mở frame gen ở Expedition 33 (khoảng gấp đôi số khung hình hiển thị) | `%command% -dxm-vendor-amd` |
-| DLSS Frame Generation (làm bằng MetalFX) **có sẵn mặc định** khi dùng DLSS: bật Frame Generation trong menu đồ hoạ của game. Muốn ẩn nó | `%command% -dxm-no-dlssg` |
+| DLSS Frame Generation (làm bằng MetalFX) **có sẵn mặc định** khi dùng DLSS: bật Frame Generation trong menu đồ hoạ của game, **và chọn DLSS làm upscaler** (với TSR, khung chèn không có, HUD báo "Needs DLSS"). Muốn ẩn nó | `%command% -dxm-no-dlssg` |
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 

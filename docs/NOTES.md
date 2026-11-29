@@ -2843,3 +2843,10 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   - Fix: FEX and CPU are there from the first refresh ("-"). A re-inserted line gets a fresh
     identifier (`key#n`).
   - The same E33 log shows DLSS frame generation at 23 -> 46 fps.
+- TSR + DLSS frame generation (user's photo: character replaced by grass, holes). Without a DLSS
+  upscale there are no good motion vectors: Streamline's lack the characters' own motion.
+  - Now, after 3 frame generation evaluations in a row without a DLSS evaluate, the prepare
+    carries `D3DMTL_MFX_FG_BLOCKED` instead of `FG_ENABLED`. Only real frames are shown
+    (Streamline's generated present is still dropped).
+  - The HUD shows "MetalFX Frame Gen: Needs DLSS" in orange.
+  - `D3D12MTL_DLSSG_MV=sl` generates from Streamline's vectors anyway.
