@@ -1,0 +1,80 @@
+// M4 cross-queue fence waits (ID3D12CommandQueue::Wait), as games order their async compute work:
+//  1. a wait for a value already reached (the CPU saw it): the data written before the signal on
+//     the other queue is read correctly (D3D12MTL_SKIP_MET_WAITS=1 leaves such waits out);
+//  2. a wait queued before the other queue signals: the reading queue still waits for the writer.
+// Queue A (direct) copies a pattern into a GPU buffer and signals; queue B (compute) waits, copies
+// the buffer to a readback buffer. Each round has its own pattern.
+#include "test_common.hpp"
+
+#include <cstring>
+
+int main() {
+  Gpu g;
+  HR(g.init());
+  ID3D12Device *dev = g.dev;
+  D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_COMPUTE};
+  ID3D12CommandQueue *qb = nullptr;
+  HR(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&qb));
+  ID3D12CommandAllocator *ab = nullptr;
+  HR(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, __uuidof(ID3D12CommandAllocator), (void **)&ab));
+  ID3D12GraphicsCommandList *lb = nullptr;
+  HR(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, ab, nullptr, __uuidof(ID3D12GraphicsCommandList), (void **)&lb));
+  lb->Close();
+  ID3D12Fence *fa = nullptr, *fb = nullptr;
+  HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fa));
+  HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fb));
+  const UINT64 size = 1 << 20; // 1 MB: the copy takes long enough for a missing wait to show
+  ID3D12Resource *up = make_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ);
+  ID3D12Resource *mid = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON);
+  ID3D12Resource *rb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
+  uint32_t *upp = nullptr;
+  HR(up->Map(0, nullptr, (void **)&upp));
+  UINT64 va = 0, vb = 0;
+  int bad[2] = {0, 0};
+  for (int round = 0; round < 40; round++) {
+    const bool pending = round & 1;
+    const uint32_t pattern = 0x1000u + (uint32_t)round;
+    for (UINT64 i = 0; i < size / 4; i++) upp[i] = pattern ^ (uint32_t)i;
+    // B first when the wait is to be pending: its wait is queued before A signals
+    auto run_b = [&](UINT64 wait_for) {
+      ab->Reset();
+      lb->Reset(ab, nullptr);
+      lb->CopyBufferRegion(rb, 0, mid, 0, size);
+      lb->Close();
+      qb->Wait(fa, wait_for);
+      ID3D12CommandList *l[] = {lb};
+      qb->ExecuteCommandLists(1, l);
+      qb->Signal(fb, ++vb);
+    };
+    auto run_a = [&] {
+      g.begin();
+      g.list->CopyBufferRegion(mid, 0, up, 0, size);
+      g.list->Close();
+      ID3D12CommandList *l[] = {g.list};
+      g.queue->ExecuteCommandLists(1, l);
+      g.queue->Signal(fa, ++va);
+    };
+    if (pending) {
+      run_b(va + 1);
+      run_a();
+    } else {
+      run_a();
+      fa->SetEventOnCompletion(va, nullptr); // reached before B's wait is queued
+      run_b(va);
+    }
+    fb->SetEventOnCompletion(vb, nullptr);
+    uint32_t *r = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&r));
+    for (UINT64 i = 0; i < size / 4; i += 997)
+      if (r[i] != (pattern ^ (uint32_t)i)) { bad[pending]++; break; }
+    rb->Unmap(0, nullptr);
+    fa->SetEventOnCompletion(va, nullptr); // A done before its upload buffer is rewritten
+  }
+  CHECK(bad[0] == 0, "waits for values already reached: 20 rounds read the writer's data (%d wrong)", bad[0]);
+  CHECK(bad[1] == 0, "waits queued before the signal: 20 rounds read the writer's data (%d wrong)", bad[1]);
+  up->Unmap(0, nullptr);
+  up->Release(); mid->Release(); rb->Release();
+  fa->Release(); fb->Release(); lb->Release(); ab->Release(); qb->Release();
+  g.release();
+  return finish("m4_queuewait");
+}

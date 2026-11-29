@@ -100,6 +100,8 @@ Flags (after `%command%` in Steam Launch Options):
   index 2, the heaps at 0 and 1.
 - Every encoder starts with a queue barrier on all earlier work. This is coarse, and the biggest
   remaining GPU lever (planned: narrow it using D3D12's own barriers).
+- Indirect dispatches: the pre-passes of a run of them (to the next barrier) are one batched dispatch
+  (`D3D12MTL_EI_COMPUTE_BATCH`, +29 % in E33).
 - ExecuteIndirect: the pre-passes of a render pass run as **one** batched dispatch
   (`ei_prepare_batch`) before the pass. A cursor, not a search: 0.47 µs of CPU per command.
 - Deferred clears become load actions. Kernel writes to game UAV textures from our own MSL are
@@ -190,6 +192,9 @@ Flags (after `%command%` in Steam Launch Options):
 7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
 
 ## Testing in games (how it was done)
+- **Fast A/B in one session:** `D3D12MTL_LIVE_FILE=<file>` re-reads NAME=value lines while the game runs
+  (`live_value()` in the back end; `tag=x` labels the fps log). Load once, alternate variants every 25 s
+  standing still: ±0.1 fps, ~6.5 min. Make new switches live where possible.
 - Scripts lived in the session scratchpad. Rebuild them when needed.
 - **Expedition 33:** `tools/run_game.sh 1903340`; load the save with `keysend` (`tools/keysend`);
   turn the camera through 4 views; then read the `fps:` and `profile` lines in

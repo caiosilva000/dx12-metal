@@ -621,9 +621,9 @@ static void fg_count_and_log(SwapChain *S) {
   if (S->fps_t0 == 0) S->fps_t0 = t;
   if (t - S->fps_t0 < 5.0) return;
   const double real_frames = std::max(1.0, S->fps_n / 2.0);
-  BLOG("fps: %.1f displayed with MetalFX frame generation (%.1f rendered; %llu generated so far); CPU waiting for drawables "
+  BLOG("fps: %.1f%s displayed with MetalFX frame generation (%.1f rendered; %llu generated so far); CPU waiting for drawables "
        "%.1f ms, game waiting for the frame generation thread %.1f ms, frame generation queue %.1f ms of GPU per real frame",
-       S->fps_n / (t - S->fps_t0), S->fps_n / 2.0 / (t - S->fps_t0), (unsigned long long)S->fg_generated,
+       S->fps_n / (t - S->fps_t0), live_tag().c_str(), S->fps_n / 2.0 / (t - S->fps_t0), (unsigned long long)S->fg_generated,
        S->fg_wait_drawable * 1000 / real_frames, S->fg_wait_backlog * 1000 / real_frames, g_fgq_us.exchange(0) / 1000.0 / real_frames);
   S->fg_wait_drawable = 0;
   S->fg_wait_backlog = 0;
@@ -1235,16 +1235,26 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     if (now - S->fps_t0 >= 5.0) {
       uint64_t zf, zw, su, sn;
       cpu_stats(&zf, &zw, &su, &sn);
-      BLOG("fps: %.1f (avg %.1f ms, worst %.1f ms, sync %u); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
-           S->fps_n / (now - S->fps_t0), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, a->sync_interval, su / 1000.0 / S->fps_n,
+      BLOG("fps: %.1f%s (avg %.1f ms, worst %.1f ms, sync %u); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
+           S->fps_n / (now - S->fps_t0), live_tag().c_str(), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, a->sync_interval, su / 1000.0 / S->fps_n,
            (unsigned long long)sn, (unsigned long long)zf, zf ? zw / 1000.0 / zf : 0.0);
       {
         uint64_t gu, gc, gn;
         gpu_gap_stats(&gu, &gc, &gn);
-        BLOG("gpu idle: %.1f ms over %.1f s in %llu gaps (%.1f ms per frame); %.1f ms of it waiting for work the CPU committed late; "
-             "%llu early chunk commits",
+        const uint64_t ge = gpu_gap_encode_us();
+        BLOG("gpu idle: %.1f ms over %.1f s in %llu gaps (%.1f ms per frame); %.1f ms of it waiting for work the CPU committed late "
+             "(%.1f ms while we encoded it); %llu early chunk commits",
              gu / 1000.0, now - S->fps_t0, (unsigned long long)gn, gu / 1000.0 / std::max<uint64_t>(1, S->fps_n), gc / 1000.0,
-             (unsigned long long)gpu_chunks());
+             ge / 1000.0, (unsigned long long)gpu_chunks());
+        uint64_t kw, kp, ko;
+        gpu_gap_kinds(&kw, &kp, &ko);
+        uint64_t wm, wp;
+        gpu_wait_counts(&wm, &wp);
+        BLOG("gpu idle with work already committed: %.1f ms after event waits, %.1f ms before presents, %.1f ms other (per frame); "
+             "GPU event waits a frame: %.1f already reached when queued, %.1f not yet",
+             kw / 1000.0 / std::max<uint64_t>(1, S->fps_n), kp / 1000.0 / std::max<uint64_t>(1, S->fps_n),
+             ko / 1000.0 / std::max<uint64_t>(1, S->fps_n), wm / (double)std::max<uint64_t>(1, S->fps_n),
+             wp / (double)std::max<uint64_t>(1, S->fps_n));
         double wa, ww;
         uint64_t wn;
         fence_wake_stats(&wa, &ww, &wn);

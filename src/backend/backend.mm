@@ -13,6 +13,7 @@
 #include <cmath>
 #include <vector>
 #include <string>
+#include <sys/stat.h>
 #include <map>
 #include <unordered_map>
 #include <mutex>
@@ -650,7 +651,7 @@ public:
   // that work while the rest of the submit is still being encoded.
   std::function<id<MTL4CommandBuffer>(id<MTL4CommandBuffer>)> flush;
   id<MTL4CommandBuffer> command_buffer() const { return cb_; }
-  double chunk_us = -1, chunk_t0 = 0;
+  double chunk_us = -1, chunk_t0 = 0, chunk_adapt = -1;
   uint32_t chunk_encoders = 0;
   SubmitSummary own_sum_;
   SubmitSummary *sum_;
@@ -744,7 +745,10 @@ public:
       p += h->size;
       if (chunk_us >= 0 && kind_ == Kind::None && sum_->encoders != chunk_encoders) {
         const double now = CACurrentMediaTime();
-        if ((now - chunk_t0) * 1e6 >= chunk_us) {
+        // D3D12MTL_CHUNK_ADAPT=n (live): flush only while at most n command buffers of this queue
+        // are still unfinished, so a busy GPU gets bigger chunks (fewer command buffer boundaries).
+        if ((now - chunk_t0) * 1e6 >= chunk_us &&
+            (chunk_adapt < 0 || queue_->commits_issued.load() - queue_->commits_done.load() <= (uint64_t)chunk_adapt)) {
           cb_ = flush(cb_);
           chunk_t0 = now;
           chunk_encoders = sum_->encoders;
@@ -1771,6 +1775,74 @@ private:
   size_t hoisted_pos_ = 0;
   const uint8_t *next_ = nullptr, *end_ = nullptr; // the command after the one being replayed
 
+  // The same for runs of indirect dispatches (D3D12MTL_EI_COMPUTE_BATCH, live, default 1): at the
+  // first one, the pre-passes of it and of every indirect dispatch after it up to the next barrier
+  // (or anything but dispatches and their state) run as one batched dispatch. Without it each had a
+  // pre-pass between two full in-encoder barriers: ~600 in a row in an Expedition 33 submit (7.7 ms).
+  // Valid because D3D12 needs a barrier between writing indirect arguments and using them.
+  std::vector<HoistedEi> hoisted_c_;
+  size_t hoisted_c_pos_ = 0;
+  const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
+  void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
+    hoisted_c_.clear();
+    hoisted_c_pos_ = 0;
+    if (!next_ || !end_) return;
+    struct Item { const d3dmtl_cmd_execute_indirect *c; uint64_t root; uint32_t rsize; };
+    std::vector<Item> items;
+    uint64_t root = cmp_.root_args;
+    uint32_t rsize = cmp_.root_size;
+    if (first->max_count && first->args_va) items.push_back({first, root, rsize});
+    bool stop = false;
+    for (const uint8_t *p = next_; p < end_ && !stop;) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(*h) || p + h->size > end_) break;
+      switch (h->op) {
+      case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+        void *cpu = nullptr;
+        rsize = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
+        root = up_.alloc(rsize, 16, &cpu);
+        memset(cpu, 0, rsize);
+        memcpy(cpu, c + 1, c->size);
+        break;
+      }
+      case D3DMTL_CMD_EXECUTE_INDIRECT: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
+        if (c->kind != D3DMTL_EI_DISPATCH) { stop = true; break; }
+        if (c->max_count && c->args_va) items.push_back({c, root, rsize});
+        break;
+      }
+      case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_DISPATCH:
+        break;
+      default:
+        stop = true;
+        break;
+      }
+      p += h->size;
+    }
+    if (items.empty()) return;
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    const MTLStages st = MTLStageDispatch | MTLStageBlit;
+    [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    EiParams *arr;
+    uint64_t base = up_.alloc(sizeof(EiParams) * items.size(), 16, (void **)&arr);
+    uint32_t widest = 1;
+    for (size_t i = 0; i < items.size(); i++) {
+      HoistedEi e{items[i].c, 0, 0};
+      fill_ei_params(&arr[i], items[i].c, items[i].root, items[i].rsize, &e.act, &e.root_base);
+      widest = std::max(widest, items[i].c->max_count);
+      hoisted_c_.push_back(e);
+    }
+    [enc setComputePipelineState:queue_->ei_prepare_batch];
+    [queue_->aux_args setAddress:base atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    const NSUInteger tx = std::min<NSUInteger>(widest, 64);
+    [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
+    [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    [enc setArgumentTable:queue_->args];
+    cmp_.pso_dirty = true;
+  }
+
   void hoist_ei_prepass() {
     hoisted_.clear();
     hoisted_pos_ = 0;
@@ -1859,6 +1931,14 @@ private:
     if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty) {
       while (hoisted_pos_ < hoisted_.size() && hoisted_[hoisted_pos_].cmd != c) hoisted_pos_++;
       if (hoisted_pos_ < hoisted_.size()) pre = &hoisted_[hoisted_pos_++];
+    }
+    if (dispatch && ei_cbatch_) {
+      while (hoisted_c_pos_ < hoisted_c_.size() && hoisted_c_[hoisted_c_pos_].cmd != c) hoisted_c_pos_++;
+      if (hoisted_c_pos_ >= hoisted_c_.size()) {
+        hoist_ei_dispatches(c);
+        while (hoisted_c_pos_ < hoisted_c_.size() && hoisted_c_[hoisted_c_pos_].cmd != c) hoisted_c_pos_++;
+      }
+      if (hoisted_c_pos_ < hoisted_c_.size()) pre = &hoisted_c_[hoisted_c_pos_++];
     }
     if (pre) {
       act_base = pre->act;
@@ -3066,7 +3146,20 @@ void take(double *avg_us, double *worst_us, uint64_t *n) {
 }
 } // namespace wake_prof
 
-MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr) {
+// When the CPU began encoding the command buffer committed next on this thread (queue_submit sets
+// it; each chunk commit moves it on). Splits the GPU idle gaps into our encoding and the rest.
+thread_local double t_encode_start = 0;
+std::atomic<uint64_t> g_gap_encode_us{0};
+
+// GPU idle that is not the CPU's (the work was committed before the GPU went idle), by what the
+// command buffer after the gap began with: an event wait, a present, or neither.
+std::atomic<uint64_t> g_gap_wait_us{0}, g_gap_present_us{0}, g_gap_other_us{0};
+std::atomic<uint64_t> g_waits_met{0}, g_waits_pending{0}; // GPU event waits: value already reached when queued, or not
+
+MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr, bool present = false) {
+  const double encode_start = t_encode_start;
+  const bool after_wait = q->waited_since_commit.exchange(false);
+  t_encode_start = CACurrentMediaTime();
   MTL4CommitOptions *o = [MTL4CommitOptions new];
   uint64_t submit = q->submits + 1;
   if (sum) {
@@ -3081,7 +3174,9 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     g_hud_encoders += sum->encoders;
   }
   const double committed = CACurrentMediaTime(); // the same clock as the feedback's GPU times
+  q->commits_issued++;
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+    q->commits_done++;
     if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0)
       g_hud_gpu_us += (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e6);
     // GPU idle gaps (all queues together): from the latest end seen to this start. A gap is the
@@ -3094,7 +3189,13 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
         const double gap = fb.GPUStartTime - last_end;
         g_gap_us += (uint64_t)(gap * 1e6);
         g_gap_n++;
-        if (committed > last_end) g_gap_cpu_us += (uint64_t)(std::min(gap, committed - last_end) * 1e6);
+        const double not_cpu = committed > last_end ? std::max(0.0, gap - (committed - last_end)) : gap;
+        (after_wait ? g_gap_wait_us : present ? g_gap_present_us : g_gap_other_us) += (uint64_t)(not_cpu * 1e6);
+        if (committed > last_end) {
+          g_gap_cpu_us += (uint64_t)(std::min(gap, committed - last_end) * 1e6);
+          // the part while we were encoding this command buffer
+          if (encode_start > 0) g_gap_encode_us += (uint64_t)(std::min(gap, std::max(0.0, committed - std::max(last_end, encode_start))) * 1e6);
+        }
       }
       last_end = std::max(last_end, fb.GPUEndTime);
     }
@@ -3202,6 +3303,61 @@ void zero_new_textures(Device *d) {
   if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
 }
 
+
+// D3D12MTL_LIVE_FILE=<path>: settings that can change while the game runs, for A/B tests in one
+// session (no relaunch, the same scene and heat). The file holds NAME=value lines; it is read again
+// when it changes (checked at most twice a second). live_value() prefers the file, then the
+// environment, then the default. "tag=<name>" names the current setting in the fps log.
+namespace {
+std::mutex &g_live_lock = *new std::mutex;
+std::map<std::string, std::string> &g_live = *new std::map<std::string, std::string>;
+double g_live_checked = 0;
+struct timespec g_live_mtime = {};
+void live_refresh() {
+  static const char *path = getenv("D3D12MTL_LIVE_FILE");
+  if (!path) return;
+  const double now = CACurrentMediaTime();
+  if (now - g_live_checked < 0.5) return;
+  g_live_checked = now;
+  struct stat st;
+  if (stat(path, &st) != 0) return;
+  if (st.st_mtimespec.tv_sec == g_live_mtime.tv_sec && st.st_mtimespec.tv_nsec == g_live_mtime.tv_nsec) return;
+  g_live_mtime = st.st_mtimespec;
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  g_live.clear();
+  char line[256];
+  std::string all;
+  while (fgets(line, sizeof(line), f)) {
+    std::string l(line);
+    while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' ')) l.pop_back();
+    size_t eq = l.find('=');
+    if (eq == std::string::npos || l[0] == '#') continue;
+    g_live[l.substr(0, eq)] = l.substr(eq + 1);
+    all += l + " ";
+  }
+  fclose(f);
+  BLOG("live settings: %s", all.c_str());
+}
+double live_value_impl(const char *name, double def) {
+  if (getenv("D3D12MTL_LIVE_FILE")) {
+    std::lock_guard<std::mutex> g(g_live_lock);
+    live_refresh();
+    auto it = g_live.find(name);
+    if (it != g_live.end()) return atof(it->second.c_str());
+  }
+  const char *e = getenv(name);
+  return e ? atof(e) : def;
+}
+std::string live_tag_impl() {
+  if (!getenv("D3D12MTL_LIVE_FILE")) return "";
+  std::lock_guard<std::mutex> g(g_live_lock);
+  live_refresh();
+  auto it = g_live.find("tag");
+  return it == g_live.end() ? "" : " [" + it->second + "]";
+}
+} // namespace
+
 // The game's render (RHI) thread submits; if macOS gives it a low QoS it can land on efficiency
 // cores and every submit costs ~2x CPU. D3D12MTL_QOS=0 leaves the thread alone; otherwise the
 // submitting thread asks for user-interactive QoS once (logged with what it had before).
@@ -3232,6 +3388,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
+  t_encode_start = timer.t0;
   q->throttle();
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
@@ -3249,9 +3406,10 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     // the chunks like encoders of one buffer. Their allocators are kept until this submit's timeline
     // value. Default 0 (every encoder boundary): E33 13.30 vs 13.00 fps off (A/B twice), GPU idle
     // 14.6 -> 13.6 ms a frame; 100 and 500 us gained less. D3D12MTL_CHUNK_US=-1 turns it off.
-    static const double chunk_us = getenv("D3D12MTL_CHUNK_US") ? atof(getenv("D3D12MTL_CHUNK_US")) : 0.0;
+    const double chunk_us = live_value_impl("D3D12MTL_CHUNK_US", 0.0);
     if (chunk_us >= 0) {
       r.chunk_us = chunk_us;
+      r.chunk_adapt = live_value_impl("D3D12MTL_CHUNK_ADAPT", -1);
       r.chunk_t0 = CACurrentMediaTime();
       r.flush = [q](id<MTL4CommandBuffer> done) -> id<MTL4CommandBuffer> {
         [done endCommandBuffer];
@@ -3404,7 +3562,13 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
            (unsigned long long)a->event, (unsigned long long)a->value, (unsigned long long)ev.signaledValue,
            (unsigned long long)q->submits + 1);
   }
+  // D3D12MTL_SKIP_MET_WAITS=1 (live): a wait for a value the event already has (seen from the CPU)
+  // is left out: the signal ran after the signalling queue's earlier work completed.
+  const bool met = ev.signaledValue >= a->value;
+  (met ? g_waits_met : g_waits_pending)++;
+  if (met && live_value_impl("D3D12MTL_SKIP_MET_WAITS", 0) != 0) return D3DMTL_OK;
   [q->mtl waitForEvent:ev value:a->value];
+  q->waited_since_commit = true;
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
                          (unsigned long long)borrow<id<MTLSharedEvent>>(a->event).signaledValue);
   return D3DMTL_OK;
@@ -3737,6 +3901,15 @@ std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0
 
 uint64_t gpu_chunks() { return g_chunks.exchange(0); }
 void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n) { wake_prof::take(avg_us, worst_us, n); }
+double live_value(const char *name, double def) { return live_value_impl(name, def); }
+std::string live_tag() { return live_tag_impl(); }
+uint64_t gpu_gap_encode_us() { return g_gap_encode_us.exchange(0); }
+void gpu_wait_counts(uint64_t *met, uint64_t *pending) { *met = g_waits_met.exchange(0); *pending = g_waits_pending.exchange(0); }
+void gpu_gap_kinds(uint64_t *wait_us, uint64_t *present_us, uint64_t *other_us) {
+  *wait_us = g_gap_wait_us.exchange(0);
+  *present_us = g_gap_present_us.exchange(0);
+  *other_us = g_gap_other_us.exchange(0);
+}
 void gpu_gap_stats(uint64_t *gap_us, uint64_t *cpu_us, uint64_t *n) {
   *gap_us = g_gap_us.exchange(0);
   *cpu_us = g_gap_cpu_us.exchange(0);
@@ -3755,7 +3928,7 @@ void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
 }
 
 void peek_present() { peek_present_impl(); }
-MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q); }
+MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q, nullptr, true); }
 bool trace_sync() { return trace_sync_impl(); }
 // D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.
 uint32_t sampler_create(d3dmtl_sampler_create *a) {

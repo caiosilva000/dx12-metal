@@ -2918,3 +2918,22 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - The GPU idle (13 ms/frame, 7.4 ms of it "committed late") is the game's own CPU work between its
   waits and our encoding at ExecuteCommandLists ("CPU in submits" 6.9 ms/frame, on the game's submit
   thread). The lever left is encoding at Close() on the game's recording threads.
+
+## 2026-11-30: one-session A/B ("live" settings) and batched indirect dispatch pre-passes (+29 %)
+- Testing: `D3D12MTL_LIVE_FILE=<file>` makes settings switchable while the game runs (`live_value()`;
+  `tag=<name>` is shown in the fps log). The scratchpad scripts `e33live.sh` / `liveab.sh` load the save
+  once and alternate variants every 25 s, standing still, 3 rounds. 6.5 min instead of ~30 min for an
+  A/B, and windows agree within ±0.1 fps (separate launches varied ~10 %). Chunked commits measured
+  this way: 19.35 vs 17.92 fps (+8 %, the launch A/B had said +2.3 %).
+- GPU idle split (D3D12MTL_PROFILE): of ~13 ms/frame, 2.7 ms while we encoded the work, 4.8 ms of the
+  game's CPU before it submitted, ~5.6 ms with work already committed (25 GPU event waits a frame,
+  almost all already reached; skipping those, `D3D12MTL_SKIP_MET_WAITS=1`, changed nothing: the idle
+  just moved; a queued command buffer boundary costs ~40 us on M1, bench in the scratchpad).
+  Adaptive chunks (`D3D12MTL_CHUNK_ADAPT`): +0.6 % at most. m4_queuewait tests cross-queue waits.
+- The find: each indirect dispatch had its own pre-pass between two full in-encoder barriers. UE
+  issues ~600 in a row (one submit took 7.7 ms). Now the pre-passes of a run of indirect dispatches
+  (up to the next barrier or non-dispatch command) are one batched dispatch with one barrier pair
+  (`D3D12MTL_EI_COMPUTE_BATCH`, default 1; D3D12 needs a barrier between writing indirect arguments
+  and using them, so the run's arguments are final). Expedition 33 (DLSS Performance, no FG):
+  **19.31 -> 25.00 fps**, picture unchanged, no GPU errors. m3_indirect covers a run with changing
+  root constants.

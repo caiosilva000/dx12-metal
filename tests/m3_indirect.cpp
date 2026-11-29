@@ -2,7 +2,8 @@
 //  Draws: command signature {4 root constants (tint), DRAW}, 3 commands (red, green, blue), all
 //  covering the same area. Left half: count buffer = 2 -> red then green run -> green.
 //  Right half: no count buffer -> all three -> blue.
-//  Dispatch: signature {DISPATCH} with a count buffer of 1, the M2 compute shader -> its results.
+//  Dispatch: signature {DISPATCH} with a count buffer of 1, the M2 compute shader -> its results,
+//  after an empty indirect dispatch under other root constants (one batched pre-pass for both).
 #include "test_common.hpp"
 #include "compute_cs.h"
 #include "triangle_ps.h"
@@ -58,6 +59,8 @@ int main() {
   const UINT dispatch_args[3] = {N / 64, 1, 1};
   memcpy(a + 2048, dispatch_args, sizeof(dispatch_args));
   memcpy(a + 3072, &count1, 4);
+  const uint32_t empty_dispatch[3] = {0, 1, 1};
+  memcpy(a + 2560, empty_dispatch, sizeof(empty_dispatch));
   argbuf->Unmap(0, nullptr);
 
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
@@ -148,10 +151,15 @@ int main() {
   g.list->SetPipelineState(cpso);
   g.list->SetComputeRootSignature(croot);
   g.list->SetDescriptorHeaps(1, &heap);
-  const UINT k[2] = {3, 1};
-  g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
+  // A run of indirect dispatches (their pre-passes are batched): an empty one under other root
+  // constants first, then the real one; the results must come from the constants set before it.
+  const UINT k0[2] = {9, 9};
+  g.list->SetComputeRoot32BitConstants(0, 2, k0, 0);
   g.list->SetComputeRootDescriptorTable(1, gpu_start(heap));
   g.list->SetComputeRootUnorderedAccessView(2, direct->GetGPUVirtualAddress());
+  g.list->ExecuteIndirect(csig, 1, argbuf, 2560, nullptr, 0); // dispatch {0,1,1}: nothing
+  const UINT k[2] = {3, 1};
+  g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
   g.list->ExecuteIndirect(csig, 1, argbuf, 2048, argbuf, 3072); // dispatch {64,1,1}, count 1
 
   D3D12_RESOURCE_BARRIER b[2] = {transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
