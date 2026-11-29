@@ -518,6 +518,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
 | `-dxm-lumen` / `-dxm-no-lumen` | UE5 Lumen in light settings instead of screen-space GI (about −10 % fps) |
 | `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
+| `-dxm-no-nvapi` | with DLSS → MetalFX: leave out dx12-metal's `nvapi64.dll` (NVIDIA Streamline: Reflex, DLSS frame generation) |
 | `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD |
 | `-dxm-retina` | real Retina pixels |
 | `-dxm-no-hdr` | SDR only. On an HDR screen (MacBook Pro XDR) games are offered HDR10 and scRGB, shown with macOS EDR |
@@ -580,7 +581,7 @@ ones:
 |---|---|---|
 | Native macOS | `make test` | 21 programs (22 runs) against `libd3d12mtl.dylib` with `MTL_DEBUG_LAYER=1`: clears and readback, triangle, compute, textures, mesh, compatibility, ExecuteIndirect, formats (typed buffers incl. unaligned views, BC1, layered rendering, UAV clears), null descriptors, geometry shaders, deferred clears, 64-bit atomic emulation, wave ops, encoders continued across lists, heap aliasing, background pipelines, UAV counters, bindless, vertex inputs missing from the layout, MSAA resolve. |
 | Windows arm64 in Wine | `make -f wine.mk test` | the same programs as Windows executables, plus windowed presentation (300 frames) |
-| Windows x86-64 in Wine + FEX | `make -f x64.mk test` | as above, the way real games run |
+| Windows x86-64 in Wine + FEX | `make -f x64.mk test` | as above, the way real games run, plus the DLSS → MetalFX core (`m4_ngx`), the FFX frame generation swap chain (`m4_ffx_fg`) and NVAPI for Streamline (`m4_nvapi`) |
 | Draw-cost benchmark | `build/m5_drawbench [N]` | N tiny direct draws, then N ExecuteIndirect draws. Prints wall time per draw; with `D3D12MTL_LOG=1 D3D12MTL_PROFILE=1 D3D12MTL_PROFILE_MS=0.01` also GPU time. |
 
 A shader compiler is not needed to run the tests: their HLSL (`tests/shaders`) is compiled ahead of

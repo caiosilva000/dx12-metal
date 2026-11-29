@@ -17,6 +17,7 @@ verb=${1:-}; shift || true
 #   -dxm-dlss / -dxm-no-dlss             MetalFX behind the game's DLSS setting (default for Unreal
 #                                        games that ship nvngx_dlss.dll): report an NVIDIA GPU and answer
 #                                        DLSS with MetalFX; the FSR -> MetalFX swap is then not used
+#   -dxm-no-nvapi                        with DLSS: leave out our nvapi64.dll (NVIDIA Streamline)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
@@ -49,6 +50,7 @@ for a in "$@"; do
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-dlss) D3D12METAL_DLSS=1 ;;
         -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
+        -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
@@ -246,6 +248,18 @@ case $verb in
                 dlss_active=1
             elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
                 rm -f "$ngx"
+            fi
+            # NVAPI (src/nvapi) in the prefix's system32 while the game sees an NVIDIA GPU: NVIDIA
+            # Streamline (Reflex, DLSS frame generation) only starts its NVIDIA features after NVAPI
+            # names the GPU, and NVIDIA's NVAPI library loads nvapi64.dll from system32 only.
+            # -dxm-no-nvapi (D3D12METAL_NVAPI=0) leaves it out. A new prefix gets it from the
+            # second launch on (the prefix is made by the first).
+            nvapi="$data/pfx/drive_c/windows/system32/nvapi64.dll"
+            nvapi_ours="$R/runtime-d3d12mtl/lib/wine/nvapi/nvapi64.dll"
+            if [ "$dlss_active" = 1 ] && [ "${D3D12METAL_NVAPI:-1}" = 1 ] && [ -f "$nvapi_ours" ] && [ -d "$(dirname "$nvapi")" ]; then
+                cmp -s "$nvapi_ours" "$nvapi" || cp "$nvapi_ours" "$nvapi"
+            elif [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi"; then
+                rm -f "$nvapi"
             fi
         fi
         # MetalFX behind FSR (D3D12METAL_METALFX=1): only when DLSS -> MetalFX is not in use (games

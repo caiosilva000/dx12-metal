@@ -2643,3 +2643,38 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - `D3D12MTL_FG_MIN_FPS=N` (off by default): frame generation pauses while fewer than N real frames
   a second are rendered and resumes above 1.15 N. Generated frames from a slow base look worse
   than none (bigger motion between frames). The log says when it pauses and resumes.
+
+## 2026-11-29: NVAPI (nvapi64.dll) for NVIDIA Streamline; HAGS reported through D3DKMT
+
+- Reference: the fsr4-native-macos project gets DLSS in CrossOver from Apple's D3DMetal, which has
+  NVAPI and NGX built in (closed source). We do the same in the open: our NGX core (already) plus
+  an NVAPI.
+- `src/nvapi/nvapi.cpp` → `nvapi64.dll` (x86-64). One export, `nvapi_QueryInterface(id)`, with the
+  ids of NVIDIA's public `nvapi_interface.h` (MIT).
+  - It reports one GPU: driver 576.02, architecture Ada (0x190), and the DXGI adapter's LUID
+    ("MTL4"). Streamline matches the LUIDs.
+  - Reflex calls are accepted (sleep mode, sleep, markers, latency).
+  - NVIDIA D3D12 extensions are unsupported (shader extension opcodes, raytracing caps, SLI).
+  - Unknown ids are null; each id is logged once to `<log>.nvapi`.
+  - `D3D12MTL_NVAPI_ARCH` and `D3D12MTL_NVAPI_DRIVER` change what is reported.
+- NVIDIA's NVAPI library loads `nvapi64.dll` **from system32 only**: next to the exe it is never
+  loaded. The Steam tool copies it into the prefix's `system32` while DLSS → MetalFX is active
+  (the GPU is reported as NVIDIA), and removes it otherwise. `-dxm-no-nvapi` leaves it out.
+- Streamline also wants hardware GPU scheduling (HAGS). It reads it from D3DKMT: it calls
+  `D3DKMTEnumAdapters2` + `D3DKMTQueryAdapterInfo(KMTQAITYPE_WDDM_2_7_CAPS)` and matches the adapter
+  by LUID.
+  - Wine answers that only for NVIDIA's Vulkan driver, and its D3DKMT LUID is not ours.
+  - `dxgi.dll` now filters both functions when they are looked up with `GetProcAddress` and the
+    GPU is reported as NVIDIA: the first adapter gets our LUID, and its caps say "supported,
+    enabled".
+  - Modules are now patched as they load (`LdrRegisterDllNotification`), so Streamline's plugins
+    get the filters before they initialise.
+- `tests/m4_nvapi` (x86-64): GPU, driver, architecture, LUIDs equal, Reflex calls, unknown ids, the
+  D3DKMT filter.
+- **Expedition 33:**
+  - Streamline initialises over our NVAPI and Reflex turns on ("low latency on"). The game plays
+    as before (20 fps in the test view).
+  - `sl.dlss_g` now loads and asks our NGX core for feature 11 (DLSS frame generation). We answer
+    "unsupported", so it unloads again.
+  - Next: DLSS-G in the NGX core, driving `MTL4FXFrameInterpolator`. NVIDIA does not publish its
+    parameter names; `NGX_METALFX_TRACE=1` will show what `sl.dlss_g` sets.

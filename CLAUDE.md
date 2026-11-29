@@ -40,6 +40,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `ssgi_voxel.inc`: voxel GI kernels.
 - `src/ngx_metalfx/nvngx.cpp`: an NGX core (DLSS Super Resolution → MetalFX); `src/dxgi/ngx_trust.hpp`
   makes the game's signature check accept it (signer read from the game's `nvngx_dlss.dll`).
+- `src/nvapi/nvapi.cpp`: `nvapi64.dll` for NVIDIA Streamline (GPU, LUID, driver, Reflex); the Steam tool puts it in the prefix's system32 while the GPU is reported as NVIDIA.
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
   command list (UE5's plugin skips FG without one).
@@ -57,7 +58,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
-  (the DLSS → MetalFX core and the signature filter; x86-64 only).
+  (the DLSS → MetalFX core and the signature filter; x86-64 only), `m4_ffx_fg` and `m4_nvapi`.
 - `make -f wine.mk test`: the arm64 Windows variant.
 - `.inc` files are build dependencies; shader cache key changes need a version bump in
   `shader.mm`, or stale cached entries come back.
@@ -83,6 +84,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
 | `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
+| `-dxm-no-nvapi` | with DLSS: no `nvapi64.dll` (Streamline stays off) |
 | `-dxm-hud` | Metal HUD |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
@@ -164,7 +166,7 @@ Flags (after `%command%` in Steam Launch Options):
 1. Fewer encoders (each costs ~20-25 us of GPU on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders now continue across lists of one submit (2-6 %). Next: keep compute work in one
    encoder across our internal steps. Narrow barriers alone: at most ~0.7 ms a frame (measured).
-2. Cyberpunk DLSS / DLSS-G: Streamline needs NVAPI (`nvapi64.dll` reporting an Ada GPU, HAGS, Reflex) before it loads NGX.
+2. DLSS-G (Streamline frame generation): NVAPI and HAGS work (`src/nvapi`, D3DKMT filter in dxgi); E33's `sl.dlss_g` now asks our NGX core for feature 11. Implement it on `MTL4FXFrameInterpolator` (trace its parameters with `NGX_METALFX_TRACE=1`). Then Cyberpunk's DLSS.
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.

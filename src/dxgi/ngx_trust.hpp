@@ -5,6 +5,7 @@
 #include <psapi.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -104,6 +105,54 @@ BOOL WINAPI filtered_cqo(DWORD type, const void *object, DWORD content, DWORD fo
                     : FALSE;
 }
 
+// ---- NVIDIA Streamline: hardware-accelerated GPU scheduling (HAGS) ----
+// Streamline turns DLSS frame generation on only when D3DKMT says the adapter (matched by LUID to
+// the DXGI one) has hardware scheduling enabled. Wine answers that only for NVIDIA's Vulkan driver,
+// and its D3DKMT adapter has another LUID than ours. When we report an NVIDIA GPU
+// (D3D12MTL_VENDOR_ID=0x10DE), modules that look the two functions up get filters: the first
+// adapter takes our LUID, and its WDDM 2.7 caps say hardware scheduling is supported and on.
+struct KmtAdapterInfo { UINT hAdapter; LUID AdapterLuid; ULONG NumOfSources; BOOL bPrecisePresentRegionsPreferred; };
+struct KmtEnumAdapters2 { ULONG NumAdapters; KmtAdapterInfo *pAdapters; };
+struct KmtQueryAdapterInfo { UINT hAdapter; UINT Type; void *pPrivateDriverData; UINT PrivateDriverDataSize; };
+constexpr UINT kKmtWddm27Caps = 70; // KMTQAITYPE_WDDM_2_7_CAPS
+constexpr LUID kOurLuid = {0x4d544c34, 0}; // dxgi.cpp's kAdapterLuid
+typedef LONG(WINAPI *PFN_KmtEnumAdapters2)(KmtEnumAdapters2 *);
+typedef LONG(WINAPI *PFN_KmtQueryAdapterInfo)(KmtQueryAdapterInfo *);
+PFN_KmtEnumAdapters2 g_real_kmt_enum2;
+PFN_KmtQueryAdapterInfo g_real_kmt_query;
+volatile LONG g_kmt_ours = -1; // the D3DKMT handle given our LUID
+
+bool reports_nvidia() { // read at each lookup of the two functions (rare), not cached
+  char b[32];
+  DWORD n = GetEnvironmentVariableA("D3D12MTL_VENDOR_ID", b, sizeof(b));
+  return n && n < sizeof(b) && strtoul(b, nullptr, 0) == 0x10de;
+}
+
+LONG WINAPI filtered_kmt_enum2(KmtEnumAdapters2 *e) {
+  LONG r = g_real_kmt_enum2 ? g_real_kmt_enum2(e) : (LONG)0xC0000002; // STATUS_NOT_IMPLEMENTED
+  if (r >= 0 && e && e->pAdapters && e->NumAdapters) {
+    bool have = false;
+    for (ULONG i = 0; i < e->NumAdapters; i++)
+      have |= e->pAdapters[i].AdapterLuid.LowPart == kOurLuid.LowPart && e->pAdapters[i].AdapterLuid.HighPart == kOurLuid.HighPart;
+    if (!have) e->pAdapters[0].AdapterLuid = kOurLuid;
+    for (ULONG i = 0; i < e->NumAdapters; i++)
+      if (e->pAdapters[i].AdapterLuid.LowPart == kOurLuid.LowPart && e->pAdapters[i].AdapterLuid.HighPart == kOurLuid.HighPart)
+        InterlockedExchange(&g_kmt_ours, (LONG)e->pAdapters[i].hAdapter);
+    static LONG logged;
+    if (!InterlockedExchange(&logged, 1)) ngx_log("d3d12mtl: Streamline: D3DKMT adapter given our LUID (hardware scheduling reported on)");
+  }
+  return r;
+}
+
+LONG WINAPI filtered_kmt_query(KmtQueryAdapterInfo *q) {
+  if (q && q->Type == kKmtWddm27Caps && q->pPrivateDriverData && q->PrivateDriverDataSize >= 4 && (LONG)q->hAdapter == g_kmt_ours) {
+    memset(q->pPrivateDriverData, 0, q->PrivateDriverDataSize);
+    *(UINT *)q->pPrivateDriverData = 0x7; // HwSchSupported | HwSchEnabled | HwSchEnabledByDefault
+    return 0;
+  }
+  return g_real_kmt_query ? g_real_kmt_query(q) : (LONG)0xC0000002;
+}
+
 typedef FARPROC(WINAPI *PFN_GetProcAddress)(HMODULE, LPCSTR);
 PFN_GetProcAddress g_real_gpa;
 
@@ -117,6 +166,16 @@ FARPROC WINAPI filtered_gpa(HMODULE m, LPCSTR name) {
   if (f && (uintptr_t)name > 0xffff && !strcmp(name, "CryptQueryObject")) {
     if (!g_real_cqo) g_real_cqo = (PFN_CryptQueryObject)(void *)f;
     return (FARPROC)(void *)filtered_cqo;
+  }
+  if (f && (uintptr_t)name > 0xffff && !strncmp(name, "D3DKMT", 6) && reports_nvidia()) {
+    if (!strcmp(name, "D3DKMTEnumAdapters2")) {
+      if (!g_real_kmt_enum2) g_real_kmt_enum2 = (PFN_KmtEnumAdapters2)(void *)f;
+      return (FARPROC)(void *)filtered_kmt_enum2;
+    }
+    if (!strcmp(name, "D3DKMTQueryAdapterInfo")) {
+      if (!g_real_kmt_query) g_real_kmt_query = (PFN_KmtQueryAdapterInfo)(void *)f;
+      return (FARPROC)(void *)filtered_kmt_query;
+    }
   }
   return f;
 }
@@ -164,12 +223,31 @@ int patch_module(HMODULE m) {
 }
 } // namespace
 
+// Modules loaded later (Streamline's plugins, the DLSS SDK's loader) are patched as they load, before
+// their own initialisation runs: ntdll's DLL load notifications.
+struct DllNotificationData { ULONG Flags; const void *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; };
+typedef void(CALLBACK *PDllNotify)(ULONG reason, const DllNotificationData *data, void *context);
+typedef LONG(NTAPI *PFN_LdrRegisterDllNotification)(ULONG, PDllNotify, void *, void **);
+void CALLBACK on_dll_loaded(ULONG reason, const DllNotificationData *data, void *) {
+  if (reason == 1 && data && data->DllBase) patch_module((HMODULE)data->DllBase); // LDR_DLL_NOTIFICATION_REASON_LOADED
+}
+inline void watch_dll_loads() {
+  static void *cookie;
+  if (cookie) return;
+  auto reg = (PFN_LdrRegisterDllNotification)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+  if (reg) reg(0, on_dll_loaded, nullptr, &cookie);
+}
+
 // all_modules=false: only the main executable (safe inside DllMain, before the game runs).
 inline void ngx_trust_patch(bool all_modules) {
   char v[4];
   if (GetEnvironmentVariableA("D3D12MTL_DLSS", v, sizeof(v)) && v[0] == '0') return;
   static int n;
-  if (!all_modules) { n += patch_module(GetModuleHandleW(nullptr)); return; }
+  if (!all_modules) {
+    n += patch_module(GetModuleHandleW(nullptr));
+    watch_dll_loads();
+    return;
+  }
   HMODULE mods[1024];
   DWORD need = 0;
   if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) return;
