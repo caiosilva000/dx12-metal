@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <condition_variable>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -198,6 +200,19 @@ inline Queue *que(d3dmtl_handle h) { return reinterpret_cast<Queue *>((uintptr_t
 
 // Converted shaders (shader.mm).
 struct RootSignature;   // wraps IRRootSignature*
+struct Pipeline;
+// A pipeline being compiled on a background thread (shader.mm, D3D12MTL_ASYNC_PSO): the PSO handle the
+// game got is a proxy whose `async` points here until the real pipeline exists.
+struct AsyncPso {
+  std::mutex m;
+  std::condition_variable cv;
+  std::atomic<Pipeline *> real{nullptr};
+  bool done = false;
+  Pipeline *ready() const { return real.load(std::memory_order_acquire); }
+  Pipeline *wait(); // blocks until compiled (shader.mm)
+};
+Pipeline *resolve_pso(Pipeline *p, bool can_skip);
+extern std::atomic<uint64_t> g_async_psos, g_async_late, g_async_waits, g_async_wait_us, g_async_skips; // shader.mm // shader.mm: the real pipeline, or the proxy (a placeholder) to skip
 struct Pipeline {
   id<MTLRenderPipelineState> pso;          // graphics
   id<MTLDepthStencilState> depth_stencil;  // graphics (nil = depth/stencil off)
@@ -220,6 +235,7 @@ struct Pipeline {
   bool ssgi = false;
   uint32_t ssgi_top[9] = {};
   int32_t ssgi_index[9] = {};
+  std::shared_ptr<AsyncPso> async; // non-null: a proxy (placeholder = true) for a pipeline still compiling
 };
 using GraphicsPipeline = Pipeline;
 

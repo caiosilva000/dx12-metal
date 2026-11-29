@@ -551,6 +551,7 @@ ones:
 |---|---|
 | `D3D12MTL_LOG=1` | Informational log lines (the Steam tool sets it). Errors are always logged. |
 | `D3D12MTL_PROFILE=1`, `D3D12MTL_PROFILE_MS=<ms>` | Every 2 s: GPU busy time, encoders, barriers, draws, ExecuteIndirect counts. With `_MS`, also every submit slower than that, with the pipelines it used. |
+| `D3D12MTL_SYNC_PSO=1` | Pipelines compile synchronously in Create*PipelineState. By default they compile on worker threads (`D3D12MTL_PSO_THREADS`); the call waits up to `D3D12MTL_PSO_GRACE_MS` (8), and a command list that needs one still compiling waits for it. `D3D12MTL_ASYNC_PSO=2` skips such draws instead (no UAV writes only; one-off draws can be lost). |
 | `D3D12MTL_LIST_MERGE=0` | Every command list ends its encoders (by default a compute encoder goes on into the next list of the same submit: 2–6 % less GPU time in Expedition 33). |
 | `D3D12MTL_HEAP_ALIAS=1` | Placed resources alias in MTLHeaps (experimental; `-dxm-transient` in the Steam tool also turns Unreal's transient allocator on, which still crashes Expedition 33 while loading). |
 | `D3D12MTL_A64_EXACT=1` | 64-bit max emulation with an exchange and a fix-up: fewer ids from farther surfaces under contention, more lost ties. Off by default. |

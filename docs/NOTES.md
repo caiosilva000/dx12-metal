@@ -2399,3 +2399,68 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
   0x140000000 only when that range is free. In some runs it was elsewhere, the absolute addresses
   missed, and the game crashed in the old way. The device now reports `GetModuleHandle(nullptr)`
   (`d3dmtl_device_create.exe_base`), and the profile holds RVAs.
+
+## 2026-11-29: pipelines compiled in the background (roadmap module 2); review of the other proposals
+
+**Async PSO creation (on by default, mode 1).**
+- `Create*PipelineState` copies the shader bytecode and input layout (the game may free them
+  when the call returns) and runs MSC + the Metal pipeline compile on a pool of worker threads
+  (QoS user-initiated; half the cores, 2–6, `D3D12MTL_PSO_THREADS`).
+- The call waits up to 8 ms (`D3D12MTL_PSO_GRACE_MS`). A pipeline ready by then is returned as is,
+  which covers a warm shader cache. Otherwise the game gets a proxy.
+- In replay, a proxy is resolved at SetPipelineState: the command list waits for it. Results are
+  the same as with synchronous creation; only the compile overlaps the game's own work.
+- **Mode 2** (`D3D12MTL_ASYNC_PSO=2`) instead skips draws of a still-compiling graphics pipeline
+  that writes no UAV. It is not the default: one-off draws (Unreal drew its colour-grading LUT
+  once; a skipped draw there stays black) would be lost.
+- `D3D12MTL_SYNC_PSO=1` (or `D3D12MTL_ASYNC_PSO=0`) is the old synchronous path. The trace/skip
+  debug options force it too.
+- A proxy released while it compiles waits for its job in `pso_destroy`. The frontend releases the
+  root signature only after that.
+- Tests:
+  - `tests/m4_asyncpso`: 8 pipelines used right after creation give exact results; pipelines
+    released while compiling do not crash.
+  - The whole native suite also passes with `D3D12MTL_PSO_GRACE_MS=0`, so every pipeline goes
+    through the background path.
+- Expedition 33, **cold shader cache** (fresh `D3D12MTL_CACHE_DIR`), launch to title:
+
+  | | synchronous | background |
+  |---|---|---|
+  | longest frame | 13.6 s | 11.7 s |
+  | MSC CPU time | 145 s | 107 s |
+  | not ready in 8 ms | — | 3171 of 3736 |
+  | command lists that waited | — | 23 (3.3 s) |
+
+  Unreal itself waits for its PSO precache on the loading screens, so the gain is modest.
+- **Warm cache**, gameplay: 10 of 4668 not ready in 8 ms, 0 waits, 12.3 fps (as before), correct
+  picture.
+
+**Review of the other proposals against the code and measurements:**
+- *Memoryless render targets (module 1).*
+  - A memoryless texture must be created memoryless, and lives only inside one render pass (load
+    and store DontCare/Clear).
+  - D3D12 resources are created before their use is known, and Unreal does not use D3D12 render
+    passes. The look-ahead found 0 stored attachments that could be dropped safely.
+  - Only feasible together with the transient allocator and its DiscardResource calls, which
+    still crash (see above). Not built.
+- *ExecuteIndirect empty-draw compaction.*
+  - Unreal's ExecuteIndirect has one command per call (40,536 calls = 40,536 commands per 2 s).
+  - The CPU encodes `max_count` indirect draws anyway. Dropping empty ones would need indirect
+    command buffers encoded on the GPU. Nothing to gain here.
+- *Residency.* One `MTLResidencySet` per device is attached to every queue already; nothing is made
+  resident per encoder.
+- *MetalFX output straight into the drawable.*
+  - The upscale output is a game texture: the game draws its UI over it and copies it to the back
+    buffer itself.
+  - Our present copy (back buffer → drawable) is ~15 MB a frame, about 0.1 ms on an M1 Pro.
+  - The motion vectors are the game's own RG16Float.
+- *UPLOAD → DEFAULT copies as aliases.* This changes D3D12 semantics: the copy reads the upload
+  memory when the GPU runs it, and the game may refill its ring after that. The copies are small.
+  Not built.
+- *FP16 promotion in pixel shaders.* Lies of P with DXBC min16 precision at 16 bits (2026-11-28):
+  no gain (22.8 vs 22.6 fps). A forced FP16 rewrite would also change HDR lighting and depth
+  reconstruction. Not built.
+- *Dropping mip 0 of 4K textures in the layer.* This breaks subresource numbering for copies, views
+  and UAVs. Unreal's texture streaming pool (`r.Streaming.PoolSize`, already 1500 MB on 16 GB Macs)
+  is the right lever.
+- *Buffer sub-allocation.* Unreal's D3D12 RHI already pools its buffers (few creations during play).

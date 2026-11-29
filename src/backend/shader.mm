@@ -19,6 +19,11 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <functional>
+#include <thread>
+#include <deque>
+#include <pthread.h>
+#include <QuartzCore/QuartzCore.h>
 
 namespace d3d12mtl::backend {
 
@@ -985,7 +990,7 @@ NSUInteger metal_sample_count(id<MTLDevice> dev, uint32_t n) {
   return c;
 }
 
-uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
+uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
   Device *d = dev(a->device);
@@ -1184,7 +1189,9 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
 }
 
 uint32_t pso_destroy(d3dmtl_handle_arg *a) {
-  delete reinterpret_cast<Pipeline *>((uintptr_t)a->handle);
+  auto *P = reinterpret_cast<Pipeline *>((uintptr_t)a->handle);
+  if (P && P->async) delete P->async->wait(); // a proxy: its compile may still be running
+  delete P;
   return D3DMTL_OK;
 }
 
@@ -1253,7 +1260,7 @@ static void find_ssgi(Pipeline *P, RootSignature *rs, uint64_t cs, uint64_t size
   BERR("SSGI voxel: PSO #%u is UE's screen-space GI pass; replaced (root signature: %s)", P->id, rs->text.c_str());
 }
 
-uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
+uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
   Device *d = dev(a->device);
@@ -1314,3 +1321,171 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
 
 } // namespace d3d12mtl::backend
 
+
+namespace d3d12mtl::backend {
+
+// ---- Pipelines compiled on background threads (D3D12MTL_ASYNC_PSO) ----
+// Create*PipelineState converts DXIL with Metal Shader Converter and compiles the Metal pipeline:
+// milliseconds with the shader cache warm, much more on a first run (thousands of shaders). By
+// default (mode 1) the work runs on a pool of worker threads (QoS user-initiated): the call waits a
+// few ms, which covers cached pipelines, then returns a proxy. The first command list that uses the
+// proxy waits for it, so results are as with synchronous creation, but compilation overlaps the
+// game's own work until then. Mode 2 also skips draws of a still-compiling graphics pipeline that
+// writes no UAV (a frame without that object); one-off draws (a lookup table drawn once) would then
+// be lost, so it is not the default. D3D12MTL_SYNC_PSO=1 or D3D12MTL_ASYNC_PSO=0: synchronous.
+// Debug options that need the shader names at creation (D3D12MTL_TRACE_PS, D3D12MTL_SKIP_PS) keep it
+// synchronous too.
+int async_pso_mode() {
+  static const int m = [] {
+    if (getenv("D3D12MTL_SYNC_PSO") && getenv("D3D12MTL_SYNC_PSO")[0] == '1') return 0;
+    if (getenv("D3D12MTL_TRACE_PS") || getenv("D3D12MTL_SKIP_PS")) return 0;
+    const char *e = getenv("D3D12MTL_ASYNC_PSO");
+    return e ? atoi(e) : 1;
+  }();
+  return m;
+}
+
+std::atomic<uint64_t> g_async_psos{0}, g_async_late{0}, g_async_waits{0}, g_async_wait_us{0}, g_async_skips{0};
+
+namespace {
+class PsoPool {
+public:
+  void run(std::function<void()> f) {
+    std::lock_guard<std::mutex> g(m_);
+    if (threads_.empty()) {
+      unsigned n = std::max(2u, std::min(6u, std::thread::hardware_concurrency() / 2));
+      if (const char *e = getenv("D3D12MTL_PSO_THREADS")) n = std::max(1, atoi(e));
+      for (unsigned i = 0; i < n; i++)
+        threads_.emplace_back([this] {
+          pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+          pthread_setname_np("d3d12mtl.pso");
+          for (;;) {
+            std::function<void()> job;
+            {
+              std::unique_lock<std::mutex> l(m_);
+              cv_.wait(l, [&] { return !jobs_.empty(); });
+              job = std::move(jobs_.front());
+              jobs_.pop_front();
+            }
+            @autoreleasepool { job(); }
+          }
+        });
+    }
+    jobs_.push_back(std::move(f));
+    cv_.notify_one();
+  }
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  std::vector<std::thread> threads_; // never joined: the process exit ends them
+};
+PsoPool &pso_pool() { static PsoPool &p = *new PsoPool; return p; }
+
+// Runs `create` (which makes the real pipeline from copied inputs) in the pool. Returns the real
+// pipeline when it is ready within the grace period, else a proxy.
+Pipeline *start_async(std::function<Pipeline *()> create, bool writes_uav) {
+  auto st = std::make_shared<AsyncPso>();
+  g_async_psos++;
+  pso_pool().run([st, create = std::move(create)] {
+    Pipeline *real = create();
+    std::lock_guard<std::mutex> g(st->m);
+    st->real.store(real, std::memory_order_release);
+    st->done = true;
+    st->cv.notify_all();
+  });
+  static const int grace_ms = getenv("D3D12MTL_PSO_GRACE_MS") ? atoi(getenv("D3D12MTL_PSO_GRACE_MS")) : 8;
+  {
+    std::unique_lock<std::mutex> l(st->m);
+    if (st->cv.wait_for(l, std::chrono::milliseconds(grace_ms), [&] { return st->done; })) return st->real.load();
+  }
+  if (g_async_late++ == 0) BLOG("pipelines compile in the background (not ready within %d ms: the first command list using one waits)", grace_ms);
+  auto *P = new Pipeline;
+  P->placeholder = true; // until resolved, the proxy behaves as a pipeline whose draws are skipped
+  P->writes_uav = writes_uav;
+  P->name = "(compiling)";
+  P->async = st;
+  return P;
+}
+} // namespace
+
+Pipeline *AsyncPso::wait() {
+  std::unique_lock<std::mutex> l(m);
+  cv.wait(l, [&] { return done; });
+  return real.load();
+}
+
+Pipeline *resolve_pso(Pipeline *p, bool can_skip) {
+  if (!p || !p->async) return p;
+  if (Pipeline *r = p->async->ready()) return r;
+  if (can_skip && async_pso_mode() == 2) {
+    g_async_skips++;
+    return p;
+  }
+  double t0 = CACurrentMediaTime();
+  Pipeline *r = p->async->wait();
+  g_async_waits++;
+  g_async_wait_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+  return r;
+}
+
+uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
+  if (!async_pso_mode()) return pso_create_graphics_now(a);
+  // Copies of everything the game may free once the call returns.
+  struct Job {
+    d3dmtl_graphics_pso_create args;
+    std::vector<uint8_t> vs, ps, gs;
+    std::vector<d3dmtl_input_element> elems;
+  };
+  auto job = std::make_shared<Job>();
+  job->args = *a;
+  auto take = [](uint64_t ptr, uint64_t size, std::vector<uint8_t> &v) -> uint64_t {
+    if (!ptr || !size) return 0;
+    v.assign((const uint8_t *)(uintptr_t)ptr, (const uint8_t *)(uintptr_t)ptr + size);
+    return (uint64_t)(uintptr_t)v.data();
+  };
+  job->args.vs = take(a->vs, a->vs_size, job->vs);
+  job->args.ps = take(a->ps, a->ps_size, job->ps);
+  job->args.gs = take(a->gs, a->gs_size, job->gs);
+  if (a->elements && a->num_elements) {
+    auto *e = (const d3dmtl_input_element *)(uintptr_t)a->elements;
+    job->elems.assign(e, e + a->num_elements);
+    job->args.elements = (uint64_t)(uintptr_t)job->elems.data();
+  }
+  const bool uav = (a->vs && dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size)) ||
+                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size)) || a->gs;
+  Pipeline *P = start_async([job]() -> Pipeline * {
+    if (pso_create_graphics_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);
+    d3dmtl_handle h = 0;
+    placeholder_pso(&h, job->args.error, "graphics (compiled in the background)");
+    return reinterpret_cast<Pipeline *>((uintptr_t)h);
+  }, uav);
+  a->pso = (d3dmtl_handle)(uintptr_t)P;
+  if (!P->async) memcpy(a->error, job->args.error, sizeof(a->error)); // names, as the synchronous path gives
+  return D3DMTL_OK;
+}
+
+uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
+  if (!async_pso_mode()) return pso_create_compute_now(a);
+  struct Job { d3dmtl_compute_pso_create args; std::vector<uint8_t> cs; };
+  auto job = std::make_shared<Job>();
+  job->args = *a;
+  if (a->cs && a->cs_size) {
+    job->cs.assign((const uint8_t *)(uintptr_t)a->cs, (const uint8_t *)(uintptr_t)a->cs + a->cs_size);
+    job->args.cs = (uint64_t)(uintptr_t)job->cs.data();
+  }
+  Pipeline *P = start_async([job]() -> Pipeline * {
+    if (pso_create_compute_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);
+    d3dmtl_handle h = 0;
+    placeholder_pso(&h, job->args.error, "compute (compiled in the background)");
+    return reinterpret_cast<Pipeline *>((uintptr_t)h);
+  }, true);
+  a->pso = (d3dmtl_handle)(uintptr_t)P;
+  if (!P->async) {
+    memcpy(a->error, job->args.error, sizeof(a->error));
+    memcpy(a->threads, job->args.threads, sizeof(a->threads));
+  }
+  return D3DMTL_OK;
+}
+
+} // namespace d3d12mtl::backend

@@ -53,7 +53,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `experimental/lighting_override/`: stand-alone voxel lighting experiment.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 16 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 17 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
@@ -119,6 +119,8 @@ Flags (after `%command%` in Steam Launch Options):
   CAMetalLayer colour space + EDR. Sound is already CoreAudio (`winecoreaudio.drv`).
 - Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).
 - Back-end mutexes and shared containers are never destroyed (exit races crashed games).
+- Pipelines compile on worker threads (`D3D12MTL_ASYNC_PSO`, default 1): Create*PipelineState waits up to
+  8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)

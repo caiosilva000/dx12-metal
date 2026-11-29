@@ -796,6 +796,9 @@ private:
     case D3DMTL_CMD_SET_PSO: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
       gfx_.pso = reinterpret_cast<GraphicsPipeline *>((uintptr_t)c->pso);
+      // A pipeline still compiling in the background (D3D12MTL_ASYNC_PSO): wait for it, or in mode 2
+      // keep the proxy (a placeholder: draws skipped) when it writes no UAV.
+      if (gfx_.pso && gfx_.pso->async) gfx_.pso = resolve_pso(gfx_.pso, !gfx_.pso->writes_uav);
       gfx_.pso_cmd = *c;
       gfx_.pso_dirty = true;
       break;
@@ -836,6 +839,7 @@ private:
       break;
     case D3DMTL_CMD_SET_COMPUTE_PSO:
       cmp_.pso = reinterpret_cast<Pipeline *>((uintptr_t)reinterpret_cast<const d3dmtl_cmd_set_compute_pso *>(h)->pso);
+      if (cmp_.pso && cmp_.pso->async) cmp_.pso = resolve_pso(cmp_.pso, false); // dispatches are never skipped
       cmp_.pso_dirty = true;
       break;
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: {
@@ -1379,6 +1383,9 @@ private:
   // a draw needs except its parameters.
   bool prepare_draw() {
     if (!gfx_.pso) { BERR("draw without a pipeline state"); return false; }
+    if (gfx_.pso->async) { // a skipped proxy (mode 2): the real pipeline may be ready by now
+      if (Pipeline *r = gfx_.pso->async->ready()) { gfx_.pso = r; gfx_.pso_dirty = true; }
+    }
     if (gfx_.pso->placeholder || skipped(gfx_.pso)) return false;
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
     uint32_t w = 1, h = 1;
