@@ -284,7 +284,11 @@ static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
   layer.colorspace = space;
   CGColorSpaceRelease(space);
   layer.wantsExtendedDynamicRangeContent = cs == 12 || cs == 1;
-  layer.EDRMetadata = nil;
+  if (cs == 12) {
+    layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.0005f maxLuminance:1000.0f opticalOutputScale:100.0f];
+  } else {
+    layer.EDRMetadata = nil;
+  }
   BLOG("swap chain: colour space %u (%s)", cs, cs == 12 ? "HDR10 PQ, EDR" : cs == 1 ? "scRGB, EDR" : "SDR");
 }
 
