@@ -872,6 +872,11 @@ private:
       break;
     }
     case D3DMTL_CMD_RESOLVE: resolve(reinterpret_cast<const d3dmtl_cmd_resolve *>(h)); break;
+    case D3DMTL_CMD_DISCARD: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_discard *>(h);
+      if (c->resource) discarded_[c->resource] |= (c->flags ? c->flags : 3u);
+      break;
+    }
     case D3DMTL_CMD_SET_PSO: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
       gfx_.pso = reinterpret_cast<GraphicsPipeline *>((uintptr_t)c->pso);
@@ -1411,6 +1416,8 @@ private:
   // fence is what Metal's rules need, and tests/m4_latevertex passes even without it.
   const int late_vertex_ = (int)live_value("D3D12MTL_LATE_VERTEX", 1);
   bool late_ready_ = false;  // the encoder just ended was such a render pass and updated the fence
+  int late_idx_ = 0;         // ping-pong index into queue_->late_fence[2]
+  std::unordered_map<d3dmtl_handle, uint32_t> discarded_; // textures discarded via DiscardResource -> DontCare load
   bool late_pass_ = false;   // the open render pass started late
 
   static bool same_targets(const d3dmtl_cmd_set_render_targets &a, const d3dmtl_cmd_set_render_targets &b) {
@@ -1480,6 +1487,7 @@ private:
       else pass.colorAttachments[i].slice = b.slice;
       pass.colorAttachments[i].loadAction = MTLLoadActionLoad;
       pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+      if (discarded_.erase(b.texture)) pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
       if (rt_clear[i]) {
         const float *col = rt_clear[i]->rtv.color;
         pass.colorAttachments[i].loadAction = MTLLoadActionClear;
@@ -1489,10 +1497,15 @@ private:
     }
     if (gfx_.rts.dsv.texture) {
       id<MTLTexture> t = borrow<id<MTLTexture>>(gfx_.rts.dsv.texture);
+      uint32_t ddisc = 0;
+      if (auto it = discarded_.find(gfx_.rts.dsv.texture); it != discarded_.end()) {
+        ddisc = it->second;
+        discarded_.erase(it);
+      }
       pass.depthAttachment.texture = t;
       pass.depthAttachment.level = gfx_.rts.dsv.level;
       pass.depthAttachment.slice = gfx_.rts.dsv.slice;
-      pass.depthAttachment.loadAction = MTLLoadActionLoad;
+      pass.depthAttachment.loadAction = (ddisc & 1u) ? MTLLoadActionDontCare : MTLLoadActionLoad;
       pass.depthAttachment.storeAction = MTLStoreActionStore;
       if (ds_clear && (ds_clear->dsv.flags & D3DMTL_CLEAR_DEPTH)) {
         pass.depthAttachment.loadAction = MTLLoadActionClear;
@@ -1502,7 +1515,7 @@ private:
         pass.stencilAttachment.texture = t;
         pass.stencilAttachment.level = gfx_.rts.dsv.level;
         pass.stencilAttachment.slice = gfx_.rts.dsv.slice;
-        pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+        pass.stencilAttachment.loadAction = (ddisc & 2u) ? MTLLoadActionDontCare : MTLLoadActionLoad;
         pass.stencilAttachment.storeAction = MTLStoreActionStore;
         if (ds_clear && (ds_clear->dsv.flags & D3DMTL_CLEAR_STENCIL) && ds_clear->dsv.has_stencil) {
           pass.stencilAttachment.loadAction = MTLLoadActionClear;
@@ -2390,7 +2403,7 @@ private:
       static std::atomic<bool> logged{false};
       if (!logged.exchange(true)) BLOG("render passes now start their vertex stage before the pass before ends (D3D12MTL_LATE_VERTEX)");
       if (late_vertex_ != 2)
-        [enc waitForFence:queue_->late_fence beforeEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
+        [enc waitForFence:queue_->late_fence[late_idx_] beforeEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
       pending_before_ = MTLStageFragment | MTLStageTile;
     }
     if (pending_after_) {
@@ -2411,8 +2424,9 @@ private:
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
     if (kind_ != Kind::None) late_ready_ = false;
-    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ && !late_pass_ && queue_->late_fence) {
-      [render_ updateFence:queue_->late_fence afterEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
+    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ && queue_->late_fence[0]) {
+      if (late_pass_) late_idx_ ^= 1;
+      [render_ updateFence:queue_->late_fence[late_idx_] afterEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
       late_ready_ = true;
     }
     if (kind_ == Kind::Render) [render_ endEncoding];
@@ -2772,7 +2786,8 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->device = d;
   Q->mtl = q;
   Q->args = args;
-  Q->late_fence = [d->mtl newFence];
+  Q->late_fence[0] = [d->mtl newFence];
+  Q->late_fence[1] = [d->mtl newFence];
   if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;

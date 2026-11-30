@@ -443,6 +443,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
   D3DMTL_CMD_WRITE_IMMEDIATE,      /* struct d3dmtl_cmd_write_immediate + count d3dmtl_write_immediate */
   D3DMTL_CMD_RESOLVE,              /* struct d3dmtl_cmd_resolve */
+  D3DMTL_CMD_DISCARD,              /* struct d3dmtl_cmd_discard */
 };
 
 
@@ -451,6 +452,13 @@ struct d3dmtl_cmd_header {
   uint16_t op;                     /* enum d3dmtl_cmd_op */
   uint16_t reserved;
   uint32_t size;                   /* bytes, multiple of 8 */
+};
+
+struct d3dmtl_cmd_discard {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle resource;          /* texture handle (0 = ignore) */
+  uint32_t flags;                  /* bit 0 = color/depth, bit 1 = stencil; 0 = all */
+  uint32_t pad;
 };
 
 /* MetalFX temporal upscale (include/d3d12mtl_metalfx.h: the FFX upscaler replacement DLL asks for

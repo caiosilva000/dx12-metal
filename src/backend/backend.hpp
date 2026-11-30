@@ -127,7 +127,7 @@ struct Queue {
   // Encoders snapshot argument table bindings when a draw is encoded, so one table per queue
   // serves every draw (verified by tests/m1_triangle: two draws, two root constant values).
   id<MTL4ArgumentTable> args;
-  id<MTLFence> late_fence; // D3D12MTL_LATE_VERTEX: updated after a render pass's vertex stage
+  id<MTLFence> late_fence[2]; // D3D12MTL_LATE_VERTEX: ping-pong fences updated after a render pass's vertex stage
   std::mutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
   id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, write_immediate;

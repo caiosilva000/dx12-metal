@@ -27,6 +27,8 @@
 
 namespace d3d12mtl::backend {
 
+bool dxil_declares_uav(const void *ptr, uint64_t size);
+
 static_assert(MTLStencilOperationKeep == 0 && MTLStencilOperationDecrementWrap == 7);
 
 // The ABI's root-signature numbers must be MSC's (they are also D3D12's).
@@ -533,12 +535,17 @@ uint64_t dxil_sfi0(const void *ptr, uint64_t size) {
 }
 // D3D12MTL_NO_BOUNDS_NATIVE16=1 (measurement): no bounds checks in shaders that use native 16-bit
 // types (none of Expedition 33's; HelixSR's FSR 4 kernels all do).
+// D3D12MTL_RO_NOBOUNDS=1: drop buffer bounds checks on read-only shaders (no UAVs declared), where
+// out-of-range writes cannot happen.
 bool no_bounds_for(const void *dxil, size_t size) {
-  static const bool on = getenv("D3D12MTL_NO_BOUNDS_NATIVE16") && getenv("D3D12MTL_NO_BOUNDS_NATIVE16")[0] == '1';
-  return on && (dxil_sfi0(dxil, size) & 0x40000);
+  static const bool on16 = getenv("D3D12MTL_NO_BOUNDS_NATIVE16") && getenv("D3D12MTL_NO_BOUNDS_NATIVE16")[0] == '1';
+  static const bool on_ro = getenv("D3D12MTL_RO_NOBOUNDS") && getenv("D3D12MTL_RO_NOBOUNDS")[0] == '1';
+  if (on16 && (dxil_sfi0(dxil, size) & 0x40000)) return true;
+  if (on_ro && !::d3d12mtl::backend::dxil_declares_uav(dxil, size)) return true;
+  return false;
 }
 
-CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false) {
+CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, IRShaderStage want = IRShaderStageVertex) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   CompilerPtr c(m.IRCompilerCreate(), m.IRCompilerDestroy);
@@ -565,7 +572,10 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false) {
       : (getenv("D3D12MTL_NO_BOUNDS_CHECK") ? 0u : (uint32_t)IRCompatibilityFlagBoundsCheck) |
         IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
         IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagSampleNanToZero;
-  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)((no_bounds ? compat & ~(uint32_t)IRCompatibilityFlagBoundsCheck : compat) |
+  uint32_t flags = no_bounds ? (compat & ~(uint32_t)IRCompatibilityFlagBoundsCheck) : compat;
+  if (want == IRShaderStageFragment || want == IRShaderStageCompute)
+    flags &= ~(uint32_t)(IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagVertexPositionInfToNan);
+  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(flags |
                                                                     IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
@@ -653,7 +663,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     }
   }
   struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
-  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size));
+  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size), want);
 
   if (is_dxbc_sm5(dxil, size)) {
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
