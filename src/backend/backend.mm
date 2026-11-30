@@ -642,7 +642,8 @@ void nanite_scan_done() {
   }
 }
 
-std::atomic<uint64_t> g_ei_unhoisted{0}; // indirect draws whose pre-pass got an encoder of its own
+std::atomic<uint64_t> g_ei_unhoisted{0};
+std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0}; // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
 constexpr uint32_t kTsCap = 4096; // the most a counter heap may hold on M1
 thread_local std::vector<uint32_t> t_ts_pending;
 bool pass_profile_on(Queue *) {
@@ -999,6 +1000,25 @@ private:
     case D3DMTL_CMD_FILL_U64: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h);
       if (!c->count || c->stride < 8) break;
+      g_fill_n++;
+      g_fill_bytes += (uint64_t)c->count * c->stride;
+      // A readback (CPU-visible) destination is written here instead (D3DMTL_FILL_CPU, live,
+      // default 1): the values do not come from the GPU (constant occlusion results, CPU-clock
+      // timestamps), and a GPU copy between render passes cost an encoder and a full queue
+      // barrier each (~53 resolves, 12 encoders, ~1.2 ms of GPU a frame in Expedition 33).
+      if (fill_cpu_) {
+        id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
+        if (dst.storageMode == MTLStorageModeShared && c->dst_offset + (uint64_t)c->count * c->stride <= dst.length) {
+          uint8_t *p8 = static_cast<uint8_t *>(dst.contents) + c->dst_offset;
+          memset(p8, 0, (size_t)c->count * c->stride);
+          for (uint32_t i = 0; i < c->count; i++) {
+            uint64_t v = c->value + i * c->step;
+            memcpy(p8 + (size_t)i * c->stride, &v, 8);
+          }
+          g_fill_cpu++;
+          break;
+        }
+      }
       void *cpu = nullptr;
       id<MTLBuffer> buf = nil;
       uint64_t off = 0;
@@ -1821,6 +1841,7 @@ private:
   size_t hoisted_c_pos_ = 0;
   const d3dmtl_cmd_execute_indirect *hoist_first_ = nullptr; // an indirect draw that begins its pass
   const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
+  const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
     hoisted_c_.clear();
@@ -4057,6 +4078,9 @@ void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n) { wake_prof
 double live_value(const char *name, double def) { return live_value_impl(name, def); }
 std::string live_tag() { return live_tag_impl(); }
 std::string pass_profile_report(double frames) {
+  if (const uint64_t fnn = g_fill_n.exchange(0))
+    BLOG("query resolves (FILL_U64): %.1f a frame (%.1f written by the CPU), %.0f KB a frame", fnn / std::max(1.0, frames),
+         g_fill_cpu.exchange(0) / std::max(1.0, frames), g_fill_bytes.exchange(0) / 1024.0 / std::max(1.0, frames));
   if (const uint64_t u = g_ei_unhoisted.exchange(0)) BLOG("indirect draws with a pre-pass encoder of their own: %.1f a frame", u / std::max(1.0, frames));
   std::lock_guard<std::mutex> g(g_pp_lock);
   if (g_pp.empty()) return "";

@@ -2973,3 +2973,12 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Also measured: the audio mixer thread runs at ~97 % of a core under FEX (not on the GPU path).
 - Metal commit -> start latency on an idle GPU (kick.mm bench): 550-850 us cold; parking the queue on
   an event the CPU signals after the commit saves only ~25 %. Not pursued.
+- Lies of P with the budget fix: 25.6/25.7 fps vs 25.7/25.6 with the old cap (no change; its RHIThread
+  waits ~once a frame).
+- E33 at 36 fps: trace says the GPU is busy 95.9 %; idle 1.1 ms a frame (queued command buffer
+  starts). Now GPU-bound: pass profile top: Nanite HWRasterize 4.2 ms (VS/PS), base pass 2.6,
+  MetalFX 1.4, FILL_U64 1.2 ms in 12 encoders.
+- Query resolves (ResolveQueryData = FILL_U64, our values are constants / CPU-clock timestamps): ~53 a
+  frame, 1 KB in all, but each got a compute encoder and a full queue barrier between render passes.
+  Into a CPU-visible (readback) buffer they are now written by the CPU at replay (`D3D12MTL_FILL_CPU`,
+  live, default 1; all 53 in E33): 36.16 -> 36.45 fps (+0.8 %). m4_queries tests both paths.
