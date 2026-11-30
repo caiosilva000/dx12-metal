@@ -58,8 +58,8 @@ mặc định thì xoá trống ô Launch Options.
 
 | Game | Kết quả |
 |---|---|
-| Clair Obscur: Expedition 33 | Chơi được. Cấu hình Low, cửa sổ 1728×1117, MetalFX: **35–40 fps** ở cảnh thoáng, **~13 fps** ở cảnh rất nhiều cây (nhà kính). |
-| Lies of P | Chơi được. **27–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
+| Clair Obscur: Expedition 33 | Chơi được. Đo ngày 30/11/2026, DLSS Performance (qua MetalFX), Nanite bật, cảnh nhà kính: **36.5 fps** (sáng cùng ngày 19.3); bật DLSS frame generation: **30.5 fps thật, ~61 fps hiển thị**. GPU giờ chạy ~96 %. |
+| Lies of P | Chơi được. **~26–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
 
@@ -75,7 +75,7 @@ Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ ngu
 | `D3D12METAL_SSGI_VOXEL=1` | Thử nghiệm: thay GI màn hình của UE5 bằng GI voxel. Tốc độ và hình gần như như cũ. |
 | `D3D12METAL_HUD=1` | Hiện HUD hiệu năng của Metal (fps, thời gian GPU, bộ nhớ). |
 | `D3D12METAL_RETINA=1` | Cho game độ phân giải Retina thật (nhiều gấp 4 lần pixel, chậm hơn nhiều). |
-| `export D3D12MTL_RAM_PERCENT=70` | Giới hạn bộ nhớ đồ hoạ theo % RAM (mặc định 80). |
+| `export D3D12MTL_RAM_PERCENT=70` | Giới hạn bộ nhớ đồ hoạ theo % RAM (mặc định tắt; bật có thể làm Unreal chậm đi nhiều). |
 
 ## Bật/tắt tính năng ngay trong Steam (Launch Options)
 
@@ -154,6 +154,12 @@ Mỗi lần bấm Play, công cụ ghi vài dòng vào `Engine.ini` của game t
 - bộ nhớ Nanite và virtual texture nhỏ hơn trên máy 16 GB.
 
 Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn được giữ nguyên.
+
+## Đã sửa ngày 30/11/2026 (Expedition 33 nhanh gần gấp đôi)
+
+- **Ngân sách bộ nhớ GPU báo thấp hơn mức game đang dùng** khiến Unreal chờ GPU xong ở mỗi lần gửi việc: sửa xong, 25 → 36 fps. Không còn giới hạn RAM mặc định (`D3D12MTL_RAM_PERCENT` để bật lại nếu muốn).
+- **~600 lệnh ExecuteIndirect liên tiếp** mỗi lệnh bị kẹp giữa 2 barrier chặn cả GPU: giờ gộp lại, 19 → 25 fps.
+- Kết quả query (occlusion/timestamp) do CPU ghi thẳng: +0.8 %.
 
 ## Giới hạn hiện tại
 

@@ -310,33 +310,23 @@ public:
     if (!info || node) return E_INVALIDARG;
     memset(info, 0, sizeof(*info));
     if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
-      // Engines back off as CurrentUsage nears the budget. Unified memory is shared with the game's
-      // own RAM: the budget is what is left of D3D12MTL_RAM_PERCENT of the Mac's RAM after the
-      // process's other memory. (Texture pools are sized from DedicatedVideoMemory, a third of
-      // Metal's recommended working set, D3D12MTL_VRAM_MB overrides.)
+      // The budget is Metal's recommended working set (all of the GPU's share of unified memory),
+      // with no cap from the process's RAM (the user's choice, 2026-11-30): a budget under
+      // CurrentUsage makes Unreal's residency manager evict and wait for the GPU at every submit.
+      // D3D12MTL_RAM_PERCENT=<n> (30-95) brings back the cap: what is left of n % of the Mac's RAM
+      // after the process's other memory. Texture pools are sized from DedicatedVideoMemory.
       d3dmtl_device_create now = {};
       auto fn = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
-      uint64_t b = budget();
+      uint64_t b = std::max<uint64_t>(info_.recommended_working_set, budget());
       if (fn && SUCCEEDED(fn(&now))) {
         info->CurrentUsage = now.current_allocated;
-        // The whole game should stay under D3D12MTL_RAM_PERCENT (default 80) of the Mac's RAM:
-        // GPU memory gets what is left after the process's other memory, recomputed on every
-        // query, so engines shrink their texture pools as the process grows.
         char v[8];
-        uint64_t pct = GetEnvironmentVariableA("D3D12MTL_RAM_PERCENT", v, sizeof(v)) ? strtoull(v, nullptr, 10) : 80;
-        if (pct < 30 || pct > 95) pct = 80;
-        if (now.total_memory && now.process_footprint) {
+        const uint64_t pct = GetEnvironmentVariableA("D3D12MTL_RAM_PERCENT", v, sizeof(v)) ? strtoull(v, nullptr, 10) : 0;
+        if (pct >= 30 && pct <= 95 && now.total_memory && now.process_footprint) {
           uint64_t limit = now.total_memory / 100 * pct;
           uint64_t other = now.process_footprint > now.current_allocated ? now.process_footprint - now.current_allocated : 0;
           uint64_t room = limit > other ? limit - other : 0;
-          // The budget is that room, not capped at the static figure above: Unreal's residency
-          // manager evicts and then waits for the GPU at every submit while CurrentUsage is over
-          // the budget, and our Evict does not lower the usage. Expedition 33 used 5.3 GB with a
-          // 4 GB budget: 15 GPU waits a frame on its submission thread, 25 fps; with the room as
-          // the budget, 36 fps. D3D12MTL_STATIC_BUDGET=1 keeps the old cap.
-          char sb[4];
-          const bool capped = GetEnvironmentVariableA("D3D12MTL_STATIC_BUDGET", sb, sizeof(sb)) && sb[0] == '1';
-          b = capped ? std::min(b, std::max<uint64_t>(room, 1ull << 30)) : std::max<uint64_t>(room, 1ull << 30);
+          b = std::max<uint64_t>(room, 1ull << 30);
         }
       }
       info->Budget = b;

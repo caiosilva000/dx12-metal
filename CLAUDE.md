@@ -121,8 +121,9 @@ Flags (after `%command%` in Steam Launch Options):
   NGX parameters: MSVC vtable order (overloads reversed) and old `"#\xNN"` names. UE's plugin sends
   output-size motion vectors (`D3DMTL_MFX_DISPLAY_RES_MV` → `outputResolutionMotionVectorsEnabled`).
   `NGX_METALFX_TRACE=1` logs every parameter access to `<game log>.ngx`.
-- Memory budget (QueryVideoMemoryInfo): the room left of 80 % of RAM after the process's other memory. A
-  budget below CurrentUsage makes Unreal's residency manager wait for the GPU at every submit (was −30 %).
+- Memory budget (QueryVideoMemoryInfo): Metal's recommended working set, no RAM cap (the user's choice;
+  `D3D12MTL_RAM_PERCENT=n` brings one back). A budget below CurrentUsage makes Unreal's residency manager
+  wait for the GPU at every submit (E33 25 → 36 fps).
 - HDR: DXGI output reports HDR10 when the screen has EDR headroom; `SetColorSpace1` sets the
   CAMetalLayer colour space + EDR. Sound is already CoreAudio (`winecoreaudio.drv`).
 - Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).
@@ -141,8 +142,9 @@ Flags (after `%command%` in Steam Launch Options):
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**
-  19.3 → 25.2 fps after batching indirect dispatch pre-passes → **36.1 fps** after the memory budget fix;
-  with DLSS-G 17.9 → 22.0 → **30.5 real (~61 shown)**.
+  19.3 → 25.2 fps after batching indirect dispatch pre-passes → **36.1 fps** after the memory budget fix →
+  **36.5** with CPU-written query results; with DLSS-G 17.9 → 22.0 → **30.5 real (~61 shown)**. GPU busy ~96 %.
+  Lies of P unchanged (25.6–25.7).
   GPU ~25.5 ms of encoders a frame, flat (pass profile); idle ~20 %, mostly the game's CPU work.
 - **Light views:** 35–40 fps. **Busy greenhouse view:** ~13 fps, GPU-bound on geometry (Nanite
   fallback meshes).
@@ -186,7 +188,7 @@ Flags (after `%command%` in Steam Launch Options):
 1. Use the pass profile (`D3D12MTL_PASS_PROFILE=1`) to pick GPU targets: HWRasterize (Nanite HW raster,
    ~2.8 ms), base pass 2.7, ReflectionTemporalReprojection 2.3, the batched indirect run 1.7, MetalFX 1.7,
    FILL_U64 (atomic64 emulation clears) 0.6 ms in 12.
-   GPU idle ~13 ms/frame in E33 (before the +29 %): the game's CPU work between its ~18 fence waits a frame, plus our encoding at
+   (Now GPU-bound at ~96 %.) History: GPU idle ~13 ms/frame in E33 (before the +29 %): the game's CPU work between its ~18 fence waits a frame, plus our encoding at
    ExecuteCommandLists (6.9 ms/frame on its submit thread). Fence wake-ups are fast (~0.1 ms, measured, not worth
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):

@@ -2982,3 +2982,6 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   frame, 1 KB in all, but each got a compute encoder and a full queue barrier between render passes.
   Into a CPU-visible (readback) buffer they are now written by the CPU at replay (`D3D12MTL_FILL_CPU`,
   live, default 1; all 53 in E33): 36.16 -> 36.45 fps (+0.8 %). m4_queries tests both paths.
+- The user asked to drop the RAM cap: the budget is now Metal's recommended working set (or the static
+  third if larger); `D3D12MTL_RAM_PERCENT=<30-95>` brings the cap back. `D3D12MTL_STATIC_BUDGET` is gone.
+  README, HUONG-DAN and CLAUDE.md carry the new numbers (E33 36.5 fps, DLSS-G 30.5 real / ~61 shown).

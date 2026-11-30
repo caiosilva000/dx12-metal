@@ -124,7 +124,7 @@ flowchart TB
 | **No ray-tracing hardware** (from M3 on) | No DirectX Raytracing. Lumen only in software. | Screen-space GI by default; **Lumen in light settings** works (~10 % slower); an experimental **voxel GI** of our own. |
 | **A tile-based GPU (TBDR)** with fast on-chip tile memory | Every render pass loads and stores its targets; full barriers and many encoders waste it | Clears become free *load actions*, ExecuteIndirect work is batched per pass, and narrower barriers are next. |
 | **A 16-core GPU** shared with the display | Games are GPU-bound (GPU busy 100 %, CPU ~3.4 of 10 cores). | Render fewer pixels and let **MetalFX** rebuild them; **MetalFX frame generation** doubles the frames shown. |
-| **16 GB unified memory** shared by CPU and GPU | A big UE5 game can push the Mac into swapping. | Smaller Nanite-streaming and virtual-texture pools; textures trimmed under pressure (`D3D12MTL_RAM_PERCENT`). |
+| **16 GB unified memory** shared by CPU and GPU | A big UE5 game can push the Mac into swapping. | Smaller Nanite-streaming and virtual-texture pools; optional RAM cap on the reported budget (`D3D12MTL_RAM_PERCENT`, off by default). |
 | **8 performance + 2 efficiency cores** | x86-64 code is emulated by FEX (hardware TSO helps). Clocks are **not** lowered by translation. | Command translation cut from 21 to 15 ms per frame. Limiting the game to 8 cores was measured and made things worse. |
 | **Metal 4** (macOS 26+) | Modern explicit API close to DirectX 12 | dx12-metal targets **Metal 4 only**: argument tables, residency sets, `MTL4Compiler`. |
 
@@ -291,6 +291,22 @@ run below.
 
 ### Clair Obscur: Expedition 33 (Steam 1903340, Unreal Engine 5.4)
 
+**2026-11-30, after three fixes found by tracing the GPU's idle time** (DLSS Performance through
+MetalFX, 864×559 → 1728×1117, emulated Nanite, virtual shadow maps; greenhouse save, standing;
+one-session A/B, windows agree within ±0.1 fps):
+
+| Step | fps | DLSS frame generation (real / shown) |
+|---|---|---|
+| Before (morning) | 19.3 | 17.9 / ~36 |
+| Indirect dispatch pre-passes batched (one barrier pair per run instead of ~1,200 full barriers) | 25.2 (+30 %) | 22.0 / ~44 |
+| Memory budget no longer below the game's usage (Unreal's residency manager waited for the GPU at every submit) | **36.1 (+44 %)** | **30.5 / ~61** |
+| Query results into readback buffers written by the CPU | **36.5** | |
+
+The GPU is now busy ~96 % of the time; what is left is GPU work itself (Nanite's hardware raster
+~4 ms, base pass ~2.6 ms, MetalFX ~1.4 ms a frame).
+
+Older measurements (before those fixes, the game's Low preset, FSR/MetalFX Quality):
+
 Same save (the greenhouse terrace), four camera directions. The "busy" direction looks into the
 greenhouse with thousands of plant meshes.
 
@@ -308,7 +324,9 @@ greenhouse with thousands of plant meshes.
 
 ### Lies of P (Steam 1627720, Unreal Engine 4.27)
 
-- 27–31 fps at the test spot. MetalFX upscaling is about **8 % faster than the game's FSR 3** (22.6
+- 2026-11-30: 25.6–25.7 fps at the test spot with the new memory budget, as before (Lies of P did not
+  have the residency waits).
+- 27–31 fps at the test spot on a cool Mac. MetalFX upscaling is about **8 % faster than the game's FSR 3** (22.6
   and 22.9 against 21.1 and 21.0 fps, alternating runs on a warm Mac).
 - Shader model 5 (DXBC) shaders go through a macOS port of DXC's `dxilconv`.
 - Geometry-shader shadows and fog work (emulated with mesh shaders).
@@ -356,6 +374,8 @@ busy view is bound by geometry.
 | 4 | **Upscaling cost** | FSR 3.1 compute passes | Generic compute; MetalFX is tuned for Apple GPUs | MetalFX temporal scaler through a drop-in FFX DLL | **Done**: +10 % |
 | 5 | **Perceived frame rate** | ~36 fps rendered | | MetalFX frame interpolation at present (paced) | Implemented, testing |
 | 6 | **Shader precision** | DXBC `min16float` runs at 32 bits | Apple GPUs run FP16 at twice the FP32 rate | `D3D12MTL_DXBC_MINPREC=1` | Measured in Lies of P: no gain (22.8 vs 22.6 fps), same picture. Stays at 32-bit |
+| 1a | **GPU waits on the CPU** | Timeline trace: Unreal submitted, waited for the GPU, then submitted again, ~15-20 times a frame | Every idle GPU start costs ~190 µs on M1 | Budget in `QueryVideoMemoryInfo` = Metal's working set (was a third, below the game's usage) | **Done**: +44 % in E33 |
+| 1b | **Indirect dispatch runs** | ~600 indirect dispatches in a row, each pre-pass between two full barriers (7.7 ms) | Full barriers drain the GPU | One batched pre-pass per run (`D3D12MTL_EI_COMPUTE_BATCH`) | **Done**: +29 % in E33 |
 | 7 | **CPU: translation of commands** | 13-15 ms per frame on the submit thread (was 21; ExecuteIndirect 3.7 → 0.47 µs per command) | Not the limit while the GPU is at 100 % | Encode Metal command buffers in parallel at `Close()` (like MoltenVK's prefill); Metal 4 allows it | Planned |
 | 8 | **CPU: x86-64 emulation** | Game threads under FEX; ~3.4 cores busy | FEX already uses hardware TSO; clocks are not lowered by the layers | FEX multiblock, SMC checks (`-dxm-env:FEX_…`) | Measuring |
 | 9 | **Memory and hitches** | Placed resources get their own memory, so UE's transient allocator is off; textures are created and zeroed during play | | Placement heaps (`MTLHeap`, like MoltenVK's `MVK_CONFIG_USE_MTLHEAP`) to alias memory | Planned |
@@ -364,8 +384,11 @@ busy view is bound by geometry.
 ### How to think about it
 
 1. **Measure where the frame goes before changing anything.**
-   - Use `D3D12MTL_PROFILE_MS=<ms>` and the Metal HUD.
-   - On M1 there are no per-dispatch GPU timers, so skip suspects with `D3D12MTL_SKIP` and compare.
+   - `D3D12MTL_PASS_PROFILE=1`: GPU time per encoder (Metal 4 timestamps), top 25 every 5 s.
+   - `D3D12MTL_TRACE_FILE` + `D3D12MTL_TRACE=<s>`: a timeline of submits, commits, GPU work and
+     fence waits, to see why the GPU is idle.
+   - `D3D12MTL_LIVE_FILE`: switch settings while the game runs, for A/B tests in one session.
+   - Also `D3D12MTL_PROFILE_MS=<ms>` and the Metal HUD.
 2. **Know which resource is the limit.**
    - GPU at 100 % with CPU to spare means CPU work does not show in fps. The CPU fixes above
      matter only in CPU-bound scenes and for frame generation's headroom.
@@ -482,7 +505,7 @@ It holds one `NAME=value` per line and is kept when the tools are reinstalled.
 | `D3D12METAL_RETINA=1` | off | Gives the game real Retina pixels (for example 3456×2234) instead of points. Four times the pixels. |
 | `D3D12METAL_MODE=dx11` | per tool | Use Protium's DXMT (Direct3D 11) runtime instead. |
 | `export D3D12MTL_FG_MIN_FPS=20` | off | MetalFX frame generation pauses while fewer than this many real frames a second are rendered (resumes above 1.15×). |
-| `export D3D12MTL_RAM_PERCENT=70` | 80 | How much of the Mac's RAM the game may keep in GPU allocations before the layer trims. |
+| `export D3D12MTL_RAM_PERCENT=70` | off | Caps the GPU memory budget the game sees at what is left of that % of the Mac's RAM. Off by default: a budget below what the game already uses made Unreal wait for the GPU at every submit (Expedition 33: 25 vs 36 fps). |
 
 For Unreal Engine games, the tool also writes Mac-friendly cvars into the game's `Engine.ini`
 (`[SystemSettings]`) on every launch. Among them:
@@ -557,6 +580,10 @@ ones:
 | Variable | Meaning |
 |---|---|
 | `D3D12MTL_LOG=1` | Informational log lines (the Steam tool sets it). Errors are always logged. |
+| `D3D12MTL_PASS_PROFILE=1` | GPU time per encoder from Metal 4 timestamps (pipeline, copies, MetalFX), top 25 every 5 s; ~3 % cost. Can be switched live. |
+| `D3D12MTL_LIVE_FILE=<file>` | NAME=value lines re-read while the game runs (`tag=x` labels the fps log): A/B tests in one session. |
+| `D3D12MTL_TRACE_FILE=<file>`, `D3D12MTL_TRACE=<s>` (live) | Writes a timeline (submits, commits, GPU command buffers, fence waits, signals) for `<s>` seconds. |
+| `D3D12MTL_EI_COMPUTE_BATCH=0`, `D3D12MTL_EI_HOIST_FIRST=0`, `D3D12MTL_FILL_CPU=0` | Turn off the 2026-11-30 speed-ups (batched indirect dispatch pre-passes, hoisted pass-opening indirect draws, CPU-written query results). |
 | `D3D12MTL_PROFILE=1`, `D3D12MTL_PROFILE_MS=<ms>` | Every 2 s: GPU busy time, encoders, barriers, draws, ExecuteIndirect counts. With `_MS`, also every submit slower than that, with the pipelines it used. |
 | `D3D12MTL_SYNC_PSO=1` | Pipelines compile synchronously in Create*PipelineState. By default they compile on worker threads (`D3D12MTL_PSO_THREADS`); the call waits up to `D3D12MTL_PSO_GRACE_MS` (8), and a command list that needs one still compiling waits for it. `D3D12MTL_ASYNC_PSO=2` skips such draws instead (no UAV writes only; one-off draws can be lost). |
 | `D3D12MTL_LIST_MERGE=0` | Every command list ends its encoders (by default a compute encoder goes on into the next list of the same submit: 2–6 % less GPU time in Expedition 33). |
