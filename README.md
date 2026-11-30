@@ -293,7 +293,8 @@ one-session A/B, windows agree within ±0.1 fps):
 
 Full-screen windows capture the displays (default since 2026-11-30): before, macOS often composited
 the game's window and WindowServer used ~22 % of the GPU (30 instead of 36.5 fps; the Metal HUD said
-"Composited"). The GPU is now busy ~96 % of the time; what is left is GPU work itself (Nanite's hardware raster
+"Composited"). **Native resolution** (DLSS Native/DLAA, the tool's cvars, EARLYZ): 18 -> 19.2 fps; DLSS Quality (1156x748)
+28.3; **DLSS Quality + `-dxm-foliage=0.5` + `-dxm-fast-shadows`: 33.2 fps**. The GPU is now busy ~96 % of the time; what is left is GPU work itself (Nanite's hardware raster
 ~4 ms, base pass ~2.6 ms, MetalFX ~1.4 ms a frame).
 
 Older measurements (before those fixes, the game's Low preset, FSR/MetalFX Quality):
@@ -533,6 +534,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal games: sharpening after the upscale, default 0.5 (MetalFX is softer than DLSS; 0.5 sharpens without more shimmer) |
 | `-dxm-no-dlssg` | hide **DLSS frame generation**. With DLSS → MetalFX, games on NVIDIA Streamline (Expedition 33) offer it by default; the generated frames are made by MetalFX's frame interpolator, at present, from the DLSS upscaler's depth and motion vectors |
 | `-dxm-no-nvapi` | with DLSS → MetalFX: leave out dx12-metal's `nvapi64.dll` (NVIDIA Streamline: Reflex, DLSS frame generation) |
+| `-dxm-foliage=<0..1>` | UE5 grass and foliage density (default 1). Expedition 33 at native: 0.5 gives +11 % |
 | `-dxm-no-capture` | full-screen game windows no longer capture the displays (on by default: macOS shows the frames directly; without it WindowServer composites them, ~22 % of the GPU, Expedition 33 30 vs 36.5 fps) |
 | `-dxm-hud` / `-dxm-no-hud` | Metal performance HUD (Apple's own MetalFX section hidden, `MTL_HUD_HIDE_METALFX_METRICS=1`), with dx12-metal's own lines under its graph: shader tasks compiling, FEX's x86 -> ARM translation time, CPU use, draws and dispatches per frame, GPU passes and % busy, MetalFX mode (Temporal/Off), the upscale mode (Native, Quality, Balanced, Performance, ...) with its input size, MetalFX frame generation Active (green) / Inactive (red), and base -> output fps while it runs (`D3D12MTL_HUD_LINES=0` hides them) |
 | `-dxm-retina` | real Retina pixels |

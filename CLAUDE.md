@@ -92,6 +92,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
+| `-dxm-foliage=<0..1>` | UE5 grass/foliage density (default 1; 0.5: E33 +11 % at native) |
 | `-dxm-no-capture` | full-screen windows do not capture the displays (default on: else WindowServer composites, ~22 % GPU) |
 | `-dxm-print` | dry run, written to `logs/steam-tool.log` |
 
@@ -108,7 +109,8 @@ Flags (after `%command%` in Steam Launch Options):
   lost (found with the voxel GI experiment, removed 2026-11-30; see NOTES).
 - Unaligned typed buffer views: the view width is `16k + elem_off`, and the DXIL adds
   `GetDimensions & 15` to the index. `m3_formats FORMATS_FIRST=3` tests it.
-- Nanite on M1: 64-bit `UMax` becomes 3 × 32-bit atomics on a buffer-backed texture
+- Nanite on M1: 64-bit `UMax` becomes 3 × 32-bit atomics, skipped when a plain load shows a nearer surface (EARLYZ,
+  default since 2026-11-30, +6 % at native; `D3D12MTL_A64_ROV=1` raster-ordered exact variant, slower) on a buffer-backed texture
   (`D3D12MTL_ATOMIC64_EMU`, only on Apple7).
 - MetalFX:
   - the FFX upscale dispatch → `MTL4FXTemporalScaler` (fence-ordered);

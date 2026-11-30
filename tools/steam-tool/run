@@ -28,6 +28,7 @@ verb=${1:-}; shift || true
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
+#   -dxm-foliage=<0..1>                  UE5 grass and foliage density (default 1; 0.5: Expedition 33 +11 % at native)
 #   -dxm-no-capture                      full-screen windows do not capture the displays (macOS then composites them)
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
 #   -dxm-vendor-amd                      report an AMD GPU (games that offer frame generation by
@@ -73,6 +74,7 @@ for a in "$@"; do
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-capture) D3D12METAL_CAPTURE=1 ;;
+        -dxm-foliage=*) D3D12METAL_FOLIAGE=${a#*=} ;;
         -dxm-no-capture) D3D12METAL_CAPTURE=0 ;;
         -dxm-dx11) D3D12METAL_MODE=dx11 ;;
         -dxm-profile) export D3D12MTL_PROFILE=1 ;;
@@ -189,7 +191,7 @@ case $verb in
                     # Expedition 33 it sometimes reads a garbage bone-influence count (up to 255 per vertex)
                     # and takes ~210 ms per frame (3.5 fps); skinning in the vertex shader looks the same.
                     skin=0; [ "${D3D12METAL_SKINCACHE:-0}" = 1 ] && skin=1
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin r.ReflectionMethod=2 grass.DensityScale=1 foliage.DensityScale=1" ;;
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin r.ReflectionMethod=2 grass.DensityScale=${D3D12METAL_FOLIAGE:-1} foliage.DensityScale=${D3D12METAL_FOLIAGE:-1}" ;;
                 esac
                 # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
@@ -214,7 +216,7 @@ case $verb in
                 # option off undoes it); the rest are only added once.
                 if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
                 for kv in $kvs; do
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen)
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue

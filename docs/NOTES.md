@@ -3046,3 +3046,8 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   buffer is marked ROV (annotateHandle properties bit 13, !dx.resources field 9) and the 64-bit max
   becomes load, selects, store: exact (m4_atomic64ps: 0 of 2560 pixels wrong; the three-atomic
   emulation 5). In E33 at native: 17.4 vs 18.05 fps (the ordering costs more). Off by default.
+- Native trade-offs (one launch each, base 18.05): EARLYZ 19.15 (again; now **default**,
+  `D3D12MTL_A64_EARLYZ=0` turns it off; shader cache key " earlyz"), foliage+grass 0.5 19.98,
+  Nanite MaxPixelsPerEdge=2 17.88, CSM shadows 19.15. With EARLYZ: native + foliage 0.5 + CSM 22.7;
+  DLSS mode 3 (1332x864) 25.6; DLSS Quality, mode 4 (1156x748) 28.3; **Quality + foliage 0.5 + CSM
+  33.2**. No GPU errors. New Steam tool flag `-dxm-foliage=<0..1>` (rewritten every launch).

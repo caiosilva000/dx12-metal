@@ -174,7 +174,9 @@ int rewrite(std::string &ir, std::string &err) {
   // with its terminator. Measured slower in Expedition 33 (17.3 vs 17.9 fps), so off by default.
   static const bool branchy = getenv("D3D12MTL_A64_BRANCH") && getenv("D3D12MTL_A64_BRANCH")[0] == '1';
   static const bool exact = getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1';
-  static const bool earlyz = getenv("D3D12MTL_A64_EARLYZ") && getenv("D3D12MTL_A64_EARLYZ")[0] == '1';
+  // Default on since 2026-11-30 (E33 at native: 19.15 vs 18.05 fps, twice; same picture and unit-test
+  // error rate). D3D12MTL_A64_EARLYZ=0 turns it off.
+  static const bool earlyz = !getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0';
   // D3D12MTL_A64_ROV=1: in pixel shaders the buffer becomes a rasterizer-ordered view (Metal raster
   // order group, through Metal Shader Converter): overlapping fragments run their accesses in order,
   // so a plain load, a 64-bit max computed with selects and a store replace the three atomics. Exact,

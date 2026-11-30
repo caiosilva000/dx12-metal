@@ -97,6 +97,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
+| `-dxm-foliage=0.5` | Giảm mật độ cỏ cây của game UE5 (mặc định 1). E33 ở Native: +11 % |
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |
 | `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của dx12-metal: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
 | `-dxm-retina` | Độ phân giải Retina thật |
@@ -159,6 +160,16 @@ Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn đư�
 - **~600 lệnh ExecuteIndirect liên tiếp** mỗi lệnh bị kẹp giữa 2 barrier chặn cả GPU: giờ gộp lại, 19 → 25 fps.
 - Kết quả query (occlusion/timestamp) do CPU ghi thẳng: +0.8 %.
 - **HUD ghi "Composited" = đang chậm:** macOS ghép khung hình của game và ăn ~22 % GPU (30 fps thay vì 36.5). Giờ Steam tool bật chế độ chiếm màn hình khi game toàn màn hình, nên HUD sẽ ghi "Direct".
+
+## Muốn 30 fps trở lên ở E33 (máy M1 Pro)
+
+| Cấu hình | fps |
+|---|---|
+| DLSS Native (DLAA) | ~19 |
+| DLSS Quality | ~28 |
+| **DLSS Quality + `-dxm-foliage=0.5` + `-dxm-fast-shadows`** | **~33** |
+
+Chọn DLSS Quality trong game, rồi thêm `-dxm-foliage=0.5 -dxm-fast-shadows` sau `%command%` trong Launch Options.
 
 ## Giới hạn hiện tại
 
