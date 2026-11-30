@@ -69,7 +69,6 @@ In the game's **Properties… → General → Launch Options** box. Steam on mac
 | The game's own FSR instead of MetalFX (games without DLSS) | `%command% -dxm-no-metalfx` |
 | The game's DLSS setting is MetalFX **by default** (Unreal games that ship DLSS; pick DLSS in the game). Turn it off | `%command% -dxm-no-dlss` |
 | Softer, more natural light (Lumen in light settings: about −10 % fps) | `%command% -dxm-lumen` |
-| Experimental voxel GI | `%command% -dxm-ssgi-voxel` |
 | Performance log for bug reports | `%command% -dxm-hud -dxm-profile` |
 | Keep UE5's GPU skin cache (off by default, see Known problems) | `%command% -dxm-skincache` |
 | Check what a set of flags does, without starting the game | `%command% -dxm-nanite -dxm-print` → see `~/projects/protium-release/logs/steam-tool.log` |
@@ -121,7 +120,7 @@ flowchart TB
 | The M1 Pro has… | …which means for games | What dx12-metal does |
 |---|---|---|
 | **No 64-bit GPU atomics** (Apple7 GPU family; M2 and later have them) | Unreal Engine 5's **Nanite** cannot run as is. Games fall back to heavy "fallback meshes". | Rewrites Nanite's shaders to use **three 32-bit atomics** instead of one 64-bit one. **On by default**; `-dxm-no-nanite` turns it off. |
-| **No ray-tracing hardware** (from M3 on) | No DirectX Raytracing. Lumen only in software. | Screen-space GI by default; **Lumen in light settings** works (~10 % slower); an experimental **voxel GI** of our own. |
+| **No ray-tracing hardware** (from M3 on) | No DirectX Raytracing. Lumen only in software. | Screen-space GI by default; **Lumen in light settings** works (~10 % slower). |
 | **A tile-based GPU (TBDR)** with fast on-chip tile memory | Every render pass loads and stores its targets; full barriers and many encoders waste it | Clears become free *load actions*, ExecuteIndirect work is batched per pass, and narrower barriers are next. |
 | **A 16-core GPU** shared with the display | Games are GPU-bound (GPU busy 100 %, CPU ~3.4 of 10 cores). | Render fewer pixels and let **MetalFX** rebuild them; **MetalFX frame generation** doubles the frames shown. |
 | **16 GB unified memory** shared by CPU and GPU | A big UE5 game can push the Mac into swapping. | Smaller Nanite-streaming and virtual-texture pools; optional RAM cap on the reported budget (`D3D12MTL_RAM_PERCENT`, off by default). |
@@ -216,16 +215,7 @@ flowchart LR
 - **How:** Metal Shader Converter's geometry emulation is wired into Metal 4 *mesh pipelines*.
 - **Result:** the shadows and fog appear ([picture](docs/img/lies_of_p_gs_shadows.png)).
 
-### 6. Voxel global illumination (experimental)
-- **Idea:** keep a small 64³ voxel grid of the scene around the camera and trace cones through it,
-  instead of screen-space rays that only know what is on screen.
-- **How:**
-  - dx12-metal recognises Unreal's SSGI pass by its shader resource names.
-  - It runs its own Metal kernels in its place: inject, resolve, mip, then cone gather.
-- **Result:** the same cost as SSGI and a similar picture (`D3D12METAL_SSGI_VOXEL=1`). Kept as a
-  base for future work.
-
-### 7. Smarter defaults, written for you
+### 6. Smarter defaults, written for you
 - The Steam tool writes Mac-friendly Unreal settings into the game's `Engine.ini` at every launch:
   - foliage density and morph targets on the CPU;
   - SSGI with screen-space reflections;
@@ -254,7 +244,6 @@ maps (`D3D12METAL_FAST_SHADOWS=1`) lose it, for only +2 % here.
 - **Screen-space GI (default):** the fastest.
 - **Lumen with light settings:** softer, more natural light for ~10 % fps.
 - **Lumen full:** drops to 8 fps in the busy view. Not worth it on M1.
-- **Our voxel GI:** about the same as SSGI, as a research base.
 
 ### Nanite: why we emulate 64-bit atomics
 ![Nanite comparison](docs/img/cmp_nanite.jpg)
@@ -500,7 +489,6 @@ It holds one `NAME=value` per line and is kept when the tools are reinstalled.
 | `D3D12METAL_NANITE=1` | **on** (`=0` or `-dxm-no-nanite`: off) | UE5: Nanite on, with 64-bit atomics emulated by a DXIL rewrite on M1 (M2 and later use their own). Fuller picture and faster busy scenes, but it can freeze while loading (see Known problems). |
 | `D3D12METAL_FAST_SHADOWS=1` | off | UE5: cascaded shadow maps with PCF instead of virtual shadow maps. Pairs with Nanite; a small gain without it, but some shadows are lost. |
 | `D3D12METAL_LUMEN=1` | off | UE5: Lumen in light settings (global distance field, sparser probes, SSR) instead of screen-space GI. Softer light for ~10 % fps. |
-| `D3D12METAL_SSGI_VOXEL=1` | off | Experimental: UE5's screen-space GI pass is replaced by a voxel-cone GI computed by dx12-metal. Same cost, similar picture. |
 | `D3D12METAL_HUD=1` | off | Metal performance HUD (fps, GPU time, memory). |
 | `D3D12METAL_RETINA=1` | off | Gives the game real Retina pixels (for example 3456×2234) instead of points. Four times the pixels. |
 | `D3D12METAL_MODE=dx11` | per tool | Use Protium's DXMT (Direct3D 11) runtime instead. |
@@ -540,7 +528,6 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-nanite` / `-dxm-no-nanite` | UE5 Nanite through 64-bit atomic emulation |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | UE5 cascaded shadow maps instead of virtual shadow maps |
 | `-dxm-lumen` / `-dxm-no-lumen` | UE5 Lumen in light settings instead of screen-space GI (about −10 % fps) |
-| `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | experimental voxel GI in place of UE5's screen-space GI |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal games: sharpening after the upscale, default 0.5 (MetalFX is softer than DLSS; 0.5 sharpens without more shimmer) |
 | `-dxm-no-dlssg` | hide **DLSS frame generation**. With DLSS → MetalFX, games on NVIDIA Streamline (Expedition 33) offer it by default; the generated frames are made by MetalFX's frame interpolator, at present, from the DLSS upscaler's depth and motion vectors |
 | `-dxm-no-nvapi` | with DLSS → MetalFX: leave out dx12-metal's `nvapi64.dll` (NVIDIA Streamline: Reflex, DLSS frame generation) |
@@ -556,7 +543,7 @@ Example. Open the game's **Properties → General → Launch Options** and enter
 | `-dxm-skip=<a>\|<b>\|=<exact>` | skip passes by shader entry name (`D3D12MTL_SKIP`) |
 | `-dxm-no-fsync` | turn off Wine's fsync for this launch (see below) |
 | `-dxm-fsync-stats[=<s>]` | log how the game's threads sleep and wake, every `<s>` seconds (default 10) |
-| `-dxm-env:NAME=value` | set any `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` or `WINE_FSYNC_*` variable, e.g. `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Other names are refused. |
+| `-dxm-env:NAME=value` | set any `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` or `WINE_FSYNC_*` variable, e.g. `-dxm-env:D3D12MTL_PASS_PROFILE=1`. Other names are refused. |
 | `-dxm-print` | do not start the game: write the resulting options and the game command to `steam-tool.log` (to check a set of flags) |
 
 **fsync (the macOS counterpart of msync) is already on.**
@@ -598,7 +585,6 @@ ones:
 | `D3D12MTL_ATOMIC64=1` | Report 64-bit atomics support. UE5 needs it for its D3D12 path; the Steam tool sets it. |
 | `D3D12MTL_ATOMIC64_EMU=1` | Emulate 64-bit atomics (Nanite on M1). `=2` forces it on M2+ too. |
 | `D3D12MTL_TYPED_OFFSET=0` | Turn off the unaligned typed-buffer fix (for comparisons). |
-| `D3D12MTL_SSGI_VOXEL=1` (+`_SIZE`, `_SCALE`, `_AO`, `_AGE`, `_DEBUG`) | Voxel GI in place of UE's SSGI pass. |
 | `D3D12MTL_COMPAT=d` | MSC compatibility flags: keep only bounds checks, min-LOD clamp and LOD bias. About +1.5 %, but risky. |
 | `D3D12MTL_DXCOMPILER_PATH`, `D3D12MTL_DXILCONV_PATH`, `D3D12MTL_MSC_PATH` | Where to find the DXC / dxilconv / MSC libraries. By default they are looked for next to `d3d12.so`, then in `/usr/local/lib`. |
 
@@ -649,13 +635,12 @@ src/frontend/       D3D12 COM objects: device, resources, heaps, root signatures
 src/dxgi/           DXGI factory/adapter/output/swap chain
 src/backend/        macOS side: backend.mm (replay, encoders, barriers, ExecuteIndirect, resources),
                     shader.mm (MSC, root signatures, pipelines, shader cache), present.mm,
-                    dxil_patch.cpp (DXIL rewrites through DXC), ssgi_voxel.inc (voxel GI kernels)
+                    dxil_patch.cpp (DXIL rewrites through DXC)
 src/ffx_metalfx/    amd_fidelityfx_upscaler_dx12.dll replacement (FFX API -> MetalFX)
 src/wine/           Wine glue: PE entry and unix-call tables
 src/common/         shared helpers (formats, stage masks)
 tests/              test programs and their HLSL
 tools/              Steam tool, game runner, dependency fetcher, small helpers
-experimental/       stand-alone experiments (voxel lighting override and its GPU test)
 patches/            local patch for DXC (build dxilconv on macOS)
 docs/NOTES.md       lab notebook; docs/HUONG-DAN.md user guide (Vietnamese); docs/img/ screenshots
 ```

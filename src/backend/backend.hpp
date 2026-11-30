@@ -246,11 +246,6 @@ struct Pipeline {
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;
   uint32_t gs_vertex_size = 0, gs_max_prims = 0;
-  // D3D12MTL_SSGI_VOXEL=1: UE's screen-space GI pass, replaced by the voxel kernels
-  // (ssgi_voxel.inc). Its bindings t0..t4, u0, u1, b0, b1: top-level offset and table index.
-  bool ssgi = false;
-  uint32_t ssgi_top[9] = {};
-  int32_t ssgi_index[9] = {};
   std::shared_ptr<AsyncPso> async; // non-null: a proxy (placeholder = true) for a pipeline still compiling
 };
 using GraphicsPipeline = Pipeline;

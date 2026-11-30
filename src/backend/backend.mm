@@ -385,72 +385,6 @@ bool pass_merge() {
 }
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
-// D3D12MTL_SSGI_VOXEL=1 (experimental): kernels of ssgi_voxel.inc and their persistent grid.
-struct SsgiVoxel {
-  id<MTLComputePipelineState> inject, resolve, down, gather, check;
-  id<MTLBuffer> grid;      // 64^3 packed words
-  id<MTLTexture> vox;      // 64^3 RGBA16F, 7 mips
-  id<MTLTexture> dbg;      // diagnostics
-  id<MTLTexture> own_gi, own_ao; // gather output, blitted into the pass's UAVs
-  float voxel = 30.0f, gi_scale = 1.0f, ao_strength = 0.5f;
-  uint32_t max_age = 120;
-  uint32_t calls = 0, blits = 0, missed = 0;
-  bool ok = false;
-};
-struct SsgiParams { // ssgi_voxel.inc Params
-  uint64_t root, grid;
-  uint32_t top[9];
-  int32_t index[9];
-  MTLResourceID vox_w, vox_r, vox_s;
-  uint32_t out_w, out_h;
-  float voxel, gi_scale;
-  uint32_t max_age, lod;
-  float ao_strength;
-  uint32_t pad;
-  MTLResourceID dbg_tex, own_gi, own_ao;
-};
-static_assert(sizeof(SsgiParams) == 168, "SsgiParams layout");
-SsgiVoxel *ssgi_voxel(Device *d);
-// D3D12MTL_SSGI_VOXEL diagnostics: resource ID -> description of the texture view.
-bool ssgi_debug_views() { static const bool on = getenv("D3D12MTL_SSGI_VOXEL") != nullptr; return on; }
-std::mutex &view_info_lock = *new std::mutex; // never destroyed (used until the process exits)
-std::unordered_map<uint64_t, __weak id<MTLTexture>> &view_obj = *new std::unordered_map<uint64_t, __weak id<MTLTexture>>; // weak: views come and go every frame
-void note_view(uint64_t rid, id<MTLTexture> v) {
-  std::lock_guard<std::mutex> g(view_info_lock);
-  view_obj[rid] = v;
-}
-std::string view_desc(uint64_t rid) {
-  id<MTLTexture> v;
-  {
-    std::lock_guard<std::mutex> g(view_info_lock);
-    auto it = view_obj.find(rid);
-    if (it == view_obj.end() || !(v = it->second)) return "unknown id";
-  }
-  char b[200];
-  snprintf(b, sizeof(b), "%lux%lu fmt %lu usage %#lx storage %lu", (unsigned long)v.width, (unsigned long)v.height,
-           (unsigned long)v.pixelFormat, (unsigned long)v.usage, (unsigned long)v.storageMode);
-  return b;
-}
-id<MTLTexture> view_object(uint64_t rid) {
-  std::lock_guard<std::mutex> g(view_info_lock);
-  auto it = view_obj.find(rid);
-  return it == view_obj.end() ? nil : it->second;
-}
-std::string view_residency(Device *d, uint64_t rid) {
-  id<MTLTexture> v;
-  {
-    std::lock_guard<std::mutex> g(view_info_lock);
-    auto it = view_obj.find(rid);
-    if (it == view_obj.end() || !(v = it->second)) return "?";
-  }
-  id<MTLTexture> t = v.parentTexture ? v.parentTexture : v;
-  std::lock_guard<std::mutex> g(d->residency_lock);
-  char b[160];
-  snprintf(b, sizeof(b), "parent in set %d, heap %p in set %d, set size %llu", (int)[d->residency containsAllocation:t], (__bridge void *)t.heap,
-           t.heap ? (int)[d->residency containsAllocation:t.heap] : -1, (unsigned long long)d->residency.allocationCount);
-  return b;
-}
-
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
 
 // D3D12MTL_NANITE_CHECK=1 (debugging): Unreal 5's Nanite streaming reads its GPU page requests back
@@ -2129,123 +2063,6 @@ private:
     if (heaps_.sampler_heap) [queue_->args setAddress:heaps_.sampler_heap atIndex:kIRSamplerHeapBindPoint];
   }
 
-  // The voxel kernels in place of UE's SSGI dispatch (D3D12MTL_SSGI_VOXEL=1).
-  bool dispatch_ssgi(id<MTL4ComputeCommandEncoder> enc, const d3dmtl_cmd_dispatch *c) {
-    SsgiVoxel *V = ssgi_voxel(queue_->device);
-    if (!V) return false;
-    static const bool diag = getenv("D3D12MTL_SSGI_VOXEL_DEBUG") != nullptr;
-    if (++V->calls % 300 == 1 && diag) { // diagnostics: filled voxels (read without synchronisation)
-      const uint32_t *w = (const uint32_t *)V->grid.contents;
-      uint32_t filled = 0, newest = 0;
-      for (uint32_t i = 0; i < 64 * 64 * 64; i++)
-        if (w[i]) { filled++; newest = std::max(newest, w[i] >> 24); }
-      uint32_t *dbg = (uint32_t *)((uint8_t *)V->grid.contents + 64 * 64 * 64 * 4);
-      const float *f = (const float *)dbg;
-      BERR("SSGI voxel: dispatch %u (%ux%u groups): %u voxels filled, newest stamp %u; inject threads %u sky %u window %u "
-           "offscreen %u nan %u written %u; centre z %g world %g %g %g camera %g %g %g screen %g %g full %g %g",
-           V->calls, c->x, c->y, filled, newest, dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], f[8], f[9], f[10], f[11],
-           f[12], f[13], f[14], f[15], f[16], f[17], f[18]);
-      BERR("SSGI voxel: gather threads %u, outputs %gx%g / %gx%g, lit %u occluded %u bounce %u; u0 holds %g %g %g %g, u1 %g; right after: %g %g %g %g, %g (w %g); write+read %g %g %g %g (w %g mips %g); uint %#x %u float view %#x meta %#x; own texture %g -> %g; via copied id %g (w %g)",
-           dbg[24], f[25], f[26], f[27], f[28], dbg[29], dbg[30], dbg[31], f[32], f[33], f[34], f[35], f[36], f[40], f[41], f[42], f[43], f[44], f[45], f[46], f[47], f[48], f[49], f[50], f[51], dbg[52], dbg[53], dbg[54], dbg[55], f[56], f[57], f[58], f[59]);
-      const uint64_t *ids = (const uint64_t *)(dbg + 60);
-      BERR("SSGI voxel: u0 id %#llx: %s; u1 id %#llx: %s; t0 id %#llx: %s", (unsigned long long)ids[0], view_desc(ids[0]).c_str(),
-           (unsigned long long)ids[1], view_desc(ids[1]).c_str(), (unsigned long long)ids[2], view_desc(ids[2]).c_str());
-      BERR("SSGI voxel: %u blits, %u without a matching output", V->blits, V->missed);
-      BERR("SSGI voxel: residency u0: %s; u1: %s; t0: %s", view_residency(queue_->device, ids[0]).c_str(),
-           view_residency(queue_->device, ids[1]).c_str(), view_residency(queue_->device, ids[2]).c_str());
-      memset(dbg, 0, 32);
-      dbg[24] = dbg[29] = dbg[30] = dbg[31] = 0;
-    }
-    bind_heaps();
-    SsgiParams base = {};
-    base.root = cmp_.root_args;
-    base.grid = V->grid.gpuAddress;
-    memcpy(base.top, cmp_.pso->ssgi_top, sizeof(base.top));
-    memcpy(base.index, cmp_.pso->ssgi_index, sizeof(base.index));
-    base.vox_w = base.vox_r = base.vox_s = V->vox.gpuResourceID;
-    base.out_w = c->x * 4;
-    base.out_h = c->y * 4;
-    base.voxel = V->voxel;
-    base.gi_scale = V->gi_scale;
-    base.max_age = V->max_age;
-    base.ao_strength = V->ao_strength;
-    base.dbg_tex = V->dbg.gpuResourceID;
-    if (!V->own_gi || V->own_gi.width != base.out_w || V->own_gi.height != base.out_h) {
-      MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:base.out_w
-                                                                                    height:base.out_h mipmapped:NO];
-      od.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-      od.storageMode = MTLStorageModePrivate;
-      od.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-      if (V->own_gi) { queue_->device->remove(V->own_gi); queue_->device->remove(V->own_ao); }
-      V->own_gi = [queue_->device->mtl newTextureWithDescriptor:od];
-      od.pixelFormat = MTLPixelFormatR16Float;
-      V->own_ao = [queue_->device->mtl newTextureWithDescriptor:od];
-      queue_->device->add(V->own_gi);
-      queue_->device->add(V->own_ao);
-      queue_->device->commit_residency();
-    }
-    base.own_gi = V->own_gi.gpuResourceID;
-    base.own_ao = V->own_ao.gpuResourceID;
-    const MTLStages st = MTLStageDispatch;
-    auto run = [&](id<MTLComputePipelineState> pso, uint32_t lod, MTLSize grid, MTLSize tg) {
-      void *cpu = nullptr;
-      uint64_t gpu = up_.alloc(sizeof(SsgiParams), 16, &cpu);
-      base.lod = lod;
-      memcpy(cpu, &base, sizeof(base));
-      [enc setComputePipelineState:pso];
-      [queue_->aux_args setAddress:gpu atIndex:0];
-      [enc dispatchThreads:grid threadsPerThreadgroup:tg];
-      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-    };
-    [enc setArgumentTable:queue_->aux_args];
-    static const bool stock = getenv("D3D12MTL_SSGI_VOXEL_STOCK") != nullptr; // with _DEBUG: compare with the game's pass
-    if (stock) { // diagnostics: the game's own pass, then a look at its outputs
-      [enc setArgumentTable:queue_->args];
-      [queue_->args setAddress:cmp_.root_args atIndex:kIRArgumentBufferBindPoint];
-      [enc setComputePipelineState:cmp_.pso->compute];
-      [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
-      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-      [enc setArgumentTable:queue_->aux_args];
-      run(V->check, 99, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
-      [enc setArgumentTable:queue_->args];
-      cmp_.pso_dirty = true;
-      return true;
-    }
-    run(V->inject, 0, MTLSizeMake((base.out_w + 1) / 2, (base.out_h + 1) / 2, 1), MTLSizeMake(8, 8, 1));
-    run(V->resolve, 0, MTLSizeMake(64, 64, 64), MTLSizeMake(4, 4, 4));
-    for (uint32_t lod = 1; lod < 7; lod++) {
-      uint32_t n = 64u >> lod;
-      run(V->down, lod, MTLSizeMake(n, n, n), MTLSizeMake(std::min(n, 4u), std::min(n, 4u), std::min(n, 4u)));
-    }
-    run(V->gather, 0, MTLSizeMake(base.out_w, base.out_h, 1), MTLSizeMake(8, 8, 1));
-    // The pass's UAVs: the check kernel records their resource IDs each time (the SSGI outputs
-    // come from UE's texture pool and stay the same between frames); the blit uses the last ones.
-    {
-      const uint64_t *ids = (const uint64_t *)((const uint8_t *)V->grid.contents + 64 * 64 * 64 * 4 + 240);
-      id<MTLTexture> gi = view_object(ids[0]), ao = view_object(ids[1]);
-      auto fits = [&](id<MTLTexture> t, id<MTLTexture> own) {
-        return t && t.pixelFormat == own.pixelFormat && t.width + 8 >= own.width && t.height + 8 >= own.height && t.width <= own.width &&
-               t.height <= own.height;
-      };
-      if (fits(gi, V->own_gi) && fits(ao, V->own_ao)) {
-        const MTLSize sz = MTLSizeMake(std::min<NSUInteger>(gi.width, V->own_gi.width), std::min<NSUInteger>(gi.height, V->own_gi.height), 1);
-        [enc copyFromTexture:V->own_gi sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:sz
-                   toTexture:gi destinationSlice:0 destinationLevel:gi.parentRelativeLevel destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [enc copyFromTexture:V->own_ao sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:sz
-                   toTexture:ao destinationSlice:0 destinationLevel:ao.parentRelativeLevel destinationOrigin:MTLOriginMake(0, 0, 0)];
-        V->blits++;
-      } else {
-        V->missed++;
-      }
-      const MTLStages sb = MTLStageDispatch | MTLStageBlit;
-      [enc barrierAfterEncoderStages:sb beforeEncoderStages:sb visibilityOptions:MTL4VisibilityOptionDevice];
-    }
-    run(V->check, 0, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
-    [enc setArgumentTable:queue_->args];
-    cmp_.pso_dirty = true;
-    return true;
-  }
-
   void dispatch_compute(const d3dmtl_cmd_dispatch *c) {
     peek_after_draw_ = false;
     if (cmp_.pso && (cmp_.pso->placeholder || skipped(cmp_.pso))) return;
@@ -2253,7 +2070,6 @@ private:
     sum_->use(cmp_.pso);
     if (!cmp_.pso || !cmp_.pso->compute) { BERR("dispatch without a compute pipeline state"); return; }
     id<MTL4ComputeCommandEncoder> enc = compute();
-    if (cmp_.pso->ssgi && cmp_.root_args && dispatch_ssgi(enc, c)) return;
     if (cmp_.pso_dirty) {
       [enc setComputePipelineState:cmp_.pso->compute];
       cmp_.pso_dirty = false;
@@ -2808,63 +2624,6 @@ NSString *const kProbeSource = @
 "  o[16] = u.get_width(); o[17] = u.get_height();\n"
 "  c = u.read(uint2(u.get_width() / 2, u.get_height() / 2)); o[18] = c.x; o[19] = c.y; o[20] = c.z;\n"
 "}\n";
-
-NSString *const kSsgiVoxelSource = @
-#include "ssgi_voxel.inc"
-;
-
-SsgiVoxel *ssgi_voxel(Device *d) {
-  static SsgiVoxel V;
-  static std::once_flag once;
-  std::call_once(once, [&] {
-    NSError *err = nil;
-    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
-    ld.source = kSsgiVoxelSource;
-    ld.name = @"ssgi_voxel";
-    id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
-    if (!lib) { BERR("SSGI voxel kernels: %s", err.localizedDescription.UTF8String); return; }
-    auto make = [&](NSString *name) -> id<MTLComputePipelineState> {
-      MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
-      fd.library = lib;
-      fd.name = name;
-      MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
-      cpd.computeFunctionDescriptor = fd;
-      id<MTLComputePipelineState> p = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
-      if (!p) BERR("SSGI voxel %s: %s", name.UTF8String, err.localizedDescription.UTF8String);
-      return p;
-    };
-    if (!(V.inject = make(@"ssgi_inject")) || !(V.resolve = make(@"ssgi_resolve")) || !(V.down = make(@"ssgi_down")) ||
-        !(V.gather = make(@"ssgi_gather")) || !(V.check = make(@"ssgi_check")))
-      return;
-    V.grid = [d->mtl newBufferWithLength:64 * 64 * 64 * 4 + 1024 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    memset(V.grid.contents, 0, V.grid.length);
-    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
-    td.textureType = MTLTextureType3D;
-    td.pixelFormat = MTLPixelFormatRGBA16Float;
-    td.width = td.height = td.depth = 64;
-    td.mipmapLevelCount = 7;
-    td.storageMode = MTLStorageModePrivate;
-    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    V.vox = [d->mtl newTextureWithDescriptor:td];
-    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:4 height:4 mipmapped:NO];
-    dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    dd.storageMode = MTLStorageModePrivate;
-    V.dbg = [d->mtl newTextureWithDescriptor:dd];
-    if (!V.grid || !V.vox || !V.dbg) return;
-    d->add(V.dbg);
-    d->add(V.grid);
-    d->add(V.vox);
-    d->commit_residency();
-    if (const char *e = getenv("D3D12MTL_SSGI_VOXEL_SIZE")) V.voxel = std::max(1.0f, (float)atof(e));
-    if (const char *e = getenv("D3D12MTL_SSGI_VOXEL_SCALE")) V.gi_scale = (float)atof(e);
-    if (const char *e = getenv("D3D12MTL_SSGI_VOXEL_AO")) V.ao_strength = (float)atof(e);
-    if (const char *e = getenv("D3D12MTL_SSGI_VOXEL_AGE")) V.max_age = (uint32_t)std::clamp(atoi(e), 1, 250);
-    V.ok = true;
-    BERR("SSGI voxel: kernels ready (voxel %.0f, scale %.2f, AO %.2f, max age %u)", V.voxel, V.gi_scale, V.ao_strength, V.max_age);
-  });
-  return V.ok ? &V : nullptr;
-}
 
 id<MTLComputePipelineState> probe_pipeline(Device *d) {
   static id<MTLComputePipelineState> pso;
@@ -4064,7 +3823,6 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   }
   a->resource_id = v.gpuResourceID._impl;
   a->view = retain(v);
-  if (ssgi_debug_views()) note_view(v.gpuResourceID._impl, v);
   return D3DMTL_OK;
 }
 

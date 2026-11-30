@@ -41,7 +41,6 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Dùng FSR gốc của game thay MetalFX (game không có DLSS) | `%command% -dxm-no-metalfx` |
 | Tắt MetalFX qua DLSS (**mặc định bật** với game Unreal có DLSS: chọn DLSS trong game là dùng MetalFX) | `%command% -dxm-no-dlss` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
-| GI voxel thử nghiệm | `%command% -dxm-ssgi-voxel` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
 | Báo GPU AMD để mở frame gen ở Expedition 33 (khoảng gấp đôi số khung hình hiển thị) | `%command% -dxm-vendor-amd` |
 | DLSS Frame Generation (làm bằng MetalFX) **có sẵn mặc định** khi dùng DLSS: bật Frame Generation trong menu đồ hoạ của game, **và chọn DLSS làm upscaler** (với TSR, khung chèn không có, HUD báo "Needs DLSS"). Muốn ẩn nó | `%command% -dxm-no-dlssg` |
@@ -72,7 +71,6 @@ Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ ngu
 | `D3D12METAL_NANITE=1` | **Bật mặc định.** Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), Lỗi crash khi xoay camera ở Expedition 33 đã được chặn (xoay liên tục 15 phút không thoát). Nếu game vẫn treo lúc tải, dùng `-dxm-no-nanite`. |
 | `D3D12METAL_FAST_SHADOWS=1` | Bóng đổ CSM nhẹ hơn. Nên đi kèm Nanite. Không có Nanite thì chỉ nhanh hơn ~6% và mất một số bóng. |
 | `D3D12METAL_LUMEN=1` | Lumen bản nhẹ thay GI màn hình: ánh sáng mềm hơn, chậm hơn khoảng 10%. |
-| `D3D12METAL_SSGI_VOXEL=1` | Thử nghiệm: thay GI màn hình của UE5 bằng GI voxel. Tốc độ và hình gần như như cũ. |
 | `D3D12METAL_HUD=1` | Hiện HUD hiệu năng của Metal (fps, thời gian GPU, bộ nhớ). |
 | `D3D12METAL_RETINA=1` | Cho game độ phân giải Retina thật (nhiều gấp 4 lần pixel, chậm hơn nhiều). |
 | `export D3D12MTL_RAM_PERCENT=70` | Giới hạn bộ nhớ đồ hoạ theo % RAM (mặc định tắt; bật có thể làm Unreal chậm đi nhiều). |
@@ -99,7 +97,6 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
-| `-dxm-ssgi-voxel` / `-dxm-no-ssgi-voxel` | GI voxel thử nghiệm thay GI màn hình của UE5 |
 | `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của dx12-metal: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
 | `-dxm-retina` | Độ phân giải Retina thật |
 | `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho dx12-metal |
@@ -110,7 +107,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-skip=<tên>` | Bỏ qua các pass có tên shader chứa `<tên>` (nhiều tên cách nhau bằng `\|`; `=TÊN` là khớp đúng tên) |
 | `-dxm-no-fsync` | Tắt fsync của Wine (chỉ để so sánh; mặc định fsync đang bật) |
 | `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây) |
-| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_SSGI_VOXEL_SIZE=40`. Biến tên khác sẽ bị từ chối. |
+| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_PASS_PROFILE=1`. Biến tên khác sẽ bị từ chối. |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 
 **msync/fsync:** Wine của Protium có sẵn **fsync** và đang bật mặc định. Nó làm đúng việc của

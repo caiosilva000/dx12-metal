@@ -32,12 +32,11 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll`).
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
-  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX upscale, SSGI voxel.
+  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX upscale.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
   - `present.mm`: swap chain, screenshots, **MetalFX frame generation**.
   - `dxil_patch.cpp`: DXIL rewrites through DXC (64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
-  - `ssgi_voxel.inc`: voxel GI kernels.
 - `src/ngx_metalfx/nvngx.cpp`: an NGX core (DLSS Super Resolution → MetalFX); `src/dxgi/ngx_trust.hpp`
   makes the game's signature check accept it (signer read from the game's `nvngx_dlss.dll`).
 - `src/nvapi/nvapi.cpp`: `nvapi64.dll` for NVIDIA Streamline (GPU, LUID, driver, Reflex); the Steam tool puts it in the prefix's system32 while the GPU is reported as NVIDIA.
@@ -51,7 +50,6 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,
   `tools/fetch_deps.sh`.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
-- `experimental/lighting_override/`: stand-alone voxel lighting experiment.
 
 ## Build and test
 - `make && make test`: native macOS lib plus 23 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
@@ -80,7 +78,6 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-nanite` | Nanite off |
 | `-dxm-fast-shadows` | cascaded shadows |
 | `-dxm-lumen` | Lumen in light settings |
-| `-dxm-ssgi-voxel` | voxel GI |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
 | `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
@@ -105,7 +102,7 @@ Flags (after `%command%` in Steam Launch Options):
 - ExecuteIndirect: the pre-passes of a render pass run as **one** batched dispatch
   (`ei_prepare_batch`) before the pass. A cursor, not a search: 0.47 µs of CPU per command.
 - Deferred clears become load actions. Kernel writes to game UAV textures from our own MSL are
-  lost, so we write our own textures and blit them in (see the SSGI voxel notes).
+  lost (found with the voxel GI experiment, removed 2026-11-30; see NOTES).
 - Unaligned typed buffer views: the view width is `16k + elem_off`, and the DXIL adds
   `GetDimensions & 15` to the index. `m3_formats FORMATS_FIRST=3` tests it.
 - Nanite on M1: 64-bit `UMax` becomes 3 × 32-bit atomics on a buffer-backed texture

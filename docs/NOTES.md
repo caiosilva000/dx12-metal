@@ -2989,3 +2989,11 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   37.97, so they cost ~4 % now. `D3D12MTL_A64_EARLYZ=1` (unit test passes, same error rate): 36.85 in one
   run, 30.8 in another (that whole run was slow: 18 ms of CPU in submits a frame instead of ~7). Not
   turned on: at most ~1 %.
+
+## 2026-11-30: voxel GI removed (the user's decision)
+- The experimental voxel GI in place of UE's SSGI pass (`D3D12MTL_SSGI_VOXEL`, `-dxm-ssgi-voxel`,
+  `src/backend/ssgi_voxel.inc`, `experimental/lighting_override/`) is gone from the code, the Steam
+  tool and the docs. It cost about the same as SSGI, whose share is small at DLSS Performance (not in
+  the top 25 passes), so it could not gain fps. The README's GI picture keeps SSGI and Lumen only.
+- What it taught stays here: kernel writes from our own MSL to the game's UAV textures were lost
+  (we wrote our own textures and blitted them in); the history above keeps the details.

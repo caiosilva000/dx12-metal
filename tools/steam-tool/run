@@ -26,7 +26,6 @@ verb=${1:-}; shift || true
 #   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
 #                                        MTLHeaps (D3D12MTL_HEAP_ALIAS): same fps, more memory (E33)
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
-#   -dxm-ssgi-voxel                      experimental voxel GI in place of UE5's SSGI
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
@@ -67,8 +66,6 @@ for a in "$@"; do
         -dxm-no-skincache) D3D12METAL_SKINCACHE=0 ;;
         -dxm-lumen) D3D12METAL_LUMEN=1 ;;
         -dxm-no-lumen) D3D12METAL_LUMEN=0 ;;
-        -dxm-ssgi-voxel) D3D12METAL_SSGI_VOXEL=1 ;;
-        -dxm-no-ssgi-voxel) D3D12METAL_SSGI_VOXEL=0 ;;
         -dxm-hud) D3D12METAL_HUD=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
@@ -315,8 +312,6 @@ case $verb in
         [ "${D3D12METAL_NANITE:-1}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
         # Placed resources alias in MTLHeaps (Unreal's transient allocator stays on): experimental.
         [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && export D3D12MTL_HEAP_ALIAS=1
-        # Experimental: UE5's screen-space GI pass replaced by a voxel-cone GI (D3D12METAL_SSGI_VOXEL=1)
-        [ "${D3D12METAL_SSGI_VOXEL:-0}" = 1 ] && export D3D12MTL_SSGI_VOXEL=1
         # Retina screens: games are told the screen in points (1728x1117 on a 16-inch MacBook Pro)
         # and macOS scales the picture up, as for a Mac app; borderless full screen then renders a
         # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
@@ -330,7 +325,7 @@ case $verb in
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} dlss=${dlss_active:-0} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
-                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} ssgi_voxel=${D3D12METAL_SSGI_VOXEL:-0} hud=${D3D12METAL_HUD:-0}" \
+                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
