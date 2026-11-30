@@ -3094,3 +3094,8 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   SaveGames/<id>/SharedGameUserSettings.sav (OverallScalabilityLevel and ten more IntProperty
   levels), not GameUserSettings.ini. The user's levels (0) were restored by patching those ints; the
   Epic copy is kept in the scratchpad. Back that file up before any vendor test.
+- HLX FSR 4 Performance vs MetalFX Quality (E33, the tool's cvars, Low levels kept: the GUS hardware
+  profile was renamed to the AMD vendor 4098 so the game did not rerun its benchmark): HLX FSR 4
+  Performance 22.9 fps (its upscaler ~12.6 ms), MetalFX Quality through DLSS 28.2 fps (render
+  1156x748, MetalFX ~1.7 ms). In stills HLX FSR 4 at Performance looks sharper than MetalFX at Quality
+  (ivy, dome bricks, flowers). Pictures: docs/img/cmp_hlx_fsr4_vs_metalfx_{crop,full}.jpg.
