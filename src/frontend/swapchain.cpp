@@ -78,6 +78,8 @@ public:
     }
     handle_ = a.swapchain;
     latency_event_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    if (desc_.Format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_display())
+      SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
     return make_buffers();
   }
 
@@ -121,6 +123,13 @@ public:
     fill_size();
     release_buffers();
     d3dmtl_swapchain_resize a = {handle_, desc_.Width, desc_.Height, layer_format(desc_.Format), 0};
+    if (desc_.Format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_display()) {
+      a.color_space = (uint32_t)DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 + 1;
+      color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    } else if (desc_.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && color_space_ != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
+      a.color_space = (uint32_t)DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 + 1;
+      color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a) != D3DMTL_OK) return E_FAIL;
     index_ = 0;
     return make_buffers();
