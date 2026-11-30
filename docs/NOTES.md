@@ -3015,3 +3015,19 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   36.5). Loading attachments is the expensive part on M1; stores are not.
 - Codecs: our runtime is Protium's (same GStreamer/FFmpeg 4.3 set: H.264, HEVC, VP8/VP9, WMV...).
   AV1 is missing in Protium too (its PARITY.md: the dav1d wrapper did not build).
+- Tile loads, split (fast state): colour loads off 35.3 (no change), depth/stencil loads off 53, the
+  same in depth-only passes only (53). But those are only 6 small passes a frame (4 of 864x560, 2 of
+  512x512): the "gain" is garbage depth culling later draws, not load bandwidth. Not an opportunity.
+- Full-screen passes (`D3D12MTL_FS_NOLOAD`, live, off by default): a pass whose first draw is a
+  full-screen triangle (no input layout, full viewport/scissor, no blend, all channels, no depth or
+  stencil test, no discard by MSC's fragment reflection, cached as "fsinfo 1") does not load its
+  targets. ~9 targets a frame in E33, no fps change (35.80 vs 35.82). m4_fullscreen tests it
+  (overwrite, blend keeps, half viewport keeps).
+- **The slow state is WindowServer compositing the game's window.** Per-process GPU time from
+  IORegistry (AGXDeviceUserClient AppUsage accumulatedGPUTime; scratchpad `gpuusers.py`): slow
+  windows had WindowServer at ~220 ms of GPU a second and the game at ~770; fast ones WindowServer 0
+  and the game ~1000. The user's own HUD screenshot said "Composited". Wine's
+  `CaptureDisplaysForFullscreen` (HKCU\Software\Wine\Mac Driver) captures the displays for full-screen
+  windows: 24+24 windows over ~14 min, WindowServer never used the GPU; 36.5 fps for the first 2/3,
+  then ~33 with nothing else on the GPU (the Mac had been running tests for ~1.5 h; heat suspected,
+  not checked). The Steam tool now writes it into the prefix on every launch (`-dxm-no-capture`).

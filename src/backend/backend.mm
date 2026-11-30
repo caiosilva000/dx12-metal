@@ -577,7 +577,10 @@ void nanite_scan_done() {
 }
 
 std::atomic<uint64_t> g_ei_unhoisted{0};
-std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0}; // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
+std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0};
+std::atomic<uint64_t> g_fs_candidates{0}, g_fs_noload{0}, g_fs_would{0};
+std::mutex g_dl_lock;
+std::map<std::string, uint64_t> g_dl; // depth-only passes loading depth: by size (profile) // full-screen passes (fs_noload) // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
 constexpr uint32_t kTsCap = 4096; // the most a counter heap may hold on M1
 thread_local std::vector<uint32_t> t_ts_pending;
 bool pass_profile_on(Queue *) {
@@ -1472,8 +1475,54 @@ private:
       }
       any = true;
     }
+    // Full-screen passes (D3D12MTL_FS_NOLOAD, live; 1: full-screen triangles, 2: also indexed
+    // rectangles): a pass whose first draw overwrites every pixel of a render target does not load
+    // that target from memory (loads cost far more than stores on M1: up to +45 % in Expedition 33
+    // with no loads at all). The draw: 3 vertices from SV_VertexID (no input layout) or, with 2, 3/6
+    // indices; one viewport and a scissor covering the whole target; a pipeline that writes all
+    // channels without blending, with no depth/stencil test, no discard, one sample.
+    if (fs_draw_kind_ && gfx_.pso && gfx_.pso->fs_ok && (fs_draw_kind_ == 1 ? gfx_.pso->no_vertex_input : fs_noload_ >= 2) &&
+        gfx_.vps.count == 1) {
+      g_fs_candidates++;
+      const float *v = gfx_.vps.vp[0];
+      for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++) {
+        if (!(gfx_.pso->fs_rt_mask & (1u << i)) || !pass.colorAttachments[i].texture) continue;
+        if (pass.colorAttachments[i].loadAction != MTLLoadActionLoad) continue;
+        id<MTLTexture> t = pass.colorAttachments[i].texture;
+        const double w = (double)std::max<NSUInteger>(1, t.width >> gfx_.rts.rt[i].level);
+        const double hh = (double)std::max<NSUInteger>(1, t.height >> gfx_.rts.rt[i].level);
+        const bool vp_full = v[0] <= 0 && v[1] <= 0 && v[0] + v[2] >= w && v[1] + v[3] >= hh;
+        const int32_t *r = gfx_.scs.rect[0];
+        const bool sc_full = gfx_.scs.count == 0 || (r[0] <= 0 && r[1] <= 0 && r[2] >= (int32_t)w && r[3] >= (int32_t)hh);
+        if (!vp_full || !sc_full) continue;
+        if (t.textureType == MTLTextureType3D || t.arrayLength > 1) continue; // one slice drawn of several: keep
+        if (fs_noload_) {
+          pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+          g_fs_noload++;
+        } else {
+          g_fs_would++;
+        }
+      }
+    }
+    // Profile: depth-only passes that load their depth (D3D12MTL_PROFILE): attachment and viewport sizes
+    if (profile_on() && pass.depthAttachment.texture && pass.depthAttachment.loadAction == MTLLoadActionLoad) {
+      bool colour = false;
+      for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) colour |= pass.colorAttachments[i].texture != nil;
+      if (!colour) {
+        id<MTLTexture> t = pass.depthAttachment.texture;
+        const float *v = gfx_.vps.vp[0];
+        const int32_t *r = gfx_.scs.rect[0];
+        char k[160];
+        snprintf(k, sizeof(k), "%lux%lu fmt %lu slices %lu, viewport %.0fx%.0f at %.0f,%.0f, scissor %dx%d",
+                 (unsigned long)(t.width >> gfx_.rts.dsv.level), (unsigned long)(t.height >> gfx_.rts.dsv.level), (unsigned long)t.pixelFormat,
+                 (unsigned long)t.arrayLength, v[2], v[3], v[0], v[1], r[2] - r[0], r[3] - r[1]);
+        std::lock_guard<std::mutex> g(g_dl_lock);
+        g_dl[k]++;
+      }
+    }
     // D3D12MTL_TILE_TEST (live, measurement only, wrong picture): 1 = stencil not stored, 2 = depth
-    // and stencil not stored, 3 = nothing stored, 4 = nothing loaded (unless cleared), 5 = 3 + 4.
+    // and stencil not stored, 3 = nothing stored, 4 = nothing loaded (unless cleared), 5 = 3 + 4,
+    // 6 = colour not loaded, 7 = depth/stencil not loaded, 8 = 7 in depth-only passes.
     // Shows what tile loads and stores cost at most.
     if (tile_test_) {
       const MTLStoreAction dc = MTLStoreActionDontCare;
@@ -1484,6 +1533,18 @@ private:
         if (tile_test_ == 3 || tile_test_ == 5) pass.colorAttachments[i].storeAction = dc;
         if ((tile_test_ == 4 || tile_test_ == 5) && pass.colorAttachments[i].loadAction == MTLLoadActionLoad)
           pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+      }
+      if (tile_test_ == 6) // colour loads only
+        for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++)
+          if (pass.colorAttachments[i].texture && pass.colorAttachments[i].loadAction == MTLLoadActionLoad)
+            pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+      if (tile_test_ == 7 || tile_test_ == 8) { // depth (and with 8 only the passes without colour targets)
+        bool colour = false;
+        for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) colour |= pass.colorAttachments[i].texture != nil;
+        if (tile_test_ == 7 || !colour) {
+          if (pass.depthAttachment.loadAction == MTLLoadActionLoad) pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+          if (pass.stencilAttachment.loadAction == MTLLoadActionLoad) pass.stencilAttachment.loadAction = MTLLoadActionDontCare;
+        }
       }
       if (tile_test_ == 4 || tile_test_ == 5) {
         if (pass.depthAttachment.loadAction == MTLLoadActionLoad) pass.depthAttachment.loadAction = MTLLoadActionDontCare;
@@ -1621,7 +1682,12 @@ private:
   }
 
   void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
-    if (!prepare_draw()) return;
+    // A pass this draw begins may skip loading targets it overwrites whole (see fs_noload)
+    fs_draw_kind_ = c ? (c->vertex_count == 3 && c->instance_count == 1 ? 1 : 0)
+                      : (ci->instance_count == 1 && (ci->index_count == 3 || ci->index_count == 6) ? 2 : 0);
+    const bool ok = prepare_draw();
+    fs_draw_kind_ = 0;
+    if (!ok) return;
     sum_->draws++;
     sum_->use(gfx_.pso);
     peek_after_draw_ = true;
@@ -1795,6 +1861,8 @@ private:
   const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
   const int tile_test_ = (int)live_value("D3D12MTL_TILE_TEST", 0);
+  const int fs_noload_ = (int)live_value("D3D12MTL_FS_NOLOAD", 0);
+  int fs_draw_kind_ = 0; // set by draw() while it may begin a pass: 1 = 3 vertices, 2 = 3/6 indices
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
     hoisted_c_.clear();
@@ -3861,6 +3929,22 @@ std::string pass_profile_report(double frames) {
   if (const uint64_t fnn = g_fill_n.exchange(0))
     BLOG("query resolves (FILL_U64): %.1f a frame (%.1f written by the CPU), %.0f KB a frame", fnn / std::max(1.0, frames),
          g_fill_cpu.exchange(0) / std::max(1.0, frames), g_fill_bytes.exchange(0) / 1024.0 / std::max(1.0, frames));
+  {
+    std::lock_guard<std::mutex> g(g_dl_lock);
+    if (!g_dl.empty()) {
+      std::vector<std::pair<uint64_t, std::string>> v;
+      for (auto &e : g_dl) v.push_back({e.second, e.first});
+      std::sort(v.rbegin(), v.rend());
+      std::string out;
+      for (size_t i = 0; i < v.size() && i < 8; i++)
+        out += "\n  " + std::to_string((unsigned long long)(v[i].first / std::max(1.0, frames))) + " a frame: " + v[i].second;
+      BLOG("depth-only passes loading depth:%s", out.c_str());
+      g_dl.clear();
+    }
+  }
+  if (const uint64_t fc = g_fs_candidates.exchange(0))
+    BLOG("full-screen passes: %.1f candidates a frame, %.1f targets not loaded, %.1f would be (D3D12MTL_FS_NOLOAD=0)", fc / std::max(1.0, frames),
+         g_fs_noload.exchange(0) / std::max(1.0, frames), g_fs_would.exchange(0) / std::max(1.0, frames));
   if (const uint64_t u = g_ei_unhoisted.exchange(0)) BLOG("indirect draws with a pre-pass encoder of their own: %.1f a frame", u / std::max(1.0, frames));
   std::lock_guard<std::mutex> g(g_pp_lock);
   if (g_pp.empty()) return "";

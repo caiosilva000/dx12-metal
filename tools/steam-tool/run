@@ -28,6 +28,7 @@ verb=${1:-}; shift || true
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
 #   -dxm-hud / -dxm-no-hud               Metal performance HUD
 #   -dxm-retina                          real Retina pixels
+#   -dxm-no-capture                      full-screen windows do not capture the displays (macOS then composites them)
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
 #   -dxm-vendor-amd                      report an AMD GPU (games that offer frame generation by
 #                                        vendor, e.g. Expedition 33: FSR FG through MetalFX; a vendor
@@ -71,6 +72,8 @@ for a in "$@"; do
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
+        -dxm-capture) D3D12METAL_CAPTURE=1 ;;
+        -dxm-no-capture) D3D12METAL_CAPTURE=0 ;;
         -dxm-dx11) D3D12METAL_MODE=dx11 ;;
         -dxm-profile) export D3D12MTL_PROFILE=1 ;;
         -dxm-profile-ms=*) export D3D12MTL_PROFILE=1 D3D12MTL_PROFILE_MS=${a#*=} ;;
@@ -325,7 +328,7 @@ case $verb in
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} dlss=${dlss_active:-0} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
-                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0}" \
+                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
@@ -336,6 +339,15 @@ case $verb in
         compat=${STEAM_COMPAT_DATA_PATH:-"$HOME/Library/Application Support/Steam/steamapps/compatdata/$appid"}
         wineserver=${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wineserver
         cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; }
+        # A full-screen game window captures the displays (Wine's CaptureDisplaysForFullscreen), so
+        # macOS shows its frames directly instead of compositing them: WindowServer took ~22 % of
+        # the GPU while compositing Expedition 33 (30 vs 36.5 fps). D3D12METAL_CAPTURE=0 or
+        # -dxm-no-capture turns it off (written into the prefix on every launch).
+        if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" ]; then
+            cap=$([ "${D3D12METAL_CAPTURE:-1}" = 1 ] && echo y || echo n)
+            WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
+                reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
+        fi
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
         "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
