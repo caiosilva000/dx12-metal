@@ -305,7 +305,9 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   layer.pixelFormat = (MTLPixelFormat)a->layer_format;
   bool probing = getenv("D3D12MTL_PRESENT_PROBE") != nullptr;
   layer.framebufferOnly = !probing; // the probe copies out of the drawable
+  layer.opaque = YES; // required by macOS for Direct-to-Display (bypassing WindowServer alpha compositing)
   layer.drawableSize = CGSizeMake(a->width, a->height);
+  if (a->width && layer.bounds.size.width > 0) layer.contentsScale = (CGFloat)a->width / layer.bounds.size.width;
   layer.maximumDrawableCount = 3;
 
   auto *S = new SwapChain;
@@ -369,6 +371,7 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
     S->width = a->width;
     S->height = a->height;
     S->layer.drawableSize = CGSizeMake(a->width, a->height);
+    if (S->layer.bounds.size.width > 0) S->layer.contentsScale = (CGFloat)a->width / S->layer.bounds.size.width;
   }
   return D3DMTL_OK;
 }
@@ -1440,7 +1443,14 @@ static void capture_guard(SwapChain *S) {
           }
         }
       }
-      if (ctl && active && visible && !mini && CGRectEqualToRect(wf, sf)) now_state = captured() ? 1 : 2;
+      if (ctl && active && visible && !mini && CGRectEqualToRect(wf, sf)) {
+        if (!layer.opaque) layer.opaque = YES;
+        if (win) {
+          if (!msg_b(win, "isOpaque")) ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setOpaque:"), YES);
+          if (msg_b(win, "hasShadow")) ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHasShadow:"), NO);
+        }
+        now_state = captured() ? 1 : 2;
+      }
       if (now_state != state) {
         BLOG("display capture: %s (active %d, visible %d, minimized %d, window %.0f,%.0f %.0fx%.0f, screen %.0fx%.0f)",
              now_state == 1 ? "full-screen window, display captured (direct)"

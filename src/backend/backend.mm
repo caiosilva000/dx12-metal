@@ -1903,7 +1903,7 @@ private:
   const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
   const int tile_test_ = (int)live_value("D3D12MTL_TILE_TEST", 0);
-  const int fs_noload_ = (int)live_value("D3D12MTL_FS_NOLOAD", 0);
+  const int fs_noload_ = (int)live_value("D3D12MTL_FS_NOLOAD", 1);
   int fs_draw_kind_ = 0; // set by draw() while it may begin a pass: 1 = 3 vertices, 2 = 3/6 indices
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
@@ -2015,13 +2015,14 @@ private:
       p += h->size;
     }
     if (items.empty()) return;
-    const bool reuse_compute = kind_ == Kind::Compute;
+    const bool reuse_compute = kind_ == Kind::Compute && live_value("D3D12MTL_EI_REUSE_COMPUTE", 0) != 0;
     id<MTL4ComputeCommandEncoder> enc = nil;
     if (reuse_compute) {
       enc = compute_;
       const MTLStages st = MTLStageDispatch | MTLStageBlit;
       [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
     } else {
+      end_encoder();
       enc = [cb_ computeCommandEncoder];
       g_enc_site[6]++;
       apply_pending_barrier(enc);
@@ -3472,7 +3473,7 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
   // is left out: the signal ran after the signalling queue's earlier work completed.
   const bool met = ev.signaledValue >= a->value;
   (met ? g_waits_met : g_waits_pending)++;
-  if (met && live_value_impl("D3D12MTL_SKIP_MET_WAITS", 0) != 0) return D3DMTL_OK;
+  if (met && live_value_impl("D3D12MTL_SKIP_MET_WAITS", 1) != 0) return D3DMTL_OK;
   [q->mtl waitForEvent:ev value:a->value];
   q->waited_since_commit = true;
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,

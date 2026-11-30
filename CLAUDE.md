@@ -140,7 +140,8 @@ Flags (after `%command%` in Steam Launch Options):
   - `backend.mm` (draw/submit): `zero_vb` bound once in `queue_create()` and stores static draw uniforms (`0/1/2` at +16/+32/+48), removing per-draw/EI uniform uploads; `rt_size()` called only when viewport/scissor dirty; root-arg/`FILL_U64` zeroing only clears padding; `zero_new_textures()` uses GPU-side `waitForEvent:` on the submit queue instead of blocking CPU.
   - `cmdlist.cpp` / `frontend.hpp`: skip pure read-only→read-only `ResourceBarrier` transitions (excluding `COMMON`); keep `gfx_`/`cmp_` root-arg vector capacity across `Reset()`; drop duplicate `memset` in `emit<T>()`.
   - `dxgi.cpp`: `GetDisplayModeList1` filters out modes larger than the current desktop (`rcMonitor`), preventing games from picking unswitchable Retina modes (e.g. 3456×2234) when `WINE_MAC_RETINA=0`.
-  - `present.mm`: `capture_guard()` snaps screen-sized borderless windows displaced below the menu bar back to the screen frame so Wine recaptures the display (`Direct` instead of `Composited`).
+  - `present.mm`: `capture_guard()` snaps screen-sized borderless windows displaced below the menu bar back to the screen frame, refreshes Wine fullscreen levels, and enforces `layer.opaque=YES`, `contentsScale` matching `drawableSize/bounds`, `win.opaque=YES`, `win.hasShadow=NO` for Direct-to-Display.
+  - `backend.mm` (defaults): enabled `D3D12MTL_FS_NOLOAD=1` (full-screen DontCare load) and `D3D12MTL_SKIP_MET_WAITS=1` (skip already-met GPU event waits); gated `hoist_ei_prepass` compute-encoder reuse behind `D3D12MTL_EI_REUSE_COMPUTE=0` so early chunk commits stay immediate.
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**
