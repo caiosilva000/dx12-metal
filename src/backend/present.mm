@@ -1418,7 +1418,21 @@ static void capture_guard(SwapChain *S) {
       id screen = win ? msg_o(win, "screen") : nil;
       const bool active = app && msg_b(app, "isActive"), visible = win && msg_b(win, "isVisible"),
                  mini = win && msg_b(win, "isMiniaturized");
-      const CGRect wf = win ? msg_r(win, "frame") : CGRectZero, sf = screen ? msg_r(screen, "frame") : CGRectZero;
+      CGRect wf = win ? msg_r(win, "frame") : CGRectZero;
+      const CGRect sf = screen ? msg_r(screen, "frame") : CGRectZero;
+      // When switching from Exclusive Fullscreen to Borderless, macOS/winemac can leave a screen-sized
+      // borderless window shifted below the menu bar (e.g. y = -37..-66), exposing the menu bar and
+      // forcing Composited mode (~20% GPU). Snap it back to the screen frame so Wine captures it.
+      if (ctl && active && visible && !mini && win && screen && !CGRectEqualToRect(wf, sf) &&
+          fabs(wf.size.width - sf.size.width) <= 1.0 && fabs(wf.size.height - sf.size.height) <= 1.0) {
+        const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(win, sel_registerName("styleMask"));
+        if (!(mask & 1 /* NSWindowStyleMaskTitled */)) {
+          ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), sf, YES);
+          wf = msg_r(win, "frame");
+          if (CGRectEqualToRect(wf, sf))
+            BLOG("display capture: snapped displaced borderless window back to screen (%.0fx%.0f)", sf.size.width, sf.size.height);
+        }
+      }
       if (ctl && active && visible && !mini && CGRectEqualToRect(wf, sf)) now_state = captured() ? 1 : 2;
       if (now_state != state) {
         BLOG("display capture: %s (active %d, visible %d, minimized %d, window %.0f,%.0f %.0fx%.0f, screen %.0fx%.0f)",
