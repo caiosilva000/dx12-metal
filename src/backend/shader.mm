@@ -568,7 +568,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
               (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
               ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") +
-              ((getenv("D3D12MTL_A64_EARLYZ") && getenv("D3D12MTL_A64_EARLYZ")[0] == '1') ? " earlyz" : "") + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
+              ((getenv("D3D12MTL_A64_EARLYZ") && getenv("D3D12MTL_A64_EARLYZ")[0] == '1') ? " earlyz" : "") +
+              ((getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1') ? " rov" : "") + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
     if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
     if (discards) head += "fsinfo 1|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";

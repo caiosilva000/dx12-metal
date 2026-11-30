@@ -3031,3 +3031,18 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   windows: 24+24 windows over ~14 min, WindowServer never used the GPU; 36.5 fps for the first 2/3,
   then ~33 with nothing else on the GPU (the Mac had been running tests for ~1.5 h; heat suspected,
   not checked). The Steam tool now writes it into the prefix on every launch (`-dxm-no-capture`).
+
+## 2026-11-30: native resolution (DLSS Native / DLAA) with the Steam tool's cvars
+- The test scripts now use the Engine.ini the Steam tool writes (dry run with `-dxm-print`, kept as
+  `engine_tool.ini` in the scratchpad): SSGI, SSR, full foliage and grass density, Nanite on. The
+  earlier runs wrote no Engine.ini, so they had the game's own Lumen reflections.
+- E33 at DLSS Native (1728x1117, DLAA) with those: **18.0 fps** (~55 ms). Pass profile: Nanite
+  HWRasterize ~18 ms (15.3 + 2.0 + 0.9), base pass and objects ~10, water 2.5, MetalFX DLAA 2.4.
+  RasterBinBuild varies between launches (0.7-11 ms).
+- Atomics at native: EARLYZ 19.1 (+6 %), atomics removed (measurement) 24.0: the emulation costs
+  ~13 ms here. Even free atomics would not reach 30.
+- Raster-ordered views (`D3D12MTL_A64_ROV=1`, pixel shaders only): Metal Shader Converter maps a
+  DXIL ROV to a Metal raster order group (`air.raster_order_group` in its output). The visibility
+  buffer is marked ROV (annotateHandle properties bit 13, !dx.resources field 9) and the 64-bit max
+  becomes load, selects, store: exact (m4_atomic64ps: 0 of 2560 pixels wrong; the three-atomic
+  emulation 5). In E33 at native: 17.4 vs 18.05 fps (the ordering costs more). Off by default.
