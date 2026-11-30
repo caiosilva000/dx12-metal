@@ -1181,9 +1181,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   }
   [cb endCommandBuffer];
 
+  const double tw0 = CACurrentMediaTime();
   [q->mtl waitForDrawable:drawable];
   id<MTL4CommandBuffer> cbs[] = {cb};
   [q->mtl commit:cbs count:1 options:commit_options(q)];
+  trace_present(q, tw0, CACurrentMediaTime()); // the present's command buffer is the one just committed
   [q->mtl signalDrawable:drawable];
   [drawable present];
   q->submits++;

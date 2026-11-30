@@ -281,6 +281,7 @@ uint32_t pso_in_flight();
 // GPU idle gaps since the last call (µs), the part where the next work was committed late (µs), count.
 uint64_t gpu_chunks(); // early commits of submits being encoded, since the last call
 double live_value(const char *name, double def);
+void trace_present(Queue *q, double t_cpu0, double t_cpu1);
 std::string live_tag();
 uint64_t gpu_gap_encode_us();
 std::string pass_profile_report(double frames);

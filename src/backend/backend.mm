@@ -3834,6 +3834,9 @@ std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0
 uint64_t gpu_chunks() { return g_chunks.exchange(0); }
 void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n) { wake_prof::take(avg_us, worst_us, n); }
 double live_value(const char *name, double def) { return live_value_impl(name, def); }
+void trace_present(Queue *q, double t_wait0, double t_wait1) {
+  trace::add("P %.6f %p %llu %.6f", t_wait0, (void *)q, (unsigned long long)q->commits_issued.load(), t_wait1);
+}
 std::string live_tag() { return live_tag_impl(); }
 std::string pass_profile_report(double frames) {
   if (const uint64_t fnn = g_fill_n.exchange(0))
