@@ -87,10 +87,11 @@ enum : uint32_t {
 constexpr uint64_t kVersionId = (3u << 22) | (1u << 12) | 5u;
 const char *const kVersionName = "3.1.5 (MetalFX)";
 
-enum class Kind { Upscale, FrameGen, SwapChain };
+enum class Kind { Upscale, FrameGen, SwapChain, AmdProxy };
 struct Context {
   uint32_t magic = 0x4d465858; // "XXFM"
   Kind kind = Kind::Upscale;
+  void *amd_ctx = nullptr; // forwarded to AMD's original .orig DLL (Kind::AmdProxy)
   uint32_t flags = 0;
   Dims max_render{}, max_upscale{};
   bool fg_enabled = false;   // frame generation: the latest ffxConfigure's frameGenerationEnabled
@@ -495,12 +496,75 @@ uint32_t dispatch_fg_prepare(Context *c, const PrepareFg *p) {
   return SUCCEEDED(list->SetPrivateData(fg, sizeof(f), &f)) ? RET_OK : RET_ERROR;
 }
 
+HMODULE g_self = nullptr;
+
+// Single-DLL FidelityFX SDK 1.1 games (e.g. Lies of P's amd_fidelityfx_dx12.dll) bundle both
+// upscaling and frame generation in one DLL. Keep MetalFX for upscaling, and forward frame
+// generation + swap chain calls to AMD's original `<self>.orig` DLL unless D3D12METAL_METALFX_FG=1.
+struct AmdOrig {
+  using CreateFn = uint32_t (*)(void **, ffxApiHeader *, const ffxAllocationCallbacks *);
+  using DestroyFn = uint32_t (*)(void **, const ffxAllocationCallbacks *);
+  using ConfigureFn = uint32_t (*)(void **, const ffxApiHeader *);
+  using QueryFn = uint32_t (*)(void **, ffxApiHeader *);
+  using DispatchFn = uint32_t (*)(void **, const ffxApiHeader *);
+  HMODULE mod = nullptr;
+  CreateFn create = nullptr;
+  DestroyFn destroy = nullptr;
+  ConfigureFn configure = nullptr;
+  QueryFn query = nullptr;
+  DispatchFn dispatch = nullptr;
+  bool tried = false;
+  bool ok() {
+    if (tried) return mod && create && destroy && configure && query && dispatch;
+    tried = true;
+    const char *mfx_fg = getenv("D3D12METAL_METALFX_FG");
+    if (mfx_fg && mfx_fg[0] == '1') return false;
+    if (!g_self) return false;
+    wchar_t path[MAX_PATH + 16] = {};
+    DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    wcscat(path, L".orig");
+    mod = LoadLibraryW(path);
+    if (!mod) return false;
+    create = reinterpret_cast<CreateFn>(GetProcAddress(mod, "ffxCreateContext"));
+    destroy = reinterpret_cast<DestroyFn>(GetProcAddress(mod, "ffxDestroyContext"));
+    configure = reinterpret_cast<ConfigureFn>(GetProcAddress(mod, "ffxConfigure"));
+    query = reinterpret_cast<QueryFn>(GetProcAddress(mod, "ffxQuery"));
+    dispatch = reinterpret_cast<DispatchFn>(GetProcAddress(mod, "ffxDispatch"));
+    if (create && destroy && configure && query && dispatch) {
+      log("loaded AMD original DLL (.orig): forwarding frame generation & swap chain to AMD FSR FG");
+      return true;
+    }
+    mod = nullptr;
+    return false;
+  }
+} g_amd;
+
+bool is_fg_or_swap_chain_desc(const ffxApiHeader *desc) {
+  for (const ffxApiHeader *h = desc; h; h = h->pNext) {
+    if (h->type >= 0x20000) return true;
+    if (h->type == kQueryGetVersions && reinterpret_cast<const QueryVersions *>(h)->createDescType >= 0x20000) return true;
+  }
+  return false;
+}
+
 } // namespace
 
 extern "C" {
 
-__declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *desc, const ffxAllocationCallbacks *) {
+__declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *desc, const ffxAllocationCallbacks *alloc) {
   if (!context) return RET_PARAMETER;
+  if (is_fg_or_swap_chain_desc(desc) && g_amd.ok()) {
+    void *amd_ctx = nullptr;
+    uint32_t r = g_amd.create(&amd_ctx, desc, alloc);
+    log("create (AMD .orig): type %#llx -> %u (ctx %p)", desc ? (unsigned long long)desc->type : 0ull, r, amd_ctx);
+    if (r != RET_OK) return r;
+    auto *c = new Context;
+    c->kind = Kind::AmdProxy;
+    c->amd_ctx = amd_ctx;
+    *context = c;
+    return RET_OK;
+  }
   Context *c = nullptr;
   for (ffxApiHeader *h = desc; h; h = h->pNext) {
     if (h->type == kCreateFg) {
@@ -567,9 +631,15 @@ __declspec(dllexport) uint32_t ffxCreateContext(void **context, ffxApiHeader *de
   return RET_OK;
 }
 
-__declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAllocationCallbacks *) {
+__declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAllocationCallbacks *alloc) {
   Context *c = ctx_of(context);
   if (!c) return RET_PARAMETER;
+  if (c->kind == Kind::AmdProxy) {
+    uint32_t r = g_amd.ok() ? g_amd.destroy(&c->amd_ctx, alloc) : RET_OK;
+    delete c;
+    *context = nullptr;
+    return r;
+  }
   if (c->kind == Kind::SwapChain) log("destroy: frame generation swap chain");
   if (c == g_swapctx) g_swapctx = nullptr;
   if (c->list_open) run_interp_list(c);
@@ -587,6 +657,8 @@ __declspec(dllexport) uint32_t ffxDestroyContext(void **context, const ffxAlloca
 }
 
 __declspec(dllexport) uint32_t ffxConfigure(void **context, const ffxApiHeader *desc) {
+  if (Context *c = ctx_of(context); c && c->kind == Kind::AmdProxy)
+    return g_amd.ok() ? g_amd.configure(&c->amd_ctx, desc) : RET_ERROR;
   for (const ffxApiHeader *h = desc; h; h = h->pNext) {
     if (h->type == kConfigureFg) {
       auto *f = reinterpret_cast<const ConfigureFg *>(h);
@@ -600,6 +672,8 @@ __declspec(dllexport) uint32_t ffxConfigure(void **context, const ffxApiHeader *
 
 __declspec(dllexport) uint32_t ffxQuery(void **context, ffxApiHeader *desc) {
   Context *c = ctx_of(context);
+  if (c && c->kind == Kind::AmdProxy) return g_amd.ok() ? g_amd.query(&c->amd_ctx, desc) : RET_ERROR;
+  if (!c && is_fg_or_swap_chain_desc(desc) && g_amd.ok()) return g_amd.query(nullptr, desc);
   uint32_t r = RET_OK;
   for (ffxApiHeader *h = desc; h; h = h->pNext) {
     uint32_t e = query_one(c, h);
@@ -621,6 +695,7 @@ __declspec(dllexport) uint32_t ffxQuery(void **context, ffxApiHeader *desc) {
 __declspec(dllexport) uint32_t ffxDispatch(void **context, const ffxApiHeader *desc) {
   Context *c = ctx_of(context);
   if (!c || !desc) return RET_PARAMETER;
+  if (c->kind == Kind::AmdProxy) return g_amd.ok() ? g_amd.dispatch(&c->amd_ctx, desc) : RET_ERROR;
   switch (desc->type) {
   case kDispatchUpscale: return dispatch_upscale(c, reinterpret_cast<const DispatchUpscale *>(desc));
   case kDispatchReactiveMask: return RET_OK; // MetalFX makes no use of it
@@ -639,4 +714,7 @@ __declspec(dllexport) uint32_t ffxDispatch(void **context, const ffxApiHeader *d
 
 } // extern "C"
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
+  if (reason == DLL_PROCESS_ATTACH) g_self = h;
+  return TRUE;
+}

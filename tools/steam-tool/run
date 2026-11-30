@@ -243,6 +243,7 @@ case $verb in
             # 2026-11-30, cleaner than MetalFX's interpolator); -dxm-metalfx-fg (D3D12METAL_METALFX_FG=1)
             # puts ours there too (MetalFX frame interpolation).
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
+            export D3D12METAL_METALFX_FG=${D3D12METAL_METALFX_FG:-0}
             fgdll="$(dirname "$ue_exe")/amd_fidelityfx_framegeneration_dx12.dll"
             # Games offer FSR frame generation by GPU vendor (Expedition 33: AMD only): report AMD
             # when the game ships AMD's frame generation, unless a vendor was chosen.
