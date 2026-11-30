@@ -908,8 +908,8 @@ private:
       void *cpu = nullptr;
       gfx_.root_size = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
       gfx_.root_args = up_.alloc(gfx_.root_size, 16, &cpu);
-      memset(cpu, 0, gfx_.root_size);
       memcpy(cpu, c + 1, c->size);
+      if (gfx_.root_size > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, gfx_.root_size - c->size);
       break;
     }
     case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h), nullptr); break;
@@ -926,8 +926,8 @@ private:
       void *cpu = nullptr;
       cmp_.root_size = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
       cmp_.root_args = up_.alloc(cmp_.root_size, 16, &cpu);
-      memset(cpu, 0, cmp_.root_size);
       memcpy(cpu, c + 1, c->size);
+      if (cmp_.root_size > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, cmp_.root_size - c->size);
       break;
     }
     case D3DMTL_CMD_DISPATCH: dispatch_compute(reinterpret_cast<const d3dmtl_cmd_dispatch *>(h)); break;
@@ -963,7 +963,7 @@ private:
         id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
         if (dst.storageMode == MTLStorageModeShared && c->dst_offset + (uint64_t)c->count * c->stride <= dst.length) {
           uint8_t *p8 = static_cast<uint8_t *>(dst.contents) + c->dst_offset;
-          memset(p8, 0, (size_t)c->count * c->stride);
+          if (c->stride > 8) memset(p8, 0, (size_t)c->count * c->stride);
           for (uint32_t i = 0; i < c->count; i++) {
             uint64_t v = c->value + i * c->step;
             memcpy(p8 + (size_t)i * c->stride, &v, 8);
@@ -976,7 +976,7 @@ private:
       id<MTLBuffer> buf = nil;
       uint64_t off = 0;
       up_.alloc_in((uint64_t)c->count * c->stride, 16, &cpu, &buf, &off);
-      memset(cpu, 0, (size_t)c->count * c->stride);
+      if (c->stride > 8) memset(cpu, 0, (size_t)c->count * c->stride);
       for (uint32_t i = 0; i < c->count; i++) {
         uint64_t v = c->value + i * c->step;
         memcpy(static_cast<uint8_t *>(cpu) + (size_t)i * c->stride, &v, 8);
@@ -1429,7 +1429,7 @@ private:
       if (same) g_render_merge_candidates++;
     }
     if (encoders_ == 0) last_list_render_ = false;
-    end_encoder();
+    if (kind_ == Kind::Render) end_encoder();
     pass_uav_ = false;
     pass_drew_ = false;
     // Pending clears of this pass's attachments become its load actions; the others are
@@ -1467,6 +1467,7 @@ private:
       sum_->deferred_clears += (uint32_t)taken.size();
     }
     hoist_ei_prepass();
+    end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     bool any = false;
     for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++) {
@@ -1657,7 +1658,7 @@ private:
     if (gfx_.pso->placeholder || skipped(gfx_.pso)) return false;
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
     uint32_t w = 1, h = 1;
-    rt_size(&w, &h);
+    if (gfx_.vps_dirty || gfx_.scs_dirty) rt_size(&w, &h);
 
     if (gfx_.pso_dirty) {
       [render_ setRenderPipelineState:gfx_.pso->pso];
@@ -1712,10 +1713,14 @@ private:
     for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++)
       if (gfx_.vbs[i].va)
         [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
-    // Vertex shader inputs that the input layout lacks read this buffer (shader.mm).
-    [queue_->args setAddress:queue_->zero_vb.gpuAddress attributeStride:16 atIndex:kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS];
+    // queue_->zero_vb is permanently bound at kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS in queue_create.
     pass_drew_ = true;
     return true;
+  }
+
+  // Static uint16 draw-uniforms stored in queue_->zero_vb at offsets 16 (0), 32 (1), 48 (2).
+  uint64_t draw_uniforms_va(uint16_t index_mode) const {
+    return queue_->zero_vb.gpuAddress + 16ull * (1u + (index_mode <= 2u ? index_mode : 0u));
   }
 
   void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
@@ -1734,25 +1739,25 @@ private:
     // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
     // (20 bytes) at index 4, and a uint16 at index 5: 0 = non-indexed, else MTLIndexType + 1.
     void *cpu = nullptr;
-    uint64_t params = up_.alloc(48, 16, &cpu);
+    uint64_t params = up_.alloc(32, 16, &cpu);
     uint32_t *dp = static_cast<uint32_t *>(cpu);
+    uint16_t index_mode = 0;
     if (c) {
       dp[0] = c->vertex_count;
       dp[1] = c->instance_count;
       dp[2] = c->start_vertex;
       dp[3] = c->start_instance;
-      *reinterpret_cast<uint16_t *>(dp + 8) = 0;
     } else {
       dp[0] = ci->index_count;
       dp[1] = ci->instance_count;
       dp[2] = ci->start_index;
       dp[3] = (uint32_t)ci->base_vertex;
       dp[4] = ci->start_instance;
-      *reinterpret_cast<uint16_t *>(dp + 8) = (uint16_t)(gfx_.ib.index_type + 1);
+      index_mode = (uint16_t)(gfx_.ib.index_type + 1);
     }
     if (gfx_.pso->gs) { draw_gs(c, ci, params); return; }
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
-    [queue_->args setAddress:params + 32 atIndex:kIRArgumentBufferUniformsBindPoint];
+    [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c) {
       [render_ drawPrimitives:(MTLPrimitiveType)c->primitive vertexStart:c->start_vertex vertexCount:c->vertex_count
                 instanceCount:c->instance_count baseInstance:c->start_instance];
@@ -1920,8 +1925,8 @@ private:
         void *cpu = nullptr;
         rsize = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
         root = up_.alloc(rsize, 16, &cpu);
-        memset(cpu, 0, rsize);
         memcpy(cpu, c + 1, c->size);
+        if (rsize > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, rsize - c->size);
         break;
       }
       case D3DMTL_CMD_EXECUTE_INDIRECT: {
@@ -1939,9 +1944,11 @@ private:
       p += h->size;
     }
     if (items.empty()) return;
+    const bool was_compute = kind_ == Kind::Compute;
     id<MTL4ComputeCommandEncoder> enc = compute();
     const MTLStages st = MTLStageDispatch | MTLStageBlit;
-    [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    if (was_compute)
+      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
     EiParams *arr;
     uint64_t base = up_.alloc(sizeof(EiParams) * items.size(), 16, (void **)&arr);
     uint32_t widest = 1;
@@ -1980,8 +1987,8 @@ private:
         void *cpu = nullptr;
         rsize = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
         root = up_.alloc(rsize, 16, &cpu);
-        memset(cpu, 0, rsize);
         memcpy(cpu, c + 1, c->size);
+        if (rsize > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, rsize - c->size);
         break;
       }
       case D3DMTL_CMD_EXECUTE_INDIRECT: {
@@ -2008,9 +2015,17 @@ private:
       p += h->size;
     }
     if (items.empty()) return;
-    id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
-    g_enc_site[6]++;
-    apply_pending_barrier(enc);
+    const bool reuse_compute = kind_ == Kind::Compute;
+    id<MTL4ComputeCommandEncoder> enc = nil;
+    if (reuse_compute) {
+      enc = compute_;
+      const MTLStages st = MTLStageDispatch | MTLStageBlit;
+      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    } else {
+      enc = [cb_ computeCommandEncoder];
+      g_enc_site[6]++;
+      apply_pending_barrier(enc);
+    }
     // One dispatch for all of them: a dispatch per ExecuteIndirect (UE issues one per mesh draw,
     // ~16,000 a frame in Expedition 33's busy views) cost ~4 us each on the M1 Pro.
     EiParams *arr;
@@ -2027,8 +2042,9 @@ private:
     [enc setArgumentTable:queue_->aux_args];
     const NSUInteger tx = std::min<NSUInteger>(widest, 64);
     [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
-    [enc endEncoding];
-    // the render encoder's apply_pending_barrier orders the pass after this encoder
+    if (!reuse_compute) [enc endEncoding];
+    // if reuse_compute, begin_render_pass() calls end_encoder() right after us;
+    // the render encoder's apply_pending_barrier orders the pass after this encoder.
   }
 
   void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
@@ -2041,7 +2057,6 @@ private:
       peek_names_ += "EI#" + std::to_string(gfx_.pso->id) + " " + gfx_.pso->name + " ";
     uint64_t root_src = dispatch ? cmp_.root_args : gfx_.root_args;
     uint32_t root_size = dispatch ? cmp_.root_size : gfx_.root_size;
-    uint32_t act_size = c->kind == D3DMTL_EI_DRAW ? 16 : c->kind == D3DMTL_EI_DRAW_INDEXED ? 20 : 12;
     uint64_t act_base = c->args_va + c->action_offset, act_stride = c->stride;
     uint64_t root_base = 0;
 
@@ -2082,31 +2097,18 @@ private:
         root_src = up_.alloc(16, 16, &cpu);
         memset(cpu, 0, 16);
       }
-      void *cpu = nullptr;
-      uint64_t act_out = up_.alloc((uint64_t)c->max_count * 32, 16, &cpu);
-      if (c->num_patches) root_base = up_.alloc((uint64_t)c->max_count * root_size, 16, &cpu);
-      struct Params {
-        uint64_t src, count, act_out, root_src, root_out;
-        uint32_t stride, max, act_off, act_words, root_size, npatch;
-        uint32_t patch[D3DMTL_MAX_EI_PATCHES * 3];
-        uint32_t kind; // 0 draw, 1 draw indexed, 2 dispatch
-      } *pp;
-      uint64_t params = up_.alloc(sizeof(Params), 16, (void **)&pp);
-      *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
-             act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {},
-             dispatch ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
-      for (uint32_t k = 0; k < pp->npatch; k++) {
-        pp->patch[k * 3 + 0] = c->patches[k].src_offset;
-        pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
-        pp->patch[k * 3 + 2] = c->patches[k].size;
-      }
+      EiParams *pp;
+      uint64_t params = up_.alloc(sizeof(EiParams), 16, (void **)&pp);
+      fill_ei_params(pp, c, root_src, root_size, &act_base, &root_base);
       if (dispatch) {
         // Indirect dispatches: the pre-pass runs in the same compute encoder, ordered by
         // in-encoder barriers (an encoder of its own per ExecuteIndirect was the costliest
         // thing in a UE frame).
+        const bool was_compute = kind_ == Kind::Compute;
         id<MTL4ComputeCommandEncoder> enc = compute();
         const MTLStages st = MTLStageDispatch | MTLStageBlit;
-        [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        if (was_compute)
+          [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
         [enc setComputePipelineState:queue_->ei_prepare];
         [queue_->aux_args setAddress:params atIndex:0];
         [enc setArgumentTable:queue_->aux_args];
@@ -2127,7 +2129,6 @@ private:
         [enc endEncoding];
         // apply_pending_barrier of the next encoder orders it after this one.
       }
-      act_base = act_out;
       act_stride = 32;
     }
 
@@ -2155,10 +2156,8 @@ private:
       return;
     }
     if (gfx_.pso->writes_uav) pass_uav_ = true;
-    void *cpu = nullptr;
-    uint64_t uniforms = up_.alloc(16, 16, &cpu);
-    *static_cast<uint16_t *>(cpu) = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
-    [queue_->args setAddress:uniforms atIndex:kIRArgumentBufferUniformsBindPoint];
+    const uint16_t index_mode = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
+    [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c->kind == D3DMTL_EI_DRAW_INDEXED && !gfx_.ib.va) { BERR("ExecuteIndirect: indexed draws without an index buffer"); return; }
     for (uint32_t i = 0; i < c->max_count; i++) {
       uint64_t act = act_base + i * act_stride;
@@ -2717,10 +2716,11 @@ NSString *const kEiPrepareSource = @
 "    if (bad) atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed);\n"
 "  }\n"
 "  if (bad) for (uint k = 0; k < p.act_words; k++) act[k] = 0u;\n"
-"  if (p.root_size) {\n"
-"    device uchar *r = (device uchar *)(p.root_out + (ulong)i * p.root_size);\n"
-"    device const uchar *t = (device const uchar *)p.root_src;\n"
-"    for (uint k = 0; k < p.root_size; k++) r[k] = t[k];\n"
+"  if (p.root_size && i < n && !bad) {\n"
+"    device uint *r32 = (device uint *)(p.root_out + (ulong)i * p.root_size);\n"
+"    device const uint *t32 = (device const uint *)p.root_src;\n"
+"    for (uint k = 0; k < (p.root_size >> 2); k++) r32[k] = t32[k];\n"
+"    device uchar *r = (device uchar *)r32;\n"
 "    for (uint q = 0; q < p.npatch; q++)\n"
 "      for (uint k = 0; k < p.patch[q * 3 + 2]; k++) r[p.patch[q * 3 + 1] + k] = cmd[p.patch[q * 3] + k];\n"
 "  }\n"
@@ -2778,12 +2778,19 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
-  Q->ei_stats = [d->mtl newBufferWithLength:Queue::kEiSlots * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-  memset(Q->ei_stats.contents, 0, Queue::kEiSlots * 16);
-  d->add(Q->ei_stats);
+  if (getenv("D3D12MTL_EI_STATS")) {
+    Q->ei_stats = [d->mtl newBufferWithLength:Queue::kEiSlots * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    memset(Q->ei_stats.contents, 0, Queue::kEiSlots * 16);
+    d->add(Q->ei_stats);
+  }
+  // 0..15: zero vertex buffer; 16/32/48: static uint16 draw uniforms (0 = non-indexed, 1 = uint16, 2 = uint32).
   Q->zero_vb = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
   memset(Q->zero_vb.contents, 0, 64);
+  *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(Q->zero_vb.contents) + 16) = 0;
+  *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(Q->zero_vb.contents) + 32) = 1;
+  *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(Q->zero_vb.contents) + 48) = 2;
   d->add(Q->zero_vb);
+  [Q->args setAddress:Q->zero_vb.gpuAddress attributeStride:16 atIndex:kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS];
   Q->timeline = [d->mtl newSharedEvent];
   Q->timeline.signaledValue = 0;
   {
@@ -3134,7 +3141,7 @@ bool has_stencil(MTLPixelFormat f) {
 // black and so did every frame.
 std::atomic<uint64_t> g_zero_flushes{0}, g_zero_wait_us{0}, g_submit_us{0}, g_submits{0};
 
-void zero_new_textures(Device *d) {
+void zero_new_textures(Device *d, Queue *q) {
   std::lock_guard<std::mutex> g(d->zero_lock);
   if (d->zero_pending.empty()) return;
   double t0 = CACurrentMediaTime();
@@ -3146,6 +3153,9 @@ void zero_new_textures(Device *d) {
     [d->zero_queue addResidencySet:d->residency];
     d->zero_alloc = [d->mtl newCommandAllocator];
     d->zero_event = [d->mtl newSharedEvent];
+  } else if (d->zero_serial) {
+    // Ensure the previous zero batch finished before resetting zero_alloc (usually already done).
+    if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
   }
   [d->zero_alloc reset];
   id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
@@ -3188,7 +3198,11 @@ void zero_new_textures(Device *d) {
   id<MTL4CommandBuffer> cbs[] = {cb};
   [d->zero_queue commit:cbs count:1];
   [d->zero_queue signalEvent:d->zero_event value:++d->zero_serial];
-  if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
+  if (q) {
+    [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+  } else {
+    if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
+  }
 }
 
 
@@ -3283,7 +3297,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
-  zero_new_textures(q->device); // done on the GPU before this submit commits
+  zero_new_textures(q->device, q); // ordered on the GPU before this submit commits
   SubmitSummary sum;
   {
     Uploader up(q);

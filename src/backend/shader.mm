@@ -575,31 +575,63 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false) {
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
 // `discards` (fragment shaders): whether the shader may discard pixels (MSC's reflection; cached in
 // the entry's threads[0], which fragment shaders do not use; "fsinfo 1" in their cache key).
+struct MemLib {
+  id<MTLLibrary> lib;
+  NSString *fn;
+  uint32_t stage = 0;
+  uint32_t threads[3] = {};
+  std::vector<std::pair<std::string, uint32_t>> vin;
+};
+std::mutex &mem_lib_lock() { static auto *m = new std::mutex; return *m; }
+std::unordered_map<std::string, MemLib> &mem_lib_cache() {
+  static auto *c = new std::unordered_map<std::string, MemLib>;
+  return *c;
+}
+
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr, bool *discards = nullptr) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
+  static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
+  static const std::string compat_env = getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-";
+  static const std::string dxbc_minprec_env = getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-";
+  static const std::string a64_tag =
+      std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
+      (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
+      ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") +
+      ((!getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0') ? " earlyz" : "") +
+      ((getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1') ? " rov" : "") +
+      (a64_pitch() != 32768 ? " pitch " + std::to_string(a64_pitch()) : std::string()) + "|";
+  std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
+                     "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
+                     (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
+                     "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
+                     std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
+  // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
+  if (is_dxbc_sm5(dxil, size)) head += "dxbc 2 minprec " + dxbc_minprec_env + "|";
+  if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += a64_tag;
+  if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
+  if (discards) head += "fsinfo 1|";
+  const std::string key = cache_key(head, dxil, size);
+  const std::string mem_key = std::to_string((uintptr_t)(__bridge void *)d->mtl) + ":" + key;
+  {
+    std::lock_guard<std::mutex> g(mem_lib_lock());
+    auto it = mem_lib_cache().find(mem_key);
+    if (it != mem_lib_cache().end() && it->second.stage == (uint32_t)want) {
+      *lib = it->second.lib;
+      *fn = it->second.fn;
+      if (threads) for (int i = 0; i < 3; i++) threads[i] = it->second.threads[i];
+      if (vertex_inputs) *vertex_inputs = it->second.vin;
+      if (discards) *discards = it->second.threads[0] != 0;
+      g_msc_hits++;
+      return true;
+    }
+  }
   std::string cpath;
   std::vector<uint8_t> converted; // SM 5.x bytecode as DXIL (the cache key stays the original bytes)
   if (!cache_dir().empty()) {
-    std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
-                       "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) +
-                       (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
-                       "|compat " + std::string(getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-") + "|stage " + std::to_string(want) + "|vin " +
-                       std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
-    // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
-    if (is_dxbc_sm5(dxil, size))
-      head += std::string("dxbc 2 minprec ") + (getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-") + "|";
-    if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
-              (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
-              ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") +
-              ((!getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0') ? " earlyz" : "") +
-              ((getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1') ? " rov" : "") +
-              (a64_pitch() != 32768 ? " pitch " + std::to_string(a64_pitch()) : std::string()) + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
-    if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
-    if (discards) head += "fsinfo 1|";
-    cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";
+    cpath = cache_dir() + "/" + key + ".bin";
     CacheEntry e;
     if (cache_read(cpath, e) && e.stage == (uint32_t)want) {
       dispatch_data_t data = dispatch_data_create(e.lib.data(), e.lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -610,6 +642,11 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
         if (threads) for (int i = 0; i < 3; i++) threads[i] = e.threads[i];
         if (vertex_inputs) *vertex_inputs = e.vin;
         if (discards) *discards = e.threads[0] != 0;
+        {
+          std::lock_guard<std::mutex> g(mem_lib_lock());
+          MemLib ml{*lib, *fn, e.stage, {e.threads[0], e.threads[1], e.threads[2]}, e.vin};
+          mem_lib_cache().emplace(mem_key, std::move(ml));
+        }
         g_msc_hits++;
         return true;
       }
@@ -751,6 +788,17 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   if (!*lib) {
     error = std::string("newLibraryWithData: ") + nserr.localizedDescription.UTF8String;
     return false;
+  }
+  {
+    std::lock_guard<std::mutex> g(mem_lib_lock());
+    MemLib ml;
+    ml.lib = *lib;
+    ml.fn = *fn;
+    ml.stage = (uint32_t)want;
+    if (threads) for (int i = 0; i < 3; i++) ml.threads[i] = threads[i];
+    if (discards) ml.threads[0] = *discards ? 1 : 0;
+    if (vertex_inputs) ml.vin = *vertex_inputs;
+    mem_lib_cache().emplace(mem_key, std::move(ml));
   }
   return true;
 }
@@ -1473,6 +1521,8 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
   cpd.computeFunctionDescriptor = fd;
   cpd.requiredThreadsPerThreadgroup = MTLSizeMake(threads[0], threads[1], threads[2]);
+  if (((uint64_t)threads[0] * threads[1] * threads[2]) % 32 == 0)
+    cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
   NSError *nserr = nil;
   id<MTLComputePipelineState> pso = timed_pso([&] { return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&nserr]; });
   if (!pso) {

@@ -50,8 +50,12 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
   words_.clear();
   last_ = SIZE_MAX;
   closed_ = false;
-  gfx_ = {};
-  cmp_ = {};
+  gfx_.sig = nullptr;
+  gfx_.bytes.clear();
+  gfx_.dirty = false;
+  cmp_.sig = nullptr;
+  cmp_.bytes.clear();
+  cmp_.dirty = false;
   primitive_ = 3;
   if (pInitialState) SetPipelineState(pInitialState);
   return S_OK;
@@ -519,15 +523,22 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
   };
   for (UINT i = 0; i < n; i++) {
     switch (b[i].Type) {
-    case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+    case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: {
       // END_ONLY halves carry the work; BEGIN_ONLY (split barriers) is a hint we can skip.
       if (b[i].Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
-      if (bound(b[i].Transition.pResource) || (b[i].Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+      // Pure read-only -> read-only transitions need no GPU synchronization or layout change on Metal.
+      // COMMON (0) is excluded because resources may have decayed after a write.
+      constexpr D3D12_RESOURCE_STATES kReadOnly =
+          D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+      const D3D12_RESOURCE_STATES sb = b[i].Transition.StateBefore, sa = b[i].Transition.StateAfter;
+      if (sb && sa && !(sb & ~kReadOnly) && !(sa & ~kReadOnly)) continue;
+      if (bound(b[i].Transition.pResource) || (sa & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
         flags |= D3DMTL_BARRIER_PASS_HAZARD;
-      after |= stages_for(b[i].Transition.StateBefore);
-      before |= stages_for(b[i].Transition.StateAfter);
+      after |= stages_for(sb);
+      before |= stages_for(sa);
       vis |= kVisibilityDevice;
       break;
+    }
     case D3D12_RESOURCE_BARRIER_TYPE_UAV:
       flags |= D3DMTL_BARRIER_PASS_HAZARD;
       after |= kShaderStages;

@@ -429,9 +429,8 @@ private:
     static_assert(sizeof(T) % 8 == 0);
     size_t bytes = sizeof(T) + ((extra + 7) & ~size_t(7));
     size_t at = words_.size();
-    words_.resize(at + bytes / 8);
+    words_.resize(at + bytes / 8, 0);
     T *cmd = reinterpret_cast<T *>(&words_[at]);
-    memset(cmd, 0, bytes);
     cmd->h.op = op;
     cmd->h.size = (uint32_t)bytes;
     last_ = at;
