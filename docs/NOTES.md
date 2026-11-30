@@ -3109,3 +3109,14 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   M1 Pro: ~200 GB/s and FP16 at about the FP32 rate) and the shader compiler's code, which we cannot
   read without disassembling HelixSR's shaders (its license forbids it). Not a translation-layer cost
   we could find.
+
+## 2026-11-30: fast math (after reading Mullion, github.com/dttdrv/mullion)
+- Mullion (DXMT-based D3D10/11/12 -> Metal, its own DXIL -> AIR converter) does not add fast math: it takes
+  DXC's per-instruction flags and *removes* some (nnan/ninf everywhere, everything in stages before the
+  rasterizer except what the position does not depend on), for D3D's NaN rules and identical depths across
+  passes.
+- We already get the same speed: DXC marks every non-`precise` float op `fast`, dxilconv does the same for
+  DXBC (`setUnsafeAlgebra` unless the shader sets "refactoring not allowed"), and MSC carries the flags into
+  Metal. Measured through the layer (a shading-like kernel: normalize, pow, exp2, divides, rsqrt; 1 M
+  threads, 128 iterations): DXC default 4.1 ms, `-Gis` (no fast flags) 12.6 ms. So "MSC has no fast-math
+  option" did not matter; games' shaders are already compiled fast. Nothing to copy.

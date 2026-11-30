@@ -180,7 +180,8 @@ Flags (after `%command%` in Steam Launch Options):
 - Pass merge: no gain.
 - msync: Protium's macOS fsync already covers it.
 - FSR4 native on M1: too slow.
-- Fast math: MSC has no option for it.
+- Fast math: already on. DXC/dxilconv mark non-precise ops fast and MSC keeps the flags (4.1 vs 12.6 ms
+  without them in a test kernel); Mullion's converter is stricter, not faster.
 - `shouldMaximizeConcurrentCompilation`: already 10 threads here.
 - UE gives no `DiscardResource` / render-pass hints, so load/store savings need look-ahead.
 - Frame generation on its own queue / worker thread (`D3D12MTL_FG_QUEUE=1`): no gain on M1 (the interpolator,
