@@ -2985,3 +2985,7 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - The user asked to drop the RAM cap: the budget is now Metal's recommended working set (or the static
   third if larger); `D3D12MTL_RAM_PERCENT=<30-95>` brings the cap back. `D3D12MTL_STATIC_BUDGET` is gone.
   README, HUONG-DAN and CLAUDE.md carry the new numbers (E33 36.5 fps, DLSS-G 30.5 real / ~61 shown).
+- Nanite atomics at 36 fps (one launch each): emulation 36.48 fps, atomics removed (measurement only)
+  37.97, so they cost ~4 % now. `D3D12MTL_A64_EARLYZ=1` (unit test passes, same error rate): 36.85 in one
+  run, 30.8 in another (that whole run was slow: 18 ms of CPU in submits a frame instead of ~7). Not
+  turned on: at most ~1 %.
