@@ -3177,3 +3177,7 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   hair and leaf detail, MetalFX is a little softer on foliage. TSR is the cleanest on noisy shading (the
   suit's grain) but costs ~8 fps. No input bug found (jitter, motion scale/sign, depth, exposure all as
   documented); the grain on materials is stochastic shading that MetalFX does not denoise.
+- XeSS (E33's `CurrentSelectedUpscaler=XeSS`, mode 6, Intel's `libxess.dll` DP4a path): **2.3–2.5 fps**,
+  even at the title (TSR/MetalFX: ~90 there). Dispatch profile: ~460 ms a frame in 14 XeSS kernels (SM 6.4,
+  `dot4add_i8packed`), the largest 139 ms. M1 has no packed int8 dot product (3.5x slower than fp32, measured
+  before), and XeSS's DP4a network is several times HelixSR's int8 FSR 4 path (74 ms). Not usable on M1.

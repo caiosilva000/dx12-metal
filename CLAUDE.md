@@ -184,6 +184,7 @@ Flags (after `%command%` in Steam Launch Options):
 - Pass merge: no gain.
 - msync: Protium's macOS fsync already covers it.
 - FSR4 native on M1: too slow.
+- XeSS (DP4a, int8 dot products): ~460 ms a frame in E33 (2.5 fps); M1 has no int8 dot-product hardware.
 - Fast math: already on. DXC/dxilconv mark non-precise ops fast and MSC keeps the flags (4.1 vs 12.6 ms
   without them in a test kernel); Mullion's converter is stricter, not faster.
 - `shouldMaximizeConcurrentCompilation`: already 10 threads here.
