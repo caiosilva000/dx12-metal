@@ -1429,8 +1429,15 @@ static void capture_guard(SwapChain *S) {
         if (!(mask & 1 /* NSWindowStyleMaskTitled */)) {
           ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), sf, YES);
           wf = msg_r(win, "frame");
-          if (CGRectEqualToRect(wf, sf))
-            BLOG("display capture: snapped displaced borderless window back to screen (%.0fx%.0f)", sf.size.width, sf.size.height);
+          if (CGRectEqualToRect(wf, sf)) {
+            if ([ctl respondsToSelector:sel_registerName("updateFullscreenWindows")]) {
+              ((void (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("updateFullscreenWindows"));
+              if ([ctl respondsToSelector:sel_registerName("adjustWindowLevels")])
+                ((void (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("adjustWindowLevels"));
+            }
+            BLOG("display capture: snapped displaced borderless window back to screen (%.0fx%.0f), captured=%d",
+                 sf.size.width, sf.size.height, (int)captured());
+          }
         }
       }
       if (ctl && active && visible && !mini && CGRectEqualToRect(wf, sf)) now_state = captured() ? 1 : 2;
