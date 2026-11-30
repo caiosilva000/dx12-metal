@@ -259,6 +259,7 @@ using GraphicsPipeline = Pipeline;
 MTL4CommitOptions *commit_options(Queue *q);
 bool trace_sync();
 bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
+uint32_t a64_pitch(); // dxil_patch.cpp: row pitch of emulated 64-bit textures (D3D12MTL_A64_PITCH)
 // The emulation is for GPUs without 64-bit atomics (Apple7 = M1). Apple8+ (M2 and later) keep the
 // shaders' own 64-bit atomics; D3D12MTL_ATOMIC64_EMU=2 forces the emulation anyway (testing).
 inline bool emulate_atomic64(const struct Device *d);

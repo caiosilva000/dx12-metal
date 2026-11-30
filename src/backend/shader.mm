@@ -569,7 +569,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
               (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
               ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") +
               ((!getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0') ? " earlyz" : "") +
-              ((getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1') ? " rov" : "") + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
+              ((getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1') ? " rov" : "") +
+              (a64_pitch() != 32768 ? " pitch " + std::to_string(a64_pitch()) : std::string()) + "|"; // 2: raw buffer, 3: branch, exact: exchange + fix-up
     if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
     if (discards) head += "fsinfo 1|";
     cpath = cache_dir() + "/" + cache_key(head, dxil, size) + ".bin";

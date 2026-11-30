@@ -104,7 +104,18 @@ Dxc &dxc() {
 
 // Row pitch of a 64-bit UAV texture kept in a buffer: fixed, so the rewritten shaders need no
 // width (textures up to 4096 texels wide; backend texture_create uses the same value).
-constexpr int kPitchShift = 15; // 32768 bytes = 4096 texels x 8 bytes
+// D3D12MTL_A64_PITCH=<bytes> (a power of two, 8192..65536; default 32768 = 4096 texels x 8 bytes):
+// textures wider than pitch / 8 texels are not emulated.
+int pitch_shift() {
+  static const int shift = [] {
+    const char *e = getenv("D3D12MTL_A64_PITCH");
+    const unsigned long v = e ? strtoul(e, nullptr, 10) : 32768;
+    for (int s = 13; s <= 16; s++)
+      if (v == (1ul << s)) return s;
+    return 15;
+  }();
+  return shift;
+}
 
 std::vector<std::string> split_lines(const std::string &s) {
   std::vector<std::string> v;
@@ -187,7 +198,7 @@ int rewrite(std::string &ir, std::string &err) {
   std::string cur_orig = "0";
   std::map<std::string, std::string> last_block; // original block number -> block ending with its terminator
   auto offset = [&](const std::string &p, const std::string &x, const std::string &y) {
-    out.push_back("  " + p + "row = shl i32 " + y + ", " + std::to_string(kPitchShift));
+    out.push_back("  " + p + "row = shl i32 " + y + ", " + std::to_string(pitch_shift()));
     out.push_back("  " + p + "col = shl i32 " + x + ", 3");
     out.push_back("  " + p + "lo = add i32 " + p + "row, " + p + "col");
   };
@@ -685,6 +696,7 @@ bool dxil_disassemble(const void *code, size_t size, std::string *out) {
   return ok;
 }
 
+uint32_t a64_pitch() { return 1u << pitch_shift(); }
 bool atomic64_emulation() {
   static const bool on = [] {
     const char *v = getenv("D3D12MTL_ATOMIC64_EMU");

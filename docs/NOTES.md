@@ -3051,3 +3051,11 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   Nanite MaxPixelsPerEdge=2 17.88, CSM shadows 19.15. With EARLYZ: native + foliage 0.5 + CSM 22.7;
   DLSS mode 3 (1332x864) 25.6; DLSS Quality, mode 4 (1156x748) 28.3; **Quality + foliage 0.5 + CSM
   33.2**. No GPU errors. New Steam tool flag `-dxm-foliage=<0..1>` (rewritten every launch).
+- Two more ideas for the emulation, measured at native with the tool's cvars (one launch each, EARLYZ
+  on): base 19.10 fps; losers skip atomics 2 and 3 behind a branch (`D3D12MTL_A64_BRANCH=1`, the
+  existing option) 19.02; a 16 KB row pitch instead of 32 KB 19.10. Neither helps: EARLYZ already
+  drops most losers before the first atomic, and each row is contiguous whatever the pitch (no
+  cache lines wasted; only memory, 37 vs 15 MB for a 1728x1120 visibility buffer). A dynamic pitch
+  read from a header in the buffer was therefore not built.
+- `D3D12MTL_A64_PITCH=<8192..65536>` (power of two; shader cache key " pitch N" when not 32768) stays:
+  65536 lets textures up to 8192 texels wide be emulated. Unit tests pass with 16384 and with BRANCH.

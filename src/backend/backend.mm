@@ -3684,8 +3684,9 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   // lives in a buffer, so the emulated 64-bit atomics (dxil_patch.cpp) can reach its words as a raw
   // buffer. Fixed row pitch of 32768 bytes, which the rewritten shaders assume.
   if (emulate_atomic64(d) && a->pixel_format == MTLPixelFormatRG32Uint && (usage & MTLTextureUsageShaderWrite) &&
-      a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1 && a->width <= 4096) {
-    NSUInteger pitch = 32768; // dxil_patch.cpp kPitchShift
+      a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1 &&
+      (uint64_t)a->width * 8 <= a64_pitch()) {
+    NSUInteger pitch = a64_pitch(); // dxil_patch.cpp pitch_shift()
     NSUInteger size = pitch * a->height;
     if (a->heap_size == UINT64_MAX) { // size query: it gets memory of its own anyway (not placed)
       a->heap_size = size;

@@ -575,6 +575,7 @@ ones:
 | `D3D12MTL_PASS_PROFILE=1` | GPU time per encoder from Metal 4 timestamps (pipeline, copies, MetalFX), top 25 every 5 s; ~3 % cost. Can be switched live. |
 | `D3D12MTL_LIVE_FILE=<file>` | NAME=value lines re-read while the game runs (`tag=x` labels the fps log): A/B tests in one session. |
 | `D3D12MTL_TRACE_FILE=<file>`, `D3D12MTL_TRACE=<s>` (live) | Writes a timeline (submits, commits, GPU command buffers, fence waits, signals) for `<s>` seconds. |
+| `D3D12MTL_A64_PITCH=<bytes>` | Row pitch of 64-bit textures kept in buffers for the atomic emulation (power of two, default 32768 = up to 4096 texels; 65536 for up to 8192). Same speed at 16384 in Expedition 33. |
 | `D3D12MTL_EI_COMPUTE_BATCH=0`, `D3D12MTL_EI_HOIST_FIRST=0`, `D3D12MTL_FILL_CPU=0` | Turn off the 2026-11-30 speed-ups (batched indirect dispatch pre-passes, hoisted pass-opening indirect draws, CPU-written query results). |
 | `D3D12MTL_PROFILE=1`, `D3D12MTL_PROFILE_MS=<ms>` | Every 2 s: GPU busy time, encoders, barriers, draws, ExecuteIndirect counts. With `_MS`, also every submit slower than that, with the pipelines it used. |
 | `D3D12MTL_SYNC_PSO=1` | Pipelines compile synchronously in Create*PipelineState. By default they compile on worker threads (`D3D12MTL_PSO_THREADS`); the call waits up to `D3D12MTL_PSO_GRACE_MS` (8), and a command list that needs one still compiling waits for it. `D3D12MTL_ASYNC_PSO=2` skips such draws instead (no UAV writes only; one-off draws can be lost). |
