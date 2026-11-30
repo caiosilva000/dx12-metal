@@ -3059,3 +3059,16 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   read from a header in the buffer was therefore not built.
 - `D3D12MTL_A64_PITCH=<8192..65536>` (power of two; shader cache key " pitch N" when not 32768) stays:
   65536 lets textures up to 8192 texels wide be emulated. Unit tests pass with 16384 and with BRANCH.
+
+## 2026-11-30: where the encoders come from (and why there are not many left to merge)
+- New D3D12MTL_PROFILE line "encoders a frame by site". E33 at native (19 fps, the tool's cvars):
+  render passes 39, compute 35.5, hoisted indirect-draw pre-passes 14, clear RTV 7, clear DSV 2,
+  MetalFX 1 (~99 a frame; ~20 us of GPU each, ~2 ms of a 52 ms frame). Starts: first of a list 7/frame,
+  after an app barrier 14, render->render 2, render->compute 2.5, compute->render 4.5,
+  compute->compute 0.
+- Tried: the indirect-draw pre-passes inside the compute encoder still open at the pass's start
+  instead of an encoder of their own. In E33 it never applied (every such pass follows another render
+  pass or a barrier; 14 pre-pass encoders a frame either way), 19.13 vs 19.10 fps. Removed again.
+- What is left is structural: a render pass must end at every D3D12 barrier on a tile GPU, compute
+  encoders already continue across lists and barriers (in-encoder barriers), and clears not folded
+  into a load action need a pass of their own. Merging encoders cannot give more than ~1 % here.

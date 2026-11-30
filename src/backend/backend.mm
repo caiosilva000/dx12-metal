@@ -577,6 +577,12 @@ void nanite_scan_done() {
 }
 
 std::atomic<uint64_t> g_ei_unhoisted{0};
+// Encoders by where they were made (D3D12MTL_PROFILE report): write-immediate, clear-by-pass, resolve,
+// clear RTV, clear DSV, render pass, hoisted indirect pre-pass, own indirect pre-pass, compute(),
+// MetalFX, interpolation, peek.
+std::atomic<uint64_t> g_enc_site[12];
+const char *const kEncSiteName[12] = {"write-immediate", "clear by pass", "resolve", "clear RTV", "clear DSV", "render pass",
+                                      "hoisted EI pre-pass", "own EI pre-pass", "compute", "MetalFX", "interpolate", "peek"};
 std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0};
 std::atomic<uint64_t> g_fs_candidates{0}, g_fs_noload{0}, g_fs_would{0};
 std::mutex g_dl_lock;
@@ -980,6 +986,7 @@ private:
       flush_clears();
       end_encoder();
       id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+      g_enc_site[0]++;
       apply_pending_barrier(enc);
       [enc setComputePipelineState:queue_->write_immediate];
       [queue_->aux_args setAddress:base atIndex:0];
@@ -1051,6 +1058,7 @@ private:
       pass.colorAttachments[0].storeAction = MTLStoreActionStore;
       pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
       id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+      g_enc_site[1]++;
       apply_pending_barrier(enc);
       [enc endEncoding];
     }
@@ -1109,6 +1117,7 @@ private:
     pass.renderTargetWidth = sw;
     pass.renderTargetHeight = sh;
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+    g_enc_site[2]++;
     apply_pending_barrier(enc);
     [enc endEncoding];
     if (!direct) // the next encoder's queue barrier orders the copy after the pass
@@ -1282,6 +1291,7 @@ private:
     else if (!whole) BERR("ClearRenderTargetView with rects: no clear pipeline for format %lu; clearing the whole view",
                           (unsigned long)tex.pixelFormat);
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+    g_enc_site[3]++;
     apply_pending_barrier(enc);
     if (!whole && pso) {
       [enc setRenderPipelineState:pso];
@@ -1337,6 +1347,7 @@ private:
       pass.stencilAttachment.clearStencil = c->stencil;
     }
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+    g_enc_site[4]++;
     apply_pending_barrier(enc);
     [enc endEncoding];
   }
@@ -1601,6 +1612,7 @@ private:
       }
     }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
+    g_enc_site[5]++;
     sum_->render_encoders++;
     kind_ = Kind::Render;
     apply_pending_barrier(render_);
@@ -1972,6 +1984,7 @@ private:
     }
     if (items.empty()) return;
     id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    g_enc_site[6]++;
     apply_pending_barrier(enc);
     // One dispatch for all of them: a dispatch per ExecuteIndirect (UE issues one per mesh draw,
     // ~16,000 a frame in Expedition 33's busy views) cost ~4 us each on the M1 Pro.
@@ -2080,6 +2093,7 @@ private:
         g_ei_unhoisted++;
         end_encoder();
         id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+        g_enc_site[7]++;
         apply_pending_barrier(enc);
         [enc setComputePipelineState:queue_->ei_prepare];
         [queue_->aux_args setAddress:params atIndex:0];
@@ -2137,6 +2151,7 @@ private:
     if (kind_ != Kind::Compute) {
       end_encoder();
       compute_ = [cb_ computeCommandEncoder];
+      g_enc_site[8]++;
       kind_ = Kind::Compute;
       apply_pending_barrier(compute_);
       [compute_ setArgumentTable:queue_->args];
@@ -2295,6 +2310,7 @@ private:
     flush_clears();
     end_encoder();
     id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
+    g_enc_site[9]++;
     apply_pending_barrier(before);
     [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit]; // the stages a compute encoder has
     [before endEncoding];
@@ -2336,6 +2352,7 @@ private:
     flush_clears();
     end_encoder();
     id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    g_enc_site[9]++;
     apply_pending_barrier(enc);
     [enc setComputePipelineState:queue_->resample_motion];
     [queue_->tex_args setTexture:motion.gpuResourceID atIndex:0];
@@ -2426,6 +2443,7 @@ private:
         flush_clears();
         end_encoder();
         id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+        g_enc_site[10]++;
         apply_pending_barrier(enc);
         [enc setComputePipelineState:queue_->sanitize_motion];
         [queue_->tex_args setTexture:motion.gpuResourceID atIndex:0];
@@ -2464,6 +2482,7 @@ private:
     flush_clears();
     end_encoder();
     id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
+    g_enc_site[10]++;
     apply_pending_barrier(before);
     [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
     [before endEncoding];
@@ -2558,6 +2577,7 @@ private:
     queue_->device->add(b);
     queue_->device->commit_residency();
     id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    g_enc_site[11]++;
     [enc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     [enc copyFromTexture:t sourceSlice:vol ? 0 : peek_slice_ sourceLevel:peek_level_ sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, vol ? std::max<NSUInteger>(1, t.depth >> peek_level_) / 2 : 0)
               sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr
@@ -3303,6 +3323,7 @@ void zero_new_textures(Device *d) {
       }
       if (layers > 1) pass.renderTargetArrayLength = layers;
       id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+      g_enc_site[11]++;
       [enc endEncoding];
     }
   }
@@ -3946,6 +3967,16 @@ std::string pass_profile_report(double frames) {
   if (const uint64_t fc = g_fs_candidates.exchange(0))
     BLOG("full-screen passes: %.1f candidates a frame, %.1f targets not loaded, %.1f would be (D3D12MTL_FS_NOLOAD=0)", fc / std::max(1.0, frames),
          g_fs_noload.exchange(0) / std::max(1.0, frames), g_fs_would.exchange(0) / std::max(1.0, frames));
+  {
+    std::string es;
+    for (int i = 0; i < 12; i++)
+      if (const uint64_t v = g_enc_site[i].exchange(0)) {
+        char b[64];
+        snprintf(b, sizeof(b), " %s %.1f;", kEncSiteName[i], v / std::max(1.0, frames));
+        es += b;
+      }
+    if (!es.empty()) BLOG("encoders a frame by site:%s", es.c_str());
+  }
   if (const uint64_t u = g_ei_unhoisted.exchange(0)) BLOG("indirect draws with a pre-pass encoder of their own: %.1f a frame", u / std::max(1.0, frames));
   std::lock_guard<std::mutex> g(g_pp_lock);
   if (g_pp.empty()) return "";
