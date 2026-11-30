@@ -22,6 +22,21 @@ bool experimental_atomic64() {
   }();
   return on;
 }
+// Native 16-bit shader ops (OPTIONS4), reported by default since 2026-11-30 (D3D12MTL_NATIVE16=0 turns
+// it off). Apple GPUs run half at ~1.5x the float rate (our bench: 915 vs 617 G FMA/s) and Metal Shader
+// Converter translates DXIL's 16-bit types (m4_native16). Without it, HelixSR's FSR 4 picked an int8
+// dot-product path that runs 3.5x slower than fp32 on M1 (74 vs 13 ms a frame).
+bool native16() {
+  static const bool on = [] {
+    const char *v = std::getenv("D3D12MTL_NATIVE16");
+#ifdef _WIN32
+    char buf[8];
+    if (!v && GetEnvironmentVariableA("D3D12MTL_NATIVE16", buf, sizeof(buf))) v = buf[0] == '0' ? "0" : "1";
+#endif
+    return !v || v[0] != '0';
+  }();
+  return on;
+}
 template <class T> T *zeroed(void *data, UINT size) {
   if (size != sizeof(T)) return nullptr;
   memset(data, 0, sizeof(T));
@@ -207,7 +222,11 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   }
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS2)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS4, D3D12_FEATURE_DATA_D3D12_OPTIONS4)
+  case D3D12_FEATURE_D3D12_OPTIONS4: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS4, o)
+    o->Native16BitShaderOpsSupported = native16();
+    return S_OK;
+  }
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS8, D3D12_FEATURE_DATA_D3D12_OPTIONS8)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS10, D3D12_FEATURE_DATA_D3D12_OPTIONS10)

@@ -3072,3 +3072,25 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - What is left is structural: a render pass must end at every D3D12 barrier on a tile GPU, compute
   encoders already continue across lists and barriers (in-encoder barriers), and clears not folded
   into a load action need a pass of their own. Merging encoders cannot give more than ~1 % here.
+
+## 2026-11-30: HelixSR's FSR 4 under our layer; native 16-bit ops now reported
+- HelixSR 3.4.1 (closed source, freeware; downloaded with the user's OK, SHA-256 checked) ships "HLX
+  FSR 4", AMD's FSR 4 network as plain compute shaders, as a drop-in amd_fidelityfx_upscaler_dx12.dll.
+  Used as is (its license forbids modification and reverse engineering; we only looked at what our
+  own driver receives: pipeline declarations, our timings, its own log).
+- E33 as an AMD GPU (FSR, the game then picks Epic + native; same settings for all three): AMD FSR 3.1
+  10.2 fps, MetalFX 10.0, **HLX FSR 4 5.75** (~74 ms of GPU a frame). Picture correct and sharp.
+- Why: our OPTIONS4 said "no native 16-bit ops", so HLX picked its "pascal" path (int8 dot products,
+  SM 6.4 `dot4add_i8packed`). Our own bench through the layer (scratchpad dotbench): int8 packed dot
+  176 G multiply-adds/s, fp32 617, fp16 915; unpacking by hand is no faster (MSC's lowering is already
+  that). M1 has no packed int8 dot and slow integer multiplies.
+- OPTIONS4 Native16BitShaderOpsSupported is now reported (default; `D3D12MTL_NATIVE16=0` off): HLX picks
+  its fp16 path (`fastp68`, tier 8): **9.3 fps, ~13 ms a frame** (MetalFX ~2 ms). E33 itself: 19.15 vs
+  19.12 fps (its shaders use no 16-bit types). m4_native16 checks half and uint16_t math (0 wrong).
+- New logs: compute PSO lines give shader model, SFI0 flags (native16, wave-ops, int64, ...), PSV0 wave
+  size and Metal's SIMD width / threadgroup memory; `D3D12MTL_DISPATCH_PROFILE=1` (with the pass
+  profile) times every dispatch by pipeline.
+- Caution: running E33 as another GPU vendor makes it rerun its settings benchmark and write Epic into
+  SaveGames/<id>/SharedGameUserSettings.sav (OverallScalabilityLevel and ten more IntProperty
+  levels), not GameUserSettings.ini. The user's levels (0) were restored by patching those ints; the
+  Epic copy is kept in the scratchpad. Back that file up before any vendor test.

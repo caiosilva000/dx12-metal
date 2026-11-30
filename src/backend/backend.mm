@@ -621,6 +621,15 @@ public:
     [cb_ writeTimestampIntoHeap:q->ts_heap atIndex:i];
     t_ts_pending.push_back(i);
   }
+  void ts_mark_enc(id<MTL4ComputeCommandEncoder> enc, const std::string &label) {
+    Queue *q = queue_;
+    if (q->ts_failed || !q->ts_heap) { ts_mark("start"); if (!q->ts_heap) return; }
+    const uint32_t i = q->ts_next++ % kTsCap;
+    q->ts_labels[i] = label;
+    [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:q->ts_heap atIndex:i];
+    t_ts_pending.push_back(i);
+  }
+  const bool dispatch_prof_ = live_value("D3D12MTL_DISPATCH_PROFILE", 0) != 0;
   // Chunked commits (D3D12MTL_CHUNK_US, see queue_submit): between encoders, once this much CPU time
   // went into the command buffer, `flush` commits it and returns a new one, so the GPU starts on
   // that work while the rest of the submit is still being encoded.
@@ -2183,7 +2192,12 @@ private:
     }
     bind_heaps();
     [queue_->args setAddress:cmp_.root_args atIndex:kIRArgumentBufferBindPoint];
+    // D3D12MTL_DISPATCH_PROFILE (live, with D3D12MTL_PASS_PROFILE): a timestamp before and after each
+    // dispatch, so the pass profile lists dispatches by pipeline.
+    const bool dprof = tsprof_ && dispatch_prof_;
+    if (dprof) ts_mark_enc(enc, "(before a dispatch)");
     [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
+    if (dprof) ts_mark_enc(enc, "D #" + std::to_string(cmp_.pso->id) + " " + cmp_.pso->name.substr(0, 40));
     if (peek_active && cmp_.pso->probe) probe(enc, c);
     if (sync_all())
       [enc barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit

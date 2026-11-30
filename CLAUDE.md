@@ -123,6 +123,8 @@ Flags (after `%command%` in Steam Launch Options):
   NGX parameters: MSVC vtable order (overloads reversed) and old `"#\xNN"` names. UE's plugin sends
   output-size motion vectors (`D3DMTL_MFX_DISPLAY_RES_MV` → `outputResolutionMotionVectorsEnabled`).
   `NGX_METALFX_TRACE=1` logs every parameter access to `<game log>.ngx`.
+- Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
+  than fp32 on M1 (no hardware for them).
 - Memory budget (QueryVideoMemoryInfo): Metal's recommended working set, no RAM cap (the user's choice;
   `D3D12MTL_RAM_PERCENT=n` brings one back). A budget below CurrentUsage makes Unreal's residency manager
   wait for the GPU at every submit (E33 25 → 36 fps).
@@ -205,6 +207,8 @@ Flags (after `%command%` in Steam Launch Options):
 7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
 
 ## Testing in games (how it was done)
+- **Never run E33 as another GPU vendor without backing up `SaveGames/<id>/SharedGameUserSettings.sav`:** it reruns
+  its benchmark and saves Epic there (the user's levels are 0).
 - **Fast A/B in one session:** `D3D12MTL_LIVE_FILE=<file>` re-reads NAME=value lines while the game runs
   (`live_value()` in the back end; `tag=x` labels the fps log). Load once, alternate variants every 25 s
   standing still: ±0.1 fps, ~6.5 min. Make new switches live where possible.

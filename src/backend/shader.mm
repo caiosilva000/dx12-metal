@@ -1378,6 +1378,55 @@ bool dxil_declares_uav(const void *ptr, uint64_t size) {
   return true;
 }
 
+
+// The shader's declared features, from its DXIL container (for logs): shader model, SFI0 feature
+// flags that matter for speed, PSV0's expected wave size.
+std::string dxil_feature_text(const void *ptr, uint64_t size) {
+  const uint8_t *p = (const uint8_t *)ptr;
+  if (!p || size < 32 || memcmp(p, "DXBC", 4)) return "?";
+  uint32_t parts;
+  memcpy(&parts, p + 28, 4);
+  std::string out;
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 8ull > size) continue;
+    uint32_t len;
+    memcpy(&len, p + off + 4, 4);
+    const uint8_t *d = p + off + 8;
+    if (off + 8ull + len > size) continue;
+    if (!memcmp(p + off, "DXIL", 4) && len >= 4) {
+      uint32_t ver;
+      memcpy(&ver, d, 4);
+      char b[32];
+      snprintf(b, sizeof(b), "sm %u.%u", (ver >> 4) & 15, ver & 15);
+      out += b;
+    } else if (!memcmp(p + off, "SFI0", 4) && len >= 8) {
+      uint64_t f;
+      memcpy(&f, d, 8);
+      const struct { uint64_t bit; const char *name; } names[] = {
+          {0x1, "doubles"}, {0x20, "minprec"}, {0x4000, "wave-ops"}, {0x8000, "int64"}, {0x40000, "native16"},
+          {0x400000, "atomic64-typed"}, {0x800000, "atomic64-groupshared"}, {0x2000000, "res-heap-index"},
+          {0x8000000, "wave-mma"}};
+      for (auto &n : names)
+        if (f & n.bit) out += std::string(" ") + n.name;
+    } else if (!memcmp(p + off, "PSV0", 4) && len >= 4 + 24) {
+      uint32_t info_size, wmin, wmax;
+      memcpy(&info_size, d, 4);
+      if (info_size >= 24) {
+        memcpy(&wmin, d + 4 + 16, 4);
+        memcpy(&wmax, d + 4 + 20, 4);
+        if (wmin || wmax != 0xffffffffu) {
+          char b[48];
+          snprintf(b, sizeof(b), " wave %u-%u", wmin, wmax);
+          out += b;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -1414,7 +1463,10 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   P->id = ++pso_counter;
   P->name = name.UTF8String;
-  BLOG("compute PSO #%u %s, numthreads %u,%u,%u", P->id, name.UTF8String, threads[0], threads[1], threads[2]);
+  BLOG("compute PSO #%u %s, numthreads %u,%u,%u; %s; Metal: simd %lu, max threads %lu, threadgroup memory %lu B", P->id,
+       name.UTF8String, threads[0], threads[1], threads[2], dxil_feature_text((const void *)(uintptr_t)a->cs, a->cs_size).c_str(),
+       (unsigned long)pso.threadExecutionWidth, (unsigned long)pso.maxTotalThreadsPerThreadgroup,
+       (unsigned long)pso.staticThreadgroupMemoryLength);
   snprintf(a->error, sizeof(a->error), "%s #%u", name.UTF8String, P->id); // for D3D12MTL_TRACE_PS
   if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2)) {
     uint64_t h = 1469598103934665603ull;
