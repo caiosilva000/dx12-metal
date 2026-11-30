@@ -188,8 +188,17 @@ public:
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput **output) override {
-    if (output) *output = nullptr;
-    return DXGI_ERROR_UNSUPPORTED; // outputs (monitors) come with IDXGIOutput support
+    if (!output) return E_POINTER;
+    *output = nullptr;
+    IDXGIFactory *fac = nullptr;
+    if (FAILED(GetParent(__uuidof(IDXGIFactory), (void **)&fac)) || !fac) return DXGI_ERROR_UNSUPPORTED;
+    IDXGIAdapter *ad = nullptr;
+    HRESULT hr = fac->EnumAdapters(0, &ad);
+    fac->Release();
+    if (FAILED(hr) || !ad) return DXGI_ERROR_UNSUPPORTED;
+    hr = ad->EnumOutputs(0, output);
+    ad->Release();
+    return hr;
   }
   HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS *) override { return DXGI_ERROR_FRAME_STATISTICS_DISJOINT; }
   HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT *n) override {
