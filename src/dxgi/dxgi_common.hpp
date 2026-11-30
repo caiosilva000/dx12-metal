@@ -64,7 +64,7 @@ inline uint32_t layer_format(DXGI_FORMAT f) {
   case DXGI_FORMAT_B8G8R8A8_UNORM:
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return mtlfmt::BGRA8Unorm;
   case DXGI_FORMAT_R16G16B16A16_FLOAT: return mtlfmt::RGBA16Float;
-  case DXGI_FORMAT_R10G10B10A2_UNORM: return mtlfmt::RGB10A2Unorm;
+  case DXGI_FORMAT_R10G10B10A2_UNORM: return mtlfmt::BGR10A2Unorm; // CAMetalLayer rejects RGB10A2Unorm (90); BGR10A2Unorm (94) is required
   default: return 0;
   }
 }

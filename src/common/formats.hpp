@@ -44,6 +44,7 @@
   X(BGRA8Unorm_sRGB, 81) \
   X(RGB10A2Unorm, 90) \
   X(RGB10A2Uint, 91) \
+  X(BGR10A2Unorm, 94) \
   X(RG11B10Float, 92) \
   X(RGB9E5Float, 93) \
   X(RG32Uint, 103) \
