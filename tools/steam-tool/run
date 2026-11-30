@@ -350,6 +350,9 @@ case $verb in
             WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
                 reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
         fi
+        # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
+        # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
+        [ "${D3D12METAL_CAPTURE:-1}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
         "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!

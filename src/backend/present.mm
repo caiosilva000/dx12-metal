@@ -1383,10 +1383,93 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   return D3DMTL_OK;
 }
 
+// D3D12MTL_CAPTURE_GUARD=1 (the Steam tool sets it with CaptureDisplaysForFullscreen): Wine's Mac driver
+// releases the captured displays at Cmd+Tab; when the game is brought back, it looks for a full-screen
+// window (updateFullscreenWindows) before Unreal has restored its minimized window, finds none, and the
+// game stays composited by WindowServer (~20 % of the GPU in Expedition 33). Twice a second, on the main
+// thread: when the app is active and the swap chain's window is visible, not minimized, covers its screen
+// and that display is not captured for 1 s, ask Wine's controller to look again (the same call it makes
+// itself; it captures only if its own window counts as full screen). Logs each change.
+static void capture_guard(SwapChain *S) {
+  static const bool on = getenv("D3D12MTL_CAPTURE_GUARD") && getenv("D3D12MTL_CAPTURE_GUARD")[0] == '1';
+  if (!on || !S->layer) return;
+  static double last = 0;
+  const double now = CACurrentMediaTime();
+  if (now - last < 0.5) return;
+  last = now;
+  static std::atomic<bool> busy{false};
+  if (busy.exchange(true)) return;
+  CAMetalLayer *layer = S->layer;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      static int streak = 0, state = -1; // state: 0 n/a, 1 captured, 2 not captured
+      auto msg_b = [](id o, const char *sel) { return ((BOOL (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
+      auto msg_o = [](id o, const char *sel) { return ((id (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
+      auto msg_r = [](id o, const char *sel) { return ((CGRect (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
+      int now_state = 0;
+      id ctl = nil;
+      Class wc = NSClassFromString(@"WineApplicationController");
+      if (wc && [(id)wc respondsToSelector:sel_registerName("sharedController")]) ctl = msg_o((id)wc, "sharedController");
+      // Wine's own record of the capture (CGDisplayIsCaptured is no longer supported by macOS)
+      auto captured = [&]() -> bool {
+        BOOL v = NO;
+        @try { v = [[ctl valueForKey:@"displaysCapturedForFullscreen"] boolValue]; } @catch (id) {}
+        return v;
+      };
+      id app = msg_o((id)NSClassFromString(@"NSApplication"), "sharedApplication");
+      id view = (id)layer.delegate;
+      id win = view && [view respondsToSelector:sel_registerName("window")] ? msg_o(view, "window") : nil;
+      id screen = win ? msg_o(win, "screen") : nil;
+      const bool active = app && msg_b(app, "isActive"), visible = win && msg_b(win, "isVisible"),
+                 mini = win && msg_b(win, "isMiniaturized");
+      const CGRect wf = win ? msg_r(win, "frame") : CGRectZero, sf = screen ? msg_r(screen, "frame") : CGRectZero;
+      if (ctl && active && visible && !mini && CGRectEqualToRect(wf, sf)) now_state = captured() ? 1 : 2;
+      if (now_state != state) {
+        BLOG("display capture: %s (active %d, visible %d, minimized %d, window %.0f,%.0f %.0fx%.0f, screen %.0fx%.0f)",
+             now_state == 1 ? "full-screen window, display captured (direct)"
+             : now_state == 2 ? "full-screen window, display NOT captured (composited)"
+                              : "not applicable",
+             (int)active, (int)visible, (int)mini, wf.origin.x, wf.origin.y, wf.size.width, wf.size.height, sf.size.width,
+             sf.size.height);
+        state = now_state;
+      }
+      // D3D12MTL_TEST_CMDTAB (live, tests only): 1 = what Wine does at Cmd+Tab (release the capture, activate
+      // another app); 3 = the same with the window minimized first; 2 = bring this app back to the front.
+      static int test_step = 0;
+      const int want = (int)live_value("D3D12MTL_TEST_CMDTAB", 0);
+      if (want != test_step) {
+        test_step = want;
+        if ((want == 1 || want == 3) && [ctl respondsToSelector:sel_registerName("handleCommandTab")]) {
+          BLOG("display capture test: Cmd+Tab away%s", want == 3 ? ", window minimized" : "");
+          if (want == 3 && win) ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("miniaturize:"), nil);
+          ((void (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("handleCommandTab"));
+        } else if (want == 2 && app) {
+          BLOG("display capture test: back to the game");
+          ((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), YES);
+        }
+      }
+      streak = now_state == 2 ? streak + 1 : 0;
+      if (streak >= 2) {
+        streak = 0;
+        BOOL wine_fs = NO;
+        @try { wine_fs = [[win valueForKey:@"fullscreen"] boolValue]; } @catch (id) {}
+        if ([ctl respondsToSelector:sel_registerName("updateFullscreenWindows")]) {
+          ((void (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("updateFullscreenWindows"));
+          if ([ctl respondsToSelector:sel_registerName("adjustWindowLevels")])
+            ((void (*)(id, SEL))objc_msgSend)(ctl, sel_registerName("adjustWindowLevels"));
+        }
+        BLOG("display capture: asked Wine to capture again (its window full screen: %d): %s", (int)wine_fs,
+             captured() ? "captured" : "still not captured");
+      }
+    }
+    busy = false;
+  });
+}
+
 uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   bool generated = false;
   uint32_t r = swapchain_present_impl(a, &generated);
-  if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) hud_tick(S, generated);
+  if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) { hud_tick(S, generated); capture_guard(S); }
   return r;
 }
 

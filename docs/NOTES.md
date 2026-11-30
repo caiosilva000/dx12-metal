@@ -3139,3 +3139,23 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   does not apply (serial compute encoders: Metal 4 has no dispatch type; parallel encoding: E33 is
   GPU-bound).
 - On by default since 2026-11-30 (the user's choice); `D3D12MTL_LATE_VERTEX=0` turns it off.
+
+## 2026-11-30: composited again after Cmd+Tab (the user's report); capture guard
+- The user saw "Composited" in the Metal HUD after Cmd+Tab out of Expedition 33 and back (27.9 fps,
+  GPU 96 %). Wine's Mac driver releases the captured displays at Cmd+Tab (handleCommandTab) and
+  recaptures in applicationDidBecomeActive -> updateFullscreenWindows, which only counts visible
+  full-screen windows at that moment.
+- New: `D3D12MTL_CAPTURE_GUARD=1` (the Steam tool sets it with display capture). Twice a second on the
+  main thread, from the swap chain's layer: app active, window visible, not minimized, frame equal to
+  its screen's, and Wine's `displaysCapturedForFullscreen` false for 1 s -> call Wine's own
+  `updateFullscreenWindows` + `adjustWindowLevels`. Each state change is logged ("display capture:
+  ..." with active/visible/minimized/frames). (CGDisplayIsCaptured is deprecated and unsupported, so
+  Wine's flag is read through KVC.)
+- `D3D12MTL_TEST_CMDTAB` (live, tests only): 1 = Wine's Cmd+Tab handler, 3 = the same after
+  minimizing the window, 2 = activate the app again. E33, one session each:
+  - 1 then 2: 33.9 fps captured -> 27.9 away (composited) -> 34.0 back, recaptured by Wine itself.
+  - 3 then 2: back at 34.0, recaptured by Wine itself.
+  - A game that starts while another app is active stays uncaptured until it is activated: 24.4 fps,
+    34.0 after activation.
+  Neither reproduced the user's case, where Wine did not recapture; the guard now covers it and its
+  log lines will say which condition failed if it happens again.

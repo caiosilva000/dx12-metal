@@ -71,7 +71,8 @@ On by default:
 - virtual shadow maps
 - screen-space GI
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
-- full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix each launch)
+- full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix each launch;
+  `D3D12MTL_CAPTURE_GUARD` asks Wine to capture again when it did not after Cmd+Tab, logged as "display capture:")
 
 Flags (after `%command%` in Steam Launch Options):
 
