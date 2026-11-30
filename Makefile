@@ -21,7 +21,7 @@ FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pip
 BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/dxil_patch.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.inc)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_resolve $(B)/m4_mfx_interp $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_fullscreen $(B)/m4_atomic64ps $(B)/m4_native16 $(B)/m4_latevertex
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_fullscreen $(B)/m4_atomic64ps $(B)/m4_native16 $(B)/m4_latevertex
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -118,7 +118,6 @@ test: all
 	MTL_DEBUG_LAYER=1 D3D12MTL_LOG=1 D3D12MTL_PROFILE=1 $(B)/m4_listmerge_render
 	MTL_DEBUG_LAYER=1 D3D12MTL_LOG=1 D3D12MTL_NO_SHADER_CACHE=1 $(B)/m4_missinginput
 	MTL_DEBUG_LAYER=1 D3D12MTL_LOG=1 $(B)/m4_resolve
-	MTL_DEBUG_LAYER=1 D3D12MTL_LOG=1 $(B)/m4_mfx_interp
 	MTL_DEBUG_LAYER=1 $(B)/m4_queuewait
 	MTL_DEBUG_LAYER=1 D3D12MTL_SKIP_MET_WAITS=1 $(B)/m4_queuewait
 	MTL_DEBUG_LAYER=1 $(B)/m4_queries

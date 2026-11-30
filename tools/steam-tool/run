@@ -13,12 +13,8 @@ verb=${1:-}; shift || true
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
 # switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
-#   -dxm-metalfx / -dxm-no-metalfx       MetalFX behind FSR (FFX API games without DLSS) on / off
-#   -dxm-dlss / -dxm-no-dlss             MetalFX behind the game's DLSS setting (default for Unreal
-#                                        games that ship nvngx_dlss.dll): report an NVIDIA GPU and answer
-#                                        DLSS with MetalFX; the FSR -> MetalFX swap is then not used
-#   -dxm-no-nvapi                        with DLSS: leave out our nvapi64.dll (NVIDIA Streamline)
-#   -dxm-no-dlssg                        with DLSS: do not offer DLSS frame generation (made by MetalFX)
+#   -dxm-metalfx / -dxm-no-metalfx       MetalFX behind the game's FSR (FFX API games) on / off
+#   -dxm-metalfx-fg                      MetalFX frame interpolation instead of AMD's FSR frame generation
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
@@ -31,9 +27,9 @@ verb=${1:-}; shift || true
 #   -dxm-foliage=<0..1>                  UE5 grass and foliage density (default 1; 0.5: Expedition 33 +11 % at native)
 #   -dxm-no-capture                      full-screen windows do not capture the displays (macOS then composites them)
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
-#   -dxm-vendor-amd                      report an AMD GPU (games that offer frame generation by
-#                                        vendor, e.g. Expedition 33: FSR FG through MetalFX; a vendor
-#                                        change makes it redo its settings benchmark once)
+#   -dxm-vendor-amd                      report an AMD GPU (the default for games that ship AMD's
+#                                        frame generation DLL, e.g. Expedition 33, which offers FSR FG
+#                                        on AMD only; the saved hardware profile is renamed to match)
 #   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
 #   -dxm-profile                         GPU profile in the log every 2 s (D3D12MTL_PROFILE=1)
 #   -dxm-profile-ms=<ms>                 and every submit slower than <ms>
@@ -51,11 +47,6 @@ for a in "$@"; do
     case $a in
         -dxm-metalfx) D3D12METAL_METALFX=1 ;;
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
-        -dxm-dlss) D3D12METAL_DLSS=1 ;;
-        -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
-        -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
-        -dxm-dlssg) export D3D12MTL_DLSSG=1 ;;
-        -dxm-no-dlssg) export D3D12MTL_DLSSG=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
@@ -71,6 +62,7 @@ for a in "$@"; do
         -dxm-hud) D3D12METAL_HUD=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
+        -dxm-metalfx-fg) D3D12METAL_METALFX_FG=1 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-capture) D3D12METAL_CAPTURE=1 ;;
@@ -231,61 +223,37 @@ case $verb in
                 done
             fi
         fi
-        # MetalFX behind DLSS (the default for games that ship NVIDIA's DLSS; -dxm-no-dlss or
-        # D3D12METAL_DLSS=0 turns it off): games built with the DLSS SDK load an "NGX core" nvngx.dll
-        # from their own folder and only offer DLSS on an NVIDIA GPU. Ours (src/ngx_metalfx) answers
-        # DLSS Super Resolution with MetalFX's temporal scaler; the GPU is reported as NVIDIA (vendor
-        # 0x10DE); our dxgi.dll lets the game's signature check accept our core and read the signer
-        # from the game's own NVIDIA-signed nvngx_dlss.dll (D3D12MTL_NGX_SIGNED_FILE).
-        # Default only for Unreal games (tested: Expedition 33, Lies of P); -dxm-dlss forces it for others.
-        # -dxm-vendor-amd (frame generation through FSR) keeps the FSR path instead.
-        dlss_active=0
+        # DLSS -> MetalFX was removed on 2026-11-30 (the user's choice: MetalFX through the game's FSR
+        # instead). Files an older version put in place go away: our NGX core next to the game, our
+        # nvapi64.dll in the prefix.
         if [ "$mode" = dx12 ]; then
-            game_dir=$exe_dir; root=$exe_dir
-            if [ -n "${ue_exe:-}" ]; then game_dir=$(dirname "$ue_exe"); root=$(dirname "$(dirname "$(dirname "$game_dir")")"); fi
-            ngx="$game_dir/nvngx.dll"
-            ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
-            dlss_want=${D3D12METAL_DLSS:-}
-            if [ -z "$dlss_want" ]; then
-                dlss_want=0
-                [ -n "${ue_exe:-}" ] && [ "${D3D12MTL_VENDOR_ID:-}" != 0x1002 ] && dlss_want=1
-            fi
-            signed=""
-            if [ "$dlss_want" = 1 ] && [ -f "$ours" ]; then
-                signed=$(find "$root" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
-            fi
-            if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
-                cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
-                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
-                dlss_active=1
-            elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
-                rm -f "$ngx"
-            fi
-            # NVAPI (src/nvapi) in the prefix's system32 while the game sees an NVIDIA GPU: NVIDIA
-            # Streamline (Reflex, DLSS frame generation) only starts its NVIDIA features after NVAPI
-            # names the GPU, and NVIDIA's NVAPI library loads nvapi64.dll from system32 only.
-            # -dxm-no-nvapi (D3D12METAL_NVAPI=0) leaves it out. A new prefix gets it from the
-            # second launch on (the prefix is made by the first).
+            game_dir=$exe_dir
+            [ -n "${ue_exe:-}" ] && game_dir=$(dirname "$ue_exe")
+            [ -f "$game_dir/nvngx.dll" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$game_dir/nvngx.dll" && rm -f "$game_dir/nvngx.dll"
             nvapi="$data/pfx/drive_c/windows/system32/nvapi64.dll"
-            nvapi_ours="$R/runtime-d3d12mtl/lib/wine/nvapi/nvapi64.dll"
-            if [ "$dlss_active" = 1 ] && [ "${D3D12METAL_NVAPI:-1}" = 1 ] && [ -f "$nvapi_ours" ] && [ -d "$(dirname "$nvapi")" ]; then
-                cmp -s "$nvapi_ours" "$nvapi" || cp "$nvapi_ours" "$nvapi"
-            elif [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi"; then
-                rm -f "$nvapi"
-            fi
+            [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi" && rm -f "$nvapi"
         fi
-        # MetalFX behind FSR (D3D12METAL_METALFX=1): only when DLSS -> MetalFX is not in use (games
-        # without DLSS, or -dxm-vendor-amd for frame generation). Games on AMD's FidelityFX API load
+        # MetalFX behind FSR (D3D12METAL_METALFX=1, the default). Games on AMD's FidelityFX API load
         # amd_fidelityfx_*_dx12.dll from their own folder; ours does the upscale with MetalFX's temporal
         # scaler (src/ffx_metalfx). The game's own file is kept as .orig and put back otherwise.
         if [ "$mode" = dx12 ] && [ -n "${ue_exe:-}" ]; then
-            # Every FidelityFX API DLL of the game (FSR 3.1/4 upscaler, frame generation, or the
-            # single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced by ours: upscaling with MetalFX's
-            # temporal scaler, frame generation with MetalFX's frame interpolator.
+            # The upscaler DLL (FSR 3.1/4, or the single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced
+            # by ours: upscaling with MetalFX's temporal scaler. Frame generation stays AMD's own
+            # (amd_fidelityfx_framegeneration_dx12.dll; Expedition 33: 62-64 fps shown vs ~38 without,
+            # 2026-11-30, cleaner than MetalFX's interpolator); -dxm-metalfx-fg (D3D12METAL_METALFX_FG=1)
+            # puts ours there too (MetalFX frame interpolation).
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
+            fgdll="$(dirname "$ue_exe")/amd_fidelityfx_framegeneration_dx12.dll"
+            # Games offer FSR frame generation by GPU vendor (Expedition 33: AMD only): report AMD
+            # when the game ships AMD's frame generation, unless a vendor was chosen.
+            if [ -f "$fgdll" ] || [ -f "$fgdll.orig" ]; then
+                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x1002}
+            fi
             for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
                 ffx="$(dirname "$ue_exe")/$name"
-                if [ "${D3D12METAL_METALFX:-1}" = 1 ] && [ "$dlss_active" = 0 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
+                want=${D3D12METAL_METALFX:-1}
+                [ "$name" = amd_fidelityfx_framegeneration_dx12.dll ] && [ "${D3D12METAL_METALFX_FG:-0}" != 1 ] && want=0
+                if [ "$want" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
                     LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
                     cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
                 elif [ -f "$ffx.orig" ]; then
@@ -300,10 +268,10 @@ case $verb in
         if [ -n "${ue_project:-}" ]; then
             gus="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini"
             vend=$((${D3D12MTL_VENDOR_ID:-0x106B}))
-            [ -f "$gus" ] && perl -pi -e 's/^(UserConfigHardwareProfile=\w*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
-            # With DLSS -> MetalFX, the game's FSR files are its own again (real FSR, slower here):
-            # a saved FSR choice becomes DLSS, so MetalFX stays the upscaler (Expedition 33's key).
-            [ "$dlss_active" = 1 ] && [ -f "$gus" ] && perl -pi -e 's/^(CurrentSelectedUpscaler=)FFX\w*(\r?)$/${1}DLSS${2}/' "$gus"
+            [ -f "$gus" ] && perl -pi -e 's/^(UserConfigHardwareProfile=[^\r\n]*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
+            # DLSS is no longer offered (no NVIDIA GPU is reported): a saved DLSS choice becomes FSR,
+            # which our FFX DLL answers with MetalFX (Expedition 33's key).
+            [ -f "$gus" ] && perl -pi -e 's/^(CurrentSelectedUpscaler=)DLSS(\r?)$/${1}FFXFSR4TemporalUpscaling${2}/' "$gus"
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
@@ -329,7 +297,7 @@ case $verb in
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
-            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} dlss=${dlss_active:-0} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
+            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null

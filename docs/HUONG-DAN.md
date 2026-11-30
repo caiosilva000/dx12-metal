@@ -38,12 +38,10 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
 | Hiện fps, tải GPU và thông số dx12-metal trên màn hình | `%command% -dxm-hud` |
-| Dùng FSR gốc của game thay MetalFX (game không có DLSS) | `%command% -dxm-no-metalfx` |
-| Tắt MetalFX qua DLSS (**mặc định bật** với game Unreal có DLSS: chọn DLSS trong game là dùng MetalFX) | `%command% -dxm-no-dlss` |
+| Dùng FSR gốc của game thay MetalFX (mặc định: chọn FSR trong game là upscale bằng MetalFX) | `%command% -dxm-no-metalfx` |
+| Frame gen bằng MetalFX thay cho frame gen FSR của AMD (mặc định là của AMD) | `%command% -dxm-metalfx-fg` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
-| Báo GPU AMD để mở frame gen ở Expedition 33 (khoảng gấp đôi số khung hình hiển thị) | `%command% -dxm-vendor-amd` |
-| DLSS Frame Generation (làm bằng MetalFX) **có sẵn mặc định** khi dùng DLSS: bật Frame Generation trong menu đồ hoạ của game, **và chọn DLSS làm upscaler** (với TSR, khung chèn không có, HUD báo "Needs DLSS"). Muốn ẩn nó | `%command% -dxm-no-dlssg` |
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 
@@ -57,7 +55,7 @@ mặc định thì xoá trống ô Launch Options.
 
 | Game | Kết quả |
 |---|---|
-| Clair Obscur: Expedition 33 | Chơi được. Đo ngày 30/11/2026, DLSS Performance (qua MetalFX), Nanite bật, cảnh nhà kính: **36.5 fps** (sáng cùng ngày 19.3); bật DLSS frame generation: **30.5 fps thật, ~61 fps hiển thị**. GPU giờ chạy ~96 %. |
+| Clair Obscur: Expedition 33 | Chơi được. Đo ngày 30/11/2026, FSR chế độ 6 (MetalFX, 576×373 → 1728×1117), Nanite bật, cảnh nhà kính: **38.3 fps**; bật frame gen FSR của AMD: **~64 fps hiển thị**. |
 | Lies of P | Chơi được. **~26–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
@@ -90,10 +88,9 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | Flag | Tác dụng |
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
-| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Game Unreal: làm nét sau upscale, mặc định 0.5 (MetalFX mềm hơn DLSS; 0.5 nét hơn mà không lấp lánh thêm) |
-| `-dxm-no-dlssg` | Ẩn DLSS Frame Generation. Mặc định nó có sẵn với game dùng NVIDIA Streamline (ví dụ Expedition 33) khi dùng DLSS; khung chèn do MetalFX làm. Bật nó trong menu đồ hoạ của game |
-| `-dxm-no-nvapi` | Không đặt `nvapi64.dll` của dx12-metal (Streamline và Reflex sẽ tắt) |
-| `-dxm-dlss` / `-dxm-no-dlss` | Báo GPU NVIDIA để game mở DLSS; DLSS được làm bằng MetalFX. **Mặc định bật** với game Unreal có `nvngx_dlss.dll`; khi đó không thay file FSR của game nữa. Thiết lập đồ hoạ của game được giữ nguyên |
+| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Game Unreal: làm nét sau upscale, mặc định 0.5 (MetalFX mềm; 0.5 nét hơn mà không lấp lánh thêm) |
+| `-dxm-metalfx-fg` | Frame gen bằng MetalFX thay cho frame gen FSR của AMD (mặc định là của AMD, sạch hơn) |
+| `-dxm-vendor-amd` | Báo GPU AMD. Mặc định đã bật với game có frame gen FSR (như Expedition 33); tên hồ sơ cài đặt được đổi theo nên cài đặt không bị reset |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
@@ -161,15 +158,24 @@ Nếu bạn đã tự đặt cùng biến nào thì giá trị của bạn đư�
 - Kết quả query (occlusion/timestamp) do CPU ghi thẳng: +0.8 %.
 - **HUD ghi "Composited" = đang chậm:** macOS ghép khung hình của game và ăn ~22 % GPU (30 fps thay vì 36.5). Giờ Steam tool bật chế độ chiếm màn hình khi game toàn màn hình, nên HUD sẽ ghi "Direct".
 
-## Muốn 30 fps trở lên ở E33 (máy M1 Pro)
+## So sánh upscaler và frame gen ở E33 (30/11/2026, M1 Pro, nhà kính, đứng yên)
 
-| Cấu hình | fps |
-|---|---|
-| DLSS Native (DLAA) | ~19 |
-| DLSS Quality | ~28 |
-| **DLSS Quality + `-dxm-foliage=0.5` + `-dxm-fast-shadows`** | **~33** |
+Chế độ 6 của game = 576×373 → 1728×1117 khi chọn FSR.
 
-Chọn DLSS Quality trong game, rồi thêm `-dxm-foliage=0.5 -dxm-fast-shadows` sau `%command%` trong Launch Options.
+| Upscaler / frame gen | fps (hiển thị) | Hình |
+|---|---|---|
+| **MetalFX qua FSR của game (mặc định)** | **38.3** | gần như FSR 3.1, lá cây hơi mềm hơn |
+| FSR 3.1 (DLL gốc của AMD) | 37.5 | giữ chi tiết tóc, lá hơn một chút |
+| **MetalFX + frame gen FSR của AMD (mặc định khi bật FG)** | **64.1** | sạch khi đứng yên |
+| FSR 3.1 + frame gen FSR của AMD | 62.3 | sạch khi đứng yên |
+| MetalFX qua DLSS (đã bỏ), 864×559 | 31.5 | nét nhất nhưng lấm tấm |
+| TSR | 23.5 | mịn nhất, mềm nhất |
+| FSR 4.1.2 Lite exact (fsr4-shader-performance-overrides) | 10.8 | mạng nơ-ron ~70 ms/khung (M1 không có fp8/int8) |
+| FSR 4.1.2 Lite lossy | 12.7 | |
+| FSR 4.1.2 bản đầy đủ (exact / lossy) | — | game thoát / lỗi GPU |
+| XeSS | 2.5 | phép int8 ~460 ms/khung |
+
+Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (dx12-metal làm bằng MetalFX), bật **Frame Generation** nếu muốn.
 
 ## Giới hạn hiện tại
 

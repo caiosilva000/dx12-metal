@@ -443,7 +443,6 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
   D3DMTL_CMD_WRITE_IMMEDIATE,      /* struct d3dmtl_cmd_write_immediate + count d3dmtl_write_immediate */
   D3DMTL_CMD_RESOLVE,              /* struct d3dmtl_cmd_resolve */
-  D3DMTL_CMD_METALFX_INTERPOLATE,  /* struct d3dmtl_cmd_metalfx_interpolate */
 };
 
 
@@ -460,22 +459,10 @@ struct d3dmtl_cmd_header {
 #define D3DMTL_MFX_DEPTH_REVERSED 2u
 #define D3DMTL_MFX_AUTO_EXPOSURE  4u
 #define D3DMTL_MFX_JITTERED_MV    8u   /* motion vectors include the jitter (MetalFX: jitteredMotionVectorsEnabled) */
-#define D3DMTL_MFX_DISPLAY_RES_MV 32u  /* motion vectors at output resolution (DLSS without MVLowRes) */
+#define D3DMTL_MFX_DISPLAY_RES_MV 32u  /* motion vectors at output resolution (FFX: ENABLE_DISPLAY_RES_MV) */
 /* MetalFX frame generation: this frame's depth and motion vectors (render resolution) and camera.
    The next present of the swap chain interpolates a frame between the previous and this one. */
 #define D3DMTL_MFX_FG_ENABLED 16u
-/* With a frame generation prepare (CPU side, when recorded): the swap chain drops the next Present.
-   DLSS frame generation (Streamline) presents its own generated frame, then the real one; ours is
-   made at the real one's present, so theirs is dropped. */
-#define D3DMTL_MFX_FG_SKIP_ONE 64u
-/* With a frame generation prepare: the motion texture is larger than depth (output-size vectors, as
-   the DLSS upscaler takes them); it is resampled to depth's size at record time. render_w/h give the
-   content in depth, motion's content is its whole texture. */
-#define D3DMTL_MFX_FG_MOTION_RESAMPLE 128u
-/* With a frame generation prepare: generation was asked for but its inputs are not good enough (DLSS
-   frame generation without the DLSS upscaler's motion vectors): only real frames are shown, and the
-   HUD says why. */
-#define D3DMTL_MFX_FG_BLOCKED 256u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle depth, motion;
@@ -483,16 +470,6 @@ struct d3dmtl_cmd_metalfx_fg_prepare {
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y;
   uint32_t flags;                  /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED, D3DMTL_MFX_FG_ENABLED */
-  uint32_t pad;
-};
-
-struct d3dmtl_cmd_metalfx_interpolate {
-  struct d3dmtl_cmd_header h;
-  d3dmtl_handle prev_color, color, depth, motion, ui, output; /* ui: 0 = none */
-  uint32_t depth_w, depth_h;
-  float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
-  float delta_time_ms, near_plane, far_plane, fov_y, aspect;
-  uint32_t flags;                  /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED */
   uint32_t pad;
 };
 

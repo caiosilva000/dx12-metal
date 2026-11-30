@@ -37,9 +37,6 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `present.mm`: swap chain, screenshots, **MetalFX frame generation**.
   - `dxil_patch.cpp`: DXIL rewrites through DXC (64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
-- `src/ngx_metalfx/nvngx.cpp`: an NGX core (DLSS Super Resolution → MetalFX); `src/dxgi/ngx_trust.hpp`
-  makes the game's signature check accept it (signer read from the game's `nvngx_dlss.dll`).
-- `src/nvapi/nvapi.cpp`: `nvapi64.dll` for NVIDIA Streamline (GPU, LUID, driver, Reflex); the Steam tool puts it in the prefix's system32 while the GPU is reported as NVIDIA.
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
   command list (UE5's plugin skips FG without one).
@@ -52,12 +49,11 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 33 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 32 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
   2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
-- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
-  (the DLSS → MetalFX core and the signature filter; x86-64 only), `m4_ffx_fg` and `m4_nvapi`.
+- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ffx_fg`.
 - `make -f wine.mk test`: the arm64 Windows variant.
 - `.inc` files are build dependencies; shader cache key changes need a version bump in
   `shader.mm`, or stale cached entries come back.
@@ -65,8 +61,12 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## Defaults (Steam tool, as of 2026-11-28)
 On by default:
-- MetalFX upscaling: through the game's DLSS setting for Unreal games that ship DLSS
-  (`D3D12METAL_DLSS`, reports vendor 0x10DE), else through the FSR DLL swap (`D3D12METAL_METALFX`)
+- MetalFX upscaling through the game's FSR (our `amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX`).
+  **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
+  `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR.
+- Frame generation: **AMD's own** `amd_fidelityfx_framegeneration_dx12.dll` (not swapped; `-dxm-metalfx-fg`
+  puts our MetalFX interpolator there). Games that ship it get vendor AMD (0x1002) by default (E33 offers FSR FG
+  on AMD only); the hardware-profile rename keeps the settings (regex allows `@` and `.` in the CPU name).
 - Nanite, emulated on M1 (`D3D12METAL_NANITE`)
 - virtual shadow maps
 - screen-space GI
@@ -82,14 +82,12 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-fast-shadows` | cascaded shadows |
 | `-dxm-lumen` | Lumen in light settings |
 | `-dxm-skincache` | GPU skin cache back on |
-| `-dxm-no-metalfx` | the game's own FSR (games without DLSS) |
-| `-dxm-dlss` / `-dxm-no-dlss` | MetalFX behind the game's DLSS setting (NGX core `nvngx.dll`, vendor 0x10DE); default for UE games with DLSS |
-| `-dxm-no-nvapi` | with DLSS: no `nvapi64.dll` (Streamline stays off) |
+| `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
+| `-dxm-metalfx-fg` | MetalFX frame interpolation instead of AMD's FSR frame generation |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default 0.5) |
-| `-dxm-no-dlssg` | hide DLSS frame generation (Streamline, made by MetalFX; offered by default with DLSS) |
 | `-dxm-hud` | Metal HUD, plus our lines (shader tasks, FEX JIT ms/s via `fex-<pid>-stats`, CPU %, draws/dispatches, GPU passes + %, MetalFX mode, upscale mode + input size, FG Active/Inactive in colour, base -> output fps) via the private `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
-| `-dxm-vendor-amd` | report an AMD GPU (`D3D12MTL_VENDOR_ID=0x1002`): Expedition 33 offers FSR frame generation (works through MetalFX) |
+| `-dxm-vendor-amd` | report an AMD GPU (default for games that ship AMD's frame generation DLL) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
@@ -118,12 +116,6 @@ Flags (after `%command%` in Steam Launch Options):
   - the FFX FG prepare → swap-chain state; at present, `MTL4FXFrameInterpolator` shows the
     generated frame, then the real one ½ frame later.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
-- DLSS → MetalFX (`-dxm-dlss`): the DLSS SDK loads `nvngx.dll` next to the exe after a signature
-  check; dxgi.dll patches the game's `GetProcAddress`/`CryptQueryObject` imports (DllMain and every
-  factory) so `WinVerifyTrust` accepts our file and the signer comes from `D3D12MTL_NGX_SIGNED_FILE`.
-  NGX parameters: MSVC vtable order (overloads reversed) and old `"#\xNN"` names. UE's plugin sends
-  output-size motion vectors (`D3DMTL_MFX_DISPLAY_RES_MV` → `outputResolutionMotionVectorsEnabled`).
-  `NGX_METALFX_TRACE=1` logs every parameter access to `<game log>.ngx`.
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
 - Memory budget (QueryVideoMemoryInfo): Metal's recommended working set, no RAM cap (the user's choice;
@@ -140,11 +132,6 @@ Flags (after `%command%` in Steam Launch Options):
   no measurable fps change, 0 GPU errors).
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
-- DLSS frame generation (default with DLSS, `-dxm-no-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our
-  core. Both outputs get the back buffer. A FG prepare with `D3DMTL_MFX_FG_SKIP_ONE` drops Streamline's generated
-  present; the real present makes the MetalFX frame as for FSR FG. Depth and motion are **the DLSS upscaler's** of the
-  frame (copied; output-size vectors resampled to depth size, `D3DMTL_MFX_FG_MOTION_RESAMPLE`). Streamline's own vectors
-  lack the character's motion; they are only used without DLSS upscaling (× −0.5 w, +0.5 h).
 - The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 
@@ -166,14 +153,10 @@ Flags (after `%command%` in Steam Launch Options):
 - **Lumen light:** −10 %. **Lumen full:** −25 %, and 8 fps in the busy view.
 - **Lies of P:** ~27–31 fps on a cool Mac, ~22 after hours of tests; MetalFX upscaling +8 % over its FSR 3 (22.6/22.9 vs 21.1/21.0, alternating runs); MetalFX frame generation 45–49 shown, 23–25 rendered.
 - **MetalFX is the default for every game** (the user's decision); do not switch games back to FSR.
-- **DLSS → MetalFX (default for UE games with DLSS since 2026-11-29, the user's choice):** Lies of P 31 → 37 fps at the title (vs no upscaler), ~27 in game,
-  sharp while turning. Expedition 33 plays with it (greenhouse 11 fps, as FSR). A vendor change
-  would make E33 re-benchmark its settings (Epic + 1280×800); the tool now renames the saved
-  hardware profile to the new vendor, and turns a saved FSR choice into DLSS.
+- **Upscalers compared, 2026-11-30 (E33 greenhouse, mode 6 = 576×373 for FSR):** MetalFX via FSR 38.3, FSR 3.1 37.5,
+  MetalFX + AMD FSR FG 64.1 shown, FSR 3.1 + AMD FG 62.3, (old) MetalFX via DLSS 864×559 31.5, TSR 23.5,
+  FSR 4.1.2 Lite (fsr4-shader-performance-overrides) 10.8 / 12.7 (exact/lossy), full FSR 4.1.2 quits or GPU error, XeSS 2.5.
 - **E33 frame generation (`-dxm-vendor-amd`, FG on):** greenhouse 20.5 fps shown, 10.2 rendered.
-- **E33 DLSS frame generation (default with DLSS; turn FG on in the game):** test view 30–39 fps shown, 15–19.5 rendered;
-  generated frames clean (6 of 6 while turning).
-  The "stuck Load game?" of 2026-11-29 was the key script (the dialog needs one more Enter).
 
 ## Measured and rejected (do not redo)
 - Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.
@@ -203,7 +186,7 @@ Flags (after `%command%` in Steam Launch Options):
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
-2. Cyberpunk: DLSS and DLSS-G through the NVAPI path (needs the player to accept its user agreement once).
+2. Cyberpunk: past its menus (its upscalers: FSR 3 through MetalFX if it uses the FFX DLLs).
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.

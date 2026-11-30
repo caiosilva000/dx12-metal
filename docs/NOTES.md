@@ -3181,3 +3181,27 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   even at the title (TSR/MetalFX: ~90 there). Dispatch profile: ~460 ms a frame in 14 XeSS kernels (SM 6.4,
   `dot4add_i8packed`), the largest 139 ms. M1 has no packed int8 dot product (3.5x slower than fp32, measured
   before), and XeSS's DP4a network is several times HelixSR's int8 FSR 4 path (74 ms). Not usable on M1.
+
+## 2026-11-30: DLSS -> MetalFX removed; MetalFX through FSR + AMD's own frame generation are the defaults
+- The user's decision after the comparisons below. Removed: `src/ngx_metalfx` (NGX core), `src/nvapi`,
+  `src/dxgi/ngx_trust.hpp` and its hooks, `m4_ngx`, `m4_nvapi`, the Streamline-only frame generation pieces
+  (`D3DMTL_CMD_METALFX_INTERPOLATE` and `m4_mfx_interp`, `D3DMTL_MFX_FG_SKIP_ONE`, `_FG_MOTION_RESAMPLE`,
+  `_FG_BLOCKED`, the motion sanitize/resample kernels, the HUD's "Needs DLSS"). Native suite: 32 runs.
+- Steam tool: deletes our old `nvngx.dll` (game folder) and `nvapi64.dll` (prefix) when it finds them; a saved
+  `CurrentSelectedUpscaler=DLSS` becomes `FFXFSR4TemporalUpscaling`; only the upscaler DLL is swapped for ours,
+  AMD's `amd_fidelityfx_framegeneration_dx12.dll` stays (`-dxm-metalfx-fg` swaps it as before); games that ship
+  it get vendor 0x1002 by default. The hardware-profile rename regex now allows any characters before the
+  vendor digits (the Steam-library prefix had `VirtualApple@2.50GHz13280004203`, which `\w*?` never matched).
+- Measurements (E33 greenhouse, standing, the user's prefix with backups, `e33shot.sh`, vendor AMD with the
+  profile renamed, `.sav` levels checked unchanged after each run):
+  | configuration | fps (shown) |
+  |---|---|
+  | FSR 3.1 + AMD frame generation (original DLLs), 576x373 | 62.3 |
+  | MetalFX upscale (ours) + AMD frame generation | 64.1 |
+  | FSR 4.1.2 exact (fsr4-shader-performance-overrides, igpu-rdna3 build 2026-11-22) | game quit |
+  | FSR 4.1.2 lossy | GPU error (watchdog) |
+  | FSR 4.1.2 Lite exact | 10.8 (pass1 33 ms, postpass 17 ms, pass3 9 ms: `fsr4_model_v07_fp8_no_scale`) |
+  | FSR 4.1.2 Lite lossy | 12.7 (pass1 22 ms, postpass 19 ms) |
+  The FSR 4 network runs at output size and its fp8/int8 maths has no hardware on M1, so it would cost the same
+  behind the DLSS setting (OptiScaler-style) as behind FSR. AMD's FG screenshots standing still are clean; not yet
+  checked while turning.
