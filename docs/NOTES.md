@@ -3120,3 +3120,21 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   Metal. Measured through the layer (a shading-like kernel: normalize, pow, exp2, divides, rsqrt; 1 M
   threads, 128 iterations): DXC default 4.1 ms, `-Gis` (no fast flags) 12.6 ms. So "MSC has no fast-math
   option" did not matter; games' shaders are already compiled fast. Nothing to copy.
+
+## 2026-11-30: late vertex stages (from Mullion), measured: no gain
+- Mullion lets a render pass's vertex stage start while the pass before still shades fragments when
+  the barriers between them only order pixel work ("late" passes). Ours: `D3D12MTL_LATE_VERTEX=1`
+  (live, opt-in). The pass before updates `queue->late_fence` after its vertex/object/mesh stages (it
+  waited for all earlier work); the late pass waits for that fence before its vertex stages, and its
+  queue barrier only blocks fragment/tile. Only right after a render pass that drew, wrote no UAV and
+  was not late itself, with no encoder between, and never at a command list start.
+- `tests/m4_latevertex`: 16 x (slow compute writes a triangle's positions -> pass P -> fragment-only
+  barrier -> pass N whose vertex shader reads them). Correct with it on; the whole suite also passes
+  with it forced on. Without the fence wait (`=2`) it still passes: M1 starts render passes in order,
+  so N's vertices cannot start before P began.
+- Expedition 33 (DLSS Performance, tool cvars, FG off, 4 alternating 25 s rounds, one session):
+  ~6 late passes a frame; on 22.40 fps, off 22.24 (round by round: -1.0, -0.4, +0.8, +1.2: noise).
+  0 GPU errors. Left opt-in. What is left of Mullion's ideas we have already (compute encoders
+  across lists and barriers, render passes across lists, shader cache, fast math through DXC/MSC) or
+  does not apply (serial compute encoders: Metal 4 has no dispatch type; parallel encoding: E33 is
+  GPU-bound).

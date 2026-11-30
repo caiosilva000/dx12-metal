@@ -147,6 +147,7 @@ private:
 // application barrier, then with no application barrier in between: 2 render->render, 3 render->compute,
 // 4 compute->render, 5 compute->compute. Only 2-5 could drop the full queue barrier (narrow barriers).
 std::atomic<uint32_t> g_enc_start[6];
+std::atomic<uint32_t> g_late_passes; // D3D12MTL_LATE_VERTEX: render passes whose vertex stage started early
 std::atomic<uint32_t> g_lists_continued;
 // Render-pass merge headroom (D3D12MTL_PROFILE): a list ended in a render pass and the next list's
 // first pass has the same attachments with no clear and no application barrier before it.
@@ -1398,6 +1399,21 @@ private:
   }
 
   bool pass_uav_ = false; // a draw of the open render pass used a shader that declares a UAV
+  bool pass_drew_ = false; // the open render pass has a draw (its vertex stage does work)
+  // D3D12MTL_LATE_VERTEX (live; idea from Mullion's "late" passes, github.com/dttdrv/mullion): a render
+  // pass whose barrier only orders fragment work (the D3D12 barriers since the pass before name only
+  // pixel-shader, render-target or depth consumers) lets its vertex stage start while the pass before
+  // still shades fragments. Its fragments wait for all earlier work as usual (queue barrier, fragment
+  // stage only); its vertex stages wait for queue_->late_fence, which the pass before updates once its
+  // own vertex stage is done. That pass waited for all work before it, so this pass's vertices still
+  // see everything before it. Only right after a render pass that drew, wrote no UAV and was not late
+  // itself, inside one command list (a list start orders everything), with no encoder in between.
+  // 2 = no fence wait (measurement only). On M1 the GPU starts render passes in order, so a pass's
+  // vertices cannot start before the pass before them began (which waited for everything): the
+  // fence is what Metal's rules need, and tests/m4_latevertex passes even without it.
+  const int late_vertex_ = (int)live_value("D3D12MTL_LATE_VERTEX", 0);
+  bool late_ready_ = false;  // the encoder just ended was such a render pass and updated the fence
+  bool late_pass_ = false;   // the open render pass started late
 
   static bool same_targets(const d3dmtl_cmd_set_render_targets &a, const d3dmtl_cmd_set_render_targets &b) {
     if (a.num_rts != b.num_rts || a.dsv_has_stencil != b.dsv_has_stencil) return false;
@@ -1417,6 +1433,7 @@ private:
     if (encoders_ == 0) last_list_render_ = false;
     end_encoder();
     pass_uav_ = false;
+    pass_drew_ = false;
     // Pending clears of this pass's attachments become its load actions; the others are
     // encoded now, before anything in the pass can sample them.
     const PendingClear *rt_clear[D3DMTL_MAX_RTS] = {};
@@ -1699,6 +1716,7 @@ private:
         [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
     // Vertex shader inputs that the input layout lacks read this buffer (shader.mm).
     [queue_->args setAddress:queue_->zero_vb.gpuAddress attributeStride:16 atIndex:kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS];
+    pass_drew_ = true;
     return true;
   }
 
@@ -2514,6 +2532,13 @@ private:
       app_barrier_ = false;
       last_render_ = render;
     }
+    // Before every encoder is made to wait for all stages (below): what the application's barriers
+    // and our own pending orders asked for.
+    const MTLStages asked_before = pending_before_;
+    const bool late = std::exchange(late_ready_, false) && late_vertex_ &&
+                      [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)] &&
+                      !(asked_before & ~(MTLStages)(MTLStageFragment | MTLStageTile));
+    late_pass_ = late;
     // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
     // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
     // draws that follow on the same render target, render-target writes between passes), and work
@@ -2530,6 +2555,14 @@ private:
     }
     encoders_++;
     sum_->encoders++;
+    if (late) {
+      g_late_passes++;
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true)) BLOG("render passes now start their vertex stage before the pass before ends (D3D12MTL_LATE_VERTEX)");
+      if (late_vertex_ != 2)
+        [enc waitForFence:queue_->late_fence beforeEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
+      pending_before_ = MTLStageFragment | MTLStageTile;
+    }
     if (pending_after_) {
       sum_->barriers++;
       [enc barrierAfterQueueStages:pending_after_ beforeStages:pending_before_ visibilityOptions:pending_vis_];
@@ -2547,6 +2580,11 @@ private:
       pending_vis_ = MTL4VisibilityOptionDevice;
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
+    if (kind_ != Kind::None) late_ready_ = false;
+    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ && !late_pass_ && queue_->late_fence) {
+      [render_ updateFence:queue_->late_fence afterEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
+      late_ready_ = true;
+    }
     if (kind_ == Kind::Render) [render_ endEncoding];
     if (tsprof_ && kind_ != Kind::None) {
       const Pipeline *ps = kind_ == Kind::Compute ? cmp_.pso : gfx_.pso;
@@ -2592,6 +2630,7 @@ private:
     queue_->device->commit_residency();
     id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
     g_enc_site[11]++;
+    late_ready_ = false;
     [enc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     [enc copyFromTexture:t sourceSlice:vol ? 0 : peek_slice_ sourceLevel:peek_level_ sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, vol ? std::max<NSUInteger>(1, t.depth >> peek_level_) / 2 : 0)
               sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr
@@ -2924,6 +2963,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->device = d;
   Q->mtl = q;
   Q->args = args;
+  Q->late_fence = [d->mtl newFence];
   if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
@@ -3028,8 +3068,8 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
     uint32_t e[6];
     for (int i = 0; i < 6; i++) e[i] = g_enc_start[i].exchange(0);
     BLOG("profile: encoders began: first of list %u, after an app barrier %u; with none: render->render %u, render->compute %u, "
-         "compute->render %u, compute->compute %u; lists continuing a compute encoder %u", e[0], e[1], e[2], e[3], e[4], e[5],
-         g_lists_continued.exchange(0));
+         "compute->render %u, compute->compute %u; lists continuing a compute encoder %u; late-vertex passes %u", e[0], e[1], e[2],
+         e[3], e[4], e[5], g_lists_continued.exchange(0), g_late_passes.exchange(0));
     BLOG("profile: lists ending in a render pass %u; next list's first pass on the same attachments, no clear, no barrier: %u; "
          "lists continuing a render pass %u", g_render_list_ends.exchange(0), g_render_merge_candidates.exchange(0),
          g_render_lists_continued.exchange(0));

@@ -52,7 +52,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 23 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 33 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
   2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
@@ -187,6 +187,7 @@ Flags (after `%command%` in Steam Launch Options):
 - Frame generation on its own queue / worker thread (`D3D12MTL_FG_QUEUE=1`): no gain on M1 (the interpolator,
   7.5 ms, slows to 14 ms when overlapping the game; 2026-11-30).
 - Faster fence wake-ups: the CPU sees a GPU fence ~0.1 ms after it is reached (18 waits a frame, ~4 % at most).
+- Late vertex stages (Mullion's idea, `D3D12MTL_LATE_VERTEX=1`, opt-in): ~6 passes a frame in E33, 22.40 vs 22.24 fps (noise).
 - DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
