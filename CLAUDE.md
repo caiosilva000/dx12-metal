@@ -139,6 +139,7 @@ Flags (after `%command%` in Steam Launch Options):
   - `backend.mm` (EI): `ei_stats` buffer/atomics gated behind `D3D12MTL_EI_STATS=1`; `ei_prepare` copies root args as 32-bit `uint` and skips `i >= n || bad`; unhoisted fallback now uses `fill_ei_params` (fixes OOB `Params` read); `hoist_ei_prepass()` reuses an open compute encoder before `begin_render_pass()`; skips redundant leading in-encoder barrier on newly opened compute encoders.
   - `backend.mm` (draw/submit): `zero_vb` bound once in `queue_create()` and stores static draw uniforms (`0/1/2` at +16/+32/+48), removing per-draw/EI uniform uploads; `rt_size()` called only when viewport/scissor dirty; root-arg/`FILL_U64` zeroing only clears padding; `zero_new_textures()` uses GPU-side `waitForEvent:` on the submit queue instead of blocking CPU.
   - `cmdlist.cpp` / `frontend.hpp`: skip pure read-only→read-only `ResourceBarrier` transitions (excluding `COMMON`); keep `gfx_`/`cmp_` root-arg vector capacity across `Reset()`; drop duplicate `memset` in `emit<T>()`.
+  - `dxgi.cpp`: `GetDisplayModeList1` filters out modes larger than the current desktop (`rcMonitor`), preventing games from picking unswitchable Retina modes (e.g. 3456×2234) when `WINE_MAC_RETINA=0`.
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**

@@ -115,10 +115,15 @@ public:
       return S_OK;
     }
     std::vector<DXGI_MODE_DESC1> list;
+    const LONG desk_w = info_.rcMonitor.right - info_.rcMonitor.left;
+    const LONG desk_h = info_.rcMonitor.bottom - info_.rcMonitor.top;
     DEVMODEW dm = {};
     dm.dmSize = sizeof(dm);
     for (DWORD i = 0; EnumDisplaySettingsExW(info_.szDevice, i, &dm, 0); i++) {
       if (dm.dmBitsPerPel && dm.dmBitsPerPel < 24) continue;
+      // Hide Retina/oversize modes above the current desktop (e.g. 3456x2234 when WINE_MAC_RETINA=0
+      // exposes a 1728x1117 desktop): Wine refuses to switch to them, yet games still resize backbuffers to 2x.
+      if (desk_w > 0 && desk_h > 0 && ((LONG)dm.dmPelsWidth > desk_w || (LONG)dm.dmPelsHeight > desk_h)) continue;
       DXGI_MODE_DESC1 m = {};
       m.Width = dm.dmPelsWidth;
       m.Height = dm.dmPelsHeight;
