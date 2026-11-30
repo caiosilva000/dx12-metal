@@ -78,6 +78,7 @@ public:
     }
     handle_ = a.swapchain;
     latency_event_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    D3D12MTL_LOG("swap chain init: %ux%u format %u buffers %u", desc_.Width, desc_.Height, (unsigned)desc_.Format, desc_.BufferCount);
     return make_buffers();
   }
 
@@ -121,6 +122,7 @@ public:
     fill_size();
     release_buffers();
     d3dmtl_swapchain_resize a = {handle_, desc_.Width, desc_.Height, layer_format(desc_.Format), 0};
+    D3D12MTL_LOG("swap chain ResizeBuffers: %ux%u format %u buffers %u", desc_.Width, desc_.Height, (unsigned)desc_.Format, desc_.BufferCount);
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a) != D3DMTL_OK) return E_FAIL;
     index_ = 0;
     return make_buffers();
@@ -221,6 +223,7 @@ public:
   HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE cs, UINT *support) override {
     if (!support) return E_POINTER;
     *support = color_space_ok(cs, desc_.Format) ? DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT : 0;
+    D3D12MTL_LOG("CheckColorSpaceSupport(%u) on format %u -> %#x", (unsigned)cs, (unsigned)desc_.Format, *support);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE cs) override {
