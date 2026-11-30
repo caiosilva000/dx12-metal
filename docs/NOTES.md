@@ -3099,3 +3099,13 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   Performance 22.9 fps (its upscaler ~12.6 ms), MetalFX Quality through DLSS 28.2 fps (render
   1156x748, MetalFX ~1.7 ms). In stills HLX FSR 4 at Performance looks sharper than MetalFX at Quality
   (ivy, dome bricks, flowers). Pictures: docs/img/cmp_hlx_fsr4_vs_metalfx_{crop,full}.jpg.
+- Why HLX FSR 4 costs ~12.6 ms even at Performance: the network runs at the output size (1728x1117,
+  ~1.9 MP), whatever the render size. HelixSR's BC-250 figure for 1080p (~2.1 MP) is 1.1 ms (Lite) /
+  2.1 ms (Full), so M1 is ~6-11x slower. Checked on our side (one launch each, dispatch profile):
+  typed-buffer offset fix off 12.7 ms (no change); bounds checks off for native-16-bit shaders only
+  (`D3D12MTL_NO_BOUNDS_NATIVE16=1`, measurement switch; with all bounds checks off E33 hit GPU errors
+  while loading) 12.4 ms (no change). The kernels' Metal pipelines get their full threadgroup sizes,
+  threadgroup memory <= 8 KB. Left: the hardware (BC-250: GDDR6 ~448 GB/s and double-rate packed FP16;
+  M1 Pro: ~200 GB/s and FP16 at about the FP32 rate) and the shader compiler's code, which we cannot
+  read without disassembling HelixSR's shaders (its license forbids it). Not a translation-layer cost
+  we could find.

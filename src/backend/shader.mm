@@ -514,7 +514,31 @@ bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std:
 using CompilerPtr = std::unique_ptr<IRCompiler, void (*)(IRCompiler *)>;
 
 // An MSC compiler set up the way every d3d12mtl shader is compiled.
-CompilerPtr new_compiler(Device *d, RootSignature *rs) {
+// SFI0 shader feature flags of a DXIL container (0 when absent).
+uint64_t dxil_sfi0(const void *ptr, uint64_t size) {
+  const uint8_t *p = (const uint8_t *)ptr;
+  if (!p || size < 32 || memcmp(p, "DXBC", 4)) return 0;
+  uint32_t parts;
+  memcpy(&parts, p + 28, 4);
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 16ull <= size && !memcmp(p + off, "SFI0", 4)) {
+      uint64_t f;
+      memcpy(&f, p + off + 8, 8);
+      return f;
+    }
+  }
+  return 0;
+}
+// D3D12MTL_NO_BOUNDS_NATIVE16=1 (measurement): no bounds checks in shaders that use native 16-bit
+// types (none of Expedition 33's; HelixSR's FSR 4 kernels all do).
+bool no_bounds_for(const void *dxil, size_t size) {
+  static const bool on = getenv("D3D12MTL_NO_BOUNDS_NATIVE16") && getenv("D3D12MTL_NO_BOUNDS_NATIVE16")[0] == '1';
+  return on && (dxil_sfi0(dxil, size) & 0x40000);
+}
+
+CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   CompilerPtr c(m.IRCompilerCreate(), m.IRCompilerDestroy);
@@ -541,7 +565,8 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs) {
       : (getenv("D3D12MTL_NO_BOUNDS_CHECK") ? 0u : (uint32_t)IRCompatibilityFlagBoundsCheck) |
         IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
         IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagSampleNanToZero;
-  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(compat | IRCompatibilityFlagForceTextureArray |
+  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)((no_bounds ? compat & ~(uint32_t)IRCompatibilityFlagBoundsCheck : compat) |
+                                                                    IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
   return c;
@@ -560,6 +585,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   if (!cache_dir().empty()) {
     std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
                        "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr) +
+                       (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
                        "|compat " + std::string(getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-") + "|stage " + std::to_string(want) + "|vin " +
                        std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
     // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
@@ -590,7 +616,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     }
   }
   struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
-  CompilerPtr c = new_compiler(d, rs);
+  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size));
 
   if (is_dxbc_sm5(dxil, size)) {
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
