@@ -1400,7 +1400,7 @@ private:
 
   bool pass_uav_ = false; // a draw of the open render pass used a shader that declares a UAV
   bool pass_drew_ = false; // the open render pass has a draw (its vertex stage does work)
-  // D3D12MTL_LATE_VERTEX (live; idea from Mullion's "late" passes, github.com/dttdrv/mullion): a render
+  // D3D12MTL_LATE_VERTEX (live, default 1 since 2026-11-30, 0 turns it off; idea from Mullion's "late" passes, github.com/dttdrv/mullion): a render
   // pass whose barrier only orders fragment work (the D3D12 barriers since the pass before name only
   // pixel-shader, render-target or depth consumers) lets its vertex stage start while the pass before
   // still shades fragments. Its fragments wait for all earlier work as usual (queue barrier, fragment
@@ -1411,7 +1411,7 @@ private:
   // 2 = no fence wait (measurement only). On M1 the GPU starts render passes in order, so a pass's
   // vertices cannot start before the pass before them began (which waited for everything): the
   // fence is what Metal's rules need, and tests/m4_latevertex passes even without it.
-  const int late_vertex_ = (int)live_value("D3D12MTL_LATE_VERTEX", 0);
+  const int late_vertex_ = (int)live_value("D3D12MTL_LATE_VERTEX", 1);
   bool late_ready_ = false;  // the encoder just ended was such a render pass and updated the fence
   bool late_pass_ = false;   // the open render pass started late
 

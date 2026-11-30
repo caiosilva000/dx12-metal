@@ -3138,3 +3138,4 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   across lists and barriers, render passes across lists, shader cache, fast math through DXC/MSC) or
   does not apply (serial compute encoders: Metal 4 has no dispatch type; parallel encoding: E33 is
   GPU-bound).
+- On by default since 2026-11-30 (the user's choice); `D3D12MTL_LATE_VERTEX=0` turns it off.

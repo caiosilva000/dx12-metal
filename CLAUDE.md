@@ -134,6 +134,9 @@ Flags (after `%command%` in Steam Launch Options):
 - Back-end mutexes and shared containers are never destroyed (exit races crashed games).
 - Pipelines compile on worker threads (`D3D12MTL_ASYNC_PSO`, default 1): Create*PipelineState waits up to
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
+- Late vertex stages (from Mullion, default on, `D3D12MTL_LATE_VERTEX=0` off): after a barrier that only orders pixel work, a render
+  pass's vertex stage waits on a fence the pass before updates after its own vertex stage, not on all work (~6 passes a frame in E33,
+  no measurable fps change, 0 GPU errors).
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
 - DLSS frame generation (default with DLSS, `-dxm-no-dlssg`): Streamline's `sl.dlss_g` evaluates NGX feature 11 in our
@@ -187,7 +190,6 @@ Flags (after `%command%` in Steam Launch Options):
 - Frame generation on its own queue / worker thread (`D3D12MTL_FG_QUEUE=1`): no gain on M1 (the interpolator,
   7.5 ms, slows to 14 ms when overlapping the game; 2026-11-30).
 - Faster fence wake-ups: the CPU sees a GPU fence ~0.1 ms after it is reached (18 waits a frame, ~4 % at most).
-- Late vertex stages (Mullion's idea, `D3D12MTL_LATE_VERTEX=1`, opt-in): ~6 passes a frame in E33, 22.40 vs 22.24 fps (noise).
 - DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
