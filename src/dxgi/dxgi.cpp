@@ -310,9 +310,10 @@ public:
     if (!info || node) return E_INVALIDARG;
     memset(info, 0, sizeof(*info));
     if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
-      // Engines size texture pools from this and back off as CurrentUsage nears it. Unified
-      // memory is shared with the game's own RAM, so a third of Metal's recommended working set
-      // (D3D12MTL_VRAM_MB overrides) instead of all of it.
+      // Engines back off as CurrentUsage nears the budget. Unified memory is shared with the game's
+      // own RAM: the budget is what is left of D3D12MTL_RAM_PERCENT of the Mac's RAM after the
+      // process's other memory. (Texture pools are sized from DedicatedVideoMemory, a third of
+      // Metal's recommended working set, D3D12MTL_VRAM_MB overrides.)
       d3dmtl_device_create now = {};
       auto fn = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
       uint64_t b = budget();
@@ -328,7 +329,14 @@ public:
           uint64_t limit = now.total_memory / 100 * pct;
           uint64_t other = now.process_footprint > now.current_allocated ? now.process_footprint - now.current_allocated : 0;
           uint64_t room = limit > other ? limit - other : 0;
-          b = std::min(b, std::max<uint64_t>(room, 1ull << 30));
+          // The budget is that room, not capped at the static figure above: Unreal's residency
+          // manager evicts and then waits for the GPU at every submit while CurrentUsage is over
+          // the budget, and our Evict does not lower the usage. Expedition 33 used 5.3 GB with a
+          // 4 GB budget: 15 GPU waits a frame on its submission thread, 25 fps; with the room as
+          // the budget, 36 fps. D3D12MTL_STATIC_BUDGET=1 keeps the old cap.
+          char sb[4];
+          const bool capped = GetEnvironmentVariableA("D3D12MTL_STATIC_BUDGET", sb, sizeof(sb)) && sb[0] == '1';
+          b = capped ? std::min(b, std::max<uint64_t>(room, 1ull << 30)) : std::max<uint64_t>(room, 1ull << 30);
         }
       }
       info->Budget = b;

@@ -3210,6 +3210,57 @@ void take(double *avg_us, double *worst_us, uint64_t *n) {
 } // namespace wake_prof
 
 
+
+// Timeline trace (live D3D12MTL_TRACE=<seconds>, needs D3D12MTL_TRACE_FILE): records CPU submits and
+// commits, GPU command buffer times, CPU fence waits and queue signals, then writes them as text
+// lines "<kind> <t> ..." (seconds, CACurrentMediaTime clock) for offline analysis.
+namespace trace {
+std::mutex &lock = *new std::mutex;
+std::vector<std::string> &lines = *new std::vector<std::string>;
+std::atomic<double> until{0};
+std::atomic<bool> on{false};
+double checked = 0;
+void poll() {
+  const double now = CACurrentMediaTime();
+  if (now - checked < 0.5) return;
+  checked = now;
+  static const char *path = getenv("D3D12MTL_TRACE_FILE");
+  if (!path) return;
+  const double secs = live_value("D3D12MTL_TRACE", 0);
+  static double armed_secs = 0;
+  if (secs > 0 && armed_secs == 0 && !on) {
+    armed_secs = secs;
+    until = now + secs;
+    on = true;
+    BLOG("trace: recording %.1f s", secs);
+  }
+  if (secs == 0) armed_secs = 0;
+  if (on && now > until) {
+    on = false;
+    std::lock_guard<std::mutex> g(lock);
+    FILE *f = fopen(path, "w");
+    if (f) {
+      for (auto &l : lines) fprintf(f, "%s\n", l.c_str());
+      fclose(f);
+    }
+    BLOG("trace: %zu events written to %s", lines.size(), path);
+    lines.clear();
+  }
+}
+void add(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void add(const char *fmt, ...) {
+  if (!on) return;
+  char b[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b, sizeof(b), fmt, ap);
+  va_end(ap);
+  std::lock_guard<std::mutex> g(lock);
+  if (lines.size() < 2000000) lines.push_back(b);
+}
+uint64_t tid() { uint64_t t; pthread_threadid_np(nullptr, &t); return t; }
+} // namespace trace
+
 // Pass profile aggregation: GPU time between consecutive timestamps of a command buffer, by the
 // label of the encoder that ended at the later one. Reported by pass_profile_report().
 std::mutex &g_pp_lock = *new std::mutex;
@@ -3262,11 +3313,13 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     g_hud_encoders += sum->encoders;
   }
   const double committed = CACurrentMediaTime(); // the same clock as the feedback's GPU times
-  q->commits_issued++;
+  const uint64_t commit_id = ++q->commits_issued;
+  trace::add("C %.6f %p %llu %.6f %llu", committed, (void *)q, (unsigned long long)commit_id, encode_start, (unsigned long long)trace::tid());
   std::vector<uint32_t> ts_idx;
   ts_idx.swap(t_ts_pending);
   [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
     q->commits_done++;
+    trace::add("G %.6f %p %llu %.6f", fb.GPUStartTime, (void *)q, (unsigned long long)commit_id, fb.GPUEndTime);
     if (ts_idx.size() >= 2 && q->ts_heap) pass_profile_add(q, ts_idx);
     if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0)
       g_hud_gpu_us += (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e6);
@@ -3480,6 +3533,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   std::lock_guard<std::mutex> g(q->lock);
   struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
   t_encode_start = timer.t0;
+  trace::poll();
+  trace::add("S %.6f %p %u %llu", timer.t0, (void *)q, a->count, (unsigned long long)trace::tid());
   q->throttle();
   id<MTL4CommandAllocator> alloc = q->acquire_allocator();
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
@@ -3600,6 +3655,8 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
   std::lock_guard<std::mutex> g(q->lock);
   note_sync(q, a->event, a->value, false);
   if (profile_on()) wake_prof::note_signal(a->event, a->value, q);
+  trace::add("Q %.6f %p %llx %llu %llu", CACurrentMediaTime(), (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
+             (unsigned long long)q->commits_issued.load());
   if (nanite_mgr()) {
     struct Priv { id<MTLSharedEvent> ev; uint64_t n; std::atomic<int> inflight{0}; };
     static std::map<Queue *, Priv> &privs = *new std::map<Queue *, Priv>;
@@ -3916,9 +3973,14 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
       }
     return D3DMTL_OK;
   }
-  const bool blocked = profile_on() && e.signaledValue < a->value;
+  const bool blocked = (profile_on() || trace::on) && e.signaledValue < a->value;
+  const double w0 = CACurrentMediaTime();
   const bool ok = [e waitUntilSignaledValue:a->value timeoutMS:timeout];
-  if (ok && blocked) wake_prof::note_wake(a->event, a->value, CACurrentMediaTime());
+  if (ok && blocked) {
+    const double w1 = CACurrentMediaTime();
+    wake_prof::note_wake(a->event, a->value, w1);
+    trace::add("W %.6f %llx %llu %.6f %llu", w0, (unsigned long long)a->event, (unsigned long long)a->value, w1, (unsigned long long)trace::tid());
+  }
   return ok ? D3DMTL_OK : D3DMTL_E_TIMEOUT;
 }
 

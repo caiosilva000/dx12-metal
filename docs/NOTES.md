@@ -2951,3 +2951,25 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   (x2), base pass 2.7, ReflectionTemporalReprojection 2.3, MetalFX upscale 1.7, the batched indirect
   dispatch run 1.7 (was 7.7), Lumen scene lighting 0.8, Nanite RasterBinBuild 0.8, FILL_U64 alone
   0.6 ms in 12 encoders. Flat: no single pass left worth a large fix on our side.
+
+## 2026-11-30: the memory budget made Unreal wait for the GPU at every submit (+44 %)
+- Timeline trace (`D3D12MTL_TRACE_FILE` + live `D3D12MTL_TRACE=<s>`: CPU submits/commits, GPU command
+  buffer times, CPU fence waits, queue signals; `gaps.py`/`tl.py` in the scratchpad): 68 % of submits came
+  within 0.3 ms of a fence wait returning, each wait for the newest submitted value: Unreal submitted,
+  waited for that work to finish, then submitted the next (~15-20 times a frame). Idle split before the
+  fix (12 ms/frame): commit -> GPU start on an idle GPU 3.5 ms (~190 us each, 18 a frame), game CPU
+  3.4, encoding 1.8, queued start 1.6, wake-ups 1.5.
+- Who waited (new D3D12MTL_PROFILE line "fence waits asked by thread", Unreal's thread names):
+  RHISubmissionThread, ~1900 in 5 s. Cvars tried, one launch each: low latency off, GPUTimeFromTimestamps=0,
+  AllowPayloadMerge=1, OneFrameThreadLag/GTSyncType/MaximumFrameLatency: no change;
+  InsertOuterOcclusionQuery=0 +0.6 %; RHIThread.Enable=0 did not start. **D3D12.ResidencyManagement=0:
+  25.2 -> 36.3 fps.**
+- Cause: QueryVideoMemoryInfo's Budget was capped at a third of Metal's recommended working set
+  (~4 GB) while E33 uses 5.3 GB, so Unreal's residency manager evicted and waited for the GPU at every
+  submit (our Evict does not lower CurrentUsage). Now the budget is the room left of
+  D3D12MTL_RAM_PERCENT (80 %) of the Mac's RAM after the process's other memory (D3D12MTL_STATIC_BUDGET=1:
+  old cap). DedicatedVideoMemory (texture pool sizing) unchanged. E33: **36.1 fps** (was 25.2),
+  memory unchanged (5.3 GB Metal, 9.9 GB footprint); with DLSS-G **30.5 real (~61 shown)**, was 22.0.
+- Also measured: the audio mixer thread runs at ~97 % of a core under FEX (not on the GPU path).
+- Metal commit -> start latency on an idle GPU (kick.mm bench): 550-850 us cold; parking the queue on
+  an event the CPU signals after the commit saves only ~25 %. Not pursued.

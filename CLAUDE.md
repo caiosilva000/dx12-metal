@@ -121,6 +121,8 @@ Flags (after `%command%` in Steam Launch Options):
   NGX parameters: MSVC vtable order (overloads reversed) and old `"#\xNN"` names. UE's plugin sends
   output-size motion vectors (`D3DMTL_MFX_DISPLAY_RES_MV` → `outputResolutionMotionVectorsEnabled`).
   `NGX_METALFX_TRACE=1` logs every parameter access to `<game log>.ngx`.
+- Memory budget (QueryVideoMemoryInfo): the room left of 80 % of RAM after the process's other memory. A
+  budget below CurrentUsage makes Unreal's residency manager wait for the GPU at every submit (was −30 %).
 - HDR: DXGI output reports HDR10 when the screen has EDR headroom; `SetColorSpace1` sets the
   CAMetalLayer colour space + EDR. Sound is already CoreAudio (`winecoreaudio.drv`).
 - Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).
@@ -139,7 +141,8 @@ Flags (after `%command%` in Steam Launch Options):
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**
-  19.3 → 25.2 fps after batching indirect dispatch pre-passes; with DLSS-G 17.9 → 22.0 real (~44 shown).
+  19.3 → 25.2 fps after batching indirect dispatch pre-passes → **36.1 fps** after the memory budget fix;
+  with DLSS-G 17.9 → 22.0 → **30.5 real (~61 shown)**.
   GPU ~25.5 ms of encoders a frame, flat (pass profile); idle ~20 %, mostly the game's CPU work.
 - **Light views:** 35–40 fps. **Busy greenhouse view:** ~13 fps, GPU-bound on geometry (Nanite
   fallback meshes).

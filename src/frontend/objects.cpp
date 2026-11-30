@@ -351,7 +351,41 @@ static void note_fence_wait(UINT64 asked) {
 }
 #endif
 
+#ifdef _WIN32
+// D3D12MTL_PROFILE=1: which threads ask to wait for fences not yet reached (by Unreal's thread
+// names), logged every 5 s.
+static void note_waiter_thread(bool with_event) {
+  static const bool on = [] { char v[4]; return GetEnvironmentVariableA("D3D12MTL_PROFILE", v, sizeof(v)) && v[0] == '1'; }();
+  if (!on) return;
+  static std::mutex m;
+  static std::map<DWORD, std::pair<std::string, uint64_t>> counts;
+  static ULONGLONG last = GetTickCount64();
+  std::lock_guard<std::mutex> g(m);
+  auto &e = counts[GetCurrentThreadId()];
+  if (e.first.empty()) {
+    PWSTR desc = nullptr;
+    char name[128] = "?";
+    if (SUCCEEDED(GetThreadDescription(GetCurrentThread(), &desc)) && desc) {
+      WideCharToMultiByte(CP_UTF8, 0, desc, -1, name, sizeof(name), nullptr, nullptr);
+      LocalFree(desc);
+    }
+    e.first = std::string(name) + (with_event ? " (event)" : " (blocking)");
+  }
+  e.second++;
+  if (GetTickCount64() - last > 5000) {
+    last = GetTickCount64();
+    std::string out;
+    for (auto &c : counts) out += c.second.first + " " + std::to_string(c.second.second) + "; ";
+    D3D12MTL_ERR("fence waits asked by thread (5 s): %s", out.c_str());
+    counts.clear();
+  }
+}
+#endif
+
 HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEvent) {
+#ifdef _WIN32
+  if (GetCompletedValue() < Value) note_waiter_thread(hEvent != nullptr);
+#endif
   if (!hEvent) return wait(Value, UINT64_MAX) ? S_OK : E_FAIL;
 #ifdef _WIN32
   // Games wait on a Win32 event: already-reached values set it at once, others go to the fence's
