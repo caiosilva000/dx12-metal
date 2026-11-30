@@ -143,7 +143,7 @@ Flags (after `%command%` in Steam Launch Options):
   - `present.mm`: `capture_guard()` snaps screen-sized borderless windows displaced below the menu bar back to the screen frame, refreshes Wine fullscreen levels, and enforces `layer.opaque=YES`, `contentsScale` matching `drawableSize/bounds`, `win.opaque=YES`, `win.hasShadow=NO` for Direct-to-Display.
   - `backend.mm` (defaults): enabled `D3D12MTL_FS_NOLOAD=1` (full-screen DontCare load) and `D3D12MTL_SKIP_MET_WAITS=1` (skip already-met GPU event waits); gated `hoist_ei_prepass` compute-encoder reuse behind `D3D12MTL_EI_REUSE_COMPUTE=0` so early chunk commits stay immediate.
   - `ffx_metalfx/upscaler.cpp` + `tools/steam-tool/run`: single-DLL SDK 1.1 games (e.g. Lies of P's `amd_fidelityfx_dx12.dll`) now keep MetalFX upscaling and forward FG + swap chain calls (`>= 0x20000`) to `<self>.orig` (AMD's own FSR FG) by default unless `-dxm-metalfx-fg` (`D3D12METAL_METALFX_FG=1`).
-  - `dxgi_common.hpp` / `swapchain.cpp` / `present.mm`: map `DXGI_FORMAT_R10G10B10A2_UNORM` to `MTLPixelFormatRGBA16Float` (115) for `CAMetalLayer` and auto-set `kCGColorSpaceITUR_2100_PQ` + EDR on 10-bit HDR10 swap chains (macOS requires `RGBA16Float` for proper PQ EDR decoding; fixes HDR10 hang and washed-out colors in Lies of P).
+  - `dxgi_common.hpp` / `present.mm`: map `DXGI_FORMAT_R10G10B10A2_UNORM` to `MTLPixelFormatRGBA16Float` (115) for `CAMetalLayer` (fixes HDR10 hang in Lies of P where macOS rejected `RGB10A2Unorm` 90) and attach `CAEDRMetadata` (1000 nits, scale 100) only when `SetColorSpace1(HDR10)` is called (10-bit SDR stays sRGB).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**

@@ -265,17 +265,6 @@ uint32_t adapter_info(d3dmtl_device_create *a) {
   return D3DMTL_OK;
 }
 
-static bool mac_hdr_enabled() {
-  static const bool on = [] {
-    const char *e = getenv("D3D12MTL_HDR");
-    if (e && e[0] == '0') return false;
-    id main = [NSClassFromString(@"NSScreen") valueForKey:@"mainScreen"];
-    NSNumber *v = main ? [main valueForKey:@"maximumPotentialExtendedDynamicRangeColorComponentValue"] : nil;
-    return v && v.doubleValue > 1.0;
-  }();
-  return on;
-}
-
 static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
   CFStringRef name = cs == 12 /* RGB_FULL_G2084_NONE_P2020 */ ? kCGColorSpaceITUR_2100_PQ
                    : cs == 1 /* RGB_FULL_G10_NONE_P709 */    ? kCGColorSpaceExtendedLinearSRGB
@@ -336,10 +325,6 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   layer.drawableSize = CGSizeMake(a->width, a->height);
   if (a->width && layer.bounds.size.width > 0) layer.contentsScale = (CGFloat)a->width / layer.bounds.size.width;
   layer.maximumDrawableCount = 3;
-  // 10-bit BGR10A2 swap chains on HDR displays carry HDR10 PQ even if a wrapper (e.g. AMD FSR FG)
-  // does not forward SetColorSpace1 to our swap chain.
-  if ((MTLPixelFormat)a->layer_format == MTLPixelFormatBGR10A2Unorm && mac_hdr_enabled())
-    apply_layer_colorspace(layer, 12);
 
   auto *S = new SwapChain;
   S->device = d;
@@ -384,12 +369,6 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
     if (!pso) { BERR("%s", error.c_str()); return D3DMTL_E_FAIL; }
     S->pso = pso;
     S->layer.pixelFormat = (MTLPixelFormat)a->layer_format;
-    if (!a->color_space) {
-      if ((MTLPixelFormat)a->layer_format == MTLPixelFormatBGR10A2Unorm && mac_hdr_enabled())
-        apply_layer_colorspace(S->layer, 12);
-      else if ((MTLPixelFormat)a->layer_format == MTLPixelFormatBGRA8Unorm && S->layer.wantsExtendedDynamicRangeContent)
-        apply_layer_colorspace(S->layer, 0);
-    }
   }
   if (a->color_space) {
     // DXGI colour spaces on the layer: HDR10 (ST.2084 PQ, BT.2020) and scRGB (linear, extended
