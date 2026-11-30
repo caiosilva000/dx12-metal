@@ -2331,8 +2331,9 @@ private:
     sc.exposureTexture = auto_exposure ? nil : exposure;
     sc.inputContentWidth = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
     sc.inputContentHeight = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
-    sc.jitterOffsetX = c->jitter_x;
-    sc.jitterOffsetY = c->jitter_y;
+    // D3D12MTL_MFX_JX / _JY (live, measurement): per-axis jitter sign or scale
+    sc.jitterOffsetX = c->jitter_x * (float)live_value("D3D12MTL_MFX_JX", 1.0);
+    sc.jitterOffsetY = c->jitter_y * (float)live_value("D3D12MTL_MFX_JY", 1.0);
     sc.motionVectorScaleX = c->mv_scale_x;
     sc.motionVectorScaleY = c->mv_scale_y;
     sc.preExposure = c->pre_exposure > 0 ? c->pre_exposure : 1.0f;

@@ -3159,3 +3159,21 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
     34.0 after activation.
   Neither reproduced the user's case, where Wine did not recapture; the guard now covers it and its
   log lines will say which condition failed if it happens again.
+
+## 2026-11-30: MetalFX picture vs TSR and FSR 3 (the user finds MetalFX blurry and blocky)
+- Scratchpad was wiped; scripts rebuilt (`e33shot.sh`: per live variant, two full screenshots 0.2 s apart;
+  `ppmstat`: Laplacian-variance sharpness and frame-to-frame shimmer over the centre 60 %).
+- Per-axis jitter (`D3D12MTL_MFX_JX` / `_JY`, live, measurement): base 1900, X flipped 1969, Y flipped 1970
+  (the character sways, so +-5 % is noise). Nothing wrong with the axes; the overall sign was settled before.
+- E33's quality mode 6 is not the same size for each upscaler: DLSS mode 6 renders 864x559 (50 %), FFX
+  mode 6 renders 576x373 (33 %). Standing in the greenhouse, tool cvars:
+  | upscaler | input | fps |
+  |---|---|---|
+  | MetalFX via DLSS | 864x559 | 31.5 |
+  | TSR | (mode 6) | 23.5 |
+  | FSR 3.1 (game's own AMD DLL) | 576x373 | 37.5 |
+  | MetalFX via our FFX DLL | 576x373 | 38.3 |
+  At the same 576x373 input MetalFX and FSR 3.1 cost the same; pictures are close: FSR 3.1 keeps a little more
+  hair and leaf detail, MetalFX is a little softer on foliage. TSR is the cleanest on noisy shading (the
+  suit's grain) but costs ~8 fps. No input bug found (jitter, motion scale/sign, depth, exposure all as
+  documented); the grain on materials is stochastic shading that MetalFX does not denoise.
