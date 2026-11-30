@@ -2997,3 +2997,21 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   the top 25 passes), so it could not gain fps. The README's GI picture keeps SSGI and Lumen only.
 - What it taught stays here: kernel writes from our own MSL to the game's UAV textures were lost
   (we wrote our own textures and blitted them in); the history above keeps the details.
+
+## 2026-11-30: the "slow state", Protium 0.6.1, tile load/store ceilings
+- Some sessions ran at ~31 fps instead of 36.5, with the same picture (screenshots identical), the GPU
+  at its top performance state P6 in both (new IOReport reader `gpufreq` in the scratchpad: GPU Stats /
+  GPU Performance States, no root) and the same replay CPU time. In the slow state the GPU work itself
+  took ~10 % longer and idle rose 1.1 -> 5.6 ms a frame (long gaps before already-queued command
+  buffers). It came and went within a session.
+- Present on its own queue (`D3D12MTL_PRESENT_QUEUE=1`, live; the game queue waits only for the
+  present before last): fast state 36.26 vs 36.24, slow state 30.78 vs 30.00. Kept, off by default.
+- Runtime rebuilt from **Protium 0.6.1** (was 0.4.1; downloaded with the user's OK, SHA-256 and
+  notarization checked; the old app and runtime are kept as Protium-0.4.1.app and
+  runtime-d3d12mtl-0.4.1). Its wineserver now runs ahead of a game's threads when all cores are busy.
+  E33 on it: 32 windows over ~13 min all 36.0-36.7 fps, no slow state. x64 tests 12/12.
+- Tile ceilings (`D3D12MTL_TILE_TEST`, live, wrong picture, measurement only), fast state: stencil
+  or depth not stored 31.5 (slower!), nothing stored 31.5, **nothing loaded 52.9**, both 40.3 (base
+  36.5). Loading attachments is the expensive part on M1; stores are not.
+- Codecs: our runtime is Protium's (same GStreamer/FFmpeg 4.3 set: H.264, HEVC, VP8/VP9, WMV...).
+  AV1 is missing in Protium too (its PARITY.md: the dav1d wrapper did not build).

@@ -110,6 +110,13 @@ struct SwapChain {
   dispatch_semaphore_t fg_backlog = nil;
   std::atomic<uint64_t> fg_jobs_done{0};
   double fg_wait_backlog = 0; // game thread seconds waiting for the worker (profile)
+  // D3D12MTL_PRESENT_QUEUE (live): normal presents on their own queue. It waits (event) for the game
+  // queue's work, then for the drawable, so the game queue never waits for the display. The game
+  // queue in turn waits for the present before last (the back buffer it will draw into next).
+  id<MTL4CommandQueue> pq;
+  id<MTLSharedEvent> pq_ev;
+  uint64_t pq_val = 0, pq_prev_done = 0;
+  std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
   int fg_ring_slot = 0, fg_ring_prev = -1;
 };
 
@@ -322,8 +329,9 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
 uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->handle);
   if (!S) return D3DMTL_OK;
-  if (S->probe && S->probe_queue) {
-    [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
+  if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000]; // presents still on their queue
+  if (S->probe && (S->probe_queue || S->pq)) {
+    if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
     const uint8_t *px = (const uint8_t *)S->probe.contents;
     fprintf(stderr, "d3d12mtl present probe: drawable pixel (4,4) of the last frame = B%u G%u R%u A%u\n", px[0], px[1],
             px[2], px[3]);
@@ -1126,7 +1134,22 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
 
   std::lock_guard<std::mutex> g(q->lock);
   q->device->commit_residency();
-  id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+  const bool own_pq = live_value("D3D12MTL_PRESENT_QUEUE", 0) != 0;
+  if (own_pq && !S->pq) {
+    S->pq = [q->device->mtl newMTL4CommandQueue];
+    [S->pq addResidencySet:q->device->residency];
+    S->pq_ev = [q->device->mtl newSharedEvent];
+    BLOG("present: on its own queue (D3D12MTL_PRESENT_QUEUE)");
+  }
+  id<MTL4CommandAllocator> alloc = nil;
+  if (own_pq) {
+    const uint64_t done = S->pq_ev.signaledValue;
+    for (auto &a : S->pq_allocs)
+      if (a.second <= done) { [a.first reset]; a.second = UINT64_MAX; alloc = a.first; break; }
+    if (!alloc) { alloc = [q->device->mtl newCommandAllocator]; S->pq_allocs.push_back({alloc, UINT64_MAX}); }
+  } else {
+    alloc = q->acquire_allocator();
+  }
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
   // Drawables are not in the device residency set; CAMetalLayer keeps its own (macOS 26+),
@@ -1182,19 +1205,43 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   [cb endCommandBuffer];
 
   const double tw0 = CACurrentMediaTime();
-  [q->mtl waitForDrawable:drawable];
-  id<MTL4CommandBuffer> cbs[] = {cb};
-  [q->mtl commit:cbs count:1 options:commit_options(q)];
-  trace_present(q, tw0, CACurrentMediaTime()); // the present's command buffer is the one just committed
-  [q->mtl signalDrawable:drawable];
-  [drawable present];
-  q->submits++;
-  [q->mtl signalEvent:q->timeline value:q->submits];
-  q->allocators.push_back({alloc, q->submits});
+  if (own_pq) {
+    // the present queue: after everything the game queue has been given, then the drawable
+    [S->pq waitForEvent:q->timeline value:q->submits];
+    [S->pq waitForDrawable:drawable];
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [S->pq commit:cbs count:1];
+    trace_present(q, tw0, CACurrentMediaTime());
+    [S->pq signalDrawable:drawable];
+    [drawable present];
+    [S->pq signalEvent:S->pq_ev value:++S->pq_val];
+    for (auto &a : S->pq_allocs)
+      if (a.first == alloc) a.second = S->pq_val;
+    // The game queue goes on, but not into the back buffer of the present before this one until
+    // that present has read it (with two buffers, the next frame draws into it).
+    if (S->pq_prev_done) [q->mtl waitForEvent:S->pq_ev value:S->pq_prev_done];
+    S->pq_prev_done = S->pq_val;
+  } else {
+    [q->mtl waitForDrawable:drawable];
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [q->mtl commit:cbs count:1 options:commit_options(q)];
+    trace_present(q, tw0, CACurrentMediaTime()); // the present's command buffer is the one just committed
+    [q->mtl signalDrawable:drawable];
+    [drawable present];
+    q->submits++;
+    [q->mtl signalEvent:q->timeline value:q->submits];
+    q->allocators.push_back({alloc, q->submits});
+    S->pq_prev_done = 0;
+  }
   S->probe_queue = q;
   S->probe_done_at = q->submits;
+  if (own_pq) {
+    S->probe_queue = nullptr; // (the probe is read after the present queue's event below)
+    if (S->probe) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000];
+  }
   if (shot) {
-    [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
+    if (own_pq) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:5000];
+    else [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
     write_screenshot(shot_dir, S->presents + 1, shot, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, shot_bpr,
                      full_shot ? 1 : 4);
     S->device->remove(shot);

@@ -1472,6 +1472,24 @@ private:
       }
       any = true;
     }
+    // D3D12MTL_TILE_TEST (live, measurement only, wrong picture): 1 = stencil not stored, 2 = depth
+    // and stencil not stored, 3 = nothing stored, 4 = nothing loaded (unless cleared), 5 = 3 + 4.
+    // Shows what tile loads and stores cost at most.
+    if (tile_test_) {
+      const MTLStoreAction dc = MTLStoreActionDontCare;
+      if (tile_test_ == 1 || tile_test_ == 2 || tile_test_ == 3 || tile_test_ == 5) pass.stencilAttachment.storeAction = dc;
+      if (tile_test_ == 2 || tile_test_ == 3 || tile_test_ == 5) pass.depthAttachment.storeAction = dc;
+      for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) {
+        if (!pass.colorAttachments[i].texture) continue;
+        if (tile_test_ == 3 || tile_test_ == 5) pass.colorAttachments[i].storeAction = dc;
+        if ((tile_test_ == 4 || tile_test_ == 5) && pass.colorAttachments[i].loadAction == MTLLoadActionLoad)
+          pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+      }
+      if (tile_test_ == 4 || tile_test_ == 5) {
+        if (pass.depthAttachment.loadAction == MTLLoadActionLoad) pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+        if (pass.stencilAttachment.loadAction == MTLLoadActionLoad) pass.stencilAttachment.loadAction = MTLLoadActionDontCare;
+      }
+    }
     // Layered views (SV_RenderTargetArrayIndex from the vertex shader): all their slices.
     uint32_t layers = 1;
     for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
@@ -1776,6 +1794,7 @@ private:
   const d3dmtl_cmd_execute_indirect *hoist_first_ = nullptr; // an indirect draw that begins its pass
   const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
+  const int tile_test_ = (int)live_value("D3D12MTL_TILE_TEST", 0);
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
     hoisted_c_.clear();

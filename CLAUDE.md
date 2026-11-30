@@ -54,7 +54,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 ## Build and test
 - `make && make test`: native macOS lib plus 23 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
-  `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime).
+  `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
+  2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx`
   (the DLSS → MetalFX core and the signature filter; x86-64 only), `m4_ffx_fg` and `m4_nvapi`.
 - `make -f wine.mk test`: the arm64 Windows variant.
