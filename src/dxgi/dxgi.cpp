@@ -89,10 +89,10 @@ public:
     bool hdr = edr_headroom_x100() > 100;
     d->BitsPerColor = hdr ? 10 : 8;
     d->ColorSpace = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    if (hdr) { // Display P3 primaries, D65
-      d->RedPrimary[0] = 0.680f; d->RedPrimary[1] = 0.320f;
-      d->GreenPrimary[0] = 0.265f; d->GreenPrimary[1] = 0.690f;
-      d->BluePrimary[0] = 0.150f; d->BluePrimary[1] = 0.060f;
+    if (hdr) { // ITU-R BT.2020 primaries, D65 (matches G2084_NONE_P2020 so UE4/UE5 HDRGetMetaData selects Rec2020_D65)
+      d->RedPrimary[0] = 0.708f; d->RedPrimary[1] = 0.292f;
+      d->GreenPrimary[0] = 0.170f; d->GreenPrimary[1] = 0.797f;
+      d->BluePrimary[0] = 0.131f; d->BluePrimary[1] = 0.046f;
     } else { // sRGB primaries, D65
       d->RedPrimary[0] = 0.64f; d->RedPrimary[1] = 0.33f;
       d->GreenPrimary[0] = 0.30f; d->GreenPrimary[1] = 0.60f;
@@ -214,7 +214,9 @@ public:
   WINBOOL STDMETHODCALLTYPE SupportsOverlays() override { return FALSE; }
   HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override {
     if (!flags) return E_INVALIDARG;
-    *flags = 0;
+    *flags = DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_FULLSCREEN |
+             DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_WINDOWED |
+             DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_CURSOR_STRETCHED;
     return S_OK;
   }
 

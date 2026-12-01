@@ -62,6 +62,21 @@ NSString *const kPresentSource = @
 "fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
 "  return src.read(uint2(in.pos.xy));\n"
 "}\n"
+"fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
+"  float4 s = src.read(uint2(in.pos.xy));\n"
+"  float3 pq = clamp(s.rgb, 0.0f, 1.0f);\n"
+"  float3 p = pow(pq, float3(32.0f / 2523.0f));\n"
+"  float3 num = max(p - (3424.0f / 4096.0f), 0.0f);\n"
+"  float3 den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);\n"
+"  float3 nits = 10000.0f * pow(num / den, float3(16384.0f / 2610.0f));\n"
+"  float3 c2020 = nits * (1.0f / 203.0f);\n"
+"  float3 c709 = float3(\n"
+"       1.6604910f * c2020.r - 0.5876411f * c2020.g - 0.0728499f * c2020.b,\n"
+"      -0.1245505f * c2020.r + 1.1328999f * c2020.g - 0.0083494f * c2020.b,\n"
+"      -0.0181508f * c2020.r - 0.1005789f * c2020.g + 1.1187297f * c2020.b);\n"
+"  c709 = select(c709, float3(0.0f), !isfinite(c709));\n"
+"  return float4(clamp(c709, -2.0f, 16.0f), 1.0f);\n"
+"}\n"
 "struct OsdV { float4 pos [[position]]; float2 uv; };\n"
 "vertex OsdV present_osd_vs(uint vid [[vertex_id]]) {\n"
 "  float2 uv = float2((vid << 1) & 2, vid & 2);\n"
@@ -105,9 +120,7 @@ NSString *const kPresentSource = @
 "  if (gx >= 0 && gy >= 0 && gy < 6) {\n"
 "    int ci = gx / 6, cc = gx % 6;\n"
 "    if (cc < 5 && ci < 14) {\n"
-"      const constant char *s = P.mode >= 3 ? \"FG: ANR 3X    \" :\n"
-"                               P.mode >= 1 ? \"FG: ANR 2X    \" :\n"
-"                                             \"FG: OFF 1X    \";\n"
+"      const constant char *s = P.mode >= 3 ? \"FG: ANR 3X    \" : \"FG: ANR 2X    \";\n"
 "      uint g = glyph56(uint(uchar(s[ci])));\n"
 "      if ((g >> uint((5 - gy) * 5 + (4 - cc))) & 1u) { col = float3(0.97, 0.99, 1.0); a = 0.98 * edge; }\n"
 "    }\n"
@@ -174,15 +187,59 @@ void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFo
 
 namespace {
 
-id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, std::string &error) {
+std::atomic<bool> g_app_active{true};
+std::atomic<bool> g_win_minimized{false};
+std::atomic<double> g_app_fg_resume_at{0.0};
+
+void ensure_app_lifecycle_observers() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (!nc) return;
+    NSOperationQueue *mq = [NSOperationQueue mainQueue];
+    auto on_resign = ^(NSNotification *) {
+      g_app_active.store(false, std::memory_order_release);
+      g_app_fg_resume_at.store(CACurrentMediaTime() + 0.65, std::memory_order_release);
+    };
+    auto on_active = ^(NSNotification *) {
+      g_app_active.store(true, std::memory_order_release);
+      g_win_minimized.store(false, std::memory_order_release);
+      g_app_fg_resume_at.store(CACurrentMediaTime() + 0.65, std::memory_order_release);
+    };
+    [nc addObserverForName:@"NSApplicationWillResignActiveNotification" object:nil queue:mq usingBlock:on_resign];
+    [nc addObserverForName:@"NSApplicationDidResignActiveNotification" object:nil queue:mq usingBlock:on_resign];
+    [nc addObserverForName:@"NSApplicationWillBecomeActiveNotification" object:nil queue:mq usingBlock:on_active];
+    [nc addObserverForName:@"NSApplicationDidBecomeActiveNotification" object:nil queue:mq usingBlock:on_active];
+    [nc addObserverForName:@"NSWindowWillMiniaturizeNotification" object:nil queue:mq usingBlock:^(NSNotification *) {
+      g_win_minimized.store(true, std::memory_order_release);
+      g_app_fg_resume_at.store(CACurrentMediaTime() + 0.65, std::memory_order_release);
+    }];
+    [nc addObserverForName:@"NSWindowDidDeminiaturizeNotification" object:nil queue:mq usingBlock:^(NSNotification *) {
+      g_win_minimized.store(false, std::memory_order_release);
+      g_app_fg_resume_at.store(CACurrentMediaTime() + 0.65, std::memory_order_release);
+    }];
+  });
+}
+
+bool screen_supports_edr() {
+  if (const char *e = getenv("D3D12MTL_HDR"); e && e[0] == '0') return false;
+  if (Class screen = NSClassFromString(@"NSScreen")) {
+    id main = [screen valueForKey:@"mainScreen"];
+    NSNumber *v = main ? [main valueForKey:@"maximumPotentialExtendedDynamicRangeColorComponentValue"] : nil;
+    if (v && v.doubleValue > 1.01) return true;
+  }
+  return false;
+}
+
+id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, bool pq_edr, std::string &error) {
   static std::mutex &lock = *new std::mutex;
-  struct Entry { const void *dev; MTLPixelFormat fmt; id<MTLRenderPipelineState> pso; };
+  struct Entry { const void *dev; MTLPixelFormat fmt; bool pq_edr; id<MTLRenderPipelineState> pso; };
   static auto &cache = *new std::vector<Entry>;
   const void *dev_key = (__bridge const void *)d->mtl;
   {
     std::lock_guard<std::mutex> g(lock);
     for (const auto &e : cache)
-      if (e.dev == dev_key && e.fmt == fmt) return e.pso;
+      if (e.dev == dev_key && e.fmt == fmt && e.pq_edr == pq_edr) return e.pso;
   }
   NSError *err = nil;
   MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
@@ -192,7 +249,7 @@ id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, std::strin
   MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new];
   vf.library = lib; vf.name = @"present_vs";
   MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
-  ff.library = lib; ff.name = @"present_fs";
+  ff.library = lib; ff.name = pq_edr ? @"present_pq_edr_fs" : @"present_fs";
   MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
   rpd.vertexFunctionDescriptor = vf;
   rpd.fragmentFunctionDescriptor = ff;
@@ -202,7 +259,7 @@ id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, std::strin
   {
     std::lock_guard<std::mutex> g(lock);
     if (cache.size() >= 16) cache.erase(cache.begin());
-    cache.push_back({dev_key, fmt, pso});
+    cache.push_back({dev_key, fmt, pq_edr, pso});
   }
   return pso;
 }
@@ -242,23 +299,63 @@ uint32_t adapter_info(d3dmtl_device_create *a) {
   return D3DMTL_OK;
 }
 
+bool present_app_active() {
+  return g_app_active.load(std::memory_order_acquire) && !g_win_minimized.load(std::memory_order_acquire);
+}
+
+bool present_fg_allowed() {
+  return present_app_active() && CACurrentMediaTime() >= g_app_fg_resume_at.load(std::memory_order_acquire);
+}
+
+bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src) {
+  if (!S || !src) return false;
+  const bool is_rgb10 = src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm;
+  if (!is_rgb10) return false;
+  if (S->color_space == 12) return true;
+  return S->edr_capable && S->color_space == 0 && hdr_scene_active();
+}
+
 static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
-  CFStringRef name = cs == 12 /* RGB_FULL_G2084_NONE_P2020 */ ? kCGColorSpaceITUR_2100_PQ
-                   : cs == 1 /* RGB_FULL_G10_NONE_P709 */    ? kCGColorSpaceExtendedLinearSRGB
-                                                              : kCGColorSpaceSRGB;
+  // Both scRGB (cs == 1) and decoded HDR10 PQ (cs == 12, decoded by present_pq_edr_fs into linear
+  // Extended sRGB nits/203.0) present through Apple's native kCGColorSpaceExtendedLinearSRGB EDR path.
+  // That guarantees 0.0 = pure 0-nit black and >1.0 = true XDR highlights in BOTH Composited and Direct modes.
+  const bool edr = (cs == 12 || cs == 1);
+  CFStringRef name = edr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB;
   CGColorSpaceRef space = CGColorSpaceCreateWithName(name);
   layer.colorspace = space;
   CGColorSpaceRelease(space);
-  layer.wantsExtendedDynamicRangeContent = cs == 12 || cs == 1;
-  if (cs == 12) {
-    layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.0005f maxLuminance:1000.0f opticalOutputScale:100.0f];
+  layer.wantsExtendedDynamicRangeContent = edr;
+  layer.EDRMetadata = nil;
+  BLOG("swap chain: colour space %u (%s)", cs, cs == 12 ? "HDR10 PQ -> Extended Linear EDR" : cs == 1 ? "scRGB, EDR" : "SDR sRGB");
+}
+
+static void sync_swapchain_hdr10_mode(SwapChain *S, id<MTLTexture> src) {
+  const bool want_hdr10 = swapchain_is_hdr10_pq(S, src);
+  if (want_hdr10 == S->hdr10_active) return;
+  fg_queue_idle(S);
+  std::string error;
+  if (want_hdr10) {
+    if (!S->pso_pq_edr) S->pso_pq_edr = present_pso(S->device, MTLPixelFormatRGBA16Float, true, error);
+    if (!S->pso_pq_edr) { BERR("%s", error.c_str()); return; }
+    S->layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    apply_layer_colorspace(S->layer, 12u);
+    S->hdr10_active = true;
+    BLOG("swap chain: switched 10-bit output to HDR10 PQ -> Extended Linear EDR (cs=%u, scene_hdr=%d)",
+         S->color_space, (int)hdr_scene_active());
   } else {
-    layer.EDRMetadata = nil;
+    const MTLPixelFormat fmt = S->color_space == 1 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGR10A2Unorm;
+    id<MTLRenderPipelineState> pso = present_pso(S->device, fmt, false, error);
+    if (!pso) { BERR("%s", error.c_str()); return; }
+    S->pso = pso;
+    S->layer.pixelFormat = fmt;
+    apply_layer_colorspace(S->layer, S->color_space == 1 ? 1u : 0u);
+    S->hdr10_active = false;
+    BLOG("swap chain: restored 10-bit output to SDR sRGB (cs=%u)", S->color_space);
   }
-  BLOG("swap chain: colour space %u (%s)", cs, cs == 12 ? "HDR10 PQ, EDR" : cs == 1 ? "scRGB, EDR" : "SDR");
 }
 
 uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
+  ensure_app_lifecycle_observers();
   Device *d = dev(a->device);
   const MacdrvFunctions *m = macdrv();
   if (!m || !m->get_win_data || !m->view_create_metal_view || !m->view_get_metal_layer) {
@@ -283,7 +380,7 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   CAMetalLayer *layer = (__bridge CAMetalLayer *)m->view_get_metal_layer(metal_view);
 
   std::string error;
-  id<MTLRenderPipelineState> pso = present_pso(d, (MTLPixelFormat)a->layer_format, error);
+  id<MTLRenderPipelineState> pso = present_pso(d, (MTLPixelFormat)a->layer_format, false, error);
   if (!pso) {
     snprintf(a->error, sizeof(a->error), "%s", error.c_str());
     if (m->view_release_metal_view) m->view_release_metal_view(metal_view);
@@ -294,11 +391,12 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   NSError *err = nil;
   id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
 
+  const uint32_t init_cs = (MTLPixelFormat)a->layer_format == MTLPixelFormatRGBA16Float ? 1u : 0u;
   layer.device = d->mtl;
   layer.pixelFormat = (MTLPixelFormat)a->layer_format;
   // Explicitly set initial color space: scRGB linear EDR only for FP16 swap chains; integer 8/10-bit
-  // swap chains start strictly in SDR sRGB (until SetColorSpace1 explicitly requests HDR10 PQ).
-  apply_layer_colorspace(layer, (MTLPixelFormat)a->layer_format == MTLPixelFormatRGBA16Float ? 1u : 0u);
+  // swap chains start strictly in SDR sRGB (until HDR10 PQ is explicitly set or detected).
+  apply_layer_colorspace(layer, init_cs);
   bool probing = getenv("D3D12MTL_PRESENT_PROBE") != nullptr;
   layer.framebufferOnly = !probing; // the probe copies out of the drawable
   layer.opaque = YES; // required by macOS for Direct-to-Display (bypassing WindowServer alpha compositing)
@@ -315,12 +413,15 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   S->args = args;
   S->width = a->width;
   S->height = a->height;
+  S->color_space = init_cs;
+  S->edr_capable = screen_supports_edr();
+  S->hdr10_active = false;
   if (probing) {
     S->probe = [d->mtl newBufferWithLength:16 options:MTLResourceStorageModeShared];
     d->add(S->probe);
   }
   a->swapchain = (d3dmtl_handle)(uintptr_t)S;
-  BLOG("swap chain %ux%u on HWND %#llx", a->width, a->height, (unsigned long long)a->hwnd);
+  BLOG("swap chain %ux%u on HWND %#llx (edr_capable=%d)", a->width, a->height, (unsigned long long)a->hwnd, (int)S->edr_capable);
   return D3DMTL_OK;
 }
 
@@ -347,17 +448,26 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
 uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
   fg_queue_idle(S);
-  if (a->layer_format && a->layer_format != (uint32_t)S->layer.pixelFormat) {
+  if (a->color_space) S->color_space = a->color_space - 1;
+  const bool want_hdr10 = (S->color_space == 12);
+  MTLPixelFormat target_fmt = want_hdr10 ? MTLPixelFormatRGBA16Float
+                            : a->layer_format ? (MTLPixelFormat)a->layer_format
+                                              : S->layer.pixelFormat;
+  if (target_fmt != S->layer.pixelFormat || want_hdr10 != S->hdr10_active) {
     std::string error;
-    id<MTLRenderPipelineState> pso = present_pso(S->device, (MTLPixelFormat)a->layer_format, error);
-    if (!pso) { BERR("%s", error.c_str()); return D3DMTL_E_FAIL; }
-    S->pso = pso;
-    S->layer.pixelFormat = (MTLPixelFormat)a->layer_format;
+    if (want_hdr10) {
+      if (!S->pso_pq_edr) S->pso_pq_edr = present_pso(S->device, MTLPixelFormatRGBA16Float, true, error);
+      if (!S->pso_pq_edr) { BERR("%s", error.c_str()); return D3DMTL_E_FAIL; }
+    } else {
+      id<MTLRenderPipelineState> pso = present_pso(S->device, target_fmt, false, error);
+      if (!pso) { BERR("%s", error.c_str()); return D3DMTL_E_FAIL; }
+      S->pso = pso;
+    }
+    S->layer.pixelFormat = target_fmt;
+    S->hdr10_active = want_hdr10;
   }
   if (a->color_space) {
-    // DXGI colour spaces on the layer: HDR10 (ST.2084 PQ, BT.2020) and scRGB (linear, extended
-    // sRGB) are shown with EDR, as a Mac app does; anything else is SDR sRGB.
-    apply_layer_colorspace(S->layer, a->color_space - 1);
+    apply_layer_colorspace(S->layer, S->color_space);
   }
   if (a->width) {
     S->width = a->width;
@@ -450,7 +560,7 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
-  [enc setRenderPipelineState:S->pso];
+  [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
   [S->args setTexture:tex.gpuResourceID atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
@@ -462,13 +572,27 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 
 
 static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *generated) {
+  ensure_app_lifecycle_observers();
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
   Queue *q = que(a->queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(a->texture);
   if (a->flags & D3DMTL_PRESENT_FG_CYCLE) fg_cycle_hotkey_mode("Win32");
-  S->layer.displaySyncEnabled = a->sync_interval > 0;
 
-  // MetalFX / ANR frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
+  // Cmd+Tab freeze guard: while the app is inactive or minimized, never contend on CAMetalLayer
+  // drawables or ANR worker semaphores (which deadlock against Wine's synchronous main-thread
+  // activation messages). Keep the Win32 present thread moving smoothly at ~60 Hz instead.
+  if (!present_app_active() && !S->probe) {
+    S->layer.displaySyncEnabled = NO;
+    fg_invalidate_history(S);
+    usleep(16000);
+    S->presents++;
+    return D3DMTL_OK;
+  }
+
+  sync_swapchain_hdr10_mode(S, src);
+  S->layer.displaySyncEnabled = (a->sync_interval > 0) && present_fg_allowed();
+
+  // ANR 2x / 3x frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
   fg_queue_idle(S); // frame generation presents first, in order
@@ -508,7 +632,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   // Wait for the application's rendering into the back buffer (earlier submits on this queue).
   [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
-  [enc setRenderPipelineState:S->pso];
+  [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
   [S->args setTexture:src.gpuResourceID atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
@@ -774,7 +898,7 @@ static void capture_guard(SwapChain *S) {
       // When switching from Exclusive Fullscreen to Borderless, macOS/winemac can leave a screen-sized
       // borderless window shifted below the menu bar (e.g. y = -37..-66), exposing the menu bar and
       // forcing Composited mode (~20% GPU). Snap it back to the screen frame so Wine captures it.
-      if (ctl && active && visible && !mini && win && screen && !CGRectEqualToRect(wf, sf) &&
+      if (ctl && active && present_fg_allowed() && visible && !mini && win && screen && !CGRectEqualToRect(wf, sf) &&
           fabs(wf.size.width - sf.size.width) <= 1.0 && fabs(wf.size.height - sf.size.height) <= 1.0) {
         const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(win, sel_registerName("styleMask"));
         if (!(mask & 1 /* NSWindowStyleMaskTitled */)) {

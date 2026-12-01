@@ -112,6 +112,7 @@ struct Queue {
   // chunks are recycled once the submit that used them has completed.
   id<MTLSharedEvent> timeline;
   uint64_t submits = 0;
+  uint64_t zero_waited = 0; // highest Device::zero_serial awaited by this queue
   // Command buffers committed and finished (feedback) on this queue: how much work the GPU has queued.
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
   std::atomic<bool> waited_since_commit{false};
@@ -296,6 +297,8 @@ void peek_present();
 void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused);
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active = true, bool cnn_reuse = true);
 int fg_effective_mode();
+void note_hdr_scene_format(bool is_rgba16f);
+bool hdr_scene_active();
 
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);

@@ -32,12 +32,12 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll`).
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
-  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX + `DXM-CleanSR-v3` upscale, Apple Silicon P-core QoS steering.
-  - `metalfx_cnn.inc`: **`DXM-CleanSR-v3`** neural post-MetalFX super-resolution & edge-tangent anti-aliasing reconstructor with FSR 4.1.2-style 2-frame temporal residual reuse.
+  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, cross-queue `zero_new_textures` sync, MetalFX + `DXM-SR` upscale, Apple Silicon P-core QoS steering.
+  - `metalfx_cnn.inc`: **`DXM-SR`** (`DXM-CleanSR-v3`) neural post-MetalFX super-resolution, stochastic shadow stipple denoiser, foliage clarity preserver & silhouette tangent AA with 2-frame temporal residual reuse.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
-  - `present.mm` / `present_internal.hpp`: swap chain, HDR10/EDR, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
-  - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey (`MetalFX 2x` FG removed per user choice).
-  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`: shader tasks, FEX, CPU/GPU, `DXM-CleanSR v3` status + `in -> out` resolution, `ANR 2x/3x Frame Gen` + `Base -> Output` fps).
+  - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
+  - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
+  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`: shader tasks, FEX, CPU % + live `MHz` / `W`, GPU passes/% + live `MHz` / `W`, `DXM-SR` `Active`/`Off` + `in -> out` resolution, `ANR 2x/3x Frame Gen` `Active`/`Inactive` + `Base -> Output` fps).
   - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
@@ -64,17 +64,18 @@ bottom). Open NOTES only for the history of a specific subsystem.
   `shader.mm`, or stale cached entries come back.
 - After changing the tool: `tools/install_steam_tool.sh`.
 
-## Defaults (Steam tool, as of 2026-12-01)
+## Defaults (Steam tool, as of 2026-12-02)
 On by default:
-- **`DXM-CleanSR-v3` + MetalFX upscaling** through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`, `D3D12MTL_MFX_CNN=0.80`, `D3D12MTL_MFX_CNN_CADENCE=1`).
+- **`DXM-SR` (`DXM-CleanSR-v3`) + MetalFX upscaling** through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`, `D3D12MTL_MFX_CNN=0.80`, `D3D12MTL_MFX_CNN_CADENCE=1`).
   **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
-  `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. When `DXM-CleanSR-v3` is active, UE's crude unsharp mask is turned off (`r.Tonemapper.Sharpen=0`) so stochastic foliage/GI grain is not amplified.
-- **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable to `3x` / `Off`)**: whenever
+  `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and subtle `r.Tonemapper.Sharpen=0.15`.
+- **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable `2x ↔ 3x`)**: whenever
   `~/projects/protium-release/anr_runtime_v20/manifest.json` exists, `tools/steam-tool/run` automatically sets
-  `D3D12METAL_METALFX_FG=1` and `FSR4_ANR_RUNTIME` with **zero Steam Launch Options needed**. Pressing **`Option + G`**
-  or **`F9`** in-game cycles **`ANR 2x` → `ANR 3x` → `Off (1x)` → `ANR 2x`** and shows a 2.6 s top-left Metal OSD badge.
-  (`MetalFX 2x` FG was removed per the user's choice; `ANR 4x` is intentionally disallowed because `CAMetalLayer`'s
-  hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
+  `D3D12METAL_METALFX_FG=1` and `FSR4_ANR_RUNTIME` with **zero Steam Launch Options needed**. Turning Frame Generation
+  on/off is controlled by the game's own Frame Generation menu setting (HUD shows `Inactive` when off); when enabled,
+  pressing **`Option + G`** or **`F9`** switches strictly between **`ANR 2x` ↔ `ANR 3x`** with a 2.6 s top-left Metal OSD badge.
+  (`MetalFX 2x` FG and hotkey `Off` were removed per the user's choice; `ANR 4x` is intentionally disallowed because
+  `CAMetalLayer`'s hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
   Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
 - Nanite, emulated on M1 (`D3D12METAL_NANITE`), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
@@ -94,10 +95,10 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-cnn` / `-dxm-cnn=N` | turn off or adjust `DXM-CleanSR-v3` strength (default `0.80`) |
-| `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default), `3x`, or `Off (1x)` (`Option+G` / `F9` still toggles live) |
+| `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default) or `3x` (`Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
-| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with CleanSR, `0.5` without) |
-| `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s, CPU %, GPU passes + %, draws/dispatches, `DXM-CleanSR v3` status + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
+| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0.15` with `DXM-SR`, `0.5` without) |
+| `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s, CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (default for games that ship AMD's frame generation DLL) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
@@ -164,7 +165,15 @@ Flags (after `%command%` in Steam Launch Options):
   - `present.mm`: `capture_guard()` snaps screen-sized borderless windows displaced below the menu bar back to the screen frame, refreshes Wine fullscreen levels, and enforces `layer.opaque=YES`, `contentsScale` matching `drawableSize/bounds`, `win.opaque=YES`, `win.hasShadow=NO` for Direct-to-Display.
   - `backend.mm` (defaults): gated `hoist_ei_prepass` compute-encoder reuse behind `D3D12MTL_EI_REUSE_COMPUTE=0` so early chunk commits stay immediate; reverted experimental ping-pong `late_fence[2]`, `DiscardResource` DontCare, stage-specialized MSC flags, and `FS_NOLOAD=1`/`SKIP_MET_WAITS=1` defaults to preserve rendering correctness.
   - `ffx_metalfx/upscaler.cpp` + `tools/steam-tool/run`: single-DLL SDK 1.1 games (e.g. Lies of P's `amd_fidelityfx_dx12.dll`) now keep MetalFX upscaling and forward FG + swap chain calls (`>= 0x20000`) to `<self>.orig` (AMD's own FSR FG) by default unless `-dxm-metalfx-fg` (`D3D12METAL_METALFX_FG=1`).
-  - `dxgi_common.hpp` / `swapchain.cpp` / `present.mm`: **10-bit SDR vs HDR10 separation (critical):** `DXGI_FORMAT_R10G10B10A2_UNORM` maps to integer `MTLPixelFormatBGR10A2Unorm` (94) + explicit `kCGColorSpaceSRGB` by default (SDR `G22_NONE_P709`, e.g. Expedition 33) so macOS never treats gamma-2.2 SDR pixels as linear FP16 light (which caused double-gamma milky gray blacks), and dynamically switches the `CAMetalLayer` to `MTLPixelFormatRGBA16Float` (115) + `kCGColorSpaceITUR_2100_PQ` + `CAEDRMetadata` (1000 nits, scale 100) **only** when `SetColorSpace1(HDR10)` is called; implemented `GetContainingOutput` via parent `IDXGIFactory`.
+  - `dxgi.cpp` / `dxgi_common.hpp` / `swapchain.cpp` / `present.mm`: **10-bit SDR vs HDR10 PQ → Extended Linear EDR (`2026-12-02`):**
+    - `DXGI_FORMAT_R10G10B10A2_UNORM` defaults to integer `MTLPixelFormatBGR10A2Unorm` (94) + `kCGColorSpaceSRGB` in SDR (`G22_NONE_P709`, e.g. Expedition 33 & Lies of P `HDR: OFF`) so macOS never double-gammas SDR pixels.
+    - `dxgi.cpp` reports true ITU-R BT.2020 primaries alongside `G2084_NONE_P2020` plus `DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_FULLSCREEN | WINDOWED` so Unreal `HDRGetMetaData` / `EnsureColorSpace` recognizes Rec.2020 HDR10.
+    - When HDR10 PQ is active (`SetColorSpace1(12)` OR Unreal switches pre-tonemap `SceneColor` in `metalfx_upscale` from `RG11B10Float` to `RGBA16Float` on an EDR screen, e.g. Lies of P's HDR calibration preview before saving), `present.mm` switches `CAMetalLayer` to `MTLPixelFormatRGBA16Float` + `kCGColorSpaceExtendedLinearSRGB` + `wantsExtendedDynamicRangeContent = YES` and runs `present_pq_edr_fs`, decoding ST.2084 PQ (`nits / 203.0`) + BT.2020 → Extended Linear sRGB. This guarantees `0.0` = pure 0-nit mini-LED black and `> 1.0` = 1000-nit XDR highlights in **both Composited and Direct-to-Display** modes.
+  - **2026-12-02 visual, stability & HUD fixes:**
+    - **Lies of P black character skin on Medium/High fixed (`backend.mm` + `tools/steam-tool/run`):** `Queue::zero_waited` ensures *every* D3D12 queue waits for `d->zero_event` (`d->zero_serial`) even when another queue drained `d->zero_pending`, preventing `zero_queue` clears from racing and wiping once-initialized textures like UE4's `SubsurfaceProfile` skin LUT to `(0,0,0,0)`; `r.PostProcessing.PreferCompute=1` is now restricted to UE5 (`ue5=1`) and automatically removed from UE4 `Engine.ini` files.
+    - **Cmd+Tab freeze fixed (`present.mm` + `framegen.mm`):** `NSNotificationCenter` app/window observers (`present_app_active()` / `present_fg_allowed()`) bypass `CAMetalLayer` drawable waits and ANR multi-drawable `presentAfterMinimumDuration:` while backgrounded or within `0.65 s` of reactivation, and bound `A->sem` waits so Win32 threads never deadlock against Wine's synchronous main-thread activation messages.
+    - **Expedition 33 shadow stipple & grass clarity (`metalfx_cnn.inc` + `tools/steam-tool/run`):** `DXM-SR` (`apply_clean_v3_landing`) removes the unconditional 35% 3×3 tent blur on textured pixels and narrows tangent AA strictly to high-contrast silhouettes (`rng >= 0.15`, `coh >= 0.68`, `±0.80/1.55 px`) so grass/foliage stay crisp, while selectively denoising incoherent low-luma VSM shadow stipple + 1-px salt-and-pepper outliers; UE5 also gets 2-ray×4-sample VSM SMRT + `r.MipMapLODBias=-0.5`.
+    - **Metal HUD telemetry (`hud.mm`):** unprivileged live CPU/GPU `MHz` + `W` via `IOKit` `pmgr` DVFS tables, `libIOReport.dylib` (`PCPU`/`ECPU`/`GPUPH` residency + `GPU Energy`), and `AppleSMC` (`PCPC`/`PHPC` CPU package Watts).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**

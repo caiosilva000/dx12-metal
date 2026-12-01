@@ -113,16 +113,18 @@ static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
   half y_ul = y_tile[row + 0u],  y_u = y_tile[row + 1u],  y_ur = y_tile[row + 2u];
   half y_l  = y_tile[row + 22u], yc  = y_tile[row + 23u], y_r  = y_tile[row + 24u];
   half y_dl = y_tile[row + 44u], y_d = y_tile[row + 45u], y_dr = y_tile[row + 46u];
-  half mn = min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(yc, y_r), min(y_dl, min(y_d, y_dr))));
-  half mx = max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(yc, y_r), max(y_dl, max(y_d, y_dr))));
+  half mn_nb = min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(y_r, y_dl), min(y_d, y_dr)));
+  half mx_nb = max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(y_r, y_dl), max(y_d, y_dr)));
+  half mn = min(mn_nb, yc);
+  half mx = max(mx_nb, yc);
   float rng = (float)mx - (float)mn;
 
-  // 1) 4-Axis Coherent Line Guard + Nyquist Dither Denoiser
+  // 1) 4-Axis Coherent Line / Grass-Blade Guard
   half span = max(yc - mn, mx - yc);
   bool is_line = false;
-  if (span > 0.008h) {
-    half thr_hi = mn + 0.5h * (yc - mn);
-    half thr_lo = mx - 0.5h * (mx - yc);
+  if (span > 0.006h) {
+    half thr_hi = mn + 0.45h * (yc - mn);
+    half thr_lo = mx - 0.45h * (mx - yc);
     bool bright_l = ((yc - mn) > (mx - yc)) &&
                     ((min(y_l, y_r) >= thr_hi) || (min(y_u, y_d) >= thr_hi) ||
                      (min(y_ul, y_dr) >= thr_hi) || (min(y_ur, y_dl) >= thr_hi));
@@ -132,46 +134,72 @@ static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
     is_line = bright_l || dark_l;
   }
 
-  // 2) Wide 7x7-Span Edge-Tangent Full-RGB Anti-Aliasing
+  // 2) Directional Gradient Coherence
   uint tc = ty * 20u + tx;
+  float yt = (float)y_tent[tc];
   float gx_1 = (float)y_tent[tc + 1u]  - (float)y_tent[tc - 1u];
   float gy_1 = (float)y_tent[tc + 20u] - (float)y_tent[tc - 20u];
   float gx_2 = 0.5f * ((float)y_tent[tc + 2u]  - (float)y_tent[tc - 2u]);
   float gy_2 = 0.5f * ((float)y_tent[tc + 40u] - (float)y_tent[tc - 40u]);
-  float gx_w = 0.50f * gx_1 + 0.50f * gx_2;
-  float gy_w = 0.50f * gy_1 + 0.50f * gy_2;
+  float gx_w = 0.55f * gx_1 + 0.45f * gx_2;
+  float gy_w = 0.55f * gy_1 + 0.45f * gy_2;
   float g2 = gx_w * gx_w + gy_w * gy_w;
   float gmag = fast::sqrt(g2);
 
   float coh = clamp(gmag / (0.40f * rng + 1e-4f), 0.0f, 1.0f);
-  float edge_aa  = smoothstep(0.06f, 0.20f, rng) * smoothstep(0.42f, 0.76f, coh);
-  float sil_damp = smoothstep(0.10f, 0.26f, rng) * smoothstep(0.48f, 0.80f, coh);
 
-  dy_res *= (1.0f - 0.92f * sil_damp) * (is_line ? 1.0f : 0.72f);
+  // 3) Targeted Stochastic Shadow Stipple Denoiser vs Crisp Foliage Preservation:
+  // Dissolve incoherent VSM shadow stipple & isolated 1-px salt-and-pepper noise without
+  // blurring coherent sunlit grass, foliage, hair, or fine surface textures.
+  float hf_dev = abs((float)yc - yt);
+  float shadow_zone = 1.0f - smoothstep(0.24f, 0.46f, yt);
+  float incoh = (1.0f - smoothstep(0.16f, 0.44f, coh)) * (is_line ? 0.0f : 1.0f);
+  float is_outlier = ((yc > mx_nb || yc < mn_nb) && !is_line) ? 1.0f : 0.0f;
+  float stipple = clamp(shadow_zone * incoh * smoothstep(0.008f, 0.050f, hf_dev) + 0.65f * is_outlier * incoh, 0.0f, 1.0f);
+
+  // Restrict tangent AA strictly to high-contrast geometric silhouettes so dense grass is never smeared
+  float edge_aa  = smoothstep(0.15f, 0.32f, rng) * smoothstep(0.68f, 0.90f, coh) * (is_line ? 0.20f : 1.0f);
+  float sil_damp = smoothstep(0.14f, 0.30f, rng) * smoothstep(0.60f, 0.86f, coh);
+
+  float foliage_crisp = (1.0f - stipple) * (1.0f - sil_damp) *
+                        smoothstep(0.012f, 0.060f, rng) * (1.0f - smoothstep(0.22f, 0.36f, rng));
+  dy_res = dy_res * (1.0f - 0.90f * sil_damp) * (1.0f - 0.92f * stipple) * (is_line ? 1.05f : 0.94f)
+         + 0.24f * foliage_crisp * ((float)yc - yt);
 
   half4 rgba = src.read(gid2);
   float3 rgb_base = max(float3(rgba.rgb), 0.0f);
-  float v_base = is_line ? (float)yc : ((float)yc + 0.35f * ((float)y_tent[tc] - (float)yc));
+  float yc_clean = is_outlier > 0.5f ? mix((float)yc, clamp((float)yc, (float)mn_nb, (float)mx_nb), 0.75f * incoh) : (float)yc;
+  float v_base = mix(yc_clean, yt, 0.78f * stipple);
 
-  if (edge_aa > 0.015f && g2 > 1e-7f) {
+  if (stipple > 0.08f && g2 <= 1e-3f) {
+    constexpr sampler tent_s(coord::pixel, address::clamp_to_edge, filter::linear);
+    float2 p0 = float2(gid2) + 0.5f;
+    float3 c_box = 0.25f * (max(float3(src.sample(tent_s, p0 + float2( 0.5f,  0.5f)).rgb), 0.0f) +
+                            max(float3(src.sample(tent_s, p0 + float2(-0.5f,  0.5f)).rgb), 0.0f) +
+                            max(float3(src.sample(tent_s, p0 + float2( 0.5f, -0.5f)).rgb), 0.0f) +
+                            max(float3(src.sample(tent_s, p0 + float2(-0.5f, -0.5f)).rgb), 0.0f));
+    rgb_base = mix(rgb_base, c_box, 0.65f * stipple);
+  }
+
+  if (edge_aa > 0.02f && g2 > 1e-7f) {
     constexpr sampler lin_s(coord::pixel, address::clamp_to_edge, filter::linear);
     float inv_g = rsqrt(g2);
     float2 T = float2(-gy_w * inv_g, gx_w * inv_g);
     float2 p0 = float2(gid2) + 0.5f;
-    float3 c1p = max(float3(src.sample(lin_s, p0 + 1.25f * T).rgb), 0.0f);
-    float3 c1n = max(float3(src.sample(lin_s, p0 - 1.25f * T).rgb), 0.0f);
-    float3 c2p = max(float3(src.sample(lin_s, p0 + 2.50f * T).rgb), 0.0f);
-    float3 c2n = max(float3(src.sample(lin_s, p0 - 2.50f * T).rgb), 0.0f);
+    float3 c1p = max(float3(src.sample(lin_s, p0 + 0.80f * T).rgb), 0.0f);
+    float3 c1n = max(float3(src.sample(lin_s, p0 - 0.80f * T).rgb), 0.0f);
+    float3 c2p = max(float3(src.sample(lin_s, p0 + 1.55f * T).rgb), 0.0f);
+    float3 c2n = max(float3(src.sample(lin_s, p0 - 1.55f * T).rgb), 0.0f);
     float v1p = rgb_to_mulaw_f(c1p), v1n = rgb_to_mulaw_f(c1n);
     float v2p = rgb_to_mulaw_f(c2p), v2n = rgb_to_mulaw_f(c2n);
-    float inv_thr = 1.0f / (0.48f * rng + 1e-4f);
-    float w1p = 0.85f * clamp(1.0f - abs(v1p - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float w1n = 0.85f * clamp(1.0f - abs(v1n - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float w2p = 0.55f * clamp(1.0f - abs(v2p - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float w2n = 0.55f * clamp(1.0f - abs(v2n - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float inv_thr = 1.0f / (0.30f * rng + 1e-4f);
+    float w1p = 0.75f * clamp(1.0f - abs(v1p - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float w1n = 0.75f * clamp(1.0f - abs(v1n - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float w2p = 0.35f * clamp(1.0f - abs(v2p - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float w2n = 0.35f * clamp(1.0f - abs(v2n - (float)yc) * inv_thr, 0.0f, 1.0f);
     float wsum = 1.0f + w1p + w1n + w2p + w2n;
     float3 rgb_tan = (rgb_base + w1p * c1p + w1n * c1n + w2p * c2p + w2n * c2n) / wsum;
-    rgb_base = mix(rgb_base, rgb_tan, 0.82f * edge_aa);
+    rgb_base = mix(rgb_base, rgb_tan, 0.48f * edge_aa);
     v_base = rgb_to_mulaw_f(rgb_base);
   }
 

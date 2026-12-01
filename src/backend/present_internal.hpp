@@ -17,8 +17,12 @@ struct SwapChain {
   void *metal_view = nullptr;
   CAMetalLayer *layer = nil;
   id<MTLRenderPipelineState> pso;
+  id<MTLRenderPipelineState> pso_pq_edr;
   id<MTL4ArgumentTable> args;
   uint32_t width = 0, height = 0;
+  uint32_t color_space = 0; // DXGI_COLOR_SPACE_TYPE (0 = SDR G22_P709, 1 = scRGB, 12 = HDR10 PQ)
+  bool edr_capable = false;
+  bool hdr10_active = false;
   // D3D12MTL_PRESENT_PROBE=1: copy drawable pixel (4,4) of every present into `probe` and print
   // the last one when the swap chain goes away. Proves what reached the window (tests only).
   id<MTLBuffer> probe;
@@ -65,9 +69,13 @@ void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFo
                       uint32_t scale = 4);
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable);
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
+bool present_fg_allowed();
+bool present_app_active();
+bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src);
 
 // framegen.mm entry points used by present.mm
 void fg_queue_idle(SwapChain *S);
+void fg_invalidate_history(SwapChain *S);
 void fg_destroy(SwapChain *S);
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src);
 void fg_cycle_hotkey_mode(const char *source);

@@ -181,11 +181,14 @@ case $verb in
                 fi
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
-                kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
-                # Sharpening after the upscale: when DXM-CleanSR-v3 neural SR + tangent AA is active (default,
-                # D3D12MTL_MFX_CNN=0.80; -dxm-no-cnn = 0), turn off UE's crude unsharp mask (0) so stochastic
-                # shading grain is not amplified; with -dxm-no-cnn or MetalFX off, keep 0.5.
-                def_sharp=0
+                kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
+                # UE4.27 (Lies of P) SubsurfaceProfile skin scattering uses pixel-shader Separable/Burley SSS by
+                # default; forcing r.PostProcessing.PreferCompute=1 on UE4 routes post-processing onto experimental
+                # compute UAVs (causing black skin on Medium/High). Restrict PreferCompute=1 to UE5 only.
+                [ $ue5 = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
+                # Sharpening after the upscale: DXM-SR restores coherent detail while suppressing shadow stipple;
+                # keep a subtle post-tonemap sharpen (0.15) with DXM-SR, or 0.5 when DXM-SR / MetalFX is off.
+                def_sharp=0.15
                 [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_CNN:-0.80}" = 0 ] && def_sharp=0.5
                 kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
@@ -206,9 +209,11 @@ case $verb in
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
                 # at the game's Low shadow quality the one-sample CSM lookup shows shadow acne
                 # (a checkerboard of light and shade), which r.ShadowQuality=5 removes.
+                # With Virtual Shadow Maps enabled (default), use 2 SMRT rays x 4 samples with reduced
+                # texel dither so upscaled object shadows in Expedition 33 stay smooth instead of grainy.
                 if [ $ue5 = 1 ]; then
                     if [ "${D3D12METAL_FAST_SHADOWS:-0}" = 1 ]; then kvs="$kvs r.Shadow.Virtual.Enable=0 r.ShadowQuality=5"
-                    else kvs="$kvs r.Shadow.Virtual.Enable=1"; fi
+                    else kvs="$kvs r.Shadow.Virtual.Enable=1 r.Shadow.Virtual.SMRT.RayCountDirectional=2 r.Shadow.Virtual.SMRT.SamplesPerRayDirectional=4 r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional=0.5"; fi
                 fi
                 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
                     kvs="$kvs r.Streaming.PoolSize=1500"
@@ -223,12 +228,15 @@ case $verb in
                 fi
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
                 # option off undoes it); the rest are only added once.
+                if [ $ue5 = 0 ] && grep -qi '^r\.PostProcessing\.PreferCompute=1$' "$ini"; then
+                    sed -i "" -e "/^[rR]\.PostProcessing\.PreferCompute=1$/d" "$ini"
+                fi
                 if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
                     sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"
                 fi
                 for kv in $kvs; do
                     grep -Fxq "$kv" "$ini" && continue
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
+                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue

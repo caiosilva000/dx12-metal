@@ -1,16 +1,19 @@
 // Metal Performance HUD custom metrics (MTL_HUD_ENABLED=1, Steam tool's -dxm-hud).
-// Displays D3D12 -> Metal 4 shader tasks, FEX translation time, CPU/GPU usage, draws/dispatches,
-// MetalFX upscale mode/resolution, and MetalFX Frame Gen status.
+// Displays D3D12 -> Metal 4 shader tasks, FEX translation time, CPU/GPU usage + live MHz & Watts,
+// draws/dispatches, DXM-SR upscale mode/resolution, and ANR 2x/3x Frame Gen status.
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include "backend.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
 #include <string>
@@ -89,6 +92,273 @@ uint64_t cycle_frequency() {
   uint64_t f = 0;
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f ? f : 24000000;
+}
+
+// Unprivileged Apple Silicon CPU/GPU clock (MHz) & power (Watts) telemetry:
+//  - DVFS frequency tables from IOKit `AppleARMIODevice` -> `pmgr` (`voltage-states1/5-sram`, `voltage-states9`)
+//  - Live P-core / E-core / GPU state residency + GPU Energy (nJ) from `/usr/lib/libIOReport.dylib`
+//  - Live CPU package power (W) from `IOReport` `CPU Energy` when exposed, falling back to `AppleSMC` (`PCPC`/`PHPC`)
+struct SMCKeyData_vers_t { char major; char minor; char build; char reserved[1]; uint16_t release; };
+struct SMCKeyData_pLimitData_t { uint16_t version; uint16_t length; uint32_t cpuPLimit; uint32_t gpuPLimit; uint32_t memPLimit; };
+struct SMCKeyData_keyInfo_t { uint32_t dataSize; uint32_t dataType; uint8_t dataAttributes; };
+struct SMCKeyData_t {
+  uint32_t key;
+  SMCKeyData_vers_t vers;
+  SMCKeyData_pLimitData_t pLimitData;
+  SMCKeyData_keyInfo_t keyInfo;
+  uint8_t result;
+  uint8_t status;
+  uint8_t data8;
+  uint32_t data32;
+  uint8_t bytes[32];
+};
+
+static uint32_t smc_fourcc(const char *s) {
+  return ((uint32_t)(uint8_t)s[0] << 24) | ((uint32_t)(uint8_t)s[1] << 16) | ((uint32_t)(uint8_t)s[2] << 8) | (uint8_t)s[3];
+}
+
+static bool smc_read_float(io_connect_t conn, uint32_t key, uint32_t size, float *out) {
+  if (!conn || size != 4) return false;
+  SMCKeyData_t in = {}, res = {};
+  in.key = key;
+  in.keyInfo.dataSize = 4;
+  in.data8 = 5; // kSMCReadKey
+  size_t out_sz = sizeof(res);
+  if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &res, &out_sz) != KERN_SUCCESS || res.result != 0)
+    return false;
+  memcpy(out, res.bytes, 4);
+  return std::isfinite(*out) && *out >= 0.0f && *out < 250.0f;
+}
+
+static uint32_t smc_probe_float_key(io_connect_t conn, const char *const *candidates) {
+  if (!conn) return 0;
+  for (int i = 0; candidates[i]; i++) {
+    uint32_t k = smc_fourcc(candidates[i]);
+    SMCKeyData_t in = {}, res = {};
+    in.key = k;
+    in.data8 = 9; // kSMCReadKeyInfo
+    size_t out_sz = sizeof(res);
+    if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &res, &out_sz) == KERN_SUCCESS && res.result == 0 &&
+        res.keyInfo.dataSize == 4 && res.keyInfo.dataType == smc_fourcc("flt ")) {
+      float val = 0;
+      if (smc_read_float(conn, k, 4, &val)) return k;
+    }
+  }
+  return 0;
+}
+
+struct PowerTelemetry {
+  bool inited = false;
+  bool available = false;
+  std::vector<double> ecpu_mhz, pcpu_mhz, gpu_mhz;
+
+  using FnCopyChannels = CFDictionaryRef (*)(CFStringRef, CFStringRef, uint64_t, uint64_t, uint64_t);
+  using FnMergeChannels = void (*)(CFDictionaryRef, CFDictionaryRef, CFTypeRef);
+  using FnCreateSub = void *(*)(void *, CFMutableDictionaryRef, CFMutableDictionaryRef *, uint64_t, CFTypeRef);
+  using FnCreateSamples = CFDictionaryRef (*)(void *, CFMutableDictionaryRef, CFTypeRef);
+  using FnCreateDelta = CFDictionaryRef (*)(CFDictionaryRef, CFDictionaryRef, CFTypeRef);
+  using FnGetStr = CFStringRef (*)(CFDictionaryRef);
+  using FnSimpleGetInt = int64_t (*)(CFDictionaryRef, int32_t);
+  using FnStateGetCount = int32_t (*)(CFDictionaryRef);
+  using FnStateGetName = CFStringRef (*)(CFDictionaryRef, int32_t);
+  using FnStateGetRes = uint64_t (*)(CFDictionaryRef, int32_t);
+
+  FnCreateSamples create_samples = nullptr;
+  FnCreateDelta create_delta = nullptr;
+  FnGetStr get_group = nullptr, get_name = nullptr, get_unit = nullptr;
+  FnSimpleGetInt get_int = nullptr;
+  FnStateGetCount st_count = nullptr;
+  FnStateGetName st_name = nullptr;
+  FnStateGetRes st_res = nullptr;
+
+  void *sub = nullptr;
+  CFMutableDictionaryRef subbed = nullptr;
+  CFDictionaryRef prev_sample = nullptr;
+
+  io_connect_t smc_conn = 0;
+  uint32_t smc_cpu_key = 0;
+  uint32_t smc_gpu_key = 0;
+};
+PowerTelemetry &g_pwr = *new PowerTelemetry;
+
+static std::vector<double> parse_pmgr_states(io_registry_entry_t entry, NSString *prop) {
+  std::vector<double> out;
+  NSData *d = CFBridgingRelease(IORegistryEntryCreateCFProperty(entry, (__bridge CFStringRef)prop, kCFAllocatorDefault, 0));
+  if (!d || d.length < 8) return out;
+  const uint32_t *p = (const uint32_t *)d.bytes;
+  const size_t words = d.length / 4;
+  for (size_t i = 0; i + 1 < words; i += 2) {
+    uint32_t raw = p[i];
+    double mhz = raw >= 10000000u ? (raw / 1000000.0) : raw >= 10000u ? (raw / 1000.0) : (double)raw;
+    out.push_back(mhz);
+  }
+  return out;
+}
+
+static bool power_init() {
+  if (g_pwr.inited) return g_pwr.available;
+  g_pwr.inited = true;
+
+  io_iterator_t it = 0;
+  if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleARMIODevice"), &it) == KERN_SUCCESS) {
+    io_registry_entry_t e;
+    while ((e = IOIteratorNext(it))) {
+      io_name_t nm = {};
+      if (IORegistryEntryGetName(e, nm) == KERN_SUCCESS && strcmp(nm, "pmgr") == 0) {
+        g_pwr.ecpu_mhz = parse_pmgr_states(e, @"voltage-states1-sram");
+        g_pwr.pcpu_mhz = parse_pmgr_states(e, @"voltage-states5-sram");
+        g_pwr.gpu_mhz = parse_pmgr_states(e, @"voltage-states9");
+      }
+      IOObjectRelease(e);
+    }
+    IOObjectRelease(it);
+  }
+
+  io_service_t smc_svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+  if (smc_svc) {
+    if (IOServiceOpen(smc_svc, mach_task_self(), 0, &g_pwr.smc_conn) == KERN_SUCCESS) {
+      static const char *const kCpuKeys[] = {"PCPC", "PHPC", "PCPT", "PSVC", nullptr};
+      static const char *const kGpuKeys[] = {"PG0C", "PG0R", "PCPG", nullptr};
+      g_pwr.smc_cpu_key = smc_probe_float_key(g_pwr.smc_conn, kCpuKeys);
+      g_pwr.smc_gpu_key = smc_probe_float_key(g_pwr.smc_conn, kGpuKeys);
+    }
+    IOObjectRelease(smc_svc);
+  }
+
+  void *lib = dlopen("/usr/lib/libIOReport.dylib", RTLD_LAZY);
+  if (!lib) return false;
+  auto copy_ch = (PowerTelemetry::FnCopyChannels)dlsym(lib, "IOReportCopyChannelsInGroup");
+  auto merge_ch = (PowerTelemetry::FnMergeChannels)dlsym(lib, "IOReportMergeChannels");
+  auto create_sub = (PowerTelemetry::FnCreateSub)dlsym(lib, "IOReportCreateSubscription");
+  g_pwr.create_samples = (PowerTelemetry::FnCreateSamples)dlsym(lib, "IOReportCreateSamples");
+  g_pwr.create_delta = (PowerTelemetry::FnCreateDelta)dlsym(lib, "IOReportCreateSamplesDelta");
+  g_pwr.get_group = (PowerTelemetry::FnGetStr)dlsym(lib, "IOReportChannelGetGroup");
+  g_pwr.get_name = (PowerTelemetry::FnGetStr)dlsym(lib, "IOReportChannelGetChannelName");
+  g_pwr.get_unit = (PowerTelemetry::FnGetStr)dlsym(lib, "IOReportChannelGetUnitLabel");
+  g_pwr.get_int = (PowerTelemetry::FnSimpleGetInt)dlsym(lib, "IOReportSimpleGetIntegerValue");
+  g_pwr.st_count = (PowerTelemetry::FnStateGetCount)dlsym(lib, "IOReportStateGetCount");
+  g_pwr.st_name = (PowerTelemetry::FnStateGetName)dlsym(lib, "IOReportStateGetNameForIndex");
+  g_pwr.st_res = (PowerTelemetry::FnStateGetRes)dlsym(lib, "IOReportStateGetResidency");
+  if (!copy_ch || !merge_ch || !create_sub || !g_pwr.create_samples || !g_pwr.create_delta ||
+      !g_pwr.get_group || !g_pwr.get_name || !g_pwr.get_unit || !g_pwr.get_int ||
+      !g_pwr.st_count || !g_pwr.st_name || !g_pwr.st_res)
+    return false;
+
+  CFDictionaryRef en_ch = copy_ch((__bridge CFStringRef)@"Energy Model", nullptr, 0, 0, 0);
+  if (!en_ch) return false;
+  CFMutableDictionaryRef merged = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, en_ch);
+  CFRelease(en_ch);
+  if (CFDictionaryRef c_ch = copy_ch((__bridge CFStringRef)@"CPU Stats", (__bridge CFStringRef)@"CPU Complex Performance States", 0, 0, 0)) {
+    merge_ch(merged, c_ch, nullptr);
+    CFRelease(c_ch);
+  }
+  if (CFDictionaryRef g_ch = copy_ch((__bridge CFStringRef)@"GPU Stats", (__bridge CFStringRef)@"GPU Performance States", 0, 0, 0)) {
+    merge_ch(merged, g_ch, nullptr);
+    CFRelease(g_ch);
+  }
+  g_pwr.sub = create_sub(nullptr, merged, &g_pwr.subbed, 0, nullptr);
+  CFRelease(merged);
+  if (!g_pwr.sub || !g_pwr.subbed) return false;
+  g_pwr.prev_sample = g_pwr.create_samples(g_pwr.sub, g_pwr.subbed, nullptr);
+  g_pwr.available = (g_pwr.prev_sample != nullptr);
+  BLOG("HUD telemetry: IOReport=%s (P-CPU states=%zu, GPU states=%zu, SMC CPU key=%#x)",
+       g_pwr.available ? "on" : "off", g_pwr.pcpu_mhz.size(), g_pwr.gpu_mhz.size(), g_pwr.smc_cpu_key);
+  return g_pwr.available;
+}
+
+static bool power_sample(double dt, double *cpu_mhz_out, double *cpu_w_out, double *gpu_mhz_out, double *gpu_w_out) {
+  if (!power_init() || dt <= 0.05) return false;
+  CFDictionaryRef cur = g_pwr.create_samples(g_pwr.sub, g_pwr.subbed, nullptr);
+  if (!cur) return false;
+  CFDictionaryRef delta = g_pwr.create_delta(g_pwr.prev_sample, cur, nullptr);
+  CFRelease(g_pwr.prev_sample);
+  g_pwr.prev_sample = cur;
+  if (!delta) return false;
+
+  double cpu_j = 0.0, gpu_j = 0.0;
+  double p_mhz_sum = 0.0, p_res_sum = 0.0;
+  double e_mhz_sum = 0.0, e_res_sum = 0.0;
+  double g_mhz_sum = 0.0, g_res_sum = 0.0;
+
+  NSArray *arr = [(__bridge NSDictionary *)delta objectForKey:@"IOReportChannels"];
+  for (id item in arr) {
+    CFDictionaryRef d = (__bridge CFDictionaryRef)item;
+    NSString *grp = (__bridge NSString *)g_pwr.get_group(d);
+    NSString *nm = (__bridge NSString *)g_pwr.get_name(d);
+    if (!grp || !nm) continue;
+
+    if ([grp isEqualToString:@"Energy Model"]) {
+      const bool is_cpu = [nm isEqualToString:@"CPU Energy"];
+      const bool is_gpu = [nm isEqualToString:@"GPU Energy"];
+      if (is_cpu || is_gpu) {
+        NSString *un = (__bridge NSString *)g_pwr.get_unit(d);
+        double scale = 1e-3;
+        if (un) {
+          if ([un isEqualToString:@"nJ"]) scale = 1e-9;
+          else if ([un isEqualToString:@"uJ"] || [un isEqualToString:@"µJ"]) scale = 1e-6;
+          else if ([un isEqualToString:@"mJ"]) scale = 1e-3;
+          else if ([un isEqualToString:@"J"]) scale = 1.0;
+        }
+        int64_t raw = g_pwr.get_int(d, 0);
+        if (raw > 0) {
+          if (is_cpu) cpu_j += (double)raw * scale;
+          else gpu_j += (double)raw * scale;
+        }
+      }
+    } else if ([grp isEqualToString:@"CPU Stats"]) {
+      const bool is_p = [nm hasPrefix:@"PCPU"] && ![nm hasPrefix:@"PCPM"];
+      const bool is_e = [nm isEqualToString:@"ECPU"];
+      const auto &tbl = is_p ? g_pwr.pcpu_mhz : g_pwr.ecpu_mhz;
+      if ((is_p || is_e) && !tbl.empty()) {
+        int cnt = g_pwr.st_count(d);
+        size_t act_ord = 0;
+        for (int i = 0; i < cnt; i++) {
+          NSString *sn = (__bridge NSString *)g_pwr.st_name(d, i);
+          const char *cs = sn ? sn.UTF8String : "";
+          if (!cs[0] || strcmp(cs, "IDLE") == 0 || strcmp(cs, "OFF") == 0 || strcmp(cs, "DOWN") == 0) continue;
+          size_t idx = act_ord++;
+          if (cs[0] == 'V' && cs[1] >= '0' && cs[1] <= '9') idx = (size_t)atoi(cs + 1);
+          idx = std::min(idx, tbl.size() - 1);
+          uint64_t r = g_pwr.st_res(d, i);
+          if (r > 0) {
+            if (is_p) { p_mhz_sum += tbl[idx] * (double)r; p_res_sum += (double)r; }
+            else { e_mhz_sum += tbl[idx] * (double)r; e_res_sum += (double)r; }
+          }
+        }
+      }
+    } else if ([grp isEqualToString:@"GPU Stats"] && [nm isEqualToString:@"GPUPH"] && !g_pwr.gpu_mhz.empty()) {
+      int cnt = g_pwr.st_count(d);
+      size_t act_ord = 1;
+      for (int i = 0; i < cnt; i++) {
+        NSString *sn = (__bridge NSString *)g_pwr.st_name(d, i);
+        const char *cs = sn ? sn.UTF8String : "";
+        if (!cs[0] || strcmp(cs, "OFF") == 0 || strcmp(cs, "IDLE") == 0 || strcmp(cs, "DOWN") == 0) continue;
+        size_t idx = act_ord++;
+        if (cs[0] == 'P' && cs[1] >= '0' && cs[1] <= '9') idx = (size_t)atoi(cs + 1);
+        idx = std::min(idx, g_pwr.gpu_mhz.size() - 1);
+        uint64_t r = g_pwr.st_res(d, i);
+        if (r > 0 && g_pwr.gpu_mhz[idx] > 0.0) {
+          g_mhz_sum += g_pwr.gpu_mhz[idx] * (double)r;
+          g_res_sum += (double)r;
+        }
+      }
+    }
+  }
+  CFRelease(delta);
+
+  float smc_w = 0.0f;
+  double cpu_w = cpu_j / dt;
+  if (cpu_w < 0.01 && g_pwr.smc_cpu_key && smc_read_float(g_pwr.smc_conn, g_pwr.smc_cpu_key, 4, &smc_w))
+    cpu_w = smc_w;
+  double gpu_w = gpu_j / dt;
+  if (gpu_w < 0.001 && g_pwr.smc_gpu_key && smc_read_float(g_pwr.smc_conn, g_pwr.smc_gpu_key, 4, &smc_w))
+    gpu_w = smc_w;
+
+  *cpu_mhz_out = p_res_sum > 0.0 ? (p_mhz_sum / p_res_sum) : (e_res_sum > 0.0 ? (e_mhz_sum / e_res_sum) : 0.0);
+  *cpu_w_out = cpu_w;
+  *gpu_mhz_out = g_res_sum > 0.0 ? (g_mhz_sum / g_res_sum) : 0.0;
+  *gpu_w_out = gpu_w;
+  return true;
 }
 
 struct Hud {
@@ -223,6 +493,9 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
     hud.fex_last = fx;
     hud.fex_have_last = true;
   }
+  double cpu_mhz = 0, cpu_w = 0, gpu_mhz = 0, gpu_w = 0;
+  const bool have_pwr = power_sample(dt, &cpu_mhz, &cpu_w, &gpu_mhz, &gpu_w);
+
   // The process's CPU use: all its threads, in % of all cores.
   struct rusage ru;
   if (!getrusage(RUSAGE_SELF, &ru)) {
@@ -236,6 +509,10 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
       lines.push_back({"io.github.dx12-metal.cpu", "CPU usage", "-"});
     hud.cpu_last = cpu_s;
   }
+  if (have_pwr && (cpu_mhz > 0.0 || cpu_w > 0.0)) {
+    snprintf(b, sizeof(b), "%.0f MHz  %.1f W", cpu_mhz, cpu_w);
+    lines.push_back({"io.github.dx12-metal.cpupwr", "CPU clock / power", b});
+  }
   // GPU work per real frame and the GPU's busy share.
   uint64_t draws, dispatches, encoders, gpu_us;
   hud_gpu_stats(&draws, &dispatches, &encoders, &gpu_us);
@@ -243,6 +520,10 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const double busy = gpu_us / 1e6 / dt;
   snprintf(b, sizeof(b), "%.0f passes  %.0f%%", encoders / frames, std::min(100.0, busy * 100));
   lines.push_back({"io.github.dx12-metal.gpu", "GPU usage", b, busy > 0.95 ? kHudOrange : UINT32_MAX});
+  if (have_pwr && (gpu_mhz > 0.0 || gpu_w > 0.0)) {
+    snprintf(b, sizeof(b), "%.0f MHz  %.1f W", gpu_mhz, gpu_w);
+    lines.push_back({"io.github.dx12-metal.gpupwr", "GPU clock / power", b});
+  }
   snprintf(b, sizeof(b), "%.0f draws", draws / frames);
   lines.push_back({"io.github.dx12-metal.work", "Per frame", b});
   snprintf(b, sizeof(b), "%.0f dispatches", dispatches / frames);
@@ -251,9 +532,8 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const uint32_t up_flags = g_hud_up_flags.load();
   const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
   const bool cnn_on = (up_flags & 1u) != 0;
-  const bool cnn_reuse = cnn_on && (now - g_hud_up_reuse_time.load() < 0.25);
-  const char *sr_name = (!upscaling || cnn_on) ? "DXM-CleanSR v3" : "MetalFX Upscale";
-  const char *sr_val = !upscaling ? "Off (Native)" : cnn_on ? (cnn_reuse ? "Active (2F Reuse)" : "Active (Full)") : "Temporal";
+  const char *sr_name = (!upscaling || cnn_on) ? "DXM-SR" : "MetalFX Upscale";
+  const char *sr_val = !upscaling ? "Off" : cnn_on ? "Active" : "Temporal";
   lines.push_back({"io.github.dx12-metal.mfx", sr_name, sr_val, upscaling ? kHudGreen : UINT32_MAX});
   // The upscale mode, named by the render scale as DLSS/FSR presets go, and input -> output size.
   const unsigned in_w = upscaling ? (unsigned)(up & 0xffff) : width, in_h = upscaling ? (unsigned)((up >> 16) & 0xffff) : height;
@@ -267,10 +547,8 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
     snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
   lines.push_back({"io.github.dx12-metal.res", mode, b});
   const int fg_mode = fg_effective_mode();
-  const char *fg_label = fg_mode >= 3 ? "ANR 3x Frame Gen"
-                       : fg_mode >= 1 ? "ANR 2x Frame Gen"
-                                      : "ANR Frame Gen";
-  lines.push_back({"io.github.dx12-metal.fg", fg_label, fg_mode < 1 ? "Off (1x)" : fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
+  const char *fg_label = fg_mode >= 3 ? "ANR 3x Frame Gen" : "ANR 2x Frame Gen";
+  lines.push_back({"io.github.dx12-metal.fg", fg_label, fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
                    fg_active ? kHudGreen : kHudRed});
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);

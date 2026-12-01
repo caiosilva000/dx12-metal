@@ -50,7 +50,7 @@ struct AnrState {
   int color_enc = -1;
   MTLPixelFormat out_fmt = MTLPixelFormatInvalid;
   MTLPixelFormat src_fmt = MTLPixelFormatInvalid;
-  bool have_history = false;
+  std::atomic<bool> have_history{false};
   bool swap_pending = false;
   std::atomic<bool> shutting_down{false};
   double last_wall = 0;
@@ -58,8 +58,8 @@ struct AnrState {
 
   void wait_idle() {
     if (worker) dispatch_sync(worker, ^{});
-    if (pq_ev && pq_ev.signaledValue < pq_val && ![pq_ev waitUntilSignaledValue:pq_val timeoutMS:2000])
-      BERR("ANR frame generation: present queue did not finish in 2 s");
+    if (pq_ev && pq_ev.signaledValue < pq_val && ![pq_ev waitUntilSignaledValue:pq_val timeoutMS:500])
+      BERR("ANR frame generation: present queue did not finish in 0.5 s");
   }
 
   void release_gpu(Device *d) {
@@ -103,6 +103,13 @@ void fg_queue_idle(SwapChain *S) {
     BERR("MetalFX frame generation: its queue did not finish in 2 s (%llu of %llu)", (unsigned long long)S->fg_ev.signaledValue,
          (unsigned long long)S->fg_ev_val);
   if (!was_shutting_down) S->fg_shutting_down.store(false, std::memory_order_release);
+}
+
+void fg_invalidate_history(SwapChain *S) {
+  if (!S) return;
+  S->fg_have_prev = false;
+  S->fg_ring_prev = -1;
+  if (S->anr) S->anr->have_history.store(false, std::memory_order_release);
 }
 
 void fg_destroy(SwapChain *S) {
@@ -322,20 +329,17 @@ std::atomic<double> g_osd_until{0.0};
 std::atomic<int> g_osd_mode{2};
 
 const char *fg_mode_name(int m) {
-  if (m >= 3) return "ANR 3x";
-  if (m >= 1) return "ANR 2x";
-  return "Off (1x)";
+  return m >= 3 ? "ANR 3x" : "ANR 2x";
 }
 } // namespace
 
 int fg_effective_mode() {
+  if (resolve_anr_runtime_dir(1920, 1080).empty()) return -1;
   const int hk = g_hotkey_mode.load(std::memory_order_acquire);
-  if (hk != kHotkeyUnset) return hk;
-  static const int default_mode = !resolve_anr_runtime_dir(1920, 1080).empty() ? 2 : -1;
-  const int v = (int)std::lround(live_value("D3D12MTL_ANR_FG", (double)default_mode));
+  if (hk == 2 || hk == 3) return hk;
+  const int v = (int)std::lround(live_value("D3D12MTL_ANR_FG", 2.0));
   if (v <= 0) return -1;
-  if (v >= 3) return 3;
-  return 2;
+  return v >= 3 ? 3 : 2;
 }
 
 void fg_cycle_hotkey_mode(const char *source) {
@@ -344,13 +348,15 @@ void fg_cycle_hotkey_mode(const char *source) {
   if (now - prev < 0.22) return;
   g_last_hotkey_ts.store(now, std::memory_order_relaxed);
 
-  // Capped at 3x: CAMetalLayer's maximumDrawableCount is 3 (gen0 + gen1 + real); MetalFX 2x FG removed.
+  // When in-game FG is enabled, Option+G / F9 strictly toggles between ANR 2x and ANR 3x
+  // (turning FG off completely is handled by the game's own Frame Generation menu toggle).
   const int cur = fg_effective_mode();
-  const int next = (cur == 2) ? 3 : (cur >= 3) ? -1 : 2;
+  if (cur < 0) return;
+  const int next = (cur >= 3) ? 2 : 3;
   g_hotkey_mode.store(next, std::memory_order_release);
   g_osd_mode.store(next, std::memory_order_release);
   g_osd_until.store(now + 2.6, std::memory_order_release);
-  BERR("Frame generation hotkey (%s): %s -> %s (press Option+G or F9 to cycle ANR 2x / ANR 3x / Off)",
+  BERR("Frame generation hotkey (%s): %s -> %s (press Option+G or F9 to switch ANR 2x <-> ANR 3x)",
        source ? source : "key", fg_mode_name(cur), fg_mode_name(next));
 }
 
@@ -399,9 +405,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const uint32_t rh = std::min<uint32_t>(p.render_h ? p.render_h : (uint32_t)depth.height, (uint32_t)depth.height);
   if (!uw || !uh || !rw || !rh || rw > uw || rh > uh) return false;
 
-  const bool edr = S->layer.wantsExtendedDynamicRangeContent;
+  const bool hdr10_pq = swapchain_is_hdr10_pq(S, src);
   const int color_enc = (src.pixelFormat == MTLPixelFormatRGBA16Float) ? 0
-                      : ((src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm) && edr) ? 2
+                      : hdr10_pq ? 2
                       : 1;
   const MTLPixelFormat out_fmt = anr_writeable_out_format(src.pixelFormat);
 
@@ -536,7 +542,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     const int eff_m = mult >= 3 ? 3 : 2;
     g_osd_mode.store(eff_m, std::memory_order_release);
     g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
-    BERR("ANR frame generation: %s (%s) ready at %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 cycles 2x/3x/Off)",
+    BERR("ANR frame generation: %s (%s) ready at %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
          A->rt->release_name().c_str(), A->rt->backend_name().c_str(), uw, uh, rw, rh,
          color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m);
   }
@@ -590,11 +596,24 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool async_present = live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0;
   if (!do_prime && async_present) {
     const double tw0 = CACurrentMediaTime();
-    dispatch_semaphore_wait(A->sem, DISPATCH_TIME_FOREVER);
+    bool acquired = false;
+    for (int attempt = 0; attempt < 6; attempt++) {
+      if (dispatch_semaphore_wait(A->sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
+        acquired = true;
+        break;
+      }
+      if (!present_fg_allowed() || A->shutting_down.load(std::memory_order_acquire) ||
+          S->fg_shutting_down.load(std::memory_order_acquire))
+        break;
+    }
     S->fg_wait_backlog += CACurrentMediaTime() - tw0;
+    if (!acquired) {
+      A->have_history = false;
+      return false;
+    }
     const uint64_t need_ev = A->set_free_at[set_idx].load();
     if (need_ev && A->pq_ev.signaledValue < need_ev)
-      [A->pq_ev waitUntilSignaledValue:need_ev timeoutMS:1000];
+      [A->pq_ev waitUntilSignaledValue:need_ev timeoutMS:300];
   }
 
   std::unique_lock<std::mutex> g(q->lock);
@@ -772,7 +791,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
     const double eff_period = S->fg_period > 0 ? S->fg_period : (p.frame_time_ms > 0 ? p.frame_time_ms / 1000.0 : 1.0 / 60.0);
     id<MTLSharedEvent> game_tl = q->timeline;
-    id<MTLRenderPipelineState> rpso = S->pso;
+    id<MTLRenderPipelineState> rpso = (S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso;
+    const bool probing = S->probe != nil;
     g.unlock();
 
     fg_count_and_log(S, (uint32_t)eff_mult, eff_mult == 4 ? "ANR 4x" : eff_mult == 3 ? "ANR 3x" : "ANR 2x");
@@ -789,7 +809,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       };
       auto pq_blit_present = [&](id<MTLTexture> tex, id<MTL4ArgumentTable> arg_tbl, double after) {
         id<CAMetalDrawable> drw = nil;
-        if (!A->shutting_down.load(std::memory_order_acquire) && !S->fg_shutting_down.load(std::memory_order_acquire)) {
+        if (!A->shutting_down.load(std::memory_order_acquire) &&
+            !S->fg_shutting_down.load(std::memory_order_acquire) &&
+            (present_app_active() || probing)) {
           const double td0 = CACurrentMediaTime();
           drw = [S->layer nextDrawable];
           S->fg_wait_drawable += CACurrentMediaTime() - td0;
@@ -821,7 +843,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcbs[] = {pcb};
         [A->pq commit:pcbs count:1];
         [A->pq signalDrawable:drw];
-        if (after > 0) [drw presentAfterMinimumDuration:after];
+        if (after > 0 && (present_fg_allowed() || probing)) [drw presentAfterMinimumDuration:after];
         else [drw present];
         const uint64_t sig = ++A->pq_val;
         [A->pq signalEvent:A->pq_ev value:sig];
@@ -1415,7 +1437,8 @@ static bool fg_present_queued(SwapChain *S, Queue *q, id<MTLTexture> src, const 
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   FgFrame fgf;
   const bool taken = fg_take(&fgf);
-  const bool fg_on = taken && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
+  const bool allow = present_fg_allowed() || (S->probe != nil);
+  const bool fg_on = allow && taken && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
   if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
   if (fg_on && fg_present(S, q, src, fgf)) return true;
   if (!fg_on) {

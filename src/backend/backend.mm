@@ -2109,6 +2109,7 @@ private:
       if (tsprof_) ts_mark(reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
       sum_->encoders++;
     }
+    note_hdr_scene_format(color.pixelFormat == MTLPixelFormatRGBA16Float);
     hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
                      cnn != nullptr && cnn_sc != nullptr, did_reuse);
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
@@ -2893,10 +2894,22 @@ bool has_stencil(MTLPixelFormat f) {
 // had already drawn into the texture. UE draws its colour-grading LUT once, so the LUT stayed
 // black and so did every frame.
 std::atomic<uint64_t> g_zero_flushes{0}, g_zero_wait_us{0}, g_submit_us{0}, g_submits{0};
+std::atomic<bool> g_hdr_scene_rgba16f{false};
+std::atomic<double> g_hdr_scene_ts{0.0};
 
 void zero_new_textures(Device *d, Queue *q) {
   std::lock_guard<std::mutex> g(d->zero_lock);
-  if (d->zero_pending.empty()) return;
+  if (d->zero_pending.empty()) {
+    // Crucial multi-queue ordering: if another queue (e.g. async compute / copy) drained zero_pending
+    // earlier, THIS queue must still wait for d->zero_serial before executing! Otherwise zero_queue's
+    // clear races with this queue's one-time initialization draws (wiping UE4's SubsurfaceProfile skin
+    // LUT / colour-grading LUT to black).
+    if (q && d->zero_event && q->zero_waited < d->zero_serial) {
+      [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+      q->zero_waited = d->zero_serial;
+    }
+    return;
+  }
   double t0 = CACurrentMediaTime();
   struct Timer { double t0; ~Timer() { g_zero_wait_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_zero_flushes++; } } timer{t0};
   std::vector<id<MTLTexture>> list;
@@ -2953,6 +2966,7 @@ void zero_new_textures(Device *d, Queue *q) {
   [d->zero_queue signalEvent:d->zero_event value:++d->zero_serial];
   if (q) {
     [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+    q->zero_waited = d->zero_serial;
   } else {
     if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
   }
@@ -3742,6 +3756,16 @@ void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, ui
 
 void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
+}
+
+void note_hdr_scene_format(bool is_rgba16f) {
+  g_hdr_scene_rgba16f.store(is_rgba16f, std::memory_order_release);
+  g_hdr_scene_ts.store(CACurrentMediaTime(), std::memory_order_release);
+}
+
+bool hdr_scene_active() {
+  return g_hdr_scene_rgba16f.load(std::memory_order_acquire) &&
+         (CACurrentMediaTime() - g_hdr_scene_ts.load(std::memory_order_acquire)) < 1.5;
 }
 
 MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q, nullptr, true); }
