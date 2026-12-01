@@ -419,6 +419,7 @@ private:
   };
 
   void dispatch(const d3dmtl_cmd_header *h) {
+    if (clear_uav_pending_ && h->op != D3DMTL_CMD_CLEAR_UAV) flush_clear_uav_barrier();
     switch (h->op) { // work that could read an attachment stored earlier
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT:
     case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
@@ -779,12 +780,24 @@ private:
   }
 
   void clear_uav(const d3dmtl_cmd_clear_uav *c) {
+    if (clear_uav_pending_ && c->dst == clear_uav_last_dst_) flush_clear_uav_barrier();
     if (!clear_uav_impl(c)) return; // cleared by a render pass: the next encoder's queue barrier orders it
-    // Commands of one Metal 4 encoder run unordered; a clear must land before what follows it
-    // (D3D12 orders back-to-back clears and the work after them on the same queue in practice).
-    const MTLStages st = MTLStageDispatch | MTLStageBlit;
-    [compute() barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    // Coalesce consecutive clears on distinct resources; barrier before the next dispatch/copy/EI.
+    clear_uav_pending_ = true;
+    clear_uav_last_dst_ = c->dst;
   }
+
+  void flush_clear_uav_barrier() {
+    if (!clear_uav_pending_) return;
+    clear_uav_pending_ = false;
+    clear_uav_last_dst_ = 0;
+    if (kind_ == Kind::Compute) {
+      const MTLStages st = MTLStageDispatch | MTLStageBlit;
+      [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+  }
+  bool clear_uav_pending_ = false;
+  d3dmtl_handle clear_uav_last_dst_ = 0;
 
   // Returns whether the clear went into the compute encoder.
   bool clear_uav_impl(const d3dmtl_cmd_clear_uav *c) {
@@ -2043,6 +2056,7 @@ private:
 
   uint16_t cur_op_ = 0;
   void end_encoder() {
+    if (clear_uav_pending_) { clear_uav_pending_ = false; clear_uav_last_dst_ = 0; }
     if (kind_ == Kind::Render) g_pass_end_by[cur_op_ < 63 ? cur_op_ : 63]++;
     if (kind_ != Kind::None && sync_all()) {
       pending_after_ = pending_before_ = MTLStageAll;
