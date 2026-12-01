@@ -188,178 +188,7 @@ struct SubmitSummary {
 };
 
 
-// ---- D3D12MTL_PEEK_DIR: per-render-pass statistics of one frame (debugging) ----
-// Touch <dir>/trigger while the game runs: the next frame's render passes copy a crop of
-// render target 0 to memory, and at the following present every pass is logged in order with
-// its format, NaN/Inf count, mean and max, plus a thumbnail of the full-screen ones.
-struct PeekEntry {
-  Queue *q; uint64_t done_at; uint32_t seq;
-  id<MTLBuffer> buf; MTLPixelFormat fmt; uint32_t w, h, bpr, full_w, full_h;
-  std::string names;
-};
-std::mutex &peek_lock = *new std::mutex;
-std::vector<PeekEntry> peek_entries;
-std::atomic<bool> peek_active{false};
-uint64_t peek_bytes = 0;
-uint32_t peek_seq = 0;
-
-// Memory the copies of one peeked frame may use (D3D12MTL_PEEK_MB, default 1536).
-uint64_t peek_budget() {
-  static const uint64_t mb = getenv("D3D12MTL_PEEK_MB") ? strtoull(getenv("D3D12MTL_PEEK_MB"), nullptr, 10) : 1536;
-  return mb << 20;
-}
-
-const char *peek_dir() {
-  static const char *d = getenv("D3D12MTL_PEEK_DIR");
-  return d;
-}
-// D3D12MTL_PEEK_ONLY=<name>: only passes and dispatches whose pipeline names contain it.
-std::string peek_filter; // from the trigger file's contents, else D3D12MTL_PEEK_ONLY
-bool peek_wanted(const std::string &names, uint32_t width = 0) {
-  static const char *env = getenv("D3D12MTL_PEEK_ONLY");
-  const char *only = !peek_filter.empty() ? peek_filter.c_str() : env;
-  if (!only) return true;
-  for (const char *p = only; *p;) {
-    const char *e = strchr(p, '|');
-    std::string tok(p, e ? (size_t)(e - p) : strlen(p));
-    if (tok == "@full" ? width >= 1400 : (!tok.empty() && names.find(tok) != std::string::npos)) return true;
-    if (!e) break;
-    p = e + 1;
-  }
-  return false;
-}
-
-static float h2f(uint16_t h) { __fp16 v; memcpy(&v, &h, 2); return (float)v; }
-static float f11(uint32_t v, int mbits) {
-  uint32_t m = v & ((1u << mbits) - 1), e = v >> mbits;
-  if (e == 31) return m ? NAN : INFINITY;
-  if (e == 0) return ldexpf((float)m, -14 - mbits);
-  return ldexpf(1.0f + (float)m / (1 << mbits), (int)e - 15);
-}
-
-// Decodes one texel into up to 4 floats; returns the channel count, 0 if the format is unknown.
-static int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
-  switch (f) {
-  case MTLPixelFormatRGBA16Float: for (int i = 0; i < 4; i++) o[i] = h2f(((const uint16_t *)p)[i]); return 4;
-  case MTLPixelFormatRG16Float: for (int i = 0; i < 2; i++) o[i] = h2f(((const uint16_t *)p)[i]); return 2;
-  case MTLPixelFormatR16Float: o[0] = h2f(*(const uint16_t *)p); return 1;
-  case MTLPixelFormatRGBA32Float: memcpy(o, p, 16); return 4;
-  case MTLPixelFormatRG32Float: memcpy(o, p, 8); return 2;
-  case MTLPixelFormatR32Float: memcpy(o, p, 4); return 1;
-  case MTLPixelFormatRG11B10Float: {
-    uint32_t v; memcpy(&v, p, 4);
-    o[0] = f11(v & 0x7ff, 6); o[1] = f11((v >> 11) & 0x7ff, 6); o[2] = f11(v >> 22, 5); return 3;
-  }
-  case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB:
-    for (int i = 0; i < 4; i++) o[i] = p[i] / 255.0f; return 4;
-  case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
-    o[0] = p[2] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[0] / 255.0f; o[3] = p[3] / 255.0f; return 4;
-  case MTLPixelFormatRGB10A2Unorm: {
-    uint32_t v; memcpy(&v, p, 4);
-    o[0] = (v & 1023) / 1023.0f; o[1] = ((v >> 10) & 1023) / 1023.0f; o[2] = ((v >> 20) & 1023) / 1023.0f; return 3;
-  }
-  case MTLPixelFormatR8Unorm: o[0] = p[0] / 255.0f; return 1;
-  case MTLPixelFormatRG8Unorm: o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; return 2;
-  case MTLPixelFormatR32Uint: { uint32_t v; memcpy(&v, p, 4); o[0] = (float)v; return 1; }
-  default: return 0;
-  }
-}
-
-static uint32_t peek_bpp(MTLPixelFormat f) {
-  switch (f) {
-  case MTLPixelFormatRGBA32Float: return 16;
-  case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: return 8;
-  case MTLPixelFormatR8Unorm: return 1;
-  case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: return 2;
-  case MTLPixelFormatRG16Float: case MTLPixelFormatR32Float: case MTLPixelFormatRG11B10Float:
-  case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm:
-  case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatR32Uint: return 4;
-  default: return 0;
-  }
-}
-
-// Called at every present: finishes a peeked frame, and arms the next one when triggered.
-void peek_present_impl() {
-  const char *dir = peek_dir();
-  if (!dir) return;
-  if (peek_active.exchange(false)) {
-    std::vector<PeekEntry> list;
-    { std::lock_guard<std::mutex> g(peek_lock); list.swap(peek_entries); peek_bytes = 0; }
-    static int frame = 0;
-    frame++;
-    std::string logpath = std::string(dir) + "/peek" + std::to_string(frame) + ".txt";
-    FILE *log = fopen(logpath.c_str(), "w");
-    for (PeekEntry &e : list) {
-      [e.q->timeline waitUntilSignaledValue:e.done_at timeoutMS:10000];
-      const uint8_t *base = (const uint8_t *)e.buf.contents;
-      if (e.fmt == MTLPixelFormatInvalid) {
-        const uint64_t *u = (const uint64_t *)base;
-        const float *f = (const float *)base;
-        if (log)
-          fprintf(log, "%4u %s: tables %#llx %#llx ids %#llx %#llx | t0 %gx%g centre %g %g %g quarter %g %g %g | u0 %gx%g centre %g %g %g\n",
-                  e.seq, e.names.c_str(), (unsigned long long)u[0], (unsigned long long)u[1], (unsigned long long)u[2],
-                  (unsigned long long)u[3], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19], f[20]);
-        e.q->device->remove(e.buf);
-        continue;
-      }
-      uint32_t bpp = peek_bpp(e.fmt);
-      double sum[4] = {0, 0, 0, 0}; float mx = -INFINITY; uint64_t nan = 0, inf = 0, n = 0; int ch = 0;
-      for (uint32_t y = 0; y < e.h; y++)
-        for (uint32_t x = 0; x < e.w; x++) {
-          float o[4] = {0, 0, 0, 0};
-          ch = peek_texel(e.fmt, base + (size_t)y * e.bpr + (size_t)x * bpp, o);
-          for (int i = 0; i < ch; i++) {
-            if (std::isnan(o[i])) { nan++; continue; }
-            if (std::isinf(o[i])) { inf++; continue; }
-            sum[i] += o[i]; mx = std::max(mx, o[i]);
-          }
-          n++;
-        }
-      if (log)
-        fprintf(log, "%4u fmt %3lu %ux%u (crop %ux%u): nan %llu inf %llu mean %.4g %.4g %.4g %.4g max %.4g | %s\n", e.seq,
-                (unsigned long)e.fmt, e.full_w, e.full_h, e.w, e.h, (unsigned long long)nan, (unsigned long long)inf,
-                n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0, n ? sum[3] / n : 0, mx, e.names.c_str());
-      if (e.full_w >= 640 && ch >= 1) {
-        std::string path = std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + ".ppm";
-        if (FILE *f = fopen(path.c_str(), "wb")) {
-          uint32_t tw = e.w / 4, th = e.h / 4;
-          fprintf(f, "P6\n%u %u\n255\n", tw, th);
-          for (uint32_t y = 0; y < th; y++)
-            for (uint32_t x = 0; x < tw; x++) {
-              float o[4] = {0, 0, 0, 0};
-              peek_texel(e.fmt, base + (size_t)(y * 4) * e.bpr + (size_t)(x * 4) * bpp, o);
-              uint8_t px[3];
-              for (int i = 0; i < 3; i++) {
-                float v = ch == 1 ? o[0] : o[i];
-                if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
-                v = v < 0 ? 0 : v / (1 + v) * 2; // compress HDR
-                px[i] = (uint8_t)std::min(255.0f, v * 255);
-              }
-              fwrite(px, 1, 3, f);
-            }
-          fclose(f);
-        }
-      }
-      e.q->device->remove(e.buf);
-    }
-    if (log) fclose(log);
-    BLOG("peek: frame %d logged %zu render passes to %s", frame, list.size(), logpath.c_str());
-  }
-  std::string trig = std::string(dir) + "/trigger";
-  if (access(trig.c_str(), F_OK) == 0) {
-    peek_filter.clear();
-    if (FILE *f = fopen(trig.c_str(), "r")) {
-      char buf[512] = {0};
-      size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-      fclose(f);
-      while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = 0;
-      peek_filter = buf;
-    }
-    unlink(trig.c_str());
-    peek_seq = 0;
-    peek_active = true;
-  }
-}
+// D3D12MTL_PEEK_DIR lives in src/backend/peek.mm; Nanite request filter lives in src/backend/nanite.mm.
 
 bool sync_all();
 std::atomic<uint32_t> g_pass_end_by[64];
@@ -387,195 +216,6 @@ bool pass_merge() {
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
-
-// D3D12MTL_NANITE_CHECK=1 (debugging): Unreal 5's Nanite streaming reads its GPU page requests back
-// ({count, pad, pad} then 12-byte {RuntimeResourceID, PageIndex << 3 | NumPages, Priority}) and does
-// not range-check PageIndex in shipping builds: a garbage request crashes Expedition 33. Copies into
-// CPU-visible buffers of 64 KB or more are scanned once the GPU has finished them; requests whose page
-// index is implausible are logged with their neighbours.
-// Experiment modes: 2 keeps the buffer referenced until the copy is done but reads nothing; 3 reads
-// the requests without keeping a reference.
-int nanite_check_mode() {
-  static const int m = getenv("D3D12MTL_NANITE_CHECK") ? std::max(1, atoi(getenv("D3D12MTL_NANITE_CHECK"))) : 0;
-  return m;
-}
-uint64_t nanite_mgr();
-// Scan readbacks: asked for (D3D12MTL_NANITE_CHECK), or for a game with a known Nanite fix.
-bool nanite_check() { return nanite_check_mode() != 0 || nanite_mgr() != 0; }
-struct NaniteCopy { Queue *q; uint64_t submit; id<MTLBuffer> buf; const uint8_t *contents; uint64_t offset, size; };
-std::mutex &nanite_lock = *new std::mutex;
-std::vector<NaniteCopy> &nanite_copies = *new std::vector<NaniteCopy>;
-void nanite_note_copy(Queue *q, id<MTLBuffer> dst, uint64_t offset, uint64_t size) {
-  if (dst.storageMode != MTLStorageModeShared || size < 65536 || size % 12) return;
-  std::lock_guard<std::mutex> g(nanite_lock);
-  if (nanite_copies.size() < 256)
-    nanite_copies.push_back({q, q->submits + 1, nanite_check_mode() == 3 ? nil : dst, (const uint8_t *)dst.contents, offset, size});
-}
-// D3D12MTL_NANITE_MGR=<address> (with the check on): the game's Nanite streaming manager, to check each
-// request against the resource it names. Layout read from Expedition 33's code (UE 5.4): +0x10 resource
-// table, +0x18 its size; 24-byte entries {FResources *, RuntimeResourceID, first page}; FResources +0x70
-// page count, +0x88 root page count. Memory is read with vm_read_overwrite (a bad pointer fails, it
-// does not crash).
-template <class T> bool peek_mem(uint64_t addr, T *out) {
-  vm_size_t got = 0;
-  return addr && vm_read_overwrite(mach_task_self(), (vm_address_t)addr, sizeof(T), (vm_address_t)out, &got) == KERN_SUCCESS &&
-         got == sizeof(T);
-}
-// Games whose Nanite streaming manager we know (address of the global object, and code bytes that must
-// match, so another build of the game leaves the fix off). Expedition 33: the request processing at
-// 0x143B7FE00 starts "mov rdx, [rcx+0x540]; mov rbp, rcx; mov ecx, 0x3FFFF; cmp [rdx], ecx; cmovb ecx,
-// [rdx]; test ecx, ecx" (the mapped readback, the request count clamp).
-// Addresses are RVAs from the executable's load address: Wine maps it at its preferred 0x140000000
-// only when that range is free, and some runs it was not (the fix then stayed off).
-struct NaniteProfile { const char *game; uint64_t code; uint8_t bytes[22]; uint64_t mgr; };
-extern std::atomic<uint64_t> g_exe_base;
-const NaniteProfile kNaniteProfiles[] = {
-    {"Clair Obscur: Expedition 33 (Steam build of 2026-11)", 0x3b7fe08,
-     {0x48, 0x8b, 0x91, 0x40, 0x05, 0x00, 0x00, 0x48, 0x8b, 0xe9, 0xb9, 0xff, 0xff, 0x03, 0x00, 0x39, 0x0a, 0x0f, 0x42, 0x0a, 0x85, 0xc9},
-     0x94d3968},
-};
-// D3D12MTL_NANITE_MGR=<hex> names the manager by hand; D3D12MTL_NANITE_FIX=0 turns the known-game fix off.
-uint64_t nanite_mgr() {
-  // Checked again every half second for the first minutes until it matches: the first call comes
-  // early (the first queue signal), and a failed check must not turn the fix off for the session.
-  static std::atomic<uint64_t> found{0};
-  static std::atomic<int> tries{0};
-  static std::atomic<double> last{0};
-  uint64_t f = found.load(std::memory_order_relaxed);
-  if (f) return f;
-  if (tries.load(std::memory_order_relaxed) > 600) return 0; // five minutes: not a known game
-  double now = CACurrentMediaTime();
-  if (now - last.load() < 0.5) return 0;
-  last = now;
-  int t = tries++;
-  uint64_t a = [t]() -> uint64_t {
-    if (const char *e = getenv("D3D12MTL_NANITE_MGR")) return (uint64_t)strtoull(e, nullptr, 16);
-    if (const char *e = getenv("D3D12MTL_NANITE_FIX"); e && e[0] == '0') return (uint64_t)0;
-    const uint64_t base = g_exe_base.load();
-    if (!base) return (uint64_t)0; // not known yet (the device reports it)
-    for (const NaniteProfile &p : kNaniteProfiles) {
-      uint8_t got[sizeof(p.bytes)] = {};
-      vm_size_t n = 0;
-      kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)(base + p.code), sizeof(got), (vm_address_t)got, &n);
-      if (kr != KERN_SUCCESS || n != sizeof(got) || memcmp(got, p.bytes, sizeof(got))) {
-        if (kr == KERN_SUCCESS && got[0] == p.bytes[0] && got[1] == p.bytes[1])
-          if (t < 3) BERR("Nanite request filter: %s's code at %#llx differs (another build?): left off", p.game, (unsigned long long)(base + p.code));
-        continue;
-      }
-      BLOG("Nanite request filter on for %s (executable at %#llx): out-of-range page requests are dropped before the game "
-           "reads them", p.game, (unsigned long long)base);
-      return base + p.mgr;
-    }
-    return (uint64_t)0;
-  }();
-  if (a) found = a;
-  else if (t == 0 && !getenv("D3D12MTL_NANITE_MGR")) {
-    uint8_t got[4] = {};
-    vm_size_t n = 0;
-    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)(g_exe_base.load() + kNaniteProfiles[0].code), 4,
-                                         (vm_address_t)got, &n);
-    BLOG("Nanite request filter: no known game yet (executable at %#llx; read %d: %02x %02x %02x %02x)",
-         (unsigned long long)g_exe_base.load(), kr, got[0], got[1], got[2], got[3]);
-  }
-  return a;
-}
-// The game's resource table, read once per scan (one vm_read for the table, one per resource seen):
-// a read per request cost ~20 ms a frame on the path of the game's fences.
-struct NaniteTable {
-  struct Entry { uint64_t res; uint32_t id, base; uint64_t more; }; // 24 bytes, as the game's
-  static_assert(sizeof(Entry) == 24, "the game's resource table entry");
-  std::vector<Entry> entries;
-  std::unordered_map<uint32_t, int64_t> pages;
-  bool ok = false;
-  void load() {
-    entries.clear();
-    pages.clear();
-    uint64_t mgr = nanite_mgr(), table = 0;
-    uint32_t n = 0;
-    ok = peek_mem(mgr + 0x10, &table) && peek_mem(mgr + 0x18, &n) && n <= 0x20000;
-    if (!ok || !n) return;
-    entries.resize(n);
-    vm_size_t got = 0;
-    ok = vm_read_overwrite(mach_task_self(), (vm_address_t)table, n * sizeof(Entry), (vm_address_t)entries.data(), &got) ==
-             KERN_SUCCESS && got == n * sizeof(Entry);
-  }
-  // Page count of a resource, or -1 when the request's ID names none (stale), -2 when unreadable.
-  int64_t page_count(uint32_t id) {
-    if (!ok) return -2;
-    uint32_t slot = id & 0x1ffff;
-    if (slot >= entries.size()) return -1;
-    const Entry &e = entries[slot];
-    if (e.id != id || !e.res) return -1;
-    auto it = pages.find(id);
-    if (it != pages.end()) return it->second;
-    uint32_t n = 0;
-    int64_t r = peek_mem(e.res + 0x70, &n) ? (int64_t)n : -2;
-    pages[id] = r;
-    return r;
-  }
-};
-NaniteTable &nanite_table = *new NaniteTable; // under nanite_lock
-int64_t nanite_pages(uint32_t id) { return nanite_table.page_count(id); }
-
-// A readback copy of this queue's that has been submitted but not filtered yet.
-bool nanite_pending(Queue *q) {
-  std::lock_guard<std::mutex> g(nanite_lock);
-  for (const NaniteCopy &c : nanite_copies)
-    if (c.q == q && c.submit <= q->submits) return true;
-  return false;
-}
-
-void nanite_scan_done() {
-  std::lock_guard<std::mutex> g(nanite_lock);
-  static uint64_t scans, bad_total, defused_total;
-  for (size_t i = 0; i < nanite_copies.size();) {
-    NaniteCopy &c = nanite_copies[i];
-    if (c.q->timeline.signaledValue < c.submit) { i++; continue; }
-    if (nanite_mgr()) nanite_table.load();
-    const uint32_t *w = (const uint32_t *)(c.contents + c.offset);
-    uint32_t count = nanite_check_mode() == 2 ? 0 : std::min<uint32_t>(w[0], (uint32_t)(c.size / 12) - 1);
-    uint32_t bad = 0, zero_pages = 0, stale = 0, same = 0;
-    // Slots that hold exactly what they held at the previous scan of this buffer were not written
-    // this time (priorities change every frame): with the counter counting them, two lanes shared a slot.
-    static std::map<const void *, std::vector<uint32_t>> &prev = *new std::map<const void *, std::vector<uint32_t>>;
-    std::vector<uint32_t> &pv = prev[c.contents + c.offset];
-    for (uint32_t k = 0; k < count; k++) {
-      const uint32_t *e = w + 3 + k * 3;
-      if (e[0] == 0xffffffffu) continue;
-      uint32_t page = e[1] >> 3, num = e[1] & 7;
-      if (num == 0) zero_pages++;
-      if (pv.size() >= (size_t)(k + 2) * 3 && !memcmp(&pv[(k + 1) * 3], e, 12)) same++; // (a still camera repeats them too)
-      int64_t pages = nanite_mgr() ? nanite_pages(e[0]) : -3;
-      if (pages == -1) stale++;
-      if (page > (1u << 16) || (pages >= 0 && page + std::max(num, 1u) > pages)) {
-        if (bad_total + bad < 40) {
-          const uint32_t *p = k ? e - 3 : e;
-          BERR("nanite check: submit %llu buffer %p+%llu count %u: request %u = {id %#x, page %u, pages %u, prio %#x} "
-               "for a resource of %lld pages; "
-               "previous {%#x %#x %#x}; header {%#x %#x %#x}",
-               (unsigned long long)c.submit, (__bridge void *)c.buf, (unsigned long long)c.offset, w[0], k, e[0], page, num, e[2], (long long)pages,
-               p[0], p[1], p[2], w[0], w[1], w[2]);
-        }
-        // Another request with the same page field: the lane this record's page index came from.
-        for (uint32_t j = 0; j < count && bad_total + bad < 40; j++) {
-          const uint32_t *f = w + 3 + j * 3;
-          if (j != k && f[1] == e[1])
-            BERR("nanite check:   same page field in request %u: {id %#x, prio %#x}, resource of %lld pages", j, f[0], f[2],
-                 nanite_mgr() ? (long long)nanite_pages(f[0]) : -3ll);
-        }
-        bad++;
-        // Defuse it: Unreal skips requests whose resource ID is ~0 (its own "no request" value).
-        if (pages >= 0) const_cast<uint32_t *>(e)[0] = 0xffffffffu, defused_total++;
-      }
-    }
-    pv.assign(w, w + 3 * (size_t)(count + 1));
-    bad_total += bad;
-    if (++scans % 500 == 1 || bad)
-      BLOG("nanite check: %llu scans, last: %u requests, %u implausible, %u with no pages, %u for unknown resources, %u unchanged "
-           "slots (size %llu)", (unsigned long long)scans, count, bad, zero_pages, stale, same, (unsigned long long)c.size);
-    nanite_copies.erase(nanite_copies.begin() + (long)i);
-  }
-}
 
 std::atomic<uint64_t> g_ei_unhoisted{0};
 // Encoders by where they were made (D3D12MTL_PROFILE report): write-immediate, clear-by-pass, resolve,
@@ -2244,8 +1884,7 @@ private:
     cmp_.pso_dirty = false;
     std::string names = "PROBE dispatch " + std::to_string(c->x) + "x" + std::to_string(c->y) + "x" + std::to_string(c->z) +
                         " root " + std::to_string(cmp_.root_args);
-    std::lock_guard<std::mutex> g(peek_lock);
-    peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, out, MTLPixelFormatInvalid, 0, 0, 0, 0, 0, names});
+    peek_push(queue_, queue_->submits + 1, out, MTLPixelFormatInvalid, 0, 0, 0, 0, 0, std::move(names));
   }
 
   // MetalFX temporal upscale (the FFX upscaler replacement, src/ffx_metalfx). MetalFX encodes its
@@ -2450,11 +2089,7 @@ private:
     bool vol = t.textureType == MTLTextureType3D;
     uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> peek_level_), fh = std::max<uint32_t>(1, (uint32_t)t.height >> peek_level_);
     uint32_t w = std::min<uint32_t>(fw, 1024), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
-    {
-      std::lock_guard<std::mutex> g(peek_lock);
-      if (peek_bytes + (uint64_t)bpr * h > peek_budget()) return;
-      peek_bytes += (uint64_t)bpr * h;
-    }
+    if (!peek_reserve_bytes((uint64_t)bpr * h)) return;
     id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
     queue_->device->add(b);
     queue_->device->commit_residency();
@@ -2469,8 +2104,7 @@ private:
     pending_after_ |= MTLStageBlit; // the next pass may overwrite the target
     pending_before_ |= MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
-    std::lock_guard<std::mutex> g(peek_lock);
-    peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, b, t.pixelFormat, w, h, bpr, fw, fh, peek_names_});
+    peek_push(queue_, queue_->submits + 1, b, t.pixelFormat, w, h, bpr, fw, fh, peek_names_);
   }
 
   void peek_uav(const d3dmtl_cmd_peek *c) {
@@ -2494,11 +2128,7 @@ private:
     uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> c->level), fh = std::max<uint32_t>(1, (uint32_t)t.height >> c->level);
     if (fw > 8192) return;
     uint32_t w = std::min<uint32_t>(fw, 1440), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
-    {
-      std::lock_guard<std::mutex> g(peek_lock);
-      if (peek_bytes + (uint64_t)bpr * h > peek_budget()) return;
-      peek_bytes += (uint64_t)bpr * h;
-    }
+    if (!peek_reserve_bytes((uint64_t)bpr * h)) return;
     id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
     queue_->device->add(b);
     queue_->device->commit_residency();
@@ -2509,8 +2139,7 @@ private:
     [compute_ barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     std::string names = std::string(peek_after_draw_ ? "DRAW" : "CS") + " [tex " + std::to_string((uint64_t)c->texture % 100000) + " L" +
                         std::to_string(c->level) + "] " + who;
-    std::lock_guard<std::mutex> g(peek_lock);
-    peek_entries.push_back({queue_, queue_->submits + 1, peek_seq++, b, t.pixelFormat, w, h, bpr, fw, fh, names});
+    peek_push(queue_, queue_->submits + 1, b, t.pixelFormat, w, h, bpr, fw, fh, std::move(names));
   }
 
   bool peek_after_draw_ = false; // the last draw/dispatch was a draw (peek records follow it)
@@ -2540,8 +2169,6 @@ private:
 };
 
 // ---- calls ----
-
-std::atomic<uint64_t> g_exe_base{0}; // the game executable's load address (0: unknown, native tests)
 
 uint32_t device_create(d3dmtl_device_create *a) {
   if (a->abi_version != D3DMTL_ABI_VERSION) return D3DMTL_E_INVALIDARG;
@@ -3889,7 +3516,6 @@ void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
 }
 
-void peek_present() { peek_present_impl(); }
 MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q, nullptr, true); }
 bool trace_sync() { return trace_sync_impl(); }
 // D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.

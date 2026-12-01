@@ -274,12 +274,31 @@ uint32_t pso_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_compute(d3dmtl_compute_pso_create *a);
 // backend.mm
 uint32_t sampler_create(d3dmtl_sampler_create *a);
+extern std::atomic<uint64_t> g_exe_base;
 
-void peek_present(); // backend.mm, D3D12MTL_PEEK_DIR
+// nanite.mm (Nanite page-request filtering & readback debugging)
+bool nanite_check();
+uint64_t nanite_mgr();
+void nanite_note_copy(Queue *q, id<MTLBuffer> dst, uint64_t offset, uint64_t size);
+bool nanite_pending(Queue *q);
+void nanite_scan_done();
+
+// peek.mm (D3D12MTL_PEEK_DIR per-render-pass frame debugging)
+extern std::atomic<bool> peek_active;
+bool peek_wanted(const std::string &names, uint32_t width = 0);
+uint32_t peek_bpp(MTLPixelFormat f);
+bool peek_reserve_bytes(uint64_t bytes);
+void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt,
+               uint32_t w, uint32_t h, uint32_t bpr, uint32_t full_w, uint32_t full_h, std::string names);
+void peek_present();
+
+// hud.mm (Metal Performance HUD custom metrics)
+void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused);
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
+
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);
 void pso_stats(uint64_t *pipelines, uint64_t *compile_us);
-// For the Metal HUD lines (present.mm): the latest MetalFX upscale (input -> output size, when).
 uint32_t pso_in_flight();
 // Work since the last call (HUD): draws, dispatches, encoders, GPU busy time of all submits (µs).
 // GPU idle gaps since the last call (µs), the part where the next work was committed late (µs), count.
@@ -294,7 +313,6 @@ void gpu_gap_kinds(uint64_t *wait_us, uint64_t *present_us, uint64_t *other_us);
 void fence_wake_stats(double *avg_us, double *worst_us, uint64_t *n);
 void gpu_gap_stats(uint64_t *gap_us, uint64_t *cpu_us, uint64_t *n);
 void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, uint64_t *gpu_us); // pipelines queued or compiling in the background (shader.mm)
-void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
 // present.mm
 uint32_t adapter_info(d3dmtl_device_create *a);
 uint32_t swapchain_create(d3dmtl_swapchain_create *a);

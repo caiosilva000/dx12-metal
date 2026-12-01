@@ -29,7 +29,7 @@ UNIX_FLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -
 
 FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
                 src/frontend/descriptors.cpp src/frontend/device_ext.cpp src/frontend/features.cpp src/frontend/indirect.cpp src/frontend/swapchain.cpp src/wine/pe_main.cpp
-BACKEND_SRC := src/backend/backend.mm src/backend/shader.mm src/backend/present.mm src/backend/dxil_patch.cpp src/wine/unixlib.cpp
+BACKEND_SRC := src/backend/backend.mm src/backend/shader.mm src/backend/present.mm src/backend/nanite.mm src/backend/peek.mm src/backend/hud.mm src/backend/dxil_patch.cpp src/wine/unixlib.cpp
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc src/dxgi/*.hpp)
 
 DLL := $(B)/aarch64-windows/d3d12.dll

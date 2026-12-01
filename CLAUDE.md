@@ -34,8 +34,11 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX upscale.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
-  - `present.mm`: swap chain, screenshots, **MetalFX frame generation**.
-  - `dxil_patch.cpp`: DXIL rewrites through DXC (64-bit atomic emulation, typed-buffer offsets),
+  - `present.mm`: swap chain, HDR10/EDR, screenshots, display capture guard, **MetalFX frame generation**.
+  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`, FEX/CPU/GPU/MetalFX lines).
+  - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
+  - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
+  - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
