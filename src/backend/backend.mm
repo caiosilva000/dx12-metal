@@ -287,6 +287,14 @@ public:
   // Whether a command list can go on in the render pass the previous list left open: before its first
   // draw it only sets state, binds exactly the same targets, and has no barrier, clear, copy, dispatch
   // or ExecuteIndirect (whose pre-pass would end the pass anyway).
+  bool is_cpu_fill(const d3dmtl_cmd_fill_u64 *c) const {
+    if (!c->count || c->stride < 8) return true;
+    if (!fill_cpu_) return false;
+    id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
+    return dst && dst.storageMode == MTLStorageModeShared &&
+           c->dst_offset + (uint64_t)c->count * c->stride <= dst.length;
+  }
+
   bool list_continues_pass(const uint8_t *p, const uint8_t *end) const {
     bool targets = false;
     while (p < end) {
@@ -296,6 +304,12 @@ public:
       case D3DMTL_CMD_SET_RENDER_TARGETS:
         if (!same_targets(*reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h), gfx_.rts)) { g_render_block_op[63]++; return false; }
         targets = true;
+        break;
+      case D3DMTL_CMD_FILL_U64:
+        if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) {
+          g_render_block_op[D3DMTL_CMD_FILL_U64]++;
+          return false;
+        }
         break;
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
@@ -320,7 +334,7 @@ public:
     // one pass are ordered in submission (raster) order, and nothing ran between the two lists; the
     // previous pass wrote no UAV (else it was ended). Lies of P: ~7 such list boundaries a frame.
     bool cont_render = false;
-    if (kind_ == Kind::Render) {
+    if (kind_ == Kind::Render && pclears_.empty()) {
       cont_render = list_continues_pass(p, p + size);
       if (cont_render) {
         g_render_lists_continued++;
@@ -382,7 +396,7 @@ public:
         }
       }
     }
-    flush_clears();
+    if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears();
     if (profile_on()) {
       last_list_render_ = kind_ == Kind::Render;
       if (last_list_render_) { last_list_rts_ = gfx_.rts; g_render_list_ends++; }
@@ -872,6 +886,8 @@ private:
       return true;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
       return reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind != D3DMTL_EI_DISPATCH;
+    case D3DMTL_CMD_FILL_U64:
+      return is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h));
     default:
       return false;
     }
@@ -1555,6 +1571,7 @@ private:
   const d3dmtl_cmd_execute_indirect *hoist_first_ = nullptr; // an indirect draw that begins its pass
   const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
+  const bool cross_list_clear_ = live_value("D3D12MTL_CROSS_LIST_CLEAR", 1) != 0;
   const int tile_test_ = (int)live_value("D3D12MTL_TILE_TEST", 0);
   const int fs_noload_ = (int)live_value("D3D12MTL_FS_NOLOAD", 0);
   int fs_draw_kind_ = 0; // set by draw() while it may begin a pass: 1 = 3 vertices, 2 = 3/6 indices
@@ -1589,6 +1606,9 @@ private:
         break;
       }
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_DISPATCH:
+        break;
+      case D3DMTL_CMD_FILL_U64:
+        if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) stop = true;
         break;
       default:
         stop = true;
@@ -1661,6 +1681,9 @@ private:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
         break; // do not end a render pass
+      case D3DMTL_CMD_FILL_U64:
+        if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) stop = true;
+        break;
       default:
         stop = true;
         break;
