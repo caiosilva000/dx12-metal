@@ -123,6 +123,15 @@ void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFo
 namespace {
 
 id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, std::string &error) {
+  static std::mutex &lock = *new std::mutex;
+  struct Entry { const void *dev; MTLPixelFormat fmt; id<MTLRenderPipelineState> pso; };
+  static auto &cache = *new std::vector<Entry>;
+  const void *dev_key = (__bridge const void *)d->mtl;
+  {
+    std::lock_guard<std::mutex> g(lock);
+    for (const auto &e : cache)
+      if (e.dev == dev_key && e.fmt == fmt) return e.pso;
+  }
   NSError *err = nil;
   MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
   ld.source = kPresentSource;
@@ -137,7 +146,12 @@ id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, std::strin
   rpd.fragmentFunctionDescriptor = ff;
   rpd.colorAttachments[0].pixelFormat = fmt;
   id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
-  if (!pso) error = std::string("present pipeline: ") + err.localizedDescription.UTF8String;
+  if (!pso) { error = std::string("present pipeline: ") + err.localizedDescription.UTF8String; return nil; }
+  {
+    std::lock_guard<std::mutex> g(lock);
+    if (cache.size() >= 16) cache.erase(cache.begin());
+    cache.push_back({dev_key, fmt, pso});
+  }
   return pso;
 }
 

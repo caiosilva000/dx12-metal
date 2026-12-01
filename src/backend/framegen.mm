@@ -81,19 +81,58 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
       S->fg_ring_free_at[i] = 0;
     }
     S->fg_ring_prev = -1;
-    MTLFXFrameInterpolatorDescriptor *fd = [MTLFXFrameInterpolatorDescriptor new];
-    fd.colorTextureFormat = src.pixelFormat;
-    fd.outputTextureFormat = src.pixelFormat;
-    fd.depthTextureFormat = depth.pixelFormat;
-    fd.motionTextureFormat = motion.pixelFormat;
-    fd.inputWidth = depth.width;
-    fd.inputHeight = depth.height;
-    fd.outputWidth = src.width;
-    fd.outputHeight = src.height;
-    S->fg = [fd newFrameInterpolatorWithDevice:d->mtl compiler:d->compiler];
-    BERR("MetalFX frame generation: interpolator %lux%lu (depth %lu, motion %lu) -> %lux%lu (colour %lu): %s",
-         (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat, (unsigned long)motion.pixelFormat,
-         (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat, S->fg ? "ok" : "FAILED");
+    // Reuse recent MTL4FXFrameInterpolator instances across resolution/FG toggles (capped at 4
+    // to keep memory small) so switching presets does not recompile MetalFX pipelines each time.
+    struct FgKey {
+      const void *dev;
+      MTLPixelFormat cf, df, mf;
+      NSUInteger iw, ih, ow, oh;
+      bool operator==(const FgKey &o) const {
+        return dev == o.dev && cf == o.cf && df == o.df && mf == o.mf && iw == o.iw && ih == o.ih && ow == o.ow && oh == o.oh;
+      }
+    };
+    const FgKey key{(__bridge const void *)d->mtl, src.pixelFormat, depth.pixelFormat, motion.pixelFormat,
+                    depth.width, depth.height, src.width, src.height};
+    static std::mutex &fg_cache_lock = *new std::mutex;
+    static auto &fg_cache = *new std::vector<std::pair<FgKey, id<MTL4FXFrameInterpolator>>>;
+    id<MTL4FXFrameInterpolator> cached = nil;
+    {
+      std::lock_guard<std::mutex> g(fg_cache_lock);
+      for (size_t i = 0; i < fg_cache.size(); i++) {
+        if (fg_cache[i].first == key) {
+          cached = fg_cache[i].second;
+          // Move to back (MRU).
+          auto item = fg_cache[i];
+          fg_cache.erase(fg_cache.begin() + (long)i);
+          fg_cache.push_back(item);
+          break;
+        }
+      }
+    }
+    if (cached) {
+      S->fg = cached;
+      BLOG("MetalFX frame generation: reused cached interpolator %lux%lu -> %lux%lu",
+           (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)src.width, (unsigned long)src.height);
+    } else {
+      MTLFXFrameInterpolatorDescriptor *fd = [MTLFXFrameInterpolatorDescriptor new];
+      fd.colorTextureFormat = src.pixelFormat;
+      fd.outputTextureFormat = src.pixelFormat;
+      fd.depthTextureFormat = depth.pixelFormat;
+      fd.motionTextureFormat = motion.pixelFormat;
+      fd.inputWidth = depth.width;
+      fd.inputHeight = depth.height;
+      fd.outputWidth = src.width;
+      fd.outputHeight = src.height;
+      S->fg = [fd newFrameInterpolatorWithDevice:d->mtl compiler:d->compiler];
+      BERR("MetalFX frame generation: interpolator %lux%lu (depth %lu, motion %lu) -> %lux%lu (colour %lu): %s",
+           (unsigned long)depth.width, (unsigned long)depth.height, (unsigned long)depth.pixelFormat, (unsigned long)motion.pixelFormat,
+           (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat, S->fg ? "ok" : "FAILED");
+      if (S->fg) {
+        std::lock_guard<std::mutex> g(fg_cache_lock);
+        if (fg_cache.size() >= 4) fg_cache.erase(fg_cache.begin());
+        fg_cache.push_back({key, S->fg});
+      }
+    }
     S->fg_key_color = src.pixelFormat;
     S->fg_key_depth = depth.pixelFormat;
     S->fg_key_motion = motion.pixelFormat;
