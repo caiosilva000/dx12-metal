@@ -2025,9 +2025,7 @@ private:
     DxmCnnState *cnn = (cnn_strength > 0.0f)
                            ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &cnn_sc, &cnn_args)
                            : nullptr;
-    const bool hud_cadence = live_value("D3D12MTL_MFX_CNN_CADENCE", 1.0) > 0.0;
-    hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height, cnn != nullptr,
-                     cnn != nullptr && hud_cadence);
+    bool did_reuse = false;
 
     sc.colorTexture = color;
     sc.depthTexture = depth;
@@ -2103,6 +2101,7 @@ private:
       [after endEncoding];
       if (reuse) {
         cnn_sc->prev_reused = true;
+        did_reuse = true;
       } else {
         cnn_sc->delta_valid = true;
         cnn_sc->prev_reused = false;
@@ -2110,6 +2109,8 @@ private:
       if (tsprof_) ts_mark(reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
       sum_->encoders++;
     }
+    hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
+                     cnn != nullptr && cnn_sc != nullptr, did_reuse);
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
@@ -3082,8 +3083,8 @@ static void sweep_game_threads_to_pcores() {
   if (qos_steering_off() || live_value("D3D12MTL_PCORE_QOS", 1.0) <= 0.0) return;
   static std::atomic<double> last_sweep{0.0};
   const double now = CACurrentMediaTime();
-  const double prev = last_sweep.load(std::memory_order_relaxed);
-  if (now - prev < 2.0 || !last_sweep.compare_exchange_strong(const_cast<double &>(prev), now, std::memory_order_relaxed))
+  double prev = last_sweep.load(std::memory_order_relaxed);
+  if (now - prev < 2.0 || !last_sweep.compare_exchange_strong(prev, now, std::memory_order_relaxed))
     return;
 
   ensure_foreground_task_policy();

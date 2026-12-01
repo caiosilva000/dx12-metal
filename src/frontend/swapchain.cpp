@@ -61,7 +61,9 @@ public:
 
   HRESULT init() {
     fill_size();
-    if (!layer_format(desc_.Format)) {
+    color_space_ = desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                                                                  : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    if (!layer_format(desc_.Format, color_space_)) {
       D3D12MTL_ERR("swap chain format %u is not supported", desc_.Format);
       return DXGI_ERROR_INVALID_CALL;
     }
@@ -71,7 +73,7 @@ public:
     a.hwnd = (uint64_t)(uintptr_t)hwnd_;
     a.width = desc_.Width;
     a.height = desc_.Height;
-    a.layer_format = layer_format(desc_.Format);
+    a.layer_format = layer_format(desc_.Format, color_space_);
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_CREATE, &a) != D3DMTL_OK) {
       D3D12MTL_ERR("swap chain: %s", a.error);
       return DXGI_ERROR_UNSUPPORTED;
@@ -121,14 +123,20 @@ public:
     if (format != DXGI_FORMAT_UNKNOWN) {
       if (!layer_format(format)) return DXGI_ERROR_INVALID_CALL;
       desc_.Format = format;
+      if (desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+        color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+      else if (!color_space_ok(color_space_, desc_.Format))
+        color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
     desc_.Width = width;
     desc_.Height = height;
     desc_.Flags = flags;
     fill_size();
     release_buffers();
-    d3dmtl_swapchain_resize a = {handle_, desc_.Width, desc_.Height, layer_format(desc_.Format), 0};
-    D3D12MTL_LOG("swap chain ResizeBuffers: %ux%u format %u buffers %u", desc_.Width, desc_.Height, (unsigned)desc_.Format, desc_.BufferCount);
+    d3dmtl_swapchain_resize a = {handle_, desc_.Width, desc_.Height, layer_format(desc_.Format, color_space_),
+                                 (uint32_t)color_space_ + 1};
+    D3D12MTL_LOG("swap chain ResizeBuffers: %ux%u format %u cs %u buffers %u", desc_.Width, desc_.Height,
+                 (unsigned)desc_.Format, (unsigned)color_space_, desc_.BufferCount);
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a) != D3DMTL_OK) return E_FAIL;
     index_ = 0;
     return make_buffers();
@@ -236,7 +244,7 @@ public:
     D3D12MTL_LOG("SetColorSpace1(%u) on format %u (ok=%d)", (unsigned)cs, (unsigned)desc_.Format, (int)color_space_ok(cs, desc_.Format));
     if (!color_space_ok(cs, desc_.Format)) return E_INVALIDARG;
     if (cs == color_space_) return S_OK;
-    d3dmtl_swapchain_resize a = {handle_, 0, 0, 0, (uint32_t)cs + 1};
+    d3dmtl_swapchain_resize a = {handle_, 0, 0, layer_format(desc_.Format, cs), (uint32_t)cs + 1};
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a) != D3DMTL_OK) return E_FAIL;
     color_space_ = cs;
     return S_OK;

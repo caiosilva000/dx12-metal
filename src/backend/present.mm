@@ -296,6 +296,9 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
 
   layer.device = d->mtl;
   layer.pixelFormat = (MTLPixelFormat)a->layer_format;
+  // Explicitly set initial color space: scRGB linear EDR only for FP16 swap chains; integer 8/10-bit
+  // swap chains start strictly in SDR sRGB (until SetColorSpace1 explicitly requests HDR10 PQ).
+  apply_layer_colorspace(layer, (MTLPixelFormat)a->layer_format == MTLPixelFormatRGBA16Float ? 1u : 0u);
   bool probing = getenv("D3D12MTL_PRESENT_PROBE") != nullptr;
   layer.framebufferOnly = !probing; // the probe copies out of the drawable
   layer.opaque = YES; // required by macOS for Direct-to-Display (bypassing WindowServer alpha compositing)

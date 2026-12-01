@@ -56,15 +56,19 @@ private:
   std::vector<std::pair<GUID, std::vector<uint8_t>>> pd_;
 };
 
-// MTLPixelFormat of the CAMetalLayer for a swap chain format (0 = unsupported).
-inline uint32_t layer_format(DXGI_FORMAT f) {
+// MTLPixelFormat of the CAMetalLayer for a swap chain format + DXGI color space (0 = unsupported).
+// Crucial: 10-bit SDR (R10G10B10A2_UNORM with G22_NONE_P709, e.g. Expedition 33) MUST use integer
+// BGR10A2Unorm + sRGB; using RGBA16Float in SDR makes macOS treat gamma-2.2 pixels as linear light
+// and applies gamma a second time (milky gray blacks). Switch to RGBA16Float only when HDR10 PQ is set.
+inline uint32_t layer_format(DXGI_FORMAT f, DXGI_COLOR_SPACE_TYPE cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
   switch (f) {
   case DXGI_FORMAT_R8G8B8A8_UNORM:
   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
   case DXGI_FORMAT_B8G8R8A8_UNORM:
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return mtlfmt::BGRA8Unorm;
-  case DXGI_FORMAT_R16G16B16A16_FLOAT:
-  case DXGI_FORMAT_R10G10B10A2_UNORM: return mtlfmt::RGBA16Float; // macOS CAMetalLayer requires RGBA16Float for proper PQ HDR10 EDR decoding
+  case DXGI_FORMAT_R10G10B10A2_UNORM:
+    return cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? mtlfmt::RGBA16Float : mtlfmt::BGR10A2Unorm;
+  case DXGI_FORMAT_R16G16B16A16_FLOAT: return mtlfmt::RGBA16Float;
   default: return 0;
   }
 }

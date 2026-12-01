@@ -24,7 +24,8 @@ namespace d3d12mtl::backend {
 
 namespace {
 std::atomic<uint64_t> g_hud_up{0};       // in_w | in_h << 16 | out_w << 32 | out_h << 48
-std::atomic<uint32_t> g_hud_up_flags{0}; // bit 0: DXM-CleanSR-v3 active, bit 1: 2-frame temporal reuse active
+std::atomic<uint32_t> g_hud_up_flags{0}; // bit 0: DXM-CleanSR-v3 active
+std::atomic<double> g_hud_up_reuse_time{0};
 std::atomic<double> g_hud_up_time{0};
 
 // FEX's live statistics (FEX_PROFILESTATS=1, which the Steam tool sets with -dxm-hud): FEX keeps per
@@ -250,7 +251,7 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const uint32_t up_flags = g_hud_up_flags.load();
   const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
   const bool cnn_on = (up_flags & 1u) != 0;
-  const bool cnn_reuse = (up_flags & 2u) != 0;
+  const bool cnn_reuse = cnn_on && (now - g_hud_up_reuse_time.load() < 0.25);
   const char *sr_name = (!upscaling || cnn_on) ? "DXM-CleanSR v3" : "MetalFX Upscale";
   const char *sr_val = !upscaling ? "Off (Native)" : cnn_on ? (cnn_reuse ? "Active (2F Reuse)" : "Active (Full)") : "Temporal";
   lines.push_back({"io.github.dx12-metal.mfx", sr_name, sr_val, upscaling ? kHudGreen : UINT32_MAX});
@@ -285,9 +286,11 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
 }
 
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active, bool cnn_reuse) {
+  const double now = CACurrentMediaTime();
   g_hud_up.store((uint64_t)(in_w & 0xffff) | (uint64_t)(in_h & 0xffff) << 16 | (uint64_t)(out_w & 0xffff) << 32 | (uint64_t)(out_h & 0xffff) << 48);
-  g_hud_up_flags.store((cnn_active ? 1u : 0u) | (cnn_reuse ? 2u : 0u));
-  g_hud_up_time.store(CACurrentMediaTime());
+  g_hud_up_flags.store(cnn_active ? 1u : 0u);
+  if (cnn_reuse) g_hud_up_reuse_time.store(now);
+  g_hud_up_time.store(now);
 }
 
 } // namespace d3d12mtl::backend

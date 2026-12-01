@@ -1,4 +1,4 @@
-# CLAUDE.md: project brief for coding agents
+# CLAUDE.md: project brief for coding agents. Just read one time when I ask if I don't don't need ro read every time you run
 
 Read this first. It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab notebook, newest at the
 bottom). Open NOTES only for the history of a specific subsystem.
@@ -164,7 +164,7 @@ Flags (after `%command%` in Steam Launch Options):
   - `present.mm`: `capture_guard()` snaps screen-sized borderless windows displaced below the menu bar back to the screen frame, refreshes Wine fullscreen levels, and enforces `layer.opaque=YES`, `contentsScale` matching `drawableSize/bounds`, `win.opaque=YES`, `win.hasShadow=NO` for Direct-to-Display.
   - `backend.mm` (defaults): gated `hoist_ei_prepass` compute-encoder reuse behind `D3D12MTL_EI_REUSE_COMPUTE=0` so early chunk commits stay immediate; reverted experimental ping-pong `late_fence[2]`, `DiscardResource` DontCare, stage-specialized MSC flags, and `FS_NOLOAD=1`/`SKIP_MET_WAITS=1` defaults to preserve rendering correctness.
   - `ffx_metalfx/upscaler.cpp` + `tools/steam-tool/run`: single-DLL SDK 1.1 games (e.g. Lies of P's `amd_fidelityfx_dx12.dll`) now keep MetalFX upscaling and forward FG + swap chain calls (`>= 0x20000`) to `<self>.orig` (AMD's own FSR FG) by default unless `-dxm-metalfx-fg` (`D3D12METAL_METALFX_FG=1`).
-  - `dxgi_common.hpp` / `swapchain.cpp` / `present.mm`: map `DXGI_FORMAT_R10G10B10A2_UNORM` to `MTLPixelFormatRGBA16Float` (115) for `CAMetalLayer` (fixes HDR10 hang in Lies of P where macOS rejected `RGB10A2Unorm` 90); implemented `GetContainingOutput` via parent `IDXGIFactory`; attach `CAEDRMetadata` (1000 nits, scale 100) only when `SetColorSpace1(HDR10)` is called (10-bit SDR stays sRGB; note: AMD SDK 1.1 FG swap chain wrapper in Lies of P does not forward `SetColorSpace1`).
+  - `dxgi_common.hpp` / `swapchain.cpp` / `present.mm`: **10-bit SDR vs HDR10 separation (critical):** `DXGI_FORMAT_R10G10B10A2_UNORM` maps to integer `MTLPixelFormatBGR10A2Unorm` (94) + explicit `kCGColorSpaceSRGB` by default (SDR `G22_NONE_P709`, e.g. Expedition 33) so macOS never treats gamma-2.2 SDR pixels as linear FP16 light (which caused double-gamma milky gray blacks), and dynamically switches the `CAMetalLayer` to `MTLPixelFormatRGBA16Float` (115) + `kCGColorSpaceITUR_2100_PQ` + `CAEDRMetadata` (1000 nits, scale 100) **only** when `SetColorSpace1(HDR10)` is called; implemented `GetContainingOutput` via parent `IDXGIFactory`.
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
 - **2026-11-30, the user's settings (DLSS Performance, 864×559 → 1728×1117), greenhouse save, standing:**
