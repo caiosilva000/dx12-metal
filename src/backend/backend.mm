@@ -16,12 +16,15 @@
 #include <sys/stat.h>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <cstring>
 #include <unistd.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <mach/mach.h>
+#include <mach/task_policy.h>
+#include <mach/thread_policy.h>
 #include <atomic>
 
 using namespace d3d12mtl::backend;
@@ -2013,7 +2016,6 @@ private:
     }
     const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
     const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
-    hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height);
 
     // D3D12MTL_MFX_CNN (live, default 0.80; 0 disables): DXM-CleanSR-v3 band-limited neural SR + tangent AA
     float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.80);
@@ -2023,6 +2025,9 @@ private:
     DxmCnnState *cnn = (cnn_strength > 0.0f)
                            ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &cnn_sc, &cnn_args)
                            : nullptr;
+    const bool hud_cadence = live_value("D3D12MTL_MFX_CNN_CADENCE", 1.0) > 0.0;
+    hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height, cnn != nullptr,
+                     cnn != nullptr && hud_cadence);
 
     sc.colorTexture = color;
     sc.depthTexture = depth;
@@ -3007,33 +3012,136 @@ std::string live_tag_impl() {
 }
 } // namespace
 
-// The game's render (RHI) thread submits; if macOS gives it a low QoS it can land on efficiency
-// cores and every submit costs ~2x CPU. D3D12MTL_QOS=0 leaves the thread alone; otherwise the
-// submitting thread asks for user-interactive QoS once (logged with what it had before).
-static void raise_submit_thread_qos() {
+// Apple Silicon P-core QoS steering (D3D12MTL_QOS=0 or live D3D12MTL_PCORE_QOS=0 disables):
+//  1) Marks mach_task_self() as TASK_FOREGROUND_APPLICATION with Tier-0 latency/throughput QoS.
+//  2) Promotes critical frame-pacing threads (Game/Present, Render/Fence, RHI Submit) to
+//     QOS_CLASS_USER_INTERACTIVE + max sched_priority (47), using pthread_override_qos_class_start_np
+//     so promotion works even after Wine calls pthread_setschedparam (which makes set_qos return EPERM)
+//     and prevents later SetThreadPriority(BELOW_NORMAL) demotions.
+//  3) Sweeps task_threads() every 2 s to promote UE5 TaskGraph / Wine / FEX worker threads sitting at
+//     BACKGROUND / UTILITY / DEFAULT QoS (which XNU's AMP scheduler sends straight to the 2 slow
+//     Icestorm E-cores even while P-cores are idle) up to QOS_CLASS_USER_INITIATED (prio >= 37) on
+//     Firestorm P-cores, while keeping Tier-1 USER_INTERACTIVE (prio 47) strictly higher.
+static bool qos_steering_off() {
+  static const bool off = getenv("D3D12MTL_QOS") && atoi(getenv("D3D12MTL_QOS")) == 0;
+  return off;
+}
+
+static void ensure_foreground_task_policy() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (qos_steering_off()) return;
+    task_category_policy_data_t cat = {TASK_FOREGROUND_APPLICATION};
+    kern_return_t kr1 = task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&cat, TASK_CATEGORY_POLICY_COUNT);
+    task_qos_policy qpol = {LATENCY_QOS_TIER_0, THROUGHPUT_QOS_TIER_0};
+    kern_return_t kr2 = task_policy_set(mach_task_self(), TASK_BASE_QOS_POLICY, (task_policy_t)&qpol, TASK_QOS_POLICY_COUNT);
+    BLOG("task QoS policy: foreground=%d latency/throughput_tier0=%d", (int)kr1, (int)kr2);
+  });
+}
+
+static void promote_critical_game_thread(const char *role) {
   static thread_local bool done = false;
   if (done) return;
   done = true;
+  ensure_foreground_task_policy();
   qos_class_t before = qos_class_self();
-  static const bool off = getenv("D3D12MTL_QOS") && atoi(getenv("D3D12MTL_QOS")) == 0;
+  const bool off = qos_steering_off();
   int rc = off ? -1 : pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-  // Wine threads have had their scheduling set, which makes the QoS call fail (EPERM); raise the
-  // scheduling priority instead.
+  pthread_override_t ov = off ? nullptr : pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+  if (!off) {
+    thread_background_policy_data_t bg = {0};
+    thread_port_t self_port = mach_thread_self();
+    thread_policy_set(self_port, THREAD_BACKGROUND_POLICY, (thread_policy_t)&bg, THREAD_BACKGROUND_POLICY_COUNT);
+    mach_port_deallocate(mach_task_self(), self_port);
+  }
   int policy = 0, rc2 = -1;
   sched_param sp = {};
   pthread_getschedparam(pthread_self(), &policy, &sp);
   int prio_before = sp.sched_priority;
-  if (!off && rc != 0) {
+  if (!off) {
     sp.sched_priority = sched_get_priority_max(policy);
     rc2 = pthread_setschedparam(pthread_self(), policy, &sp);
   }
-  BLOG("submit thread %p: QoS was %#x, %s (rc %d); sched policy %d priority %d -> %s (rc %d)", (void *)pthread_self(),
-       (unsigned)before, off ? "left alone" : rc == 0 ? "now user-interactive" : "raise failed", rc, policy, prio_before,
-       rc2 == 0 ? "max" : "unchanged", rc2);
+  BLOG("%s thread %p: QoS was %#x, %s (set_rc %d, override %s); sched policy %d priority %d -> %d (rc %d)",
+       role ? role : "game", (void *)pthread_self(), (unsigned)before,
+       off ? "left alone" : "user-interactive P-core", rc, ov ? "on" : "off",
+       policy, prio_before, sp.sched_priority, rc2);
+}
+
+static bool is_system_helper_thread(const char *name) {
+  if (!name || !*name) return false;
+  static const char *const kPrefixes[] = {
+      "com.apple.", "CVDisplayLink", "caulk", "AURemoteIO", "HALC", "MTL", "gputools", "org.khronos.",
+  };
+  for (const char *p : kPrefixes)
+    if (strncmp(name, p, strlen(p)) == 0) return true;
+  return false;
+}
+
+static void sweep_game_threads_to_pcores() {
+  if (qos_steering_off() || live_value("D3D12MTL_PCORE_QOS", 1.0) <= 0.0) return;
+  static std::atomic<double> last_sweep{0.0};
+  const double now = CACurrentMediaTime();
+  const double prev = last_sweep.load(std::memory_order_relaxed);
+  if (now - prev < 2.0 || !last_sweep.compare_exchange_strong(const_cast<double &>(prev), now, std::memory_order_relaxed))
+    return;
+
+  ensure_foreground_task_policy();
+  static std::mutex &ov_lock = *new std::mutex;
+  static auto &overridden_tids = *new std::unordered_set<uint64_t>;
+
+  thread_act_array_t threads = nullptr;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS || !threads) return;
+
+  unsigned newly_promoted = 0;
+  size_t total_promoted = 0;
+  {
+    std::lock_guard<std::mutex> g(ov_lock);
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+      pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+      if (pt && pt != pthread_self()) {
+        uint64_t tid = 0;
+        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0 && !overridden_tids.count(tid) && overridden_tids.size() < 256) {
+          char tname[64] = {};
+          pthread_getname_np(pt, tname, sizeof(tname));
+          if (!is_system_helper_thread(tname)) {
+            qos_class_t qcls = QOS_CLASS_UNSPECIFIED;
+            int rel = 0;
+            pthread_get_qos_class_np(pt, &qcls, &rel);
+            int pol = 0;
+            sched_param sp = {};
+            pthread_getschedparam(pt, &pol, &sp);
+            // BACKGROUND (0x09), UTILITY (0x11), and low-priority DEFAULT (0x15) threads get steered to
+            // Apple Silicon's 2 E-cores even when P-cores are free. Lift them to USER_INITIATED (prio >= 37).
+            if (qcls == QOS_CLASS_BACKGROUND || qcls == QOS_CLASS_UTILITY || qcls == QOS_CLASS_DEFAULT ||
+                qcls == QOS_CLASS_UNSPECIFIED || sp.sched_priority < 37) {
+              thread_background_policy_data_t bg = {0};
+              thread_policy_set(threads[i], THREAD_BACKGROUND_POLICY, (thread_policy_t)&bg, THREAD_BACKGROUND_POLICY_COUNT);
+              if (pthread_override_qos_class_start_np(pt, QOS_CLASS_USER_INITIATED, 0)) {
+                overridden_tids.insert(tid);
+                newly_promoted++;
+              }
+              if (sp.sched_priority > 0 && sp.sched_priority < 37) {
+                sp.sched_priority = std::min(sched_get_priority_max(pol), 37);
+                pthread_setschedparam(pt, pol, &sp);
+              }
+            }
+          }
+        }
+      }
+      mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    total_promoted = overridden_tids.size();
+  }
+  vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
+  if (newly_promoted > 0)
+    BLOG("P-core QoS sweep: promoted %u game worker thread%s off E-cores -> user-initiated (tracked %zu/%u threads)",
+         newly_promoted, newly_promoted == 1 ? "" : "s", total_promoted, (unsigned)count);
 }
 
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
-  raise_submit_thread_qos();
+  promote_critical_game_thread("submit");
   Queue *q = que(a->queue);
   std::lock_guard<std::mutex> g(q->lock);
   struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
@@ -3697,7 +3805,7 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_QUEUE_CREATE: return queue_create((d3dmtl_queue_create *)params);
     case D3DMTL_CALL_QUEUE_DESTROY: return queue_destroy((d3dmtl_handle_arg *)params);
     case D3DMTL_CALL_QUEUE_SUBMIT: return queue_submit((d3dmtl_queue_submit *)params);
-    case D3DMTL_CALL_QUEUE_SIGNAL: return queue_signal((d3dmtl_queue_event *)params);
+    case D3DMTL_CALL_QUEUE_SIGNAL: promote_critical_game_thread("render-signal"); return queue_signal((d3dmtl_queue_event *)params);
     case D3DMTL_CALL_QUEUE_WAIT: return queue_wait((d3dmtl_queue_event *)params);
     case D3DMTL_CALL_BUFFER_CREATE: return buffer_create((d3dmtl_buffer_create *)params);
     case D3DMTL_CALL_HEAP_CREATE: return heap_create((d3dmtl_heap_create *)params);
@@ -3712,7 +3820,7 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_EVENT_DESTROY: release(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
     case D3DMTL_CALL_EVENT_VALUE: return event_value((d3dmtl_event_op *)params);
     case D3DMTL_CALL_EVENT_SIGNAL_CPU: return event_signal_cpu((d3dmtl_event_op *)params);
-    case D3DMTL_CALL_EVENT_WAIT_CPU: return event_wait_cpu((d3dmtl_event_op *)params);
+    case D3DMTL_CALL_EVENT_WAIT_CPU: promote_critical_game_thread("fence-wait"); return event_wait_cpu((d3dmtl_event_op *)params);
     case D3DMTL_CALL_ROOTSIG_CREATE: return rootsig_create((d3dmtl_rootsig_create *)params);
     case D3DMTL_CALL_ROOTSIG_DESTROY: return rootsig_destroy((d3dmtl_handle_arg *)params);
     case D3DMTL_CALL_PSO_CREATE_GRAPHICS: return pso_create_graphics((d3dmtl_graphics_pso_create *)params);
@@ -3721,7 +3829,10 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_SWAPCHAIN_CREATE: return swapchain_create((d3dmtl_swapchain_create *)params);
     case D3DMTL_CALL_SWAPCHAIN_DESTROY: return swapchain_destroy((d3dmtl_handle_arg *)params);
     case D3DMTL_CALL_SWAPCHAIN_RESIZE: return swapchain_resize((d3dmtl_swapchain_resize *)params);
-    case D3DMTL_CALL_SWAPCHAIN_PRESENT: return swapchain_present((d3dmtl_swapchain_present *)params);
+    case D3DMTL_CALL_SWAPCHAIN_PRESENT:
+      promote_critical_game_thread("present");
+      sweep_game_threads_to_pcores();
+      return swapchain_present((d3dmtl_swapchain_present *)params);
     case D3DMTL_CALL_SAMPLER_CREATE: return sampler_create((d3dmtl_sampler_create *)params);
     case D3DMTL_CALL_TEXTURE_VIEW_CREATE: return texture_view_create((d3dmtl_texture_view_create *)params);
     case D3DMTL_CALL_BUFFER_VIEW_CREATE: return buffer_view_create((d3dmtl_buffer_view_create *)params);

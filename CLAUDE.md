@@ -32,11 +32,12 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll`).
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
-  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX upscale.
+  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX + `DXM-CleanSR-v3` upscale, Apple Silicon P-core QoS steering.
+  - `metalfx_cnn.inc`: **`DXM-CleanSR-v3`** neural post-MetalFX super-resolution & edge-tangent anti-aliasing reconstructor with FSR 4.1.2-style 2-frame temporal residual reuse.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
-  - `present.mm`: swap chain, HDR10/EDR, screenshots, display capture guard.
-  - `framegen.mm`: **MetalFX frame generation** (`MTL4FXFrameInterpolator`, pacing, async/queued FG).
-  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`, FEX/CPU/GPU/MetalFX lines).
+  - `present.mm` / `present_internal.hpp`: swap chain, HDR10/EDR, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
+  - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey (`MetalFX 2x` FG removed per user choice).
+  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`: shader tasks, FEX, CPU/GPU, `DXM-CleanSR v3` status + `in -> out` resolution, `ANR 2x/3x Frame Gen` + `Base -> Output` fps).
   - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
@@ -63,19 +64,24 @@ bottom). Open NOTES only for the history of a specific subsystem.
   `shader.mm`, or stale cached entries come back.
 - After changing the tool: `tools/install_steam_tool.sh`.
 
-## Defaults (Steam tool, as of 2026-11-28)
+## Defaults (Steam tool, as of 2026-12-01)
 On by default:
-- MetalFX upscaling through the game's FSR (our `amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX`).
+- **`DXM-CleanSR-v3` + MetalFX upscaling** through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`, `D3D12MTL_MFX_CNN=0.80`, `D3D12MTL_MFX_CNN_CADENCE=1`).
   **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
-  `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR.
-- Frame generation: **AMD's own** `amd_fidelityfx_framegeneration_dx12.dll` (not swapped; `-dxm-metalfx-fg`
-  puts our MetalFX interpolator there). Games that ship it get vendor AMD (0x1002) by default (E33 offers FSR FG
-  on AMD only); the hardware-profile rename keeps the settings (regex allows `@` and `.` in the CPU name).
-- Nanite, emulated on M1 (`D3D12METAL_NANITE`)
+  `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. When `DXM-CleanSR-v3` is active, UE's crude unsharp mask is turned off (`r.Tonemapper.Sharpen=0`) so stochastic foliage/GI grain is not amplified.
+- **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable to `3x` / `Off`)**: whenever
+  `~/projects/protium-release/anr_runtime_v20/manifest.json` exists, `tools/steam-tool/run` automatically sets
+  `D3D12METAL_METALFX_FG=1` and `FSR4_ANR_RUNTIME` with **zero Steam Launch Options needed**. Pressing **`Option + G`**
+  or **`F9`** in-game cycles **`ANR 2x` → `ANR 3x` → `Off (1x)` → `ANR 2x`** and shows a 2.6 s top-left Metal OSD badge.
+  (`MetalFX 2x` FG was removed per the user's choice; `ANR 4x` is intentionally disallowed because `CAMetalLayer`'s
+  hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
+  Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
+- **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
+- Nanite, emulated on M1 (`D3D12METAL_NANITE`), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
 - virtual shadow maps
 - screen-space GI
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
-- full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix each launch;
+- full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix only when `user.reg` differs;
   `D3D12MTL_CAPTURE_GUARD` asks Wine to capture again when it did not after Cmd+Tab, logged as "display capture:")
 
 Flags (after `%command%` in Steam Launch Options):
@@ -87,9 +93,11 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-lumen` | Lumen in light settings |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
-| `-dxm-metalfx-fg` | MetalFX frame interpolation instead of AMD's FSR frame generation |
-| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default 0.5) |
-| `-dxm-hud` | Metal HUD, plus our lines (shader tasks, FEX JIT ms/s via `fex-<pid>-stats`, CPU %, draws/dispatches, GPU passes + %, MetalFX mode, upscale mode + input size, FG Active/Inactive in colour, base -> output fps) via the private `MTLHUDService` |
+| `-dxm-no-cnn` / `-dxm-cnn=N` | turn off or adjust `DXM-CleanSR-v3` strength (default `0.80`) |
+| `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default), `3x`, or `Off (1x)` (`Option+G` / `F9` still toggles live) |
+| `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
+| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with CleanSR, `0.5` without) |
+| `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s, CPU %, GPU passes + %, draws/dispatches, `DXM-CleanSR v3` status + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (default for games that ship AMD's frame generation DLL) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
@@ -115,10 +123,19 @@ Flags (after `%command%` in Steam Launch Options):
 - Nanite on M1: 64-bit `UMax` becomes 3 × 32-bit atomics, skipped when a plain load shows a nearer surface (EARLYZ,
   default since 2026-11-30, +6 % at native; `D3D12MTL_A64_ROV=1` raster-ordered exact variant, slower) on a buffer-backed texture
   (`D3D12MTL_ATOMIC64_EMU`, only on Apple7).
-- MetalFX:
-  - the FFX upscale dispatch → `MTL4FXTemporalScaler` (fence-ordered);
-  - the FFX FG prepare → swap-chain state; at present, `MTL4FXFrameInterpolator` shows the
-    generated frame, then the real one ½ frame later.
+- **Upscaling & Neural Super-Resolution (`backend.mm` + `metalfx_cnn.inc`):**
+  - FFX upscale dispatch runs `MTL4FXTemporalScaler` into an intermediate texture (`cnn_sc->mfx_out`), followed by **`DXM-CleanSR-v3`** (`3 -> 12 -> 12 -> 3` FP16 residual CNN + structure-tensor edge-tangent directional AA + soft local contrast clamp, writing directly to `output` when `ShaderWrite` is set).
+  - **2-Frame Temporal Residual Reuse (`D3D12MTL_MFX_CNN_CADENCE=1`, inspired by FSR 4.1.2 `jitter.x < 0` cadence):**
+    - On `jitter.x >= 0` frames (or after reset / >0.25 EV `preExposure` jump / previous reuse), `dxm_clean_sr_v3` runs the full CNN (`1.23 ms` at `1728×1117`) and writes the signed FP16 residual `(rgb_sr - rgb_mfx)` into `cnn_delta` (`RGBA16Float`).
+    - On `jitter.x < 0` frames (strictly alternating, never two reuses in a row), `dxm_clean_sr_v3_reuse` (`0.65 ms`, **−47 % GPU time**) inspects a `2×2` motion neighborhood, gates disocclusions via motion divergence, bilinearly reprojects `cnn_delta`, clamps to local `3×3` luma range, and applies edge-tangent AA (`~0.94 ms` average).
+- **`ANR FG-V.B20` Neural Multi-Frame Generation (`framegen.mm` + `anr_runtime.mm`):**
+  - Loads packed V2 graphs (`program_{srgb8,pq10,scrgb16}.json` + `weights_*.bin`, `33` dispatches per frame) from `$FSR4_ANR_RUNTIME` (`~/projects/protium-release/anr_runtime_v20`), compiling either `.metallib` or JIT `.metal` sources (`MTLLanguageVersion3_1` fallback when `xcrun metal` is absent; weights are external and never committed to git).
+  - **In-order GPU compute + Async Drawable Presenter:** ANR compute runs **in-order on `q->mtl`** (4-slot import/export ring, 2-set ping-pong output textures) to avoid dual-queue GPU contention on M1 Pro, while `d3d12mtl.anr_present` (`QOS_CLASS_USER_INTERACTIVE`) + `A->pq` handle `[CAMetalLayer nextDrawable]`, 1-triangle drawable blit + OSD (`present_osd_fs`), and `presentAfterMinimumDuration:` pacing off the game thread (`0.0 ms` game-thread stall, `0.0 ms` GPU idle waiting for CPU).
+  - **Reversed-Z & UI safety:** Clamps/swaps UE5 Reversed-Z camera planes (`nearPlane = FLT_MAX`, `farPlane = 0.1..1.0`) so `near < far` before packing ANR's 204-byte constant buffer; `anr_export` adaptively composites `HUDLessColor` + `src` so UI stays crisp across `t = 0.5` (`2x`) and `t = 0.333, 0.667` (`3x`).
+  - **3-Drawable Hardware Cap & Teardown Safety:** `CAMetalLayer.maximumDrawableCount` is `3` on macOS. Modes are strictly **`ANR 2x`**, **`ANR 3x`**, and **`Off (1x)`** (`Option + G` or `F9` via Win32 `GetAsyncKeyState` in `swapchain.cpp` -> `D3DMTL_PRESENT_FG_CYCLE`). `layer.allowsNextDrawableTimeout = YES` plus atomic `fg_shutting_down` / `shutting_down` flags abort pending `nextDrawable` calls immediately on `fg_queue_idle` / `swapchain_destroy` / `swapchain_resize` (never test-kill fullscreen games abruptly with `CaptureDisplaysForFullscreen=y`; pass `-dxm-no-capture` in automated scripts).
+- **Apple Silicon P-Core QoS Steering (`backend.mm`, `D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`):**
+  - Wine sets `sched_param` on Windows threads (making `pthread_set_qos_class_self_np` fail with `EPERM`) and maps UE5 `BELOW_NORMAL`/`SLIGHTLY_BELOW_NORMAL` TaskGraph workers to `UTILITY`/`BACKGROUND` QoS, which XNU's AMP scheduler sends straight to M1 Pro's 2 slow `Icestorm` E-cores even while P-cores sit idle.
+  - `backend.mm` sets `TASK_FOREGROUND_APPLICATION` + Tier-0 latency/throughput policy on `mach_task_self()`, promotes **Game/Present**, **Render/Fence**, **RHI Submit**, and **ANR Presenter** threads to **Tier-1 `QOS_CLASS_USER_INTERACTIVE` (`prio 47`)** via `pthread_override_qos_class_start_np` + clearing `THREAD_BACKGROUND_POLICY`, and sweeps `task_threads()` every 2 s to lift non-system Wine/FEX/UE5 worker threads to **Tier-2 `QOS_CLASS_USER_INITIATED` (`prio >= 37`)** on the 8 `Firestorm` P-cores.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
@@ -170,7 +187,10 @@ Flags (after `%command%` in Steam Launch Options):
 - **Upscalers compared, 2026-11-30 (E33 greenhouse, mode 6 = 576×373 for FSR):** MetalFX via FSR 38.3, FSR 3.1 37.5,
   MetalFX + AMD FSR FG 64.1 shown, FSR 3.1 + AMD FG 62.3, (old) MetalFX via DLSS 864×559 31.5, TSR 23.5,
   FSR 4.1.2 Lite (fsr4-shader-performance-overrides) 10.8 / 12.7 (exact/lossy), full FSR 4.1.2 quits or GPU error, XeSS 2.5.
-- **E33 frame generation (`-dxm-vendor-amd`, FG on):** greenhouse 20.5 fps shown, 10.2 rendered.
+- **2026-12-01, `DXM-CleanSR-v3` (2F reuse) + `ANR FG-V.B20` (`2x`/`3x`, async presenter), E33 greenhouse (1728×1117):**
+  - Base (no FG): **`34.6–35.0 fps`**, clean anti-aliased foliage/fences (`DXM-CleanSR-v3`: `1.23 ms` full / `0.65 ms` reuse, 0 GPU errors).
+  - **`ANR 2x`:** **`56.8–57.1 fps`** displayed (`28.4–28.6` rendered, `0.0 ms` game-thread wait).
+  - **`ANR 3x`:** **`77.0–77.9 fps`** displayed (`25.7–26.0` rendered; **`99.0 fps`** peak at `33.0` rendered, `0.0 ms` GPU idle waiting for CPU). (`ANR 4x` rejected: exceeds 3-drawable `CAMetalLayer` pool, `54.4 ms` drawable wait, `72.6 fps`.)
 
 ## Measured and rejected (do not redo)
 - Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.

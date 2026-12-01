@@ -13,9 +13,9 @@ verb=${1:-}; shift || true
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
 # switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
-#   -dxm-metalfx / -dxm-no-metalfx       MetalFX behind the game's FSR (FFX API games) on / off
-#   -dxm-metalfx-fg                      MetalFX frame interpolation instead of AMD's FSR frame generation
-#   -dxm-anr-fg[=2x|3x]                  ANR neural 2x/3x frame generation behind the game's FSR FG toggle
+#   -dxm-metalfx / -dxm-no-metalfx       DXM-CleanSR-v3 + MetalFX behind the game's FSR on / off
+#   -dxm-anr-fg[=2x|3x]                  ANR FG-V.B20 neural 2x/3x frame generation (default on when runtime installed)
+#   -dxm-no-anr-fg                       bypass ANR frame generation (1x native present; Option+G / F9 toggles live)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
@@ -65,11 +65,10 @@ for a in "$@"; do
         -dxm-hud) D3D12METAL_HUD=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
-        -dxm-amd-fg) D3D12METAL_METALFX_FG=0; export D3D12MTL_ANR_FG=0 ;;
-        -dxm-metalfx-fg) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=0 ;;
+        -dxm-amd-fg) D3D12METAL_METALFX_FG=0; export D3D12MTL_ANR_FG=-1 ;;
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=2 ;;
         -dxm-anr-fg=3|-dxm-anr-fg=3x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=3 ;;
-        -dxm-no-anr-fg) export D3D12MTL_ANR_FG=0 ;;
+        -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-capture) D3D12METAL_CAPTURE=1 ;;

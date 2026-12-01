@@ -263,13 +263,15 @@ static bool fg_take(FgFrame *out) {
 // (first frame, failure): the caller presents normally.
 // D3D12MTL_FG_PREV_COPY=1: copy every real frame for the interpolator's previous colour (as before
 // 2026-11-29) instead of using the previous back buffer.
+#if 0
 static bool no_prev_reuse() {
   static const bool on = getenv("D3D12MTL_FG_PREV_COPY") && getenv("D3D12MTL_FG_PREV_COPY")[0] == '1';
   return on;
 }
 
 static bool fg_present_queued(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f);
-static void fg_count_and_log(SwapChain *S, uint32_t mult = 2, const char *engine = "MetalFX");
+#endif
+static void fg_count_and_log(SwapChain *S, uint32_t mult = 2, const char *engine = "ANR 2x");
 
 static bool is_srgb_tex_format(MTLPixelFormat fmt) {
   return fmt == MTLPixelFormatBGRA8Unorm_sRGB || fmt == MTLPixelFormatRGBA8Unorm_sRGB;
@@ -322,7 +324,6 @@ std::atomic<int> g_osd_mode{2};
 const char *fg_mode_name(int m) {
   if (m >= 3) return "ANR 3x";
   if (m >= 1) return "ANR 2x";
-  if (m == 0) return "MetalFX 2x";
   return "Off (1x)";
 }
 } // namespace
@@ -330,10 +331,9 @@ const char *fg_mode_name(int m) {
 int fg_effective_mode() {
   const int hk = g_hotkey_mode.load(std::memory_order_acquire);
   if (hk != kHotkeyUnset) return hk;
-  static const int default_mode = !resolve_anr_runtime_dir(1920, 1080).empty() ? 2 : 0;
+  static const int default_mode = !resolve_anr_runtime_dir(1920, 1080).empty() ? 2 : -1;
   const int v = (int)std::lround(live_value("D3D12MTL_ANR_FG", (double)default_mode));
-  if (v < 0) return -1;
-  if (v == 0) return 0;
+  if (v <= 0) return -1;
   if (v >= 3) return 3;
   return 2;
 }
@@ -344,14 +344,13 @@ void fg_cycle_hotkey_mode(const char *source) {
   if (now - prev < 0.22) return;
   g_last_hotkey_ts.store(now, std::memory_order_relaxed);
 
-  // Capped at 3x: CAMetalLayer's maximumDrawableCount is 3 (gen0 + gen1 + real); pushing 4
-  // drawables per frame overflows macOS's Direct-to-Display queue under CaptureDisplaysForFullscreen.
+  // Capped at 3x: CAMetalLayer's maximumDrawableCount is 3 (gen0 + gen1 + real); MetalFX 2x FG removed.
   const int cur = fg_effective_mode();
-  const int next = (cur == 2) ? 3 : (cur >= 3) ? 0 : (cur == 0) ? -1 : 2;
+  const int next = (cur == 2) ? 3 : (cur >= 3) ? -1 : 2;
   g_hotkey_mode.store(next, std::memory_order_release);
   g_osd_mode.store(next, std::memory_order_release);
   g_osd_until.store(now + 2.6, std::memory_order_release);
-  BERR("Frame generation hotkey (%s): %s -> %s (press Option+G or F9 to cycle ANR 2x / ANR 3x / MetalFX 2x / Off)",
+  BERR("Frame generation hotkey (%s): %s -> %s (press Option+G or F9 to cycle ANR 2x / ANR 3x / Off)",
        source ? source : "key", fg_mode_name(cur), fg_mode_name(next));
 }
 
@@ -487,7 +486,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       A->pq = [d->mtl newMTL4CommandQueue];
       [A->pq addResidencySet:d->residency];
       A->pq_ev = [d->mtl newSharedEvent];
-      A->worker = dispatch_queue_create("d3d12mtl.anr_present", DISPATCH_QUEUE_SERIAL);
+      A->worker = dispatch_queue_create("d3d12mtl.anr_present",
+                                        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
       A->sem = dispatch_semaphore_create(1);
     }
 
@@ -536,7 +536,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     const int eff_m = mult >= 3 ? 3 : 2;
     g_osd_mode.store(eff_m, std::memory_order_release);
     g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
-    BERR("ANR frame generation: %s (%s) ready at %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 cycles 2x/3x/MetalFX/Off)",
+    BERR("ANR frame generation: %s (%s) ready at %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 cycles 2x/3x/Off)",
          A->rt->release_name().c_str(), A->rt->backend_name().c_str(), uw, uh, rw, rh,
          color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m);
   }
@@ -930,14 +930,13 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
     }
   }
 
-  if (eff_mode >= 1) {
-    bool primed = false;
-    if (anr_fg_present(S, q, src, f, eff_mode, &primed)) return true;
-    if (primed) return false;
-  } else if (S->anr) {
-    S->anr->wait_idle();
-    S->anr->have_history = false;
-  }
+  bool primed = false;
+  if (anr_fg_present(S, q, src, f, eff_mode, &primed)) return true;
+  return false;
+}
+
+#if 0 // Legacy MetalFX 2x frame interpolator disabled: ANR 2x/3x is the sole neural FG path.
+static bool unused_metalfx_fg_tail(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f) {
 
   Device *d = S->device;
   id<MTLTexture> depth = f.depth, motion = f.motion;
@@ -1167,6 +1166,7 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   fg_count_and_log(S);
   return true;
 }
+#endif
 
 static std::atomic<uint64_t> g_fgq_us{0}; // GPU time on the frame generation queue (profile)
 
@@ -1191,6 +1191,7 @@ static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
   S->fps_n = 0;
 }
 
+#if 0
 // Frame generation on its own queue (see SwapChain::fg_q). Called with the interpolator ready.
 static bool fg_present_queued(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f) {
   Device *d = S->device;
@@ -1409,6 +1410,7 @@ static bool fg_present_queued(SwapChain *S, Queue *q, id<MTLTexture> src, const 
   });
   return true;
 }
+#endif
 
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   FgFrame fgf;

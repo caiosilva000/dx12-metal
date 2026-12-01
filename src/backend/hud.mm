@@ -24,6 +24,7 @@ namespace d3d12mtl::backend {
 
 namespace {
 std::atomic<uint64_t> g_hud_up{0};       // in_w | in_h << 16 | out_w << 32 | out_h << 48
+std::atomic<uint32_t> g_hud_up_flags{0}; // bit 0: DXM-CleanSR-v3 active, bit 1: 2-frame temporal reuse active
 std::atomic<double> g_hud_up_time{0};
 
 // FEX's live statistics (FEX_PROFILESTATS=1, which the Steam tool sets with -dxm-hud): FEX keeps per
@@ -246,22 +247,29 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   snprintf(b, sizeof(b), "%.0f dispatches", dispatches / frames);
   lines.push_back({"io.github.dx12-metal.work2", "", b});
   const uint64_t up = g_hud_up.load();
+  const uint32_t up_flags = g_hud_up_flags.load();
   const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
-  lines.push_back({"io.github.dx12-metal.mfx", "MetalFX", upscaling ? "Temporal" : "Off"});
-  // The upscale mode, named by the render scale as DLSS/FSR presets go, and the input size.
+  const bool cnn_on = (up_flags & 1u) != 0;
+  const bool cnn_reuse = (up_flags & 2u) != 0;
+  const char *sr_name = (!upscaling || cnn_on) ? "DXM-CleanSR v3" : "MetalFX Upscale";
+  const char *sr_val = !upscaling ? "Off (Native)" : cnn_on ? (cnn_reuse ? "Active (2F Reuse)" : "Active (Full)") : "Temporal";
+  lines.push_back({"io.github.dx12-metal.mfx", sr_name, sr_val, upscaling ? kHudGreen : UINT32_MAX});
+  // The upscale mode, named by the render scale as DLSS/FSR presets go, and input -> output size.
   const unsigned in_w = upscaling ? (unsigned)(up & 0xffff) : width, in_h = upscaling ? (unsigned)((up >> 16) & 0xffff) : height;
-  const unsigned out_w = upscaling ? (unsigned)((up >> 32) & 0xffff) : width;
+  const unsigned out_w = upscaling ? (unsigned)((up >> 32) & 0xffff) : width, out_h = upscaling ? (unsigned)((up >> 48) & 0xffff) : height;
   const double scale = out_w ? (double)in_w / out_w : 1.0;
   const char *mode = !upscaling ? "Native" : scale >= 0.99 ? "Native AA" : scale >= 0.72 ? "Ultra Quality" : scale >= 0.62 ? "Quality"
                    : scale >= 0.54 ? "Balanced" : scale >= 0.42 ? "Performance" : "Ultra Performance";
-  snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
+  if (upscaling)
+    snprintf(b, sizeof(b), "%ux%u -> %ux%u", in_w, in_h, out_w, out_h);
+  else
+    snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
   lines.push_back({"io.github.dx12-metal.res", mode, b});
   const int fg_mode = fg_effective_mode();
   const char *fg_label = fg_mode >= 3 ? "ANR 3x Frame Gen"
                        : fg_mode >= 1 ? "ANR 2x Frame Gen"
-                       : fg_mode < 0  ? "Frame Gen (Off)"
-                                      : "MetalFX Frame Gen";
-  lines.push_back({"io.github.dx12-metal.fg", fg_label, fg_mode < 0 ? "Bypassed" : fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
+                                      : "ANR Frame Gen";
+  lines.push_back({"io.github.dx12-metal.fg", fg_label, fg_mode < 1 ? "Off (1x)" : fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
                    fg_active ? kHudGreen : kHudRed});
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);
@@ -276,8 +284,9 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   }
 }
 
-void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active, bool cnn_reuse) {
   g_hud_up.store((uint64_t)(in_w & 0xffff) | (uint64_t)(in_h & 0xffff) << 16 | (uint64_t)(out_w & 0xffff) << 32 | (uint64_t)(out_h & 0xffff) << 48);
+  g_hud_up_flags.store((cnn_active ? 1u : 0u) | (cnn_reuse ? 2u : 0u));
   g_hud_up_time.store(CACurrentMediaTime());
 }
 
