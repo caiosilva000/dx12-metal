@@ -178,11 +178,11 @@ case $verb in
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
-                # Sharpening after the upscale: when DXM-FastCNN-FP16 neural reconstruction is active (default,
-                # D3D12MTL_MFX_CNN=0.75; -dxm-no-cnn = 0), turn off UE's crude unsharp mask (0) so stochastic
+                # Sharpening after the upscale: when DXM-MatrixSR-v2 neural reconstruction is active (default,
+                # D3D12MTL_MFX_CNN=0.80; -dxm-no-cnn = 0), turn off UE's crude unsharp mask (0) so stochastic
                 # shading grain is not amplified; with -dxm-no-cnn or MetalFX off, keep 0.5.
                 def_sharp=0
-                [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_CNN:-0.75}" = 0 ] && def_sharp=0.5
+                [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_CNN:-0.80}" = 0 ] && def_sharp=0.5
                 kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"

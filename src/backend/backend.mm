@@ -2014,12 +2014,13 @@ private:
     const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
     hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height);
 
-    // D3D12MTL_MFX_CNN (live, default 0.75; 0 disables): DXM-FastCNN-FP16 neural reconstruction pass
-    float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.75);
+    // D3D12MTL_MFX_CNN (live, default 0.80; 0 disables): DXM-MatrixSR-v2 dual-input sub-pixel neural reconstructor
+    float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.80);
     if (in_w >= output.width && in_h >= output.height) cnn_strength *= 0.35f; // gentle on 1.0x DLAA
+    const bool color_ok = color.textureType == MTLTextureType2D && (color.usage & MTLTextureUsageShaderRead);
     id<MTLTexture> mfx_out = nil, cnn_out = nil;
     id<MTL4ArgumentTable> cnn_args = nil;
-    DxmCnnState *cnn = (cnn_strength > 0.0f)
+    DxmCnnState *cnn = (cnn_strength > 0.0f && color_ok)
                            ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &mfx_out, &cnn_out, &cnn_args)
                            : nullptr;
 
@@ -2051,26 +2052,28 @@ private:
     if (tsprof_) ts_mark("MetalFX upscale");
     sum_->encoders++;
     if (cnn) {
-      float *sp = nullptr;
-      uint64_t s_va = up_.alloc(16, 16, (void **)&sp);
-      *sp = cnn_strength;
+      DxmMatrixSrParams *mp = nullptr;
+      uint64_t p_va = up_.alloc(sizeof(DxmMatrixSrParams), 16, (void **)&mp);
+      *mp = {(uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
+             sc.jitterOffsetX, sc.jitterOffsetY, cnn_strength, 0.0f};
       id<MTL4ComputeCommandEncoder> after = [cb_ computeCommandEncoder];
       [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
       [after waitForFence:fence beforeEncoderStages:MTLStageDispatch];
       [after setComputePipelineState:cnn->pso];
       [cnn_args setTexture:mfx_out.gpuResourceID atIndex:0];
-      [cnn_args setTexture:cnn_out.gpuResourceID atIndex:1];
+      [cnn_args setTexture:color.gpuResourceID atIndex:1];
+      [cnn_args setTexture:cnn_out.gpuResourceID atIndex:2];
       [cnn_args setAddress:cnn->weights.gpuAddress atIndex:0];
-      [cnn_args setAddress:s_va atIndex:1];
+      [cnn_args setAddress:p_va atIndex:1];
       [after setArgumentTable:cnn_args];
-      [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+      [after dispatchThreadgroups:MTLSizeMake((output.width + 31) / 32, (output.height + 15) / 16, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
       [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
       [after copyFromTexture:cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                   sourceSize:MTLSizeMake(output.width, output.height, 1)
                    toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
       [after endEncoding];
-      if (tsprof_) ts_mark("DXM-FastCNN-FP16");
+      if (tsprof_) ts_mark("DXM-MatrixSR-v2");
       sum_->encoders++;
     }
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
