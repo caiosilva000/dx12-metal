@@ -691,10 +691,72 @@ static void capture_guard(SwapChain *S) {
   });
 }
 
+// Update the macOS Dock / Cmd+Tab / menu bar display name to the running game's window title
+// instead of wine.app's static "wine" CFBundleName, and mirror the game's app icon to the window.
+static void sync_app_identity(SwapChain *S) {
+  if (!S->layer) return;
+  static double last = 0;
+  const double now = CACurrentMediaTime();
+  if (now - last < 1.0) return;
+  last = now;
+  static std::atomic<bool> busy{false};
+  if (busy.exchange(true)) return;
+  CAMetalLayer *layer = S->layer;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      @try {
+        Class nsAppCls = NSClassFromString(@"NSApplication");
+        if (!nsAppCls) { busy = false; return; }
+        auto msg_o = [](id o, const char *sel) { return ((id (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
+        id app = msg_o((id)nsAppCls, "sharedApplication");
+        id view = (id)layer.delegate;
+        id win = view && [view respondsToSelector:sel_registerName("window")] ? msg_o(view, "window") : nil;
+        NSString *raw = win && [win respondsToSelector:sel_registerName("title")] ? (NSString *)msg_o(win, "title") : nil;
+        NSString *title = raw ? [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : nil;
+        static std::string &last_title = *new std::string;
+        if (title && title.length > 0 && last_title != title.UTF8String) {
+          last_title = title.UTF8String;
+          using GetAsnFn = const void *(*)(void);
+          using SetItemFn = int32_t (*)(int32_t, const void *, CFStringRef, CFTypeRef, CFDictionaryRef *);
+          static void *cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY);
+          static auto get_asn = (GetAsnFn)(cs ? dlsym(cs, "_LSGetCurrentApplicationASN") : nullptr);
+          static auto set_item = (SetItemFn)(cs ? dlsym(cs, "_LSSetApplicationInformationItem") : nullptr);
+          static CFStringRef *k_name = (CFStringRef *)(cs ? dlsym(cs, "_kLSDisplayNameKey") : nullptr);
+          if (get_asn && set_item && k_name && *k_name) {
+            if (const void *asn = get_asn())
+              set_item(-2 /* kLSDefaultSessionID */, asn, *k_name, (__bridge CFStringRef)title, nullptr);
+          }
+          // Also update the top-left macOS application menu title.
+          id menu = app && [app respondsToSelector:sel_registerName("mainMenu")] ? msg_o(app, "mainMenu") : nil;
+          if (menu && [menu respondsToSelector:sel_registerName("numberOfItems")] &&
+              ((NSInteger (*)(id, SEL))objc_msgSend)(menu, sel_registerName("numberOfItems")) > 0) {
+            id item0 = ((id (*)(id, SEL, NSInteger))objc_msgSend)(menu, sel_registerName("itemAtIndex:"), 0);
+            if (item0 && [item0 respondsToSelector:sel_registerName("setTitle:")])
+              ((void (*)(id, SEL, id))objc_msgSend)(item0, sel_registerName("setTitle:"), title);
+            id sub = item0 && [item0 respondsToSelector:sel_registerName("submenu")] ? msg_o(item0, "submenu") : nil;
+            if (sub && [sub respondsToSelector:sel_registerName("setTitle:")])
+              ((void (*)(id, SEL, id))objc_msgSend)(sub, sel_registerName("setTitle:"), title);
+          }
+          BLOG("app identity: set macOS display name to \"%s\"", last_title.c_str());
+        }
+        // Mirror the game's Dock icon onto the window's miniwindow image.
+        id icon = app && [app respondsToSelector:sel_registerName("applicationIconImage")] ? msg_o(app, "applicationIconImage") : nil;
+        if (win && icon && [win respondsToSelector:sel_registerName("setMiniwindowImage:")])
+          ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setMiniwindowImage:"), icon);
+      } @catch (id) {}
+    }
+    busy = false;
+  });
+}
+
 uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   bool generated = false;
   uint32_t r = swapchain_present_impl(a, &generated);
-  if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) { hud_tick(S->width, S->height, S->fg_generated, S->fg_paused); capture_guard(S); }
+  if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) {
+    hud_tick(S->width, S->height, S->fg_generated, S->fg_paused);
+    capture_guard(S);
+    sync_app_identity(S);
+  }
   return r;
 }
 
