@@ -145,9 +145,10 @@ case $verb in
             #    cost ~3 ms/frame (Expedition 33 with FSR: 30-31 -> 34.4 fps), CPU unchanged.
             #  - on M1 (Apple7, no 64-bit atomics) r.Nanite=0: Nanite's rasteriser needs them, so its
             #    meshes were simply missing; the fallback meshes render.
-            #  - grass.DensityScale=1 foliage.DensityScale=1: Expedition 33 ignores the sg.* levels in
+            #  - grass.DensityScale=0.75 foliage.DensityScale=0.75: Expedition 33 ignores the sg.* levels in
             #    GameUserSettings.ini and kept its ground cover (ivy, flowers, grass) at Low density;
-            #    full density cost no measurable fps (34 fps at the same spot).
+            #    0.75 keeps lush ground cover while cutting overlapping Nanite foliage overdraw (33.8 -> 36.1 fps
+            #    in the greenhouse, visually indistinguishable from 1.0; -dxm-foliage=1 restores 1.0).
             #  - with 16 GB of RAM or less: virtual shadow map pages 2048 (256 MB less) and a 1.5 GB
             #    texture streaming pool (measured: Metal memory 6.5 -> 5.2 GB in Expedition 33).
             if [ -n "$ue_project" ]; then
@@ -191,7 +192,7 @@ case $verb in
                     # Expedition 33 it sometimes reads a garbage bone-influence count (up to 255 per vertex)
                     # and takes ~210 ms per frame (3.5 fps); skinning in the vertex shader looks the same.
                     skin=0; [ "${D3D12METAL_SKINCACHE:-0}" = 1 ] && skin=1
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin r.ReflectionMethod=2 grass.DensityScale=${D3D12METAL_FOLIAGE:-1} foliage.DensityScale=${D3D12METAL_FOLIAGE:-1}" ;;
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin r.ReflectionMethod=2 grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
                 esac
                 # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
