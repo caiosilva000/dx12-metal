@@ -153,8 +153,16 @@ case $verb in
             if [ -n "$ue_project" ]; then
                 # UE5's executable names its UE5 archive versions; UE4 (Lies of P) has none of the
                 # UE5-only settings below (Nanite, Lumen/SSGI choice, virtual shadow maps).
+                # Cache the probe per (mtime, size) so we don't scan a ~200 MB .exe on every Play click.
                 ue5=0
-                LC_ALL=C grep -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
+                ue_sig=$(stat -f '%m:%z' "$ue_exe" 2>/dev/null || echo "")
+                ue_cache="$data/.ue5_probe"
+                if [ -n "$ue_sig" ] && [ -f "$ue_cache" ] && [ "$(sed -n '1p' "$ue_cache")" = "$ue_sig" ]; then
+                    ue5=$(sed -n '2p' "$ue_cache")
+                else
+                    LC_ALL=C grep -F -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
+                    [ -n "$ue_sig" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
+                fi
                 # UE5 reads <AppData>/Local/<Project>/Saved/Config/Windows; UE4 reads .../WindowsNoEditor,
                 # and some UE4 games (Lies of P) keep Saved/ in the install folder instead.
                 if [ $ue5 = 1 ]; then
@@ -206,8 +214,11 @@ case $verb in
                 fi
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
                 # option off undoes it); the rest are only added once.
-                if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ]; then sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"; fi
+                if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
+                    sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"
+                fi
                 for kv in $kvs; do
+                    grep -Fxq "$kv" "$ini" && continue
                     case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.ShadowQuality|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
@@ -269,10 +280,16 @@ case $verb in
         if [ -n "${ue_project:-}" ]; then
             gus="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini"
             vend=$((${D3D12MTL_VENDOR_ID:-0x106B}))
-            [ -f "$gus" ] && perl -pi -e 's/^(UserConfigHardwareProfile=[^\r\n]*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
-            # DLSS is no longer offered (no NVIDIA GPU is reported): a saved DLSS choice becomes FSR,
-            # which our FFX DLL answers with MetalFX (Expedition 33's key).
-            [ -f "$gus" ] && perl -pi -e 's/^(CurrentSelectedUpscaler=)DLSS(\r?)$/${1}FFXFSR4TemporalUpscaling${2}/' "$gus"
+            if [ -f "$gus" ]; then
+                if grep -qE "^UserConfigHardwareProfile=.*(4203|4318|4098|32902)\r?$" "$gus" && ! grep -qE "^UserConfigHardwareProfile=.*${vend}\r?$" "$gus"; then
+                    perl -pi -e 's/^(UserConfigHardwareProfile=[^\r\n]*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
+                fi
+                # DLSS is no longer offered (no NVIDIA GPU is reported): a saved DLSS choice becomes FSR,
+                # which our FFX DLL answers with MetalFX (Expedition 33's key).
+                if grep -qE "^CurrentSelectedUpscaler=DLSS\r?$" "$gus"; then
+                    perl -pi -e 's/^(CurrentSelectedUpscaler=)DLSS(\r?)$/${1}FFXFSR4TemporalUpscaling${2}/' "$gus"
+                fi
+            fi
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
@@ -316,8 +333,20 @@ case $verb in
         # -dxm-no-capture turns it off (written into the prefix on every launch).
         if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" ]; then
             cap=$([ "${D3D12METAL_CAPTURE:-1}" = 1 ] && echo y || echo n)
-            WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
-                reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
+            # Only boot wine reg add when user.reg doesn't already have the desired value (saves 1-4 s per launch).
+            need_reg=1
+            if [ -f "$compat/pfx/user.reg" ] && awk -v want="\"CaptureDisplaysForFullscreen\"=\"$cap\"" '
+                /^\[Software\\\\Wine\\\\Mac Driver\]/ { in_sec=1; next }
+                /^\[/ { in_sec=0 }
+                in_sec && $0 == want { found=1; exit 0 }
+                END { exit(found ? 0 : 1) }
+            ' "$compat/pfx/user.reg" 2>/dev/null; then
+                need_reg=0
+            fi
+            if [ "$need_reg" = 1 ]; then
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
+                    reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
+            fi
         fi
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
         # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
