@@ -17,6 +17,7 @@ enum class PhaseMode {
     All = 0,
     TwoX = 1,
     ThreeX = 2,
+    FourX = 3,
 };
 
 enum class Encoding {

@@ -295,6 +295,7 @@ void peek_present();
 // hud.mm (Metal Performance HUD custom metrics)
 void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused);
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
+int fg_effective_mode();
 
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);

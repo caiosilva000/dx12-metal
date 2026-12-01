@@ -87,11 +87,17 @@ public:
 
   HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override {
     if (flags & DXGI_PRESENT_TEST) return S_OK;
+    const bool hk_down = ((GetAsyncKeyState(VK_F9) & 0x8000) != 0) ||
+                         (((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) && ((GetAsyncKeyState('G') & 0x8000) != 0) &&
+                          ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0));
+    const bool hk_edge = hk_down && !hotkey_down_;
+    hotkey_down_ = hk_down;
     d3dmtl_swapchain_present a = {};
     a.swapchain = handle_;
     a.queue = queue_->handle();
     a.texture = buffers_[index_]->handle();
     a.sync_interval = sync_interval;
+    a.flags = hk_edge ? D3DMTL_PRESENT_FG_CYCLE : 0;
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_PRESENT, &a) != D3DMTL_OK) return DXGI_ERROR_DEVICE_REMOVED;
     index_ = (index_ + 1) % desc_.BufferCount;
     present_count_++;
@@ -341,7 +347,7 @@ private:
   UINT present_count_ = 0;
   UINT max_latency_ = 3;
   HANDLE latency_event_ = nullptr;
-  bool fullscreen_ = false, mode_changed_ = false;
+  bool fullscreen_ = false, mode_changed_ = false, hotkey_down_ = false;
   DXGI_COLOR_SPACE_TYPE color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
   UINT target_w_ = 0, target_h_ = 0;
   LONG saved_style_ = 0, saved_exstyle_ = 0;

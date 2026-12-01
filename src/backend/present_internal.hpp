@@ -55,6 +55,7 @@ struct SwapChain {
   uint64_t pq_val = 0, pq_prev_done = 0;
   std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
   int fg_ring_slot = 0, fg_ring_prev = -1;
+  std::atomic<bool> fg_shutting_down{false};
   AnrState *anr = nullptr;
 };
 
@@ -63,10 +64,13 @@ uint32_t bytes_per_pixel(MTLPixelFormat f);
 void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFormat f, uint32_t w, uint32_t h, uint32_t bpr,
                       uint32_t scale = 4);
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable);
+void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 
 // framegen.mm entry points used by present.mm
 void fg_queue_idle(SwapChain *S);
 void fg_destroy(SwapChain *S);
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src);
+void fg_cycle_hotkey_mode(const char *source);
+bool fg_osd_state(int *mode_out, float *alpha_out);
 
 } // namespace d3d12mtl::backend

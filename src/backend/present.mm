@@ -61,6 +61,60 @@ NSString *const kPresentSource = @
 "struct Args { texture2d<float> src; };\n"
 "fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
 "  return src.read(uint2(in.pos.xy));\n"
+"}\n"
+"struct OsdV { float4 pos [[position]]; float2 uv; };\n"
+"vertex OsdV present_osd_vs(uint vid [[vertex_id]]) {\n"
+"  float2 uv = float2((vid << 1) & 2, vid & 2);\n"
+"  OsdV v; v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
+"}\n"
+"#define R_(a,b,c,d,e) (((a)<<4u)|((b)<<3u)|((c)<<2u)|((d)<<1u)|(e))\n"
+"#define G56(r0,r1,r2,r3,r4,r5) (((r0)<<25u)|((r1)<<20u)|((r2)<<15u)|((r3)<<10u)|((r4)<<5u)|(r5))\n"
+"static inline uint glyph56(uint ch) {\n"
+"  switch (ch) {\n"
+"  case 'F': return G56(R_(1,1,1,1,1), R_(1,0,0,0,0), R_(1,1,1,1,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0));\n"
+"  case 'G': return G56(R_(0,1,1,1,0), R_(1,0,0,0,0), R_(1,0,1,1,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
+"  case ':': return G56(R_(0,0,0,0,0), R_(0,0,1,0,0), R_(0,0,0,0,0), R_(0,0,0,0,0), R_(0,0,1,0,0), R_(0,0,0,0,0));\n"
+"  case 'A': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,1,1,1,1), R_(1,0,0,0,1), R_(1,0,0,0,1));\n"
+"  case 'N': return G56(R_(1,0,0,0,1), R_(1,1,0,0,1), R_(1,0,1,0,1), R_(1,0,0,1,1), R_(1,0,0,0,1), R_(1,0,0,0,1));\n"
+"  case 'R': return G56(R_(1,1,1,1,0), R_(1,0,0,0,1), R_(1,1,1,1,0), R_(1,0,1,0,0), R_(1,0,0,1,0), R_(1,0,0,0,1));\n"
+"  case 'M': return G56(R_(1,0,0,0,1), R_(1,1,0,1,1), R_(1,0,1,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1));\n"
+"  case 'E': return G56(R_(1,1,1,1,1), R_(1,0,0,0,0), R_(1,1,1,1,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,1,1,1,1));\n"
+"  case 'T': return G56(R_(1,1,1,1,1), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0));\n"
+"  case 'L': return G56(R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,1,1,1,1));\n"
+"  case 'X': return G56(R_(1,0,0,0,1), R_(0,1,0,1,0), R_(0,0,1,0,0), R_(0,1,0,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1));\n"
+"  case 'O': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
+"  case '1': return G56(R_(0,0,1,0,0), R_(0,1,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,1,1,1,0));\n"
+"  case '2': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(0,0,0,1,0), R_(0,0,1,0,0), R_(0,1,0,0,0), R_(1,1,1,1,1));\n"
+"  case '3': return G56(R_(1,1,1,1,0), R_(0,0,0,0,1), R_(0,1,1,1,0), R_(0,0,0,0,1), R_(0,0,0,0,1), R_(1,1,1,1,0));\n"
+"  case '4': return G56(R_(1,0,0,1,0), R_(1,0,0,1,0), R_(1,0,0,1,0), R_(1,1,1,1,1), R_(0,0,0,1,0), R_(0,0,0,1,0));\n"
+"  default: return 0u;\n"
+"  }\n"
+"}\n"
+"struct OsdParams { int mode; uint pad0, pad1, pad2; };\n"
+"fragment float4 present_osd_fs(OsdV in [[stage_in]], constant OsdParams &P [[buffer(0)]]) {\n"
+"  const float2 sz = float2(180.0, 26.0);\n"
+"  float2 p = in.uv * sz;\n"
+"  float2 q = abs(p - 0.5 * sz) - (0.5 * sz - float2(5.0));\n"
+"  float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 5.0;\n"
+"  if (dist > 0.5) discard_fragment();\n"
+"  float edge = clamp(0.5 - dist, 0.0, 1.0);\n"
+"  float3 accent = P.mode >= 2 ? float3(0.18, 0.92, 0.52) : P.mode == 0 ? float3(0.25, 0.72, 1.0) : float3(1.0, 0.55, 0.20);\n"
+"  float3 col = p.x < 6.0 ? accent : float3(0.06, 0.08, 0.11);\n"
+"  float a = (p.x < 6.0 ? 0.95 : 0.86) * edge;\n"
+"  int gx = int((p.x - 14.0) * 0.5), gy = int((p.y - 7.0) * 0.5);\n"
+"  if (gx >= 0 && gy >= 0 && gy < 6) {\n"
+"    int ci = gx / 6, cc = gx % 6;\n"
+"    if (cc < 5 && ci < 14) {\n"
+"      const constant char *s = P.mode >= 4 ? \"FG: ANR 4X    \" :\n"
+"                               P.mode == 3 ? \"FG: ANR 3X    \" :\n"
+"                               P.mode >= 1 ? \"FG: ANR 2X    \" :\n"
+"                               P.mode == 0 ? \"FG: METALFX 2X\" :\n"
+"                                             \"FG: OFF 1X    \";\n"
+"      uint g = glyph56(uint(uchar(s[ci])));\n"
+"      if ((g >> uint((5 - gy) * 5 + (4 - cc))) & 1u) { col = float3(0.97, 0.99, 1.0); a = 0.98 * edge; }\n"
+"    }\n"
+"  }\n"
+"  return float4(col, a);\n"
 "}\n";
 
 // SwapChain struct and Frame Generation live in present_internal.hpp / framegen.mm.
@@ -250,6 +304,7 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   layer.drawableSize = CGSizeMake(a->width, a->height);
   if (a->width && layer.bounds.size.width > 0) layer.contentsScale = (CGFloat)a->width / layer.bounds.size.width;
   layer.maximumDrawableCount = 3;
+  layer.allowsNextDrawableTimeout = YES;
 
   auto *S = new SwapChain;
   S->device = d;
@@ -271,6 +326,7 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
 uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->handle);
   if (!S) return D3DMTL_OK;
+  S->fg_shutting_down.store(true, std::memory_order_release);
   if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000]; // presents still on their queue
   if (S->probe && (S->probe_queue || S->pq)) {
     if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
@@ -289,6 +345,7 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
 
 uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
+  fg_queue_idle(S);
   if (a->layer_format && a->layer_format != (uint32_t)S->layer.pixelFormat) {
     std::string error;
     id<MTLRenderPipelineState> pso = present_pso(S->device, (MTLPixelFormat)a->layer_format, error);
@@ -310,6 +367,80 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   return D3DMTL_OK;
 }
 
+void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h) {
+  int mode = 0;
+  float alpha = 0;
+  if (!fg_osd_state(&mode, &alpha) || alpha <= 0.01f || dst_w < 200 || dst_h < 80) return;
+
+  struct OsdCache {
+    const void *dev;
+    MTLPixelFormat fmt;
+    id<MTLRenderPipelineState> pso;
+    id<MTLBuffer> buf;
+    id<MTL4ArgumentTable> args[5];
+  };
+  static std::mutex &lock = *new std::mutex;
+  static auto &cache = *new std::vector<OsdCache>;
+  const void *dev_key = (__bridge const void *)d->mtl;
+  OsdCache item{};
+  {
+    std::lock_guard<std::mutex> g(lock);
+    for (const auto &c : cache)
+      if (c.dev == dev_key && c.fmt == dst_fmt) { item = c; break; }
+  }
+  if (!item.pso) {
+    NSError *err = nil;
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kPresentSource;
+    id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (!lib) return;
+    MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new];
+    vf.library = lib; vf.name = @"present_osd_vs";
+    MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
+    ff.library = lib; ff.name = @"present_osd_fs";
+    MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+    rpd.vertexFunctionDescriptor = vf;
+    rpd.fragmentFunctionDescriptor = ff;
+    rpd.colorAttachments[0].pixelFormat = dst_fmt;
+    rpd.colorAttachments[0].blendingState = MTL4BlendStateEnabled;
+    rpd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+    rpd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+    rpd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    rpd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    rpd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
+    if (!pso) return;
+    id<MTLBuffer> buf = [d->mtl newBufferWithLength:5 * 16 options:MTLResourceStorageModeShared];
+    if (!buf) return;
+    const int modes[5] = {2, 3, 4, 0, -1};
+    for (int i = 0; i < 5; i++) {
+      int32_t cell[4] = {modes[i], 0, 0, 0};
+      memcpy((uint8_t *)buf.contents + i * 16, cell, 16);
+    }
+    d->add(buf);
+    d->commit_residency();
+    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+    atd.maxBufferBindCount = 1;
+    item = {dev_key, dst_fmt, pso, buf, {}};
+    for (int i = 0; i < 5; i++) {
+      item.args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
+      if (!item.args[i]) return;
+      [item.args[i] setAddress:buf.gpuAddress + (uint64_t)(i * 16) atIndex:0];
+    }
+    std::lock_guard<std::mutex> g(lock);
+    if (cache.size() >= 8) cache.erase(cache.begin());
+    cache.push_back(item);
+  }
+
+  const int idx = mode >= 4 ? 2 : mode == 3 ? 1 : mode >= 1 ? 0 : mode == 0 ? 3 : 4;
+  const double scale = dst_w >= 2400 ? 2.0 : 1.0;
+  [enc setRenderPipelineState:item.pso];
+  [enc setArgumentTable:item.args[idx] atStages:MTLRenderStageFragment];
+  [enc setViewport:(MTLViewport){24.0 * scale, 24.0 * scale, 288.0 * scale, 44.0 * scale, 0, 1}];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+
 // Draw `tex` into `drawable` (full-screen triangle), in a new render encoder of `cb`.
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable) {
   MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
@@ -323,6 +454,7 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];
 }
 
@@ -332,12 +464,13 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
   Queue *q = que(a->queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(a->texture);
+  if (a->flags & D3DMTL_PRESENT_FG_CYCLE) fg_cycle_hotkey_mode("Win32");
   S->layer.displaySyncEnabled = a->sync_interval > 0;
 
-  // MetalFX frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
+  // MetalFX / ANR frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
-  if (S->fg_worker) dispatch_sync(S->fg_worker, ^{}); // frame generation presents first, in order
+  fg_queue_idle(S); // frame generation presents first, in order
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
   if (!drawable) {
     BERR("present: no drawable (window hidden or minimized?)");
@@ -379,6 +512,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];
   // D3D12MTL_SCREENSHOT_DIR=<dir>: every 300th present, save the back buffer (what the game drew)
   // as a quarter-size PPM image, for checking a game's output without screen access.

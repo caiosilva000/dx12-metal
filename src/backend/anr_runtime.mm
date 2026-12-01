@@ -291,7 +291,7 @@ struct Runtime::Impl {
 
     id<MTLBuffer> frameBuffers[4] = {};
     id<MTLResidencySet> borrowedSets[4] = {};
-    std::array<uintptr_t, 5> borrowedKeys[4] = {};
+    std::array<uintptr_t, 6> borrowedKeys[4] = {};
     id<MTLResidencySet> residency = nil;
     id<MTLBuffer> empty = nil;
     id<MTLSamplerState> sampler = nil;
@@ -329,13 +329,14 @@ struct Runtime::Impl {
     }
 
     void update_borrowed_residency(id<MTLTexture> c, id<MTLTexture> d, id<MTLTexture> m,
-                                   id<MTLTexture> o0, id<MTLTexture> o1 = nil) {
-        std::array<uintptr_t, 5> next = {
+                                   id<MTLTexture> o0, id<MTLTexture> o1 = nil, id<MTLTexture> o2 = nil) {
+        std::array<uintptr_t, 6> next = {
             (uintptr_t)(__bridge void *)c,
             (uintptr_t)(__bridge void *)d,
             (uintptr_t)(__bridge void *)m,
             (uintptr_t)(__bridge void *)o0,
             (uintptr_t)(__bridge void *)o1,
+            (uintptr_t)(__bridge void *)o2,
         };
         if (borrowedKeys[frameSlot] == next) {
             return;
@@ -347,6 +348,7 @@ struct Runtime::Impl {
         if (m) [set addAllocation:m];
         if (o0) [set addAllocation:o0];
         if (o1 && o1 != o0) [set addAllocation:o1];
+        if (o2 && o2 != o0 && o2 != o1) [set addAllocation:o2];
         [set commit];
         borrowedKeys[frameSlot] = next;
     }
@@ -656,6 +658,13 @@ struct Runtime::Impl {
         if ([key isEqual:@"pair"]) return true;
         if (mode == PhaseMode::All) return true;
         if (mode == PhaseMode::TwoX) return [key isEqual:@"phase:0.5:image"];
+        if (mode == PhaseMode::FourX) {
+            return [key isEqual:@"phase:0.25:image"]
+                || [key isEqual:@"phase:0.333333:image"]
+                || [key isEqual:@"phase:0.5:image"]
+                || [key isEqual:@"phase:0.666667:image"]
+                || [key isEqual:@"phase:0.75:image"];
+        }
         // ThreeX also keeps 0.5 ready so live 2x <-> 3x switches require no reload.
         return [key isEqual:@"phase:0.5:image"]
             || [key isEqual:@"phase:0.333333:image"]
@@ -1605,13 +1614,15 @@ bool Runtime::frame_combined(id command, bool metal4, id<MTLTexture> color, id<M
     auto &r = *impl;
     if (!r.initialized) return r.fail(error, "ANR runtime not initialized");
     if (!command || [command device] != r.device || !color || !depth || !motion
-        || !frame || frameBytes != 204 || phaseCount > 2 || (phaseCount && (!outputs || !phases))) {
+        || !frame || frameBytes != 204 || phaseCount > 3 || (phaseCount && (!outputs || !phases))) {
         return r.fail(error, "ANR frame contract mismatch");
     }
     id<MTLTexture> o0 = phaseCount >= 1 ? outputs[0] : nil;
     id<MTLTexture> o1 = phaseCount >= 2 ? outputs[1] : nil;
+    id<MTLTexture> o2 = phaseCount >= 3 ? outputs[2] : nil;
     if ((phaseCount >= 1 && (!o0 || o0.device != r.device))
-        || (phaseCount >= 2 && (!o1 || o1.device != r.device))) {
+        || (phaseCount >= 2 && (!o1 || o1.device != r.device))
+        || (phaseCount >= 3 && (!o2 || o2.device != r.device))) {
         return r.fail(error, "ANR frame output contract mismatch");
     }
 
@@ -1637,7 +1648,7 @@ bool Runtime::frame_combined(id command, bool metal4, id<MTLTexture> color, id<M
     r.inputMotion = motion;
     r.output = o0;
     if (metal4) {
-        r.update_borrowed_residency(color, depth, motion, o0, o1);
+        r.update_borrowed_residency(color, depth, motion, o0, o1, o2);
     }
     if (r.buffers.at(r.inputFrame) != r.frameBuffers[r.frameSlot]) {
         r.buffers.at(r.inputFrame) = r.frameBuffers[r.frameSlot];

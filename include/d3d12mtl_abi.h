@@ -399,12 +399,13 @@ struct d3dmtl_swapchain_resize {
   uint32_t color_space;           /* DXGI_COLOR_SPACE_TYPE + 1; 0 = keep */
 };
 
+#define D3DMTL_PRESENT_FG_CYCLE 1u
 struct d3dmtl_swapchain_present {
   d3dmtl_handle swapchain;
   d3dmtl_handle queue;
   d3dmtl_handle texture;          /* the back buffer to show */
   uint32_t sync_interval;         /* 0 = no vsync */
-  uint32_t pad;
+  uint32_t flags;                 /* D3DMTL_PRESENT_* */
 };
 
 /* ---------------------------------------------------------------------------------------
