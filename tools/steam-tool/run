@@ -49,6 +49,8 @@ for a in "$@"; do
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
+        -dxm-no-cnn) export D3D12MTL_MFX_CNN=0 ;;
+        -dxm-cnn=*) export D3D12MTL_MFX_CNN=${a#-dxm-cnn=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
@@ -176,10 +178,12 @@ case $verb in
                 mkdir -p "$(dirname "$ini")"
                 touch "$ini"
                 kvs="r.PostProcessing.PreferCompute=1 r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
-                # Sharpening after the upscale (D3D12METAL_SHARPEN, default 0.5; -dxm-no-sharpen = 0): MetalFX's
-                # output is softer than DLSS's. Expedition 33 at native, standing still: 0.5 gave +75 % edge
-                # contrast with no more frame-to-frame shimmer; 1.0 gave 2.5x but shimmered visibly more.
-                kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-0.5}"
+                # Sharpening after the upscale: when DXM-FastCNN-FP16 neural reconstruction is active (default,
+                # D3D12MTL_MFX_CNN=0.75; -dxm-no-cnn = 0), turn off UE's crude unsharp mask (0) so stochastic
+                # shading grain is not amplified; with -dxm-no-cnn or MetalFX off, keep 0.5.
+                def_sharp=0
+                [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_CNN:-0.75}" = 0 ] && def_sharp=0.5
+                kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
                     nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1

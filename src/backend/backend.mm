@@ -25,6 +25,7 @@
 #include <atomic>
 
 using namespace d3d12mtl::backend;
+#include "metalfx_cnn.inc"
 
 // ---- the PE side's Metal numbers must equal the SDK's ----
 #define D3DMTL_CHECK_FMT(name, value) static_assert(value == MTLPixelFormat##name, #name);
@@ -1931,11 +1932,15 @@ private:
     id<MTLTexture> color = borrow<id<MTLTexture>>(c->color), depth = borrow<id<MTLTexture>>(c->depth),
                    motion = borrow<id<MTLTexture>>(c->motion), output = borrow<id<MTLTexture>>(c->output);
     id<MTLTexture> exposure = c->exposure ? borrow<id<MTLTexture>>(c->exposure) : nil;
+    id<MTLTexture> reactive = c->reactive ? borrow<id<MTLTexture>>(c->reactive) : nil;
     if (!color || !depth || !motion || !output) return;
+    if (reactive && (reactive.textureType != MTLTextureType2D || reactive.width != color.width ||
+                     reactive.height != color.height || !(reactive.usage & MTLTextureUsageShaderRead)))
+      reactive = nil;
     const bool auto_exposure = (c->flags & D3DMTL_MFX_AUTO_EXPOSURE) || !exposure || exposure.pixelFormat != MTLPixelFormatR16Float;
     // Scalers are kept per configuration (formats, sizes).
     struct Key {
-      MTLPixelFormat cf, df, mf, of;
+      MTLPixelFormat cf, df, mf, rf, of;
       NSUInteger iw, ih, ow, oh;
       bool ae, dmv, jmv;
       bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
@@ -1944,9 +1949,10 @@ private:
     // Sizes from the textures themselves: a game may state an upscale size a few pixels larger than
     // its output texture (Lies of P: 1728x1120 for a 1728x1117 window), and a scaler made for the
     // larger size wrote nothing: a black scene under the UI.
-    key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat, output.pixelFormat, color.width, color.height,
-           output.width, output.height, auto_exposure, (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0,
-           (c->flags & D3DMTL_MFX_JITTERED_MV) != 0};
+    key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat,
+           reactive ? reactive.pixelFormat : MTLPixelFormatInvalid, output.pixelFormat,
+           color.width, color.height, output.width, output.height, auto_exposure,
+           (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0, (c->flags & D3DMTL_MFX_JITTERED_MV) != 0};
     // Never destroyed: game threads may still present while the process exits.
     static std::mutex &lock = *new std::mutex;
     static auto &scalers = *new std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>>;
@@ -1970,15 +1976,25 @@ private:
         td.inputContentPropertiesEnabled = YES;
         td.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:d->mtl];
         td.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:d->mtl];
+        if (key.rf != MTLPixelFormatInvalid) {
+          td.reactiveMaskTextureEnabled = YES;
+          td.reactiveMaskTextureFormat = key.rf;
+        }
         if (@available(macOS 27.0, *)) {
           td.outputResolutionMotionVectorsEnabled = key.dmv;   // DLSS from Unreal: dilated, output-size vectors
           td.jitteredMotionVectorsEnabled = key.jmv;
         }
         sc = [td newTemporalScalerWithDevice:d->mtl compiler:d->compiler];
-        BERR("MetalFX: temporal scaler %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu output %lu, auto exposure %d, "
+        if (!sc && key.rf != MTLPixelFormatInvalid) {
+          td.reactiveMaskTextureEnabled = NO;
+          reactive = nil;
+          key.rf = MTLPixelFormatInvalid;
+          sc = [td newTemporalScalerWithDevice:d->mtl compiler:d->compiler];
+        }
+        BERR("MetalFX: temporal scaler %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu reactive %lu output %lu, auto exposure %d, "
              "motion texture %lux%lu, output-size motion %d, jittered motion %d: %s",
              (unsigned long)key.iw, (unsigned long)key.ih, (unsigned long)key.ow, (unsigned long)key.oh, (unsigned long)key.cf,
-             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.of, key.ae, (unsigned long)motion.width,
+             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.rf, (unsigned long)key.of, key.ae, (unsigned long)motion.width,
              (unsigned long)motion.height, key.dmv, key.jmv, sc ? "ok" : "FAILED");
         if (!sc) return;
         auto missing = [](id<MTLTexture> t, MTLTextureUsage want) { return (t.usage & want) != want; };
@@ -1994,16 +2010,27 @@ private:
       }
       if (!fence) fence = [d->mtl newFence];
     }
-    hud_note_upscale((uint32_t)std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width),
-                     (uint32_t)std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height), (uint32_t)output.width,
-                     (uint32_t)output.height);
+    const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
+    const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
+    hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height);
+
+    // D3D12MTL_MFX_CNN (live, default 0.75; 0 disables): DXM-FastCNN-FP16 neural reconstruction pass
+    float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.75);
+    if (in_w >= output.width && in_h >= output.height) cnn_strength *= 0.35f; // gentle on 1.0x DLAA
+    id<MTLTexture> mfx_out = nil, cnn_out = nil;
+    id<MTL4ArgumentTable> cnn_args = nil;
+    DxmCnnState *cnn = (cnn_strength > 0.0f)
+                           ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &mfx_out, &cnn_out, &cnn_args)
+                           : nullptr;
+
     sc.colorTexture = color;
     sc.depthTexture = depth;
     sc.motionTexture = motion;
-    sc.outputTexture = output;
+    sc.outputTexture = cnn ? mfx_out : output;
     sc.exposureTexture = auto_exposure ? nil : exposure;
-    sc.inputContentWidth = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
-    sc.inputContentHeight = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
+    if (key.rf != MTLPixelFormatInvalid) sc.reactiveMaskTexture = reactive;
+    sc.inputContentWidth = in_w;
+    sc.inputContentHeight = in_h;
     // D3D12MTL_MFX_JX / _JY (live, measurement): per-axis jitter sign or scale
     sc.jitterOffsetX = c->jitter_x * (float)live_value("D3D12MTL_MFX_JX", 1.0);
     sc.jitterOffsetY = c->jitter_y * (float)live_value("D3D12MTL_MFX_JY", 1.0);
@@ -2023,6 +2050,29 @@ private:
     [sc encodeToCommandBuffer:cb_];
     if (tsprof_) ts_mark("MetalFX upscale");
     sum_->encoders++;
+    if (cnn) {
+      float *sp = nullptr;
+      uint64_t s_va = up_.alloc(16, 16, (void **)&sp);
+      *sp = cnn_strength;
+      id<MTL4ComputeCommandEncoder> after = [cb_ computeCommandEncoder];
+      [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+      [after waitForFence:fence beforeEncoderStages:MTLStageDispatch];
+      [after setComputePipelineState:cnn->pso];
+      [cnn_args setTexture:mfx_out.gpuResourceID atIndex:0];
+      [cnn_args setTexture:cnn_out.gpuResourceID atIndex:1];
+      [cnn_args setAddress:cnn->weights.gpuAddress atIndex:0];
+      [cnn_args setAddress:s_va atIndex:1];
+      [after setArgumentTable:cnn_args];
+      [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
+            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+      [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+      [after copyFromTexture:cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(output.width, output.height, 1)
+                   toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [after endEncoding];
+      if (tsprof_) ts_mark("DXM-FastCNN-FP16");
+      sum_->encoders++;
+    }
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
