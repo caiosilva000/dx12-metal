@@ -729,6 +729,7 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
     auto *c = emit<d3dmtl_cmd_metalfx_fg_prepare>(D3DMTL_CMD_METALFX_FG_PREPARE);
     c->depth = static_cast<Resource *>(f->depth)->handle();
     c->motion = static_cast<Resource *>(f->motion)->handle();
+    c->hudless = f->hudless ? static_cast<Resource *>(f->hudless)->handle() : 0;
     c->render_w = f->render_w;
     c->render_h = f->render_h;
     c->jitter_x = f->jitter_x;

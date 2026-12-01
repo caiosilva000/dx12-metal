@@ -465,7 +465,7 @@ struct d3dmtl_cmd_header {
 #define D3DMTL_MFX_FG_ENABLED 16u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
-  d3dmtl_handle depth, motion;
+  d3dmtl_handle depth, motion, hudless;
   uint32_t render_w, render_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y;

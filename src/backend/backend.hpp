@@ -321,7 +321,8 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a);
 uint32_t swapchain_present(d3dmtl_swapchain_present *a);
 // MetalFX frame generation (present.mm): the newest FFX "prepare" (depth, motion vectors, camera),
 // recorded at replay and used by the next present.
-void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion);
+void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion,
+               id<MTLTexture> hudless = nil);
 
 inline bool emulate_atomic64(const Device *d) {
   static const bool force = getenv("D3D12MTL_ATOMIC64_EMU") && getenv("D3D12MTL_ATOMIC64_EMU")[0] == '2';

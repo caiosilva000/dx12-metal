@@ -168,6 +168,7 @@ enum : uint32_t { FG_ENABLE_DEPTH_INVERTED = 1u << 3 };
 
 // Frame generation is on while the game says so (one FG context per process in practice).
 bool g_fg_enabled = false;
+ID3D12Resource *g_fg_hudless = nullptr;
 uint32_t g_backbuffer_ffx_format = 0; // the frame generation context's backBufferFormat (FFX surface format)
 
 // Log: FFX_METALFX_LOG, else next to the Steam tool's game log (<log>.ffx), a Unix path seen
@@ -479,6 +480,7 @@ uint32_t dispatch_fg_prepare(Context *c, const PrepareFg *p) {
             ((c->flags & FG_ENABLE_DEPTH_INVERTED) ? D3DMTL_MFX_DEPTH_REVERSED : 0);
   f.depth = static_cast<ID3D12Resource *>(p->depth.resource);
   f.motion = static_cast<ID3D12Resource *>(p->motionVectors.resource);
+  f.hudless = g_fg_hudless;
   f.render_w = p->renderSize.width;
   f.render_h = p->renderSize.height;
   f.jitter_x = p->jitterOffset.x;
@@ -662,9 +664,11 @@ __declspec(dllexport) uint32_t ffxConfigure(void **context, const ffxApiHeader *
   for (const ffxApiHeader *h = desc; h; h = h->pNext) {
     if (h->type == kConfigureFg) {
       auto *f = reinterpret_cast<const ConfigureFg *>(h);
-      if (f->frameGenerationEnabled != g_fg_enabled)
-        log("configure: frame generation %s", f->frameGenerationEnabled ? "on (MetalFX)" : "off");
+      auto *hl = static_cast<ID3D12Resource *>(f->HUDLessColor.resource);
+      if (f->frameGenerationEnabled != g_fg_enabled || (hl != nullptr) != (g_fg_hudless != nullptr))
+        log("configure: frame generation %s (hudless %p)", f->frameGenerationEnabled ? "on (MetalFX/ANR)" : "off", (void *)hl);
       g_fg_enabled = f->frameGenerationEnabled;
+      g_fg_hudless = f->frameGenerationEnabled ? hl : nullptr;
     }
   }
   return RET_OK;

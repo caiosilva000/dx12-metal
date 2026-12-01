@@ -10,6 +10,8 @@
 
 namespace d3d12mtl::backend {
 
+struct AnrState;
+
 struct SwapChain {
   Device *device;
   void *metal_view = nullptr;
@@ -53,6 +55,7 @@ struct SwapChain {
   uint64_t pq_val = 0, pq_prev_done = 0;
   std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
   int fg_ring_slot = 0, fg_ring_prev = -1;
+  AnrState *anr = nullptr;
 };
 
 // present.mm helpers used by framegen.mm
@@ -63,6 +66,7 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 
 // framegen.mm entry points used by present.mm
 void fg_queue_idle(SwapChain *S);
+void fg_destroy(SwapChain *S);
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src);
 
 } // namespace d3d12mtl::backend

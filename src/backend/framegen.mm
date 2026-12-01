@@ -4,11 +4,14 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "present_internal.hpp"
+#include "anr_runtime.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -16,9 +19,75 @@
 
 namespace d3d12mtl::backend {
 
+struct AnrConvert {
+  uint32_t width, height, rw, rh, encoding, reversed;
+  float white_nits;
+  uint32_t ui_mode;
+  float ui_noise_floor;
+};
+static_assert(sizeof(AnrConvert) == 36, "AnrConvert ABI");
+
+struct AnrState {
+  std::unique_ptr<anr::Runtime> rt;
+  id<MTLComputePipelineState> pso_import = nil, pso_import_dm = nil, pso_export = nil;
+  id<MTLTexture> color = nil, depth = nil, motion = nil, generated = nil;
+  id<MTLTexture> out[2][2] = {};
+  id<MTLTexture> real_copy[2] = {};
+  id<MTLBuffer> constants[4] = {};
+  id<MTL4ArgumentTable> import_args[4] = {}, export_args[4][2] = {};
+  id<MTL4ArgumentTable> present_args[2][3] = {};
+  id<MTL4CommandQueue> pq = nil;
+  id<MTLSharedEvent> pq_ev = nil;
+  uint64_t pq_val = 0;
+  std::atomic<uint64_t> set_free_at[2] = {};
+  std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
+  dispatch_queue_t worker = nil;
+  dispatch_semaphore_t sem = nil;
+  unsigned next_set = 0;
+  uint64_t slot_done[4] = {};
+  unsigned next_slot = 0;
+  uint32_t w = 0, h = 0;
+  int color_enc = -1;
+  MTLPixelFormat out_fmt = MTLPixelFormatInvalid;
+  MTLPixelFormat src_fmt = MTLPixelFormatInvalid;
+  bool have_history = false;
+  bool swap_pending = false;
+  double last_wall = 0;
+  std::string fail_key;
+
+  void wait_idle() {
+    if (worker) dispatch_sync(worker, ^{});
+    if (pq_ev && pq_ev.signaledValue < pq_val && ![pq_ev waitUntilSignaledValue:pq_val timeoutMS:2000])
+      BERR("ANR frame generation: present queue did not finish in 2 s");
+  }
+
+  void release_gpu(Device *d) {
+    wait_idle();
+    for (id<MTLTexture> __strong *t : {&color, &depth, &motion, &generated,
+                                       &out[0][0], &out[0][1], &out[1][0], &out[1][1],
+                                       &real_copy[0], &real_copy[1]}) {
+      if (*t) { d->remove(*t); *t = nil; }
+    }
+    for (int i = 0; i < 4; i++) {
+      if (constants[i]) { d->remove(constants[i]); constants[i] = nil; }
+      import_args[i] = nil;
+      export_args[i][0] = export_args[i][1] = nil;
+      slot_done[i] = 0;
+    }
+    for (int s = 0; s < 2; s++) {
+      set_free_at[s] = 0;
+      for (int k = 0; k < 3; k++) present_args[s][k] = nil;
+    }
+    rt.reset();
+    have_history = false;
+    swap_pending = false;
+  }
+};
+
 // Waits (bounded) until the frame generation queue has finished everything committed to it (and
 // the worker thread has run every job it was given).
 void fg_queue_idle(SwapChain *S) {
+  if (S->anr) S->anr->wait_idle();
   if (S->fg_worker) dispatch_sync(S->fg_worker, ^{});
   if (S->fg_ev && S->fg_ev.signaledValue < S->fg_ev_val &&
       ![S->fg_ev waitUntilSignaledValue:S->fg_ev_val timeoutMS:2000])
@@ -26,22 +95,147 @@ void fg_queue_idle(SwapChain *S) {
          (unsigned long long)S->fg_ev_val);
 }
 
-// ---- MetalFX frame generation state (one game at a time) ----
+void fg_destroy(SwapChain *S) {
+  if (S && S->anr) {
+    S->anr->release_gpu(S->device);
+    delete S->anr;
+    S->anr = nullptr;
+  }
+}
+
+// ---- MetalFX / ANR frame generation state (one game at a time) ----
 namespace {
 struct FgFrame {
-  id<MTLTexture> depth, motion;
+  id<MTLTexture> depth, motion, hudless;
   d3dmtl_cmd_metalfx_fg_prepare p;
   uint64_t seq = 0;
 };
 std::mutex &fg_lock = *new std::mutex; // never destroyed: presents can race the process exit
 FgFrame fg_latest;
 uint64_t fg_taken = 0;
+
+NSString *const kAnrHelpersSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct AnrConvert {
+  uint width, height, renderWidth, renderHeight;
+  uint encoding, depthReversed;
+  float whiteNits;
+  uint uiMode;
+  float uiNoiseFloor;
+};
+inline float3 pq_encode(float3 linear, float nits) {
+  float3 y = max(linear, 0.f) * (nits / 10000.f);
+  float3 p = pow(clamp(y, 0.f, 1.f), float3(2610.f / 16384.f));
+  return pow((3424.f / 4096.f + (2413.f / 128.f) * p) / (1.f + (2392.f / 128.f) * p), float3(2523.f / 32.f));
+}
+inline float3 pq_decode(float3 code, float nits) {
+  float3 p = pow(clamp(code, 0.f, 1.f), float3(32.f / 2523.f));
+  return pow(max(p - 3424.f / 4096.f, 0.f) / max(2413.f / 128.f - (2392.f / 128.f) * p, 1.e-7f), float3(16384.f / 2610.f)) * (10000.f / nits);
+}
+inline float3 srgb_decode(float3 v) { return select(pow((max(v, 0.f) + .055f) / 1.055f, float3(2.4f)), v / 12.92f, v <= .04045f); }
+inline float3 srgb_encode(float3 v) { return select(1.055f * pow(max(v, 0.f), float3(1.f / 2.4f)) - .055f, 12.92f * v, v <= .0031308f); }
+inline uint2 depth_motion_coord(uint2 gid, constant AnrConvert &p) {
+  if (p.renderWidth == p.width && p.renderHeight == p.height) return gid;
+  return min(uint2((float2(gid) + .5f) * float2(p.renderWidth, p.renderHeight) / float2(p.width, p.height)),
+             uint2(p.renderWidth - 1u, p.renderHeight - 1u));
 }
 
-void fg_record_impl(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion) {
+// encoding bits:
+//   0..1 : 0 = linear scRGB HDR, 1 = SDR sRGB code, 2 = HDR10 PQ code
+//   bit 3 (8)  : V.B20 native passthrough
+//   bit 4 (16) : cleanColor texture has hardware _sRGB format (.read() returns linear)
+//   bit 5 (32) : ui texture has hardware _sRGB format (.read() returns linear)
+//   bit 6 (64) : output texture expects linear RGB (because swapchain source was _sRGB)
+kernel void anr_import(texture2d<float, access::read> color       [[texture(0)]],
+                       texture2d<float, access::read> depth       [[texture(1)]],
+                       texture2d<float, access::read> motion      [[texture(2)]],
+                       texture2d<float, access::write> pq         [[texture(3)]],
+                       texture2d<float, access::write> depthCopy  [[texture(4)]],
+                       texture2d<float, access::write> motionCopy [[texture(5)]],
+                       constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.width || gid.y >= p.height) return;
+  const uint enc = p.encoding & 3u;
+  const bool nativePass = (p.encoding & 8u) != 0u;
+  float3 rgb = color.read(gid).rgb;
+  if ((p.encoding & 16u) != 0u && enc == 1u) rgb = srgb_encode(rgb);
+  if (!nativePass) {
+    if (enc == 1u) rgb = srgb_decode(rgb);
+    if (enc != 2u) rgb = pq_encode(rgb, p.whiteNits);
+  }
+  rgb = select(rgb, float3(0), !isfinite(rgb));
+  pq.write(float4(rgb, 1.f), gid);
+  uint2 low = depth_motion_coord(gid, p);
+  float z = depth.read(low).x;
+  if (!isfinite(z)) z = p.depthReversed ? 0.f : 1.f;
+  depthCopy.write(float4(z, 0.f, 0.f, 0.f), gid);
+  float2 mv = motion.read(low).xy;
+  mv = select(mv, float2(0), !isfinite(mv));
+  motionCopy.write(float4(mv, 0.f, 0.f), gid);
+}
+
+kernel void anr_import_dm(texture2d<float, access::read> depth       [[texture(1)]],
+                          texture2d<float, access::read> motion      [[texture(2)]],
+                          texture2d<float, access::write> depthCopy  [[texture(4)]],
+                          texture2d<float, access::write> motionCopy [[texture(5)]],
+                          constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.width || gid.y >= p.height) return;
+  uint2 low = depth_motion_coord(gid, p);
+  float z = depth.read(low).x;
+  if (!isfinite(z)) z = p.depthReversed ? 0.f : 1.f;
+  depthCopy.write(float4(z, 0.f, 0.f, 0.f), gid);
+  float2 mv = motion.read(low).xy;
+  mv = select(mv, float2(0), !isfinite(mv));
+  motionCopy.write(float4(mv, 0.f, 0.f), gid);
+}
+
+kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]],
+                       texture2d<float, access::write> output     [[texture(1)]],
+                       texture2d<float, access::read> cleanColor  [[texture(2)]],
+                       texture2d<float, access::read> ui          [[texture(3)]],
+                       constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.width || gid.y >= p.height) return;
+  const uint enc = p.encoding & 3u;
+  const bool nativePass = (p.encoding & 8u) != 0u;
+  float3 rgb = pq.read(gid).rgb;
+  if (!nativePass && enc != 2u) {
+    rgb = pq_decode(rgb, p.whiteNits);
+    if (enc == 1u) rgb = srgb_encode(rgb);
+  }
+  const uint uiMode = p.uiMode & 255u;
+  if (uiMode == 2u) {
+    float4 hud = ui.read(gid);
+    float3 clean = cleanColor.read(gid).rgb;
+    if ((p.encoding & 32u) != 0u && enc == 1u) hud.rgb = srgb_encode(hud.rgb);
+    if ((p.encoding & 16u) != 0u && enc == 1u) clean = srgb_encode(clean);
+    if (all(isfinite(hud.rgb)) && all(isfinite(clean))) {
+      float3 delta = hud.rgb - clean;
+      float uiDiff = max(abs(delta.x), max(abs(delta.y), abs(delta.z)));
+      float upper = max(1.f, max(max(clean.x, max(clean.y, clean.z)), max(hud.x, max(hud.y, hud.z))));
+      float lowerB = min(0.f, min(min(clean.x, min(clean.y, clean.z)), min(hud.x, min(hud.y, hud.z))));
+      float uiMag = max(upper, -lowerB);
+      float3 room = select(max(clean - float3(lowerB), float3(1.e-7f)),
+                           max(float3(upper) - clean, float3(1.e-7f)), delta >= 0.f);
+      float3 lowerOp = abs(delta) / room;
+      float lower = max(lowerOp.x, max(lowerOp.y, lowerOp.z));
+      float flr = max(p.uiNoiseFloor, 1.e-7f) * uiMag;
+      float contrast = smoothstep(flr, 8.f * flr, uiDiff);
+      float uiOp = clamp(lower * 1.2f, 0.f, 1.f) * contrast;
+      rgb = hud.rgb + (1.f - uiOp) * (rgb - clean);
+    }
+  }
+  if ((p.encoding & 64u) != 0u && enc == 1u) rgb = srgb_decode(rgb);
+  output.write(float4(rgb, 1.f), gid);
+}
+)";
+} // namespace
+
+void fg_record_impl(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion,
+                    id<MTLTexture> hudless) {
   std::lock_guard<std::mutex> g(fg_lock);
   fg_latest.depth = depth;
   fg_latest.motion = motion;
+  fg_latest.hudless = hudless;
   fg_latest.p = *c;
   fg_latest.seq++;
 }
@@ -65,9 +259,615 @@ static bool no_prev_reuse() {
 }
 
 static bool fg_present_queued(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f);
-static void fg_count_and_log(SwapChain *S);
+static void fg_count_and_log(SwapChain *S, uint32_t mult = 2, const char *engine = "MetalFX");
+
+static bool is_srgb_tex_format(MTLPixelFormat fmt) {
+  return fmt == MTLPixelFormatBGRA8Unorm_sRGB || fmt == MTLPixelFormatRGBA8Unorm_sRGB;
+}
+
+static MTLPixelFormat anr_writeable_out_format(MTLPixelFormat fmt) {
+  switch (fmt) {
+  case MTLPixelFormatBGRA8Unorm: return MTLPixelFormatBGRA8Unorm;
+  case MTLPixelFormatRGBA8Unorm: return MTLPixelFormatRGBA8Unorm;
+  case MTLPixelFormatRGB10A2Unorm:
+  case MTLPixelFormatBGR10A2Unorm: return MTLPixelFormatRGB10A2Unorm;
+  case MTLPixelFormatRGBA16Float:
+  case MTLPixelFormatBGRA8Unorm_sRGB:
+  case MTLPixelFormatRGBA8Unorm_sRGB: return MTLPixelFormatRGBA16Float;
+  default: return MTLPixelFormatRGBA8Unorm;
+  }
+}
+
+static bool format_matches_anr_v2_native(MTLPixelFormat fmt, anr::Encoding enc) {
+  switch (enc) {
+  case anr::Encoding::SRGB8: return fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatBGRA8Unorm;
+  case anr::Encoding::SCRGB16: return fmt == MTLPixelFormatRGBA16Float;
+  case anr::Encoding::PQ10:
+  default: return fmt == MTLPixelFormatRGB10A2Unorm;
+  }
+}
+
+static std::string resolve_anr_runtime_dir(uint32_t w, uint32_t h) {
+  NSString *root = nil;
+  if (const char *env = getenv("FSR4_ANR_RUNTIME"); env && *env) {
+    root = [NSString stringWithUTF8String:env];
+  } else {
+    root = [NSHomeDirectory() stringByAppendingPathComponent:@"projects/protium-release/anr_runtime_v20"];
+  }
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *manifest = [root stringByAppendingPathComponent:@"manifest.json"];
+  if ([fm fileExistsAtPath:manifest]) return root.UTF8String;
+  NSString *prof = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"%ux%u", w, h]];
+  if ([fm fileExistsAtPath:[prof stringByAppendingPathComponent:@"manifest.json"]]) return prof.UTF8String;
+  return "";
+}
+
+static void pack_anr_frame_constants(uint32_t uw, uint32_t uh, uint32_t rw, uint32_t rh, float mv_sx, float mv_sy,
+                                     float jx, float jy, float near_p, float far_p, bool depth_rev, bool state_valid,
+                                     uint8_t out[204]) {
+  memset(out, 0, 204);
+  const float values[] = {
+      near_p, far_p, near_p, far_p,
+      mv_sx * (float)uw / (float)std::max(1u, rw),
+      mv_sy * (float)uh / (float)std::max(1u, rh),
+      jx, jy,
+  };
+  memcpy(out, values, sizeof(values));
+  const uint32_t flags = 128u | (depth_rev ? 1u : 0u) | (state_valid ? 256u : 0u);
+  memcpy(out + 32, &flags, sizeof(flags));
+  const uint32_t sizes[] = {uw, uh, uw, uh, 0, 0, 0, 0, 0, 0};
+  memcpy(out + 36, sizes, sizeof(sizes));
+  const float camera[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  memcpy(out + 76, camera, sizeof(camera));
+}
+
+// ANR FG-V.B20 neural 2x / 3x frame generation on the presenting queue.
+// Returns true when generated + real frames were presented; sets *primed = true when the first/reset
+// frame primed ANR history so the caller presents the real frame without falling back to MetalFX FG.
+static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f, int mult, bool *primed) {
+  *primed = false;
+  Device *d = S->device;
+  id<MTLTexture> depth = f.depth, motion = f.motion;
+  const d3dmtl_cmd_metalfx_fg_prepare &p = f.p;
+  if (!std::isfinite(p.mv_scale_x) || !std::isfinite(p.mv_scale_y) || p.mv_scale_x == 0.f || p.mv_scale_y == 0.f)
+    return false;
+
+  const uint32_t uw = (uint32_t)src.width, uh = (uint32_t)src.height;
+  const uint32_t rw = std::min<uint32_t>(p.render_w ? p.render_w : (uint32_t)depth.width, (uint32_t)depth.width);
+  const uint32_t rh = std::min<uint32_t>(p.render_h ? p.render_h : (uint32_t)depth.height, (uint32_t)depth.height);
+  if (!uw || !uh || !rw || !rh || rw > uw || rh > uh) return false;
+
+  const bool edr = S->layer.wantsExtendedDynamicRangeContent;
+  const int color_enc = (src.pixelFormat == MTLPixelFormatRGBA16Float) ? 0
+                      : ((src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm) && edr) ? 2
+                      : 1;
+  const MTLPixelFormat out_fmt = anr_writeable_out_format(src.pixelFormat);
+
+  if (!S->anr) S->anr = new AnrState{};
+  AnrState *A = S->anr;
+  const bool need_init = !A->rt || A->w != uw || A->h != uh || A->color_enc != color_enc || A->out_fmt != out_fmt ||
+                         A->src_fmt != src.pixelFormat;
+  if (need_init) {
+    char key_buf[128];
+    snprintf(key_buf, sizeof(key_buf), "%ux%u:%d:%lu:%lu", uw, uh, color_enc, (unsigned long)out_fmt,
+             (unsigned long)src.pixelFormat);
+    if (A->fail_key == key_buf) return false;
+
+    const std::string rdir = resolve_anr_runtime_dir(uw, uh);
+    if (rdir.empty()) {
+      BERR("ANR frame generation: runtime not found (set FSR4_ANR_RUNTIME or place ~/projects/protium-release/anr_runtime_v20); falling back to MetalFX");
+      A->fail_key = key_buf;
+      return false;
+    }
+
+    if (A->rt) {
+      A->wait_idle();
+      for (int i = 0; i < 4; i++)
+        if (A->slot_done[i] && q->timeline.signaledValue < A->slot_done[i])
+          [q->timeline waitUntilSignaledValue:A->slot_done[i] timeoutMS:2000];
+      A->release_gpu(d);
+    }
+
+    auto rt = std::make_unique<anr::Runtime>(d->mtl, rdir);
+    const anr::Encoding v2_enc = color_enc == 1 ? anr::Encoding::SRGB8
+                               : color_enc == 0 ? anr::Encoding::SCRGB16
+                                                : anr::Encoding::PQ10;
+    std::string err;
+    if (!rt->initialize(err, uw, uh, v2_enc, anr::PhaseMode::ThreeX)) {
+      BERR("ANR frame generation: init %ux%u failed (%s); falling back to MetalFX", uw, uh, err.c_str());
+      A->fail_key = key_buf;
+      return false;
+    }
+
+    NSError *merr = nil;
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kAnrHelpersSource;
+    id<MTLLibrary> hlib = [d->compiler newLibraryWithDescriptor:ld error:&merr];
+    auto make_pso = [&](NSString *name) -> id<MTLComputePipelineState> {
+      if (!hlib) return nil;
+      MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+      fd.library = hlib;
+      fd.name = name;
+      MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+      cpd.computeFunctionDescriptor = fd;
+      cpd.maxTotalThreadsPerThreadgroup = 256;
+      cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+      return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&merr];
+    };
+    A->pso_import = make_pso(@"anr_import");
+    A->pso_import_dm = make_pso(@"anr_import_dm");
+    A->pso_export = make_pso(@"anr_export");
+
+    const MTLPixelFormat int_fmt = !rt->is_v2() ? MTLPixelFormatRGB10A2Unorm
+                                 : rt->encoding() == anr::Encoding::SRGB8 ? MTLPixelFormatRGBA8Unorm
+                                 : rt->encoding() == anr::Encoding::SCRGB16 ? MTLPixelFormatRGBA16Float
+                                                                            : MTLPixelFormatRGB10A2Unorm;
+    auto mk_tex = [&](MTLPixelFormat fmt, MTLTextureUsage extra = MTLTextureUsageShaderWrite) -> id<MTLTexture> {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:uw height:uh mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageShaderRead | extra;
+      id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+      if (t) d->add(t);
+      return t;
+    };
+    A->color = mk_tex(int_fmt);
+    A->depth = mk_tex(MTLPixelFormatR32Float);
+    A->motion = mk_tex(MTLPixelFormatRG16Float);
+    A->generated = mk_tex(int_fmt);
+    for (int s = 0; s < 2; s++) {
+      A->out[s][0] = mk_tex(out_fmt, MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+      A->out[s][1] = mk_tex(out_fmt, MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
+      A->real_copy[s] = mk_tex(src.pixelFormat, 0);
+    }
+
+    if (!A->pq) {
+      A->pq = [d->mtl newMTL4CommandQueue];
+      [A->pq addResidencySet:d->residency];
+      A->pq_ev = [d->mtl newSharedEvent];
+      A->worker = dispatch_queue_create("d3d12mtl.anr_present", DISPATCH_QUEUE_SERIAL);
+      A->sem = dispatch_semaphore_create(1);
+    }
+
+    bool ok_slots = (A->pq != nil && A->pq_ev != nil && A->worker != nil && A->sem != nil);
+    for (int i = 0; i < 4; i++) {
+      A->constants[i] = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared];
+      if (A->constants[i]) d->add(A->constants[i]);
+      else ok_slots = false;
+      MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+      atd.maxBufferBindCount = 1;
+      atd.maxTextureBindCount = 6;
+      A->import_args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
+      A->export_args[i][0] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
+      A->export_args[i][1] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
+      if (!A->import_args[i] || !A->export_args[i][0] || !A->export_args[i][1]) ok_slots = false;
+      A->slot_done[i] = 0;
+    }
+    MTL4ArgumentTableDescriptor *patd = [MTL4ArgumentTableDescriptor new];
+    patd.maxTextureBindCount = 1;
+    for (int s = 0; s < 2; s++) {
+      for (int k = 0; k < 3; k++) {
+        A->present_args[s][k] = [d->mtl newArgumentTableWithDescriptor:patd error:&merr];
+        if (!A->present_args[s][k]) ok_slots = false;
+      }
+    }
+    if (!A->pso_import || !A->pso_import_dm || !A->pso_export || !A->color || !A->depth || !A->motion || !A->generated ||
+        !A->out[0][0] || !A->out[0][1] || !A->out[1][0] || !A->out[1][1] || !A->real_copy[0] || !A->real_copy[1] || !ok_slots) {
+      BERR("ANR frame generation: helper pipeline/texture allocation failed; falling back to MetalFX");
+      A->release_gpu(d);
+      A->fail_key = key_buf;
+      return false;
+    }
+
+    A->rt = std::move(rt);
+    A->w = uw;
+    A->h = uh;
+    A->color_enc = color_enc;
+    A->out_fmt = out_fmt;
+    A->src_fmt = src.pixelFormat;
+    A->fail_key.clear();
+    A->have_history = false;
+    A->swap_pending = false;
+    BERR("ANR frame generation: %s (%s) ready at %ux%u (render %ux%u, encoding %s, mode %dx)",
+         A->rt->release_name().c_str(), A->rt->backend_name().c_str(), uw, uh, rw, rh,
+         color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", mult >= 3 ? 3 : 2);
+  }
+  d->commit_residency();
+
+  float near_p = p.near_plane, far_p = p.far_plane;
+  if (!std::isfinite(near_p) || near_p > 1e8f) near_p = 1e6f;
+  if (!std::isfinite(far_p) || far_p > 1e8f) far_p = 1e6f;
+  if (near_p > 0.f && far_p > 0.f && near_p > far_p) std::swap(near_p, far_p);
+  if (!(near_p > 0.f)) near_p = 0.1f;
+  if (!(far_p > near_p)) far_p = std::max(near_p * 10000.f, 100000.f);
+  const float jx = std::isfinite(p.jitter_x) ? std::clamp(p.jitter_x, -0.5f, 0.5f) : 0.f;
+  const float jy = std::isfinite(p.jitter_y) ? std::clamp(p.jitter_y, -0.5f, 0.5f) : 0.f;
+  const bool depth_rev = (p.flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+
+  const double now = CACurrentMediaTime();
+  const bool gap = A->last_wall > 0 && (now - A->last_wall) > 0.5;
+  A->last_wall = now;
+  const bool do_prime = !A->have_history || ((p.flags & D3DMTL_MFX_RESET) != 0) || gap;
+
+  const bool use_hudless = f.hudless && f.hudless != src && f.hudless.width == src.width && f.hudless.height == src.height &&
+                           (f.hudless.usage & MTLTextureUsageShaderRead) && live_value("D3D12MTL_ANR_UI", 1.0) > 0.0;
+  id<MTLTexture> clean_src = use_hudless ? f.hudless : src;
+  id<MTLTexture> ui_src = use_hudless ? src : nil;
+  const uint32_t ui_mode = use_hudless ? 2u : 0u;
+
+  const bool is_v2 = A->rt->is_v2();
+  const bool want_3x = (mult >= 3) && is_v2;
+  const bool clean_srgb = is_srgb_tex_format(clean_src.pixelFormat);
+  const bool ui_srgb = ui_src && is_srgb_tex_format(ui_src.pixelFormat);
+  const bool out_linear = is_srgb_tex_format(src.pixelFormat);
+
+  const bool color_native = !clean_srgb && (is_v2 ? format_matches_anr_v2_native(clean_src.pixelFormat, A->rt->encoding())
+                                                  : (color_enc == 2 && clean_src.pixelFormat == MTLPixelFormatRGB10A2Unorm));
+  const bool dm_native = depth.pixelFormat == MTLPixelFormatR32Float && motion.pixelFormat == MTLPixelFormatRG16Float &&
+                         rw == uw && rh == uh;
+  const bool direct_import = color_native && dm_native;
+  const bool dm_only_import = !direct_import && is_v2 && color_native;
+  const bool direct_export = (ui_mode == 0) && !out_linear &&
+                             (is_v2 ? format_matches_anr_v2_native(out_fmt, A->rt->encoding())
+                                    : (color_enc == 2 && out_fmt == MTLPixelFormatRGB10A2Unorm));
+
+  const float noise_floor = (src.pixelFormat == MTLPixelFormatRGBA16Float) ? 1.e-4f
+                          : (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm)
+                              ? (2.5f / 1023.f)
+                              : (2.5f / 255.f);
+  const uint32_t enc_bits = (uint32_t)color_enc | (is_v2 ? 8u : 0u) | (clean_srgb ? 16u : 0u) | (ui_srgb ? 32u : 0u) |
+                            (out_linear ? 64u : 0u);
+
+  const unsigned set_idx = A->next_set;
+  const bool async_present = live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0;
+  if (!do_prime && async_present) {
+    const double tw0 = CACurrentMediaTime();
+    dispatch_semaphore_wait(A->sem, DISPATCH_TIME_FOREVER);
+    S->fg_wait_backlog += CACurrentMediaTime() - tw0;
+    const uint64_t need_ev = A->set_free_at[set_idx].load();
+    if (need_ev && A->pq_ev.signaledValue < need_ev)
+      [A->pq_ev waitUntilSignaledValue:need_ev timeoutMS:1000];
+  }
+
+  std::unique_lock<std::mutex> g(q->lock);
+  const unsigned slot = A->next_slot;
+  A->next_slot = (slot + 1) & 3u;
+  if (A->slot_done[slot] && q->timeline.signaledValue < A->slot_done[slot])
+    [q->timeline waitUntilSignaledValue:A->slot_done[slot] timeoutMS:1000];
+
+  if (A->swap_pending) {
+    A->rt->swap_history();
+    A->swap_pending = false;
+  }
+  A->rt->set_frame_slot(slot);
+
+  AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor};
+  memcpy(A->constants[slot].contents, &conv, sizeof(conv));
+  uint8_t hard_frame[204];
+  pack_anr_frame_constants(uw, uh, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
+
+  auto submit = [&](id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, id<CAMetalDrawable> drawable, double after) {
+    [cb endCommandBuffer];
+    if (drawable) [q->mtl waitForDrawable:drawable];
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [q->mtl commit:cbs count:1 options:commit_options(q)];
+    if (drawable) {
+      [q->mtl signalDrawable:drawable];
+      if (after > 0) [drawable presentAfterMinimumDuration:after];
+      else [drawable present];
+    }
+    q->submits++;
+    [q->mtl signalEvent:q->timeline value:q->submits];
+    q->allocators.push_back({alloc, q->submits});
+  };
+
+  const MTLSize h_groups = MTLSizeMake((uw + 15) / 16, (uh + 15) / 16, 1);
+  const MTLSize h_threads = MTLSizeMake(16, 16, 1);
+  anr::FrameExtras extras;
+  if (!direct_import) {
+    extras.import = ^(id encoder) {
+      auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      id<MTL4ArgumentTable> args = A->import_args[slot];
+      [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+      id<MTLTexture> texs[6] = {clean_src, depth, motion, A->color, A->depth, A->motion};
+      for (unsigned i = 0; i < 6; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+      [enc setComputePipelineState:dm_only_import ? A->pso_import_dm : A->pso_import];
+      [enc setArgumentTable:args];
+      [enc dispatchThreadgroups:h_groups threadsPerThreadgroup:h_threads];
+    };
+  }
+  if (!direct_export) {
+    extras.exportPhase = ^(id encoder, unsigned phase) {
+      auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      id<MTL4ArgumentTable> args = A->export_args[slot][phase ? 1 : 0];
+      [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+      id<MTLTexture> dst = A->out[set_idx][phase ? 1 : 0];
+      id<MTLTexture> texs[4] = {A->generated, dst, clean_src, ui_src ?: clean_src};
+      for (unsigned i = 0; i < 4; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+      [enc setComputePipelineState:A->pso_export];
+      [enc setArgumentTable:args];
+      [enc dispatchThreadgroups:h_groups threadsPerThreadgroup:h_threads];
+    };
+  }
+
+  id<MTLTexture> pair_c = (direct_import || dm_only_import) ? clean_src : A->color;
+  id<MTLTexture> pair_d = direct_import ? depth : A->depth;
+  id<MTLTexture> pair_m = direct_import ? motion : A->motion;
+
+  if (do_prime) {
+    id<MTL4CommandAllocator> alloc0 = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb0 = [d->mtl newCommandBuffer];
+    [cb0 beginCommandBufferWithAllocator:alloc0];
+    std::string err;
+    const bool ok = A->rt->reset_history(cb0, true, err) &&
+                    A->rt->encode_frame(cb0, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), nullptr, nullptr, 0, err, extras);
+    submit(cb0, alloc0, nil, 0);
+    A->slot_done[slot] = q->submits;
+    if (!ok) {
+      BERR("ANR frame generation: prime failed (%s)", err.c_str());
+      A->have_history = false;
+      return false;
+    }
+    A->have_history = true;
+    A->swap_pending = true;
+    *primed = true;
+    return false;
+  }
+
+  const unsigned phase_cnt = want_3x ? 2u : 1u;
+  const double phases[2] = {want_3x ? (1.0 / 3.0) : 0.5, 2.0 / 3.0};
+  id<MTLTexture> targets[2] = {direct_export ? A->out[set_idx][0] : A->generated,
+                               direct_export ? A->out[set_idx][1] : A->generated};
+
+  if (async_present) {
+    A->next_set = (set_idx + 1) & 1u;
+    id<MTL4CommandAllocator> alloc1 = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb1 = [d->mtl newCommandBuffer];
+    [cb1 beginCommandBufferWithAllocator:alloc1];
+    std::string err;
+    const bool ok = A->rt->encode_frame(cb1, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), phases, targets, phase_cnt, err, extras);
+    if (!ok) {
+      BERR("ANR frame generation: encode failed (%s); resetting history", err.c_str());
+      submit(cb1, alloc1, nil, 0);
+      A->slot_done[slot] = q->submits;
+      A->have_history = false;
+      dispatch_semaphore_signal(A->sem);
+      return false;
+    }
+    {
+      id<MTL4ComputeCommandEncoder> ce = [cb1 computeCommandEncoder];
+      [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+      [ce copyFromTexture:src toTexture:A->real_copy[set_idx]];
+      [ce endEncoding];
+    }
+    submit(cb1, alloc1, nil, 0);
+    const uint64_t ready_val = q->submits;
+    A->slot_done[slot] = ready_val;
+    A->have_history = true;
+    A->swap_pending = true;
+    S->fg_generated += phase_cnt;
+    S->presents++;
+    const uint64_t cur_present = S->presents;
+
+    if (const char *dir = getenv("D3D12MTL_SCREENSHOT_DIR")) {
+      std::string trig = std::string(dir) + "/shot";
+      bool full = access(trig.c_str(), F_OK) == 0;
+      if (full) unlink(trig.c_str());
+      if (full || cur_present % 300 == 299) {
+        uint32_t bpr_real = (uint32_t)(src.width * bytes_per_pixel(src.pixelFormat));
+        uint32_t bpr_gen = (uint32_t)(A->out[set_idx][0].width * bytes_per_pixel(A->out[set_idx][0].pixelFormat));
+        if (bpr_real && bpr_gen) {
+          id<MTLBuffer> b_real = [d->mtl newBufferWithLength:(NSUInteger)bpr_real * src.height options:MTLResourceStorageModeShared];
+          id<MTLBuffer> b_gen0 = [d->mtl newBufferWithLength:(NSUInteger)bpr_gen * uh options:MTLResourceStorageModeShared];
+          id<MTLBuffer> b_gen1 = want_3x ? [d->mtl newBufferWithLength:(NSUInteger)bpr_gen * uh options:MTLResourceStorageModeShared] : nil;
+          d->add(b_real);
+          d->add(b_gen0);
+          if (b_gen1) d->add(b_gen1);
+          d->commit_residency();
+          id<MTL4CommandAllocator> alloc_s = q->acquire_allocator();
+          id<MTL4CommandBuffer> cb_s = [d->mtl newCommandBuffer];
+          [cb_s beginCommandBufferWithAllocator:alloc_s];
+          id<MTL4ComputeCommandEncoder> ce = [cb_s computeCommandEncoder];
+          [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+          [ce copyFromTexture:A->real_copy[set_idx] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(uw, uh, 1) toBuffer:b_real destinationOffset:0
+          destinationBytesPerRow:bpr_real destinationBytesPerImage:(NSUInteger)bpr_real * uh];
+          [ce copyFromTexture:A->out[set_idx][0] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(uw, uh, 1) toBuffer:b_gen0 destinationOffset:0
+          destinationBytesPerRow:bpr_gen destinationBytesPerImage:(NSUInteger)bpr_gen * uh];
+          if (b_gen1) {
+            [ce copyFromTexture:A->out[set_idx][1] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(uw, uh, 1) toBuffer:b_gen1 destinationOffset:0
+            destinationBytesPerRow:bpr_gen destinationBytesPerImage:(NSUInteger)bpr_gen * uh];
+          }
+          [ce endEncoding];
+          submit(cb_s, alloc_s, nil, 0);
+          [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
+          std::string gdir = std::string(dir) + "/gen";
+          mkdir(gdir.c_str(), 0755);
+          write_screenshot(gdir.c_str(), cur_present, b_gen0, A->out[set_idx][0].pixelFormat, uw, uh, bpr_gen, full ? 1 : 4);
+          if (b_gen1) {
+            std::string gdir2 = std::string(dir) + "/gen2";
+            mkdir(gdir2.c_str(), 0755);
+            write_screenshot(gdir2.c_str(), cur_present, b_gen1, A->out[set_idx][1].pixelFormat, uw, uh, bpr_gen, full ? 1 : 4);
+          }
+          write_screenshot(dir, cur_present, b_real, src.pixelFormat, uw, uh, bpr_real, full ? 1 : 4);
+          d->remove(b_real);
+          d->remove(b_gen0);
+          if (b_gen1) d->remove(b_gen1);
+        }
+      }
+    }
+
+    const double eff_period = S->fg_period > 0 ? S->fg_period : (p.frame_time_ms > 0 ? p.frame_time_ms / 1000.0 : 1.0 / 60.0);
+    id<MTLSharedEvent> game_tl = q->timeline;
+    id<MTLRenderPipelineState> rpso = S->pso;
+    g.unlock();
+
+    fg_count_and_log(S, want_3x ? 3u : 2u, want_3x ? "ANR 3x" : "ANR 2x");
+
+    dispatch_semaphore_t sem = A->sem;
+    dispatch_async(A->worker, ^{
+      auto pq_alloc = [&]() -> id<MTL4CommandAllocator> {
+        const uint64_t done = A->pq_ev.signaledValue;
+        for (auto &a : A->pq_allocs)
+          if (a.second <= done) { [a.first reset]; a.second = UINT64_MAX; return a.first; }
+        id<MTL4CommandAllocator> a = [d->mtl newCommandAllocator];
+        A->pq_allocs.push_back({a, UINT64_MAX});
+        return a;
+      };
+      auto pq_blit_present = [&](id<MTLTexture> tex, id<MTL4ArgumentTable> arg_tbl, double after) {
+        const double td0 = CACurrentMediaTime();
+        id<CAMetalDrawable> drw = [S->layer nextDrawable];
+        S->fg_wait_drawable += CACurrentMediaTime() - td0;
+        id<MTL4CommandAllocator> pa = pq_alloc();
+        id<MTL4CommandBuffer> pcb = [d->mtl newCommandBuffer];
+        [pcb beginCommandBufferWithAllocator:pa];
+        if (drw) {
+          if (id<MTLResidencySet> rs = S->layer.residencySet) [pcb useResidencySet:rs];
+          MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+          pass.colorAttachments[0].texture = drw.texture;
+          pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+          pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+          id<MTL4RenderCommandEncoder> renc = [pcb renderCommandEncoderWithDescriptor:pass];
+          [renc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+          [renc setRenderPipelineState:rpso];
+          [arg_tbl setTexture:tex.gpuResourceID atIndex:0];
+          [renc setArgumentTable:arg_tbl atStages:MTLRenderStageFragment];
+          [renc setViewport:(MTLViewport){0, 0, (double)drw.texture.width, (double)drw.texture.height, 0, 1}];
+          [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+          [renc endEncoding];
+        }
+        [pcb endCommandBuffer];
+        if (drw) [A->pq waitForDrawable:drw];
+        id<MTL4CommandBuffer> pcbs[] = {pcb};
+        [A->pq commit:pcbs count:1];
+        if (drw) {
+          [A->pq signalDrawable:drw];
+          if (after > 0) [drw presentAfterMinimumDuration:after];
+          else [drw present];
+        }
+        const uint64_t sig = ++A->pq_val;
+        [A->pq signalEvent:A->pq_ev value:sig];
+        for (auto &a : A->pq_allocs)
+          if (a.first == pa) a.second = sig;
+        return sig;
+      };
+
+      [A->pq waitForEvent:game_tl value:ready_val];
+      pq_blit_present(A->out[set_idx][0], A->present_args[set_idx][0], 0);
+      if (want_3x) {
+        const double step = std::clamp(eff_period / 3.0, 1.0 / 360.0, 0.04);
+        pq_blit_present(A->out[set_idx][1], A->present_args[set_idx][1], step);
+        A->set_free_at[set_idx] = pq_blit_present(A->real_copy[set_idx], A->present_args[set_idx][2], step);
+      } else {
+        A->set_free_at[set_idx] = pq_blit_present(A->real_copy[set_idx], A->present_args[set_idx][2], std::min(eff_period * 0.5, 0.05));
+      }
+      dispatch_semaphore_signal(sem);
+    });
+    return true;
+  }
+
+  const double t_gen0 = CACurrentMediaTime();
+  id<CAMetalDrawable> gen0 = [S->layer nextDrawable];
+  S->fg_wait_drawable += CACurrentMediaTime() - t_gen0;
+  if (!gen0) return false;
+
+  id<MTL4CommandAllocator> alloc1 = q->acquire_allocator();
+  id<MTL4CommandBuffer> cb1 = [d->mtl newCommandBuffer];
+  [cb1 beginCommandBufferWithAllocator:alloc1];
+  if (id<MTLResidencySet> rs = S->layer.residencySet) [cb1 useResidencySet:rs];
+  std::string err;
+  const bool ok = A->rt->encode_frame(cb1, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), phases, targets, phase_cnt, err, extras);
+  if (!ok) {
+    BERR("ANR frame generation: encode failed (%s); resetting history", err.c_str());
+    submit(cb1, alloc1, nil, 0);
+    A->slot_done[slot] = q->submits;
+    A->have_history = false;
+    return false;
+  }
+  blit_to_drawable(S, cb1, A->out[set_idx][0], gen0);
+  submit(cb1, alloc1, gen0, 0);
+  A->slot_done[slot] = q->submits;
+  A->have_history = true;
+  A->swap_pending = true;
+  S->fg_generated++;
+
+  const double eff_period = S->fg_period > 0 ? S->fg_period : (p.frame_time_ms > 0 ? p.frame_time_ms / 1000.0 : 1.0 / 60.0);
+  if (want_3x) {
+    const double step = std::clamp(eff_period / 3.0, 1.0 / 360.0, 0.04);
+    const double t_gen1 = CACurrentMediaTime();
+    id<CAMetalDrawable> gen1 = [S->layer nextDrawable];
+    S->fg_wait_drawable += CACurrentMediaTime() - t_gen1;
+    if (gen1) {
+      id<MTL4CommandAllocator> alloc_mid = q->acquire_allocator();
+      id<MTL4CommandBuffer> cb_mid = [d->mtl newCommandBuffer];
+      [cb_mid beginCommandBufferWithAllocator:alloc_mid];
+      if (id<MTLResidencySet> rs = S->layer.residencySet) [cb_mid useResidencySet:rs];
+      blit_to_drawable(S, cb_mid, A->out[set_idx][1], gen1);
+      submit(cb_mid, alloc_mid, gen1, step);
+      S->fg_generated++;
+    }
+
+    const double t_real0 = CACurrentMediaTime();
+    id<CAMetalDrawable> real = [S->layer nextDrawable];
+    S->fg_wait_drawable += CACurrentMediaTime() - t_real0;
+    id<MTL4CommandAllocator> alloc2 = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb2 = [d->mtl newCommandBuffer];
+    [cb2 beginCommandBufferWithAllocator:alloc2];
+    if (id<MTLResidencySet> rs = S->layer.residencySet) [cb2 useResidencySet:rs];
+    if (real) blit_to_drawable(S, cb2, src, real);
+    submit(cb2, alloc2, real, step);
+  } else {
+    const double t_real0 = CACurrentMediaTime();
+    id<CAMetalDrawable> real = [S->layer nextDrawable];
+    S->fg_wait_drawable += CACurrentMediaTime() - t_real0;
+    id<MTL4CommandAllocator> alloc2 = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb2 = [d->mtl newCommandBuffer];
+    [cb2 beginCommandBufferWithAllocator:alloc2];
+    if (id<MTLResidencySet> rs = S->layer.residencySet) [cb2 useResidencySet:rs];
+    if (real) blit_to_drawable(S, cb2, src, real);
+    submit(cb2, alloc2, real, std::min(eff_period * 0.5, 0.05));
+  }
+  S->presents++;
+  fg_count_and_log(S, want_3x ? 3u : 2u, want_3x ? "ANR 3x" : "ANR 2x");
+  return true;
+}
 
 static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f) {
+  const double now_top = CACurrentMediaTime();
+  if (S->fg_last > 0) {
+    const double dt = now_top - S->fg_last;
+    S->fg_period = S->fg_period > 0 ? S->fg_period * 0.8 + dt * 0.2 : dt;
+  }
+  S->fg_last = now_top;
+
+  static const double min_fps = getenv("D3D12MTL_FG_MIN_FPS") ? atof(getenv("D3D12MTL_FG_MIN_FPS")) : 0;
+  if (min_fps > 0 && S->fg_period > 0) {
+    const double fps = 1.0 / S->fg_period;
+    if (!S->fg_paused && fps < min_fps) {
+      S->fg_paused = true;
+      BLOG("Frame generation paused: %.1f real frames a second, below %.1f (D3D12MTL_FG_MIN_FPS)", fps, min_fps);
+    } else if (S->fg_paused && fps > min_fps * 1.15) {
+      S->fg_paused = false;
+      BLOG("Frame generation resumed: %.1f real frames a second", fps);
+    }
+    if (S->fg_paused) {
+      S->fg_ring_prev = -1;
+      S->fg_prev_src = src;
+      if (S->anr) S->anr->have_history = false;
+      return false;
+    }
+  }
+
+  const int anr_mode = (int)std::lround(live_value("D3D12MTL_ANR_FG", 0));
+  if (anr_mode >= 1) {
+    bool primed = false;
+    if (anr_fg_present(S, q, src, f, anr_mode >= 3 ? 3 : 2, &primed)) return true;
+    if (primed) return false;
+  } else if (S->anr) {
+    S->anr->have_history = false;
+  }
+
   Device *d = S->device;
   id<MTLTexture> depth = f.depth, motion = f.motion;
   const bool reshape = !S->fg || S->fg_key_color != src.pixelFormat || S->fg_key_depth != depth.pixelFormat ||
@@ -165,33 +965,6 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
   }
   if (!S->fg) return false;
   d->commit_residency();
-
-  const double now = CACurrentMediaTime();
-  if (S->fg_last > 0) {
-    const double dt = now - S->fg_last;
-    S->fg_period = S->fg_period > 0 ? S->fg_period * 0.8 + dt * 0.2 : dt;
-  }
-  S->fg_last = now;
-
-  // D3D12MTL_FG_MIN_FPS=<n> (off by default): below n real frames a second (smoothed), present the real
-  // frame alone: interpolation then costs GPU time the game needs and adds latency. Generation resumes
-  // above n * 1.15 (no flapping at the threshold).
-  static const double min_fps = getenv("D3D12MTL_FG_MIN_FPS") ? atof(getenv("D3D12MTL_FG_MIN_FPS")) : 0;
-  if (min_fps > 0 && S->fg_period > 0) {
-    const double fps = 1.0 / S->fg_period;
-    if (!S->fg_paused && fps < min_fps) {
-      S->fg_paused = true;
-      BLOG("MetalFX frame generation paused: %.1f real frames a second, below %.1f (D3D12MTL_FG_MIN_FPS)", fps, min_fps);
-    } else if (S->fg_paused && fps > min_fps * 1.15) {
-      S->fg_paused = false;
-      BLOG("MetalFX frame generation resumed: %.1f real frames a second", fps);
-    }
-    if (S->fg_paused) {
-      S->fg_ring_prev = -1;  // (own queue) starts again from the first frame
-      S->fg_prev_src = src; // keeps the previous colour current for when it resumes
-      return false;         // the caller presents the real frame
-    }
-  }
 
   // Off by default: measured in Expedition 33 (2026-11-30), no gain on M1 Pro (the interpolation took
   // 8 ms on its own queue, 14-15 ms with the worker thread, as it then overlaps the game's work).
@@ -326,15 +1099,15 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
 
 static std::atomic<uint64_t> g_fgq_us{0}; // GPU time on the frame generation queue (profile)
 
-static void fg_count_and_log(SwapChain *S) {
-  S->fps_n += 2; // displayed frames
+static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
+  S->fps_n += mult; // displayed frames
   const double t = CACurrentMediaTime();
   if (S->fps_t0 == 0) S->fps_t0 = t;
   if (t - S->fps_t0 < 5.0) return;
-  const double real_frames = std::max(1.0, S->fps_n / 2.0);
-  BLOG("fps: %.1f%s displayed with MetalFX frame generation (%.1f rendered; %llu generated so far); CPU waiting for drawables "
+  const double real_frames = std::max(1.0, S->fps_n / (double)mult);
+  BLOG("fps: %.1f%s displayed with %s frame generation (%.1f rendered; %llu generated so far); CPU waiting for drawables "
        "%.1f ms, game waiting for the frame generation thread %.1f ms, frame generation queue %.1f ms of GPU per real frame",
-       S->fps_n / (t - S->fps_t0), live_tag().c_str(), S->fps_n / 2.0 / (t - S->fps_t0), (unsigned long long)S->fg_generated,
+       S->fps_n / (t - S->fps_t0), live_tag().c_str(), engine, real_frames / (t - S->fps_t0), (unsigned long long)S->fg_generated,
        S->fg_wait_drawable * 1000 / real_frames, S->fg_wait_backlog * 1000 / real_frames, g_fgq_us.exchange(0) / 1000.0 / real_frames);
   S->fg_wait_drawable = 0;
   S->fg_wait_backlog = 0;
@@ -560,12 +1333,17 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   const bool fg_on = taken && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
   if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
   if (fg_on && fg_present(S, q, src, fgf)) return true;
-  if (!fg_on) { S->fg_have_prev = false; S->fg_ring_prev = -1; }
+  if (!fg_on) {
+    S->fg_have_prev = false;
+    S->fg_ring_prev = -1;
+    if (S->anr) S->anr->have_history = false;
+  }
   return false;
 }
 
-void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion) {
-  fg_record_impl(c, depth, motion);
+void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion,
+               id<MTLTexture> hudless) {
+  fg_record_impl(c, depth, motion, hudless);
 }
 
 } // namespace d3d12mtl::backend

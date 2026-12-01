@@ -668,7 +668,8 @@ private:
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
       id<MTLTexture> depth = borrow<id<MTLTexture>>(c->depth), motion = borrow<id<MTLTexture>>(c->motion);
-      fg_record(c, depth, motion);
+      id<MTLTexture> hudless = c->hudless ? borrow<id<MTLTexture>>(c->hudless) : nil;
+      fg_record(c, depth, motion, hudless);
       break;
     }
     default:
@@ -2017,16 +2018,16 @@ private:
     // D3D12MTL_MFX_CNN (live, default 0.80; 0 disables): DXM-CleanSR-v3 band-limited neural SR + tangent AA
     float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.80);
     if (in_w >= output.width && in_h >= output.height) cnn_strength *= 0.35f; // gentle on 1.0x DLAA
-    id<MTLTexture> mfx_out = nil, cnn_out = nil;
+    DxmCnnState::Scratch *cnn_sc = nullptr;
     id<MTL4ArgumentTable> cnn_args = nil;
     DxmCnnState *cnn = (cnn_strength > 0.0f)
-                           ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &mfx_out, &cnn_out, &cnn_args)
+                           ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &cnn_sc, &cnn_args)
                            : nullptr;
 
     sc.colorTexture = color;
     sc.depthTexture = depth;
     sc.motionTexture = motion;
-    sc.outputTexture = cnn ? mfx_out : output;
+    sc.outputTexture = (cnn && cnn_sc) ? cnn_sc->mfx_out : output;
     sc.exposureTexture = auto_exposure ? nil : exposure;
     if (key.rf != MTLPixelFormatInvalid) sc.reactiveMaskTexture = reactive;
     sc.inputContentWidth = in_w;
@@ -2050,27 +2051,58 @@ private:
     [sc encodeToCommandBuffer:cb_];
     if (tsprof_) ts_mark("MetalFX upscale");
     sum_->encoders++;
-    if (cnn) {
-      float *sp = nullptr;
-      uint64_t s_va = up_.alloc(16, 16, (void **)&sp);
-      *sp = cnn_strength;
+    if (cnn && cnn_sc) {
+      const bool cadence_on = live_value("D3D12MTL_MFX_CNN_CADENCE", 1.0) > 0.0;
+      const float cur_pre_exp = sc.preExposure;
+      const bool exp_jump = cnn_sc->prev_pre_exp > 0.0f &&
+                            std::fabs(std::log2(std::max(cur_pre_exp, 1e-6f) / std::max(cnn_sc->prev_pre_exp, 1e-6f))) > 0.25f;
+      const bool reuse = cadence_on && cnn->pso_reuse && !sc.reset && !exp_jump &&
+                         cnn_sc->delta_valid && !cnn_sc->prev_reused && (sc.jitterOffsetX < -1e-5f);
+      cnn_sc->prev_pre_exp = cur_pre_exp;
+
+      DxmCnnParams *pp = nullptr;
+      uint64_t p_va = up_.alloc(sizeof(DxmCnnParams), 16, (void **)&pp);
+      const NSUInteger mv_w = std::min<NSUInteger>(key.dmv ? output.width : in_w, motion.width);
+      const NSUInteger mv_h = std::min<NSUInteger>(key.dmv ? output.height : in_h, motion.height);
+      pp->strength = cnn_strength;
+      pp->mv_to_out_x = key.dmv ? sc.motionVectorScaleX : (sc.motionVectorScaleX * (float)output.width / (float)std::max<NSUInteger>(in_w, 1));
+      pp->mv_to_out_y = key.dmv ? sc.motionVectorScaleY : (sc.motionVectorScaleY * (float)output.height / (float)std::max<NSUInteger>(in_h, 1));
+      pp->mv_w = (uint32_t)mv_w;
+      pp->mv_h = (uint32_t)mv_h;
+      pp->out_to_mv_x = key.dmv ? 1.0f : ((float)mv_w / (float)std::max<NSUInteger>(output.width, 1));
+      pp->out_to_mv_y = key.dmv ? 1.0f : ((float)mv_h / (float)std::max<NSUInteger>(output.height, 1));
+      pp->pad = 0;
+
+      const bool direct_write = (output.usage & MTLTextureUsageShaderWrite) != 0;
+      id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
+
       id<MTL4ComputeCommandEncoder> after = [cb_ computeCommandEncoder];
       [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
       [after waitForFence:fence beforeEncoderStages:MTLStageDispatch];
-      [after setComputePipelineState:cnn->pso];
-      [cnn_args setTexture:mfx_out.gpuResourceID atIndex:0];
-      [cnn_args setTexture:cnn_out.gpuResourceID atIndex:1];
+      [after setComputePipelineState:reuse ? cnn->pso_reuse : cnn->pso];
+      [cnn_args setTexture:cnn_sc->mfx_out.gpuResourceID atIndex:0];
+      [cnn_args setTexture:dst_tex.gpuResourceID atIndex:1];
+      [cnn_args setTexture:cnn_sc->cnn_delta.gpuResourceID atIndex:2];
+      if (reuse) [cnn_args setTexture:motion.gpuResourceID atIndex:3];
       [cnn_args setAddress:cnn->weights.gpuAddress atIndex:0];
-      [cnn_args setAddress:s_va atIndex:1];
+      [cnn_args setAddress:p_va atIndex:1];
       [after setArgumentTable:cnn_args];
       [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-      [after copyFromTexture:cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                  sourceSize:MTLSizeMake(output.width, output.height, 1)
-                   toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      if (!direct_write) {
+        [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [after copyFromTexture:cnn_sc->cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(output.width, output.height, 1)
+                     toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      }
       [after endEncoding];
-      if (tsprof_) ts_mark("DXM-CleanSR-v3");
+      if (reuse) {
+        cnn_sc->prev_reused = true;
+      } else {
+        cnn_sc->delta_valid = true;
+        cnn_sc->prev_reused = false;
+      }
+      if (tsprof_) ts_mark(reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
       sum_->encoders++;
     }
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.

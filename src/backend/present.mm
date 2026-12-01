@@ -280,6 +280,7 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
     S->device->remove(S->probe);
   }
   fg_queue_idle(S); // frame generation work still reads our textures and presents drawables
+  fg_destroy(S);
   const MacdrvFunctions *m = macdrv();
   if (m && m->view_release_metal_view && S->metal_view) m->view_release_metal_view(S->metal_view);
   delete S;

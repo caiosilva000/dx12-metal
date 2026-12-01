@@ -1,4 +1,5 @@
-// d3d12mtl: DXM-CleanSR-v3 neural post-MetalFX super-resolution & anti-aliasing reconstructor.
+// d3d12mtl: DXM-CleanSR-v3 neural post-MetalFX super-resolution & anti-aliasing reconstructor
+// with FSR 4.1.2-style jitter.x < 0 2-frame motion-compensated temporal reuse.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Band-limited D8-symmetric 7x7-receptive-field Mu-Law CNN + Full-RGB Wide-Tangent Anti-Aliasing:
@@ -8,9 +9,23 @@
 //   - Layer 1       : 3x3 Spatial Conv on y_tent (= 5x5 RF on raw, 1 -> 8 ch, LeakyReLU) in 18x18 SRAM
 //   - Layer 2a/2b   : 3x3 Depthwise (= 7x7 RF on raw) + 1x1 Expand (8 -> 16 ch, LeakyReLU) in registers
 //   - Layer 3/4     : 1x1 Project + Skip (16 -> 8 ch) + 1x1 Residual Head (8 -> 1) in registers
+//   - Temporal Reuse: On jitter.x < 0 frames (never 2x in a row, never on reset/exposure jump), reprojects
+//                     cached R16F neural residual via motion vectors with 2x2 motion-divergence disocclusion gating
 //   - Edge-AA & Cap : 7x7 Wide-Span Full-RGB Sub-Pixel Tangent AA along coherent silhouettes + 4-Axis Line Guard
 
 namespace {
+
+struct DxmCnnParams {
+  float strength;
+  float mv_to_out_x;
+  float mv_to_out_y;
+  uint32_t mv_w;
+  uint32_t mv_h;
+  float out_to_mv_x;
+  float out_to_mv_y;
+  uint32_t pad;
+};
+static_assert(sizeof(DxmCnnParams) == 32, "DxmCnnParams ABI");
 
 alignas(16) static const uint16_t kDxmCleanV3WeightsBits[452] = {
   0x2ea3u, 0x3942u, 0x3387u, 0xbaa3u, 0xa85cu, 0xb716u, 0x34e6u, 0x3435u, 0xacdeu, 0xb54eu, 0xb508u, 0xaffeu, 0xad1du, 0x3733u, 0x36c9u, 0xb476u,
@@ -62,6 +77,17 @@ struct CleanV3Weights {
   half  pad[3];
 };
 
+struct DxmCnnParams {
+  float strength;
+  float mv_to_out_x;
+  float mv_to_out_y;
+  uint mv_w;
+  uint mv_h;
+  float out_to_mv_x;
+  float out_to_mv_y;
+  uint pad;
+};
+
 static constexpr constant float kLogScale = 0.0813755f;
 static constexpr constant float kInvLogScale = 12.288711f;
 
@@ -75,10 +101,96 @@ static inline float rgb_to_mulaw_f(float3 rgb) {
   return fast::log2(150.0f * yl + 1.0f) * kLogScale;
 }
 
-kernel void dxm_clean_sr_v3(texture2d<half, access::sample> src [[texture(0)]],
-                            texture2d<half, access::write>  dst [[texture(1)]],
-                            constant CleanV3Weights &W          [[buffer(0)]],
-                            constant float &strength            [[buffer(1)]],
+static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
+                                           threadgroup const half *y_tile,
+                                           threadgroup const half *y_tent,
+                                           uint2 tid2,
+                                           uint2 gid2,
+                                           float dy_res) {
+  uint iy = tid2.y + 3u, ix = tid2.x + 3u;
+  uint ty = tid2.y + 2u, tx = tid2.x + 2u;
+  uint row = (iy - 1u) * 22u + (ix - 1u);
+  half y_ul = y_tile[row + 0u],  y_u = y_tile[row + 1u],  y_ur = y_tile[row + 2u];
+  half y_l  = y_tile[row + 22u], yc  = y_tile[row + 23u], y_r  = y_tile[row + 24u];
+  half y_dl = y_tile[row + 44u], y_d = y_tile[row + 45u], y_dr = y_tile[row + 46u];
+  half mn = min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(yc, y_r), min(y_dl, min(y_d, y_dr))));
+  half mx = max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(yc, y_r), max(y_dl, max(y_d, y_dr))));
+  float rng = (float)mx - (float)mn;
+
+  // 1) 4-Axis Coherent Line Guard + Nyquist Dither Denoiser
+  half span = max(yc - mn, mx - yc);
+  bool is_line = false;
+  if (span > 0.008h) {
+    half thr_hi = mn + 0.5h * (yc - mn);
+    half thr_lo = mx - 0.5h * (mx - yc);
+    bool bright_l = ((yc - mn) > (mx - yc)) &&
+                    ((min(y_l, y_r) >= thr_hi) || (min(y_u, y_d) >= thr_hi) ||
+                     (min(y_ul, y_dr) >= thr_hi) || (min(y_ur, y_dl) >= thr_hi));
+    bool dark_l   = ((mx - yc) >= (yc - mn)) &&
+                    ((max(y_l, y_r) <= thr_lo) || (max(y_u, y_d) <= thr_lo) ||
+                     (max(y_ul, y_dr) <= thr_lo) || (max(y_ur, y_dl) <= thr_lo));
+    is_line = bright_l || dark_l;
+  }
+
+  // 2) Wide 7x7-Span Edge-Tangent Full-RGB Anti-Aliasing
+  uint tc = ty * 20u + tx;
+  float gx_1 = (float)y_tent[tc + 1u]  - (float)y_tent[tc - 1u];
+  float gy_1 = (float)y_tent[tc + 20u] - (float)y_tent[tc - 20u];
+  float gx_2 = 0.5f * ((float)y_tent[tc + 2u]  - (float)y_tent[tc - 2u]);
+  float gy_2 = 0.5f * ((float)y_tent[tc + 40u] - (float)y_tent[tc - 40u]);
+  float gx_w = 0.50f * gx_1 + 0.50f * gx_2;
+  float gy_w = 0.50f * gy_1 + 0.50f * gy_2;
+  float g2 = gx_w * gx_w + gy_w * gy_w;
+  float gmag = fast::sqrt(g2);
+
+  float coh = clamp(gmag / (0.40f * rng + 1e-4f), 0.0f, 1.0f);
+  float edge_aa  = smoothstep(0.06f, 0.20f, rng) * smoothstep(0.42f, 0.76f, coh);
+  float sil_damp = smoothstep(0.10f, 0.26f, rng) * smoothstep(0.48f, 0.80f, coh);
+
+  dy_res *= (1.0f - 0.92f * sil_damp) * (is_line ? 1.0f : 0.72f);
+
+  half4 rgba = src.read(gid2);
+  float3 rgb_base = max(float3(rgba.rgb), 0.0f);
+  float v_base = is_line ? (float)yc : ((float)yc + 0.35f * ((float)y_tent[tc] - (float)yc));
+
+  if (edge_aa > 0.015f && g2 > 1e-7f) {
+    constexpr sampler lin_s(coord::pixel, address::clamp_to_edge, filter::linear);
+    float inv_g = rsqrt(g2);
+    float2 T = float2(-gy_w * inv_g, gx_w * inv_g);
+    float2 p0 = float2(gid2) + 0.5f;
+    float3 c1p = max(float3(src.sample(lin_s, p0 + 1.25f * T).rgb), 0.0f);
+    float3 c1n = max(float3(src.sample(lin_s, p0 - 1.25f * T).rgb), 0.0f);
+    float3 c2p = max(float3(src.sample(lin_s, p0 + 2.50f * T).rgb), 0.0f);
+    float3 c2n = max(float3(src.sample(lin_s, p0 - 2.50f * T).rgb), 0.0f);
+    float v1p = rgb_to_mulaw_f(c1p), v1n = rgb_to_mulaw_f(c1n);
+    float v2p = rgb_to_mulaw_f(c2p), v2n = rgb_to_mulaw_f(c2n);
+    float inv_thr = 1.0f / (0.48f * rng + 1e-4f);
+    float w1p = 0.85f * clamp(1.0f - abs(v1p - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float w1n = 0.85f * clamp(1.0f - abs(v1n - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float w2p = 0.55f * clamp(1.0f - abs(v2p - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float w2n = 0.55f * clamp(1.0f - abs(v2n - (float)yc) * inv_thr, 0.0f, 1.0f);
+    float wsum = 1.0f + w1p + w1n + w2p + w2n;
+    float3 rgb_tan = (rgb_base + w1p * c1p + w1n * c1n + w2p * c2p + w2n * c2n) / wsum;
+    rgb_base = mix(rgb_base, rgb_tan, 0.82f * edge_aa);
+    v_base = rgb_to_mulaw_f(rgb_base);
+  }
+
+  float m0 = 0.5f * ((float)mn + (float)mx);
+  float E  = 1.06f * (0.5f * rng) + 0.008f;
+  float v_new = max(0.0f, m0 + E * fast::tanh((v_base + dy_res - m0) / E));
+  float yl_new = (fast::exp2(v_new * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+
+  float yl_old = 0.25f * rgb_base.r + 0.5f * rgb_base.g + 0.25f * rgb_base.b;
+  float ratio = (yl_old > 1e-5f) ? (yl_new / yl_old) : 1.0f;
+  float3 rgb_out = clamp(rgb_base * ratio, 0.0f, 65000.0f);
+  return half4((half)rgb_out.r, (half)rgb_out.g, (half)rgb_out.b, rgba.a);
+}
+
+kernel void dxm_clean_sr_v3(texture2d<half, access::sample> src       [[texture(0)]],
+                            texture2d<half, access::write>  dst       [[texture(1)]],
+                            texture2d<half, access::write>  delta_out [[texture(2)]],
+                            constant CleanV3Weights &W                [[buffer(0)]],
+                            constant DxmCnnParams &P                  [[buffer(1)]],
                             uint2 tid2 [[thread_position_in_threadgroup]],
                             uint2 gid2 [[thread_position_in_grid]],
                             uint2 tg2  [[threadgroup_position_in_grid]]) {
@@ -176,102 +288,94 @@ kernel void dxm_clean_sr_v3(texture2d<half, access::sample> src [[texture(0)]],
     dot(a2_0, W.W3[24]) + dot(a2_1, W.W3[25]) + dot(a2_2, W.W3[26]) + dot(a2_3, W.W3[27]),
     dot(a2_0, W.W3[28]) + dot(a2_1, W.W3[29]) + dot(a2_2, W.W3[30]) + dot(a2_3, W.W3[31])));
 
-  float dy_res = (float)(W.b4 + dot(a3_lo, W.W4_lo) + dot(a3_hi, W.W4_hi)) * strength;
+  float dy_res = (float)(W.b4 + dot(a3_lo, W.W4_lo) + dot(a3_hi, W.W4_hi)) * P.strength;
+  delta_out.write(half4((half)clamp(dy_res, -2.0f, 2.0f), 0.0h, 0.0h, 0.0h), gid2);
+  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res), gid2);
+}
 
-  uint iy = tid2.y + 3u, ix = tid2.x + 3u;
-  uint ty = tid2.y + 2u, tx = tid2.x + 2u;
-  uint row = (iy - 1u) * 22u + (ix - 1u);
-  half y_ul = y_tile[row + 0u],  y_u = y_tile[row + 1u],  y_ur = y_tile[row + 2u];
-  half y_l  = y_tile[row + 22u], yc  = y_tile[row + 23u], y_r  = y_tile[row + 24u];
-  half y_dl = y_tile[row + 44u], y_d = y_tile[row + 45u], y_dr = y_tile[row + 46u];
-  half mn = min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(yc, y_r), min(y_dl, min(y_d, y_dr))));
-  half mx = max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(yc, y_r), max(y_dl, max(y_d, y_dr))));
-  float rng = (float)mx - (float)mn;
+// FSR 4.1.2-style temporal reuse pass on jitter.x < 0 frames:
+// Skips the 4-layer CNN evaluation (~10 KB SRAM instead of ~12 KB + 0 CNN MACs), reprojects the
+// previous frame's neural residual via motion vectors with 2x2 motion-divergence disocclusion gating,
+// and runs the full current-frame 4-axis line guard + 7x7 Full-RGB Wide-Tangent AA + [mn, mx] clamp.
+kernel void dxm_clean_sr_v3_reuse(texture2d<half,  access::sample> src        [[texture(0)]],
+                                  texture2d<half,  access::write>  dst        [[texture(1)]],
+                                  texture2d<half,  access::sample> delta_prev [[texture(2)]],
+                                  texture2d<float, access::read>   motion     [[texture(3)]],
+                                  constant DxmCnnParams &P                    [[buffer(1)]],
+                                  uint2 tid2 [[thread_position_in_threadgroup]],
+                                  uint2 gid2 [[thread_position_in_grid]],
+                                  uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half y_tile[22 * 22];
+  threadgroup half y_tent[20 * 20];
 
-  // 1) 4-Axis Coherent Line Guard + Nyquist Dither Denoiser
-  half span = max(yc - mn, mx - yc);
-  bool is_line = false;
-  if (span > 0.008h) {
-    half thr_hi = mn + 0.5h * (yc - mn);
-    half thr_lo = mx - 0.5h * (mx - yc);
-    bool bright_l = ((yc - mn) > (mx - yc)) &&
-                    ((min(y_l, y_r) >= thr_hi) || (min(y_u, y_d) >= thr_hi) ||
-                     (min(y_ul, y_dr) >= thr_hi) || (min(y_ur, y_dl) >= thr_hi));
-    bool dark_l   = ((mx - yc) >= (yc - mn)) &&
-                    ((max(y_l, y_r) <= thr_lo) || (max(y_u, y_d) <= thr_lo) ||
-                     (max(y_ul, y_dr) <= thr_lo) || (max(y_ur, y_dl) <= thr_lo));
-    is_line = bright_l || dark_l;
+  const int w = (int)src.get_width();
+  const int h = (int)src.get_height();
+  const int base_x = (int)(tg2.x * 16u) - 3;
+  const int base_y = (int)(tg2.y * 16u) - 3;
+  const uint flat = tid2.y * 16u + tid2.x;
+
+  for (uint idx = flat; idx < 484u; idx += 256u) {
+    int ly = (int)(idx / 22u), lx = (int)(idx % 22u);
+    int gx = clamp(base_x + lx, 0, w - 1);
+    int gy = clamp(base_y + ly, 0, h - 1);
+    y_tile[idx] = (half)rgb_to_mulaw_f(float3(src.read(uint2(gx, gy)).rgb));
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // 2) Wide 7x7-Span Edge-Tangent Full-RGB Anti-Aliasing!
-  uint tc = ty * 20u + tx;
-  float gx_1 = (float)y_tent[tc + 1u]  - (float)y_tent[tc - 1u];
-  float gy_1 = (float)y_tent[tc + 20u] - (float)y_tent[tc - 20u];
-  float gx_2 = 0.5f * ((float)y_tent[tc + 2u]  - (float)y_tent[tc - 2u]);
-  float gy_2 = 0.5f * ((float)y_tent[tc + 40u] - (float)y_tent[tc - 40u]);
-  float gx_w = 0.50f * gx_1 + 0.50f * gx_2;
-  float gy_w = 0.50f * gy_1 + 0.50f * gy_2;
-  float g2 = gx_w * gx_w + gy_w * gy_w;
-  float gmag = fast::sqrt(g2);
-
-  float coh = clamp(gmag / (0.40f * rng + 1e-4f), 0.0f, 1.0f);
-  float edge_aa  = smoothstep(0.06f, 0.20f, rng) * smoothstep(0.42f, 0.76f, coh);
-  float sil_damp = smoothstep(0.10f, 0.26f, rng) * smoothstep(0.48f, 0.80f, coh);
-
-  dy_res *= (1.0f - 0.92f * sil_damp) * (is_line ? 1.0f : 0.72f);
-
-  half4 rgba = src.read(gid2);
-  float3 rgb_base = max(float3(rgba.rgb), 0.0f);
-  float v_base = is_line ? (float)yc : ((float)yc + 0.35f * ((float)y_tent[tc] - (float)yc));
-
-  if (edge_aa > 0.015f && g2 > 1e-7f) {
-    constexpr sampler lin_s(coord::pixel, address::clamp_to_edge, filter::linear);
-    float inv_g = rsqrt(g2);
-    float2 T = float2(-gy_w * inv_g, gx_w * inv_g);
-    float2 p0 = float2(gid2) + 0.5f;
-    float3 c1p = max(float3(src.sample(lin_s, p0 + 1.25f * T).rgb), 0.0f);
-    float3 c1n = max(float3(src.sample(lin_s, p0 - 1.25f * T).rgb), 0.0f);
-    float3 c2p = max(float3(src.sample(lin_s, p0 + 2.50f * T).rgb), 0.0f);
-    float3 c2n = max(float3(src.sample(lin_s, p0 - 2.50f * T).rgb), 0.0f);
-    float v1p = rgb_to_mulaw_f(c1p), v1n = rgb_to_mulaw_f(c1n);
-    float v2p = rgb_to_mulaw_f(c2p), v2n = rgb_to_mulaw_f(c2n);
-    float inv_thr = 1.0f / (0.48f * rng + 1e-4f);
-    float w1p = 0.85f * clamp(1.0f - abs(v1p - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float w1n = 0.85f * clamp(1.0f - abs(v1n - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float w2p = 0.55f * clamp(1.0f - abs(v2p - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float w2n = 0.55f * clamp(1.0f - abs(v2n - (float)yc) * inv_thr, 0.0f, 1.0f);
-    float wsum = 1.0f + w1p + w1n + w2p + w2n;
-    float3 rgb_tan = (rgb_base + w1p * c1p + w1n * c1n + w2p * c2p + w2n * c2n) / wsum;
-    rgb_base = mix(rgb_base, rgb_tan, 0.82f * edge_aa);
-    v_base = rgb_to_mulaw_f(rgb_base);
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    uint ty = idx / 20u, tx = idx % 20u;
+    uint r = ty * 22u + tx;
+    half r0 = y_tile[r + 0u]  + 2.0h * y_tile[r + 1u]  + y_tile[r + 2u];
+    half r1 = y_tile[r + 22u] + 2.0h * y_tile[r + 23u] + y_tile[r + 24u];
+    half r2 = y_tile[r + 44u] + 2.0h * y_tile[r + 45u] + y_tile[r + 46u];
+    y_tent[idx] = (r0 + 2.0h * r1 + r2) * 0.0625h;
   }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  float m0 = 0.5f * ((float)mn + (float)mx);
-  float E  = 1.06f * (0.5f * rng) + 0.008f;
-  float v_new = max(0.0f, m0 + E * fast::tanh((v_base + dy_res - m0) / E));
-  float yl_new = (fast::exp2(v_new * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+  if ((int)gid2.x >= w || (int)gid2.y >= h) return;
 
-  float yl_old = 0.25f * rgb_base.r + 0.5f * rgb_base.g + 0.25f * rgb_base.b;
-  float ratio = (yl_old > 1e-5f) ? (yl_new / yl_old) : 1.0f;
-  float3 rgb_out = clamp(rgb_base * ratio, 0.0f, 65000.0f);
-  dst.write(half4((half)rgb_out.r, (half)rgb_out.g, (half)rgb_out.b, rgba.a), gid2);
+  float dy_res = 0.0f;
+  if (P.mv_w > 0u && P.mv_h > 0u) {
+    uint2 mv_max = uint2(P.mv_w - 1u, P.mv_h - 1u);
+    uint2 mv_c = min(uint2((float2(gid2) + 0.5f) * float2(P.out_to_mv_x, P.out_to_mv_y)), mv_max);
+    float2 mv0 = motion.read(mv_c).xy;
+    float2 mvr = motion.read(min(mv_c + uint2(1u, 0u), mv_max)).xy;
+    float2 mvd = motion.read(min(mv_c + uint2(0u, 1u), mv_max)).xy;
+    float2 scale = float2(P.mv_to_out_x, P.mv_to_out_y);
+    float2 disp0 = mv0 * scale;
+    if (all(isfinite(disp0))) {
+      float2 prev_p = float2(gid2) + 0.5f + disp0;
+      if (prev_p.x >= 0.5f && prev_p.y >= 0.5f && prev_p.x <= (float)w - 0.5f && prev_p.y <= (float)h - 0.5f) {
+        float div = max(length((mvr - mv0) * scale), length((mvd - mv0) * scale));
+        float trust = isfinite(div) ? clamp(1.0f - (div - 0.75f) * 0.8f, 0.0f, 1.0f) : 0.0f;
+        constexpr sampler lin_s(coord::pixel, address::clamp_to_edge, filter::linear);
+        float cached = (float)delta_prev.sample(lin_s, prev_p).r;
+        if (isfinite(cached)) dy_res = cached * trust;
+      }
+    }
+  }
+  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res), gid2);
 }
 )";
 
 struct DxmCnnState {
   id<MTLComputePipelineState> pso;
+  id<MTLComputePipelineState> pso_reuse;
   id<MTLBuffer> weights;
   struct Scratch {
     MTLPixelFormat fmt;
     NSUInteger w, h;
-    id<MTLTexture> mfx_out, cnn_out;
+    id<MTLTexture> mfx_out, cnn_out, cnn_delta;
+    bool delta_valid = false;
+    bool prev_reused = false;
+    float prev_pre_exp = 1.0f;
   };
   std::vector<Scratch> scratch;
   std::unordered_map<Queue *, id<MTL4ArgumentTable>> q_args;
 };
 
 DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
-                         id<MTLTexture> *mfx_out, id<MTLTexture> *cnn_out, id<MTL4ArgumentTable> *args_out) {
+                         DxmCnnState::Scratch **scratch_out, id<MTL4ArgumentTable> *args_out) {
   static std::mutex &lock = *new std::mutex;
   static auto &by_dev = *new std::unordered_map<Device *, DxmCnnState *>;
   std::lock_guard<std::mutex> g(lock);
@@ -287,14 +391,18 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
       by_dev[d] = st;
       return nullptr;
     }
-    MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
-    fd.library = lib;
-    fd.name = @"dxm_clean_sr_v3";
-    MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
-    cpd.computeFunctionDescriptor = fd;
-    cpd.requiredThreadsPerThreadgroup = MTLSizeMake(16, 16, 1);
-    cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
-    st->pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+    auto make_pso = [&](NSString *fn_name) -> id<MTLComputePipelineState> {
+      MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+      fd.library = lib;
+      fd.name = fn_name;
+      MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+      cpd.computeFunctionDescriptor = fd;
+      cpd.requiredThreadsPerThreadgroup = MTLSizeMake(16, 16, 1);
+      cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+      return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+    };
+    st->pso = make_pso(@"dxm_clean_sr_v3");
+    st->pso_reuse = make_pso(@"dxm_clean_sr_v3_reuse");
     if (!st->pso) {
       BERR("DXM-CleanSR-v3 PSO compile failed: %s", err.localizedDescription.UTF8String);
       by_dev[d] = st;
@@ -305,14 +413,15 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     d->add(st->weights);
     by_dev[d] = st;
-    BLOG("DXM-CleanSR-v3 neural super-resolution & tangent-AA pipeline ready (%zu B weights)", sizeof(kDxmCleanV3WeightsBits));
+    BLOG("DXM-CleanSR-v3 neural super-resolution + temporal-reuse pipeline ready (%zu B weights)",
+         sizeof(kDxmCleanV3WeightsBits));
   }
   if (!st->pso || !st->weights) return nullptr;
 
   id<MTL4ArgumentTable> qa = st->q_args[q];
   if (!qa) {
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-    atd.maxTextureBindCount = 2;
+    atd.maxTextureBindCount = 4;
     atd.maxBufferBindCount = 2;
     NSError *err = nil;
     qa = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
@@ -322,8 +431,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
 
   for (auto &s : st->scratch) {
     if (s.fmt == fmt && s.w == w && s.h == h) {
-      *mfx_out = s.mfx_out;
-      *cnn_out = s.cnn_out;
+      *scratch_out = &s;
       *args_out = qa;
       return st;
     }
@@ -334,13 +442,20 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
   id<MTLTexture> t_mfx = [d->mtl newTextureWithDescriptor:td];
   id<MTLTexture> t_cnn = [d->mtl newTextureWithDescriptor:td];
-  if (!t_mfx || !t_cnn) return nullptr;
+
+  MTLTextureDescriptor *dd =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:w height:h mipmapped:NO];
+  dd.storageMode = MTLStorageModePrivate;
+  dd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  id<MTLTexture> t_delta = [d->mtl newTextureWithDescriptor:dd];
+  if (!t_mfx || !t_cnn || !t_delta) return nullptr;
   d->add(t_mfx);
   d->add(t_cnn);
+  d->add(t_delta);
   if (st->scratch.size() >= 4) st->scratch.erase(st->scratch.begin());
-  st->scratch.push_back({fmt, w, h, t_mfx, t_cnn});
-  *mfx_out = t_mfx;
-  *cnn_out = t_cnn;
+  st->scratch.push_back({fmt, w, h, t_mfx, t_cnn, t_delta});
+  *scratch_out = &st->scratch.back();
   *args_out = qa;
   return st;
 }

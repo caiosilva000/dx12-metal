@@ -35,7 +35,7 @@ struct d3dmtl_metalfx_params {
 struct d3dmtl_metalfx_fg_params {
   uint32_t version;              /* D3DMTL_METALFX_VERSION */
   uint32_t flags;                /* D3DMTL_MFX_RESET, D3DMTL_MFX_DEPTH_REVERSED, D3DMTL_MFX_FG_ENABLED */
-  struct ID3D12Resource *depth, *motion;
+  struct ID3D12Resource *depth, *motion, *hudless;
   uint32_t render_w, render_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y; /* fov in radians */

@@ -256,7 +256,9 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
                    : scale >= 0.54 ? "Balanced" : scale >= 0.42 ? "Performance" : "Ultra Performance";
   snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
   lines.push_back({"io.github.dx12-metal.res", mode, b});
-  lines.push_back({"io.github.dx12-metal.fg", "MetalFX Frame Gen", fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
+  const int anr_mode = (int)std::lround(live_value("D3D12MTL_ANR_FG", 0));
+  const char *fg_label = anr_mode >= 3 ? "ANR 3x Frame Gen" : anr_mode >= 1 ? "ANR 2x Frame Gen" : "MetalFX Frame Gen";
+  lines.push_back({"io.github.dx12-metal.fg", fg_label, fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
                    fg_active ? kHudGreen : kHudRed});
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);

@@ -15,6 +15,7 @@ verb=${1:-}; shift || true
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
 #   -dxm-metalfx / -dxm-no-metalfx       MetalFX behind the game's FSR (FFX API games) on / off
 #   -dxm-metalfx-fg                      MetalFX frame interpolation instead of AMD's FSR frame generation
+#   -dxm-anr-fg[=2x|3x]                  ANR neural 2x/3x frame generation behind the game's FSR FG toggle
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
@@ -65,6 +66,9 @@ for a in "$@"; do
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-metalfx-fg) D3D12METAL_METALFX_FG=1 ;;
+        -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=2 ;;
+        -dxm-anr-fg=3|-dxm-anr-fg=3x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=3 ;;
+        -dxm-no-anr-fg) export D3D12MTL_ANR_FG=0 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-capture) D3D12METAL_CAPTURE=1 ;;
@@ -82,8 +86,8 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|MTL_*|WINE_FSYNC_*|FEX_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
-                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, MTL_*, WINE_FSYNC_*, FEX_*)" >&2 ;;
+                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|WINE_FSYNC_*|FEX_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_FSYNC_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
         -dxm-*) echo "unknown launch flag $a" >&2 ;;
@@ -259,6 +263,7 @@ case $verb in
             # 2026-11-30, cleaner than MetalFX's interpolator); -dxm-metalfx-fg (D3D12METAL_METALFX_FG=1)
             # puts ours there too (MetalFX frame interpolation).
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
+            [ "${D3D12MTL_ANR_FG:-0}" != 0 ] && D3D12METAL_METALFX_FG=1 && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
             export D3D12METAL_METALFX_FG=${D3D12METAL_METALFX_FG:-0}
             fgdll="$(dirname "$ue_exe")/amd_fidelityfx_framegeneration_dx12.dll"
             # Games offer FSR frame generation by GPU vendor (Expedition 33: AMD only): report AMD
