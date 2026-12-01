@@ -154,11 +154,22 @@ kernel void dxm_fast_cnn_sr(texture2d<half, access::read> src [[texture(0)]],
 
   uint iy = tid2.y + 1u, ix = tid2.x + 1u;
   uint yrow = iy * 20u + ix;
-  half yc = y_tile[yrow + 21u];
-  half mn = min(min(min(y_tile[yrow + 0u], y_tile[yrow + 1u]), min(y_tile[yrow + 2u], y_tile[yrow + 20u])),
-                min(min(yc, y_tile[yrow + 22u]), min(y_tile[yrow + 40u], min(y_tile[yrow + 41u], y_tile[yrow + 42u]))));
-  half mx = max(max(max(y_tile[yrow + 0u], y_tile[yrow + 1u]), max(y_tile[yrow + 2u], y_tile[yrow + 20u])),
-                max(max(yc, y_tile[yrow + 22u]), max(y_tile[yrow + 40u], max(y_tile[yrow + 41u], y_tile[yrow + 42u]))));
+  half y_ul = y_tile[yrow + 0u],  y_u = y_tile[yrow + 1u],  y_ur = y_tile[yrow + 2u];
+  half y_l  = y_tile[yrow + 20u], yc  = y_tile[yrow + 21u], y_r  = y_tile[yrow + 22u];
+  half y_dl = y_tile[yrow + 40u], y_d = y_tile[yrow + 41u], y_dr = y_tile[yrow + 42u];
+  half mn = min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(yc, y_r), min(y_dl, min(y_d, y_dr))));
+  half mx = max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(yc, y_r), max(y_dl, max(y_d, y_dr))));
+
+  // 4-axis line guard (adapted from cyboman's FSR 4.1.2 Lite-Lossy rule in issue #20 §2.9):
+  // edges and 1-px wires/hair/stems have coherent support along >=1 axis (H, V, D1, D2),
+  // whereas isolated stochastic shading grain / fireflies do not — damp positive boost on specks.
+  half span = yc - mn;
+  if (dy_res > 0.0f && span > 0.008h) {
+    half thr = mn + 0.5h * span;
+    bool is_line = (min(y_l, y_r) >= thr) || (min(y_u, y_d) >= thr) ||
+                   (min(y_ul, y_dr) >= thr) || (min(y_ur, y_dl) >= thr);
+    if (!is_line) dy_res *= 0.25f;
+  }
 
   float m0 = 0.5f * ((float)mn + (float)mx);
   float E  = 1.18f * (0.5f * ((float)mx - (float)mn)) + 0.010f;
