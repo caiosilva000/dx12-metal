@@ -393,15 +393,10 @@ static void count_hint(const char *what, std::atomic<uint64_t> &n) {
   if (v == 1 || v == 100 || v == 10000 || v == 1000000) D3D12MTL_ERR("hint: %s called %llu times", what, (unsigned long long)v);
 }
 
-void STDMETHODCALLTYPE CommandList::DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *region) {
+void STDMETHODCALLTYPE CommandList::DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *) {
   static std::atomic<uint64_t> n{0};
   count_hint("DiscardResource", n);
-  if (!r || (region && region->NumRects)) return;
-  auto *res = static_cast<Resource *>(r);
-  if (res->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return;
-  auto *c = emit<d3dmtl_cmd_discard>(D3DMTL_CMD_DISCARD);
-  c->resource = res->handle();
-  c->flags = 3u;
+  (void)r;
 }
 
 // Render passes (ID3D12GraphicsCommandList4) map onto what the list already does: clears for
