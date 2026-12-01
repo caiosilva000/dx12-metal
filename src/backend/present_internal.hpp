@@ -1,0 +1,68 @@
+#pragma once
+// Internal header shared between src/backend/present.mm and src/backend/framegen.mm.
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include "backend.hpp"
+#include <atomic>
+#include <utility>
+#include <vector>
+
+namespace d3d12mtl::backend {
+
+struct SwapChain {
+  Device *device;
+  void *metal_view = nullptr;
+  CAMetalLayer *layer = nil;
+  id<MTLRenderPipelineState> pso;
+  id<MTL4ArgumentTable> args;
+  uint32_t width = 0, height = 0;
+  // D3D12MTL_PRESENT_PROBE=1: copy drawable pixel (4,4) of every present into `probe` and print
+  // the last one when the swap chain goes away. Proves what reached the window (tests only).
+  id<MTLBuffer> probe;
+  uint64_t probe_done_at = 0;
+  uint64_t presents = 0;
+  double fps_t0 = 0, fps_last = 0, fps_worst = 0;
+  uint64_t fps_n = 0;
+  Queue *probe_queue = nullptr;
+  // MetalFX frame generation (framegen.mm)
+  id<MTL4FXFrameInterpolator> fg;
+  id<MTLTexture> fg_prev, fg_out;
+  id<MTLTexture> fg_prev_src;
+  bool fg_paused = false; // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
+  id<MTLFence> fg_fence;
+  MTLPixelFormat fg_key_color = MTLPixelFormatInvalid, fg_key_depth = MTLPixelFormatInvalid, fg_key_motion = MTLPixelFormatInvalid;
+  NSUInteger fg_key_in_w = 0, fg_key_in_h = 0, fg_key_out_w = 0, fg_key_out_h = 0;
+  bool fg_have_prev = false;
+  double fg_last = 0, fg_period = 0;   // real-frame period (smoothed), for pacing the real frame
+  uint64_t fg_generated = 0;
+  double fg_wait_drawable = 0; // CPU seconds in nextDrawable (profile)
+  id<MTL4CommandQueue> fg_q;
+  id<MTLSharedEvent> fg_ev;
+  uint64_t fg_ev_val = 0;
+  std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> fg_allocs;
+  id<MTLTexture> fg_ring_c[3], fg_ring_d[3], fg_ring_m[3];
+  std::atomic<uint64_t> fg_ring_free_at[3] = {};
+  dispatch_queue_t fg_worker = nil; // D3D12MTL_FG_ASYNC: the frame generation queue's work and presents
+  dispatch_semaphore_t fg_backlog = nil;
+  std::atomic<uint64_t> fg_jobs_done{0};
+  double fg_wait_backlog = 0; // game thread seconds waiting for the worker (profile)
+  // D3D12MTL_PRESENT_QUEUE (live): normal presents on their own queue.
+  id<MTL4CommandQueue> pq;
+  id<MTLSharedEvent> pq_ev;
+  uint64_t pq_val = 0, pq_prev_done = 0;
+  std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
+  int fg_ring_slot = 0, fg_ring_prev = -1;
+};
+
+// present.mm helpers used by framegen.mm
+uint32_t bytes_per_pixel(MTLPixelFormat f);
+void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFormat f, uint32_t w, uint32_t h, uint32_t bpr,
+                      uint32_t scale = 4);
+void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable);
+
+// framegen.mm entry points used by present.mm
+void fg_queue_idle(SwapChain *S);
+bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src);
+
+} // namespace d3d12mtl::backend

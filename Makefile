@@ -18,8 +18,8 @@ STUB_IFACES := ID3D12Device9 ID3D12CommandQueue ID3D12CommandAllocator ID3D12Gra
                ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature ID3D12QueryHeap
 
 FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxguids.o
-BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/dxil_patch.o
-HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.inc)
+BACKEND  := $(B)/obj/backend.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/dxil_patch.o
+HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
 
 all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_fullscreen $(B)/m4_atomic64ps $(B)/m4_native16 $(B)/m4_latevertex
 

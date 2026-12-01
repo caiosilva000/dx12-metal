@@ -34,7 +34,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, MetalFX upscale.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
-  - `present.mm`: swap chain, HDR10/EDR, screenshots, display capture guard, **MetalFX frame generation**.
+  - `present.mm`: swap chain, HDR10/EDR, screenshots, display capture guard.
+  - `framegen.mm`: **MetalFX frame generation** (`MTL4FXFrameInterpolator`, pacing, async/queued FG).
   - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`, FEX/CPU/GPU/MetalFX lines).
   - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
