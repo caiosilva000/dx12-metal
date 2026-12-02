@@ -3289,3 +3289,13 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Verdict: moving CleanSR (0.6 ms of GPU) to the ANE loses (9 ms latency + sync, bandwidth). A larger network
   (~30k params) could run beside the GPU at ~20 ms with one frame of extra latency, but needs trained weights
   (a dataset of native/upscaled E33 frames and a training setup) to be better than CleanSR; not started.
+
+## 2026-12-02: Nanite HW/SW split and the game's FSR cvars (one launch each, greenhouse standing)
+- `r.Nanite.MinPixelsPerEdgeHW` (with MaxPixelsPerEdge=2): 32 (UE default) 37.1 / 35.6, 64 37.1, 256 36.7 / 35.9,
+  100000 (all compute raster) 35.2. No gain over the default; left alone.
+- E33's FSR plugin cvars (our FFX DLL answers with MetalFX): baseline 36.4 fps; `r.FidelityFX.FSR4.CreateReactiveMask=1`
+  35.4; `DeDither=1` 35.1; both + `AdjustMipBias=1` 35.6. The upscale dispatch still carries no reactive texture
+  (`reactive 0`) with CreateReactiveMask=1, so MetalFX gets nothing new; DeDither shows no clear change in the hair
+  and foliage at this scale. Nothing adopted.
+- VRS was dropped: Metal has no per-pixel shading-rate API (only rasterization rate maps, which shrink the physical
+  render target and need a separate resolve), so D3D12 VRS cannot be mapped faithfully.
