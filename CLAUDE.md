@@ -17,7 +17,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - Target hardware: **MacBook Pro M1 Pro, 16-core GPU, 16 GB, macOS 27.3**. Apple7 GPU family: no
   64-bit atomics, no ray-tracing hardware, TBDR.
 - Games: **Clair Obscur: Expedition 33** (Steam 1903340, UE 5.4) and **Lies of P** (1627720,
-  UE 4.27). Both playable. **Cyberpunk 2077** (1091500, REDengine) reaches its menus.
+  UE 4.27). Both playable. **Cyberpunk 2077** (1091500, REDengine) playable since 2026-12-03 (New Game → gameplay; ~30 fps Low + FSR 2.1, ~56 shown with ANR 2x via its FSR 3.1 FG setting).
 - Repo: github.com/suservu123/tessera-macos (public; renamed from dx12-metal, GitHub redirects the old URL). Licence LGPL-2.1.
 
 ## Working rules (from the user)
@@ -256,7 +256,9 @@ Flags (after `%command%` in Steam Launch Options):
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
-2. Cyberpunk: past its menus (its upscalers: FSR 3 through MetalFX if it uses the FFX DLLs).
+2. Cyberpunk: the bathroom mirror of the first scene shows no reflection; ~140 render passes + ~60 clear-RTV encoders a frame.
+   It offers only FSR 2.1 / XeSS upscaling here (no FSR 3 upscale even as AMD or with AMD's DLLs), so no MetalFX upscale;
+   its "AMD FSR 3.1 Frame Generation" (needs a game restart) runs our ANR FG.
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
@@ -282,7 +284,9 @@ Flags (after `%command%` in Steam Launch Options):
   (`LiesofP/Saved/Config/WindowsNoEditor`).
 - `tools/run_game.sh` for UE5 needs `D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1` (the Steam tool
   sets them); without them Expedition 33 falls back to D3D11 and stops at a dialog.
-- **Cyberpunk:** launch `bin/x64/Cyberpunk2077.exe --launcher-skip` with the Steam prefix
+- **Cyberpunk:** launch `bin/x64/Cyberpunk2077.exe --launcher-skip` with the Steam prefix (testkit `cpshot.sh <tag>`,
+  `cpks.sh` keys/`click:X:Y`, `cpnew.sh` = New Game flow; with a save the first menu item is Continue; the first click
+  after the title screen is often ignored)
   (`steamapps/compatdata/1091500`).
 - Results vary about 10 % from run to run. Repeat A/B runs before believing a small difference.
 - Discard any run in the 3.5 fps slow mode or one that never reached gameplay.

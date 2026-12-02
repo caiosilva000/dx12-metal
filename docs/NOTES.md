@@ -3545,3 +3545,11 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   hung the game there (render thread stuck on a queue lock while the peeked frame was written; Cyberpunk's own
   watchdog/error reporter is running) — use screenshots / traces instead for it.
 - Remaining encoders a frame in the bar: render passes ~140, clear RTV ~60, compute ~80. GPU ~85–89 % busy.
+- **Cyberpunk upscalers / frame generation (2026-12-03):** the game offers only Off / FSR 2.1 / XeSS 2.0 upscaling here,
+  also as vendor AMD and also with AMD's own FFX DLLs back in place, so MetalFX upscaling through the FFX DLL never
+  runs (the game only asks versions, never creates an upscale context). Its "AMD FSR 3.1 Frame Generation" (game
+  restart needed) goes through `amd_fidelityfx_loader_dx12.dll` to our framegeneration DLL: ANR 2x in the bar
+  55.6–57.5 fps shown (27.8–28.8 rendered, 30.5 without FG); walking + turning 49.6 shown, no visible artefacts
+  apart from a slight double image of the quest text. The Steam tool now finds the game exe for non-Unreal games
+  (largest .exe next to the FFX DLLs: `bin/x64/Cyberpunk2077.exe`) for mouselook and the DLL swap; the AMD vendor ID
+  stays Unreal-only (Cyberpunk ships `amd_ags_x64.dll` and offers FSR FG on any vendor).

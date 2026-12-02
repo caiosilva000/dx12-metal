@@ -67,6 +67,7 @@ mặc định thì xoá trống ô Launch Options.
 |---|---|
 | Clair Obscur: Expedition 33 | Chơi được. Đo ngày 30/11/2026, FSR chế độ 6 (MetalFX, 576×373 → 1728×1117), Nanite bật, cảnh nhà kính: **38.3 fps**; bật frame gen FSR của AMD: **~64 fps hiển thị**. |
 | Lies of P | Chơi được. **~26–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
+| Cyberpunk 2077 | Chơi được (3/12/2026): New Game vào game. Low + FSR 2.1 Performance: **~30 fps** ở quán bar đầu game. Trong Settings → Graphics chọn *Frame Generation: AMD FSR 3.1 Frame Generation* rồi khởi động lại game → ANR 2x của ta: **~56 fps hiển thị**. Game chỉ cho FSR 2.1 / XeSS nên không có MetalFX upscale. Gương phòng tắm cảnh đầu chưa có hình phản chiếu. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
 

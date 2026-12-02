@@ -347,7 +347,8 @@ case $verb in
             fgdll="$(dirname "$game_exe")/amd_fidelityfx_framegeneration_dx12.dll"
             # Games offer FSR frame generation by GPU vendor (Expedition 33: AMD only): report AMD
             # when the game ships AMD's frame generation, unless a vendor was chosen.
-            if [ -f "$fgdll" ] || [ -f "$fgdll.orig" ]; then
+            # (Unreal only: Cyberpunk offers FSR frame generation on any GPU, and an AMD ID would send it to AMD's driver extensions.)
+            if [ -n "${ue_exe:-}" ] && { [ -f "$fgdll" ] || [ -f "$fgdll.orig" ]; }; then
                 export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x1002}
             fi
             for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
