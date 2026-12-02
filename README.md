@@ -209,6 +209,26 @@ Measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)** at `
 ### Upscaling: FSR 3.1 vs MetalFX / DXM-SR (`1728×1117`)
 ![Upscaling comparison](docs/img/cmp_upscale.jpg)
 
+### Plain MetalFX vs `DXM-CleanSR v3` (same session, FSR Balanced 58.8 %, standing, 2026-12-02)
+Left: MetalFX only (`-dxm-no-cnn`), **35.0 / 34.6 fps**, sharpness 1296 / 1157. Right: MetalFX + `DXM-CleanSR v3` (default), **34.0 / 34.2 fps**, sharpness 1822 / 1769 (Laplacian variance of luma, centre 60 %).
+![MetalFX vs CleanSR, character](docs/img/cmp_cleansr_character.jpg)
+![MetalFX vs CleanSR, background](docs/img/cmp_cleansr_background.jpg)
+
+### Upscalers compared (*Expedition 33*, greenhouse, quality mode 6 = 576×373 for FSR, 2026-11-30)
+| Upscaler / frame generation | fps (shown) | Picture |
+|---|---|---|
+| MetalFX through the game's FSR | 38.3 | close to FSR 3.1 |
+| FSR 3.1 (AMD's DLL) | 37.5 | a little more hair and leaf detail |
+| MetalFX + AMD FSR frame generation | 64.1 | clean standing |
+| TSR | 23.5 | smoothest, softest |
+| FSR 4.1.2 Lite exact / lossy ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides)) | 10.8 / 12.7 | network ~50-70 ms a frame (no fp8/int8 hardware on M1) |
+| FSR 4.1.2 full exact / lossy | — | game quits / GPU error |
+| XeSS (DP4a) | 2.5 | int8 dot products ~460 ms a frame |
+
+### ANR network size (`-dxm-anr-scale`, *Expedition 33*, 3x, 2026-12-02)
+Generated frames, left to right: full size **77.6 shown / 25.9 real fps** · **0.8 + sharpening (default) 83.2 / 27.7** · 2/3 87.9 / 29.3 (visibly soft). In 2x: full ~59.6 / 29.8, 0.8 63.1 / 31.5. The real frames are always full size; ghosting while turning is not measured yet.
+![ANR network size](docs/img/cmp_anr_scale.jpg)
+
 ### Nanite on M1: Fallback Meshes vs 64-Bit Atomic Emulation
 ![Nanite comparison](docs/img/cmp_nanite.jpg)
 
@@ -282,6 +302,8 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 |---|---|
 | *(empty)* | **Recommended defaults:** `DXM-SR` upscaling, `ANR 2x` FG (when in-game FG is on), emulated Nanite, VSM, SSGI, P-core QoS, Direct Display Capture, HDR10 EDR. |
 | `-dxm-hud` | Enables Metal Performance HUD + custom telemetry (`D3D12 -> Metal 4` shader tasks, FEX JIT `ms/s`, **CPU/GPU `%`, `MHz` & `Watts`**, draws/dispatches, **`DXM-SR`** scale, **`ANR 2x/3x`** FPS). |
+| `-dxm-no-mouselook` | Turns off mouselook: by default the game gets the mouse's own motion (`GCMouse`, every report) while it hides the cursor, instead of Wine warping the Mac pointer (ported from [Recall](https://github.com/AsherJN/recall); needs our patched `winemac.so`). |
+| `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`; `1` = full). |
 | `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` (default) or `3x` mode (`Option + G` / `F9` still switches live). |
 | `-dxm-amd-fg` | Uses AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR. |
 | `-dxm-no-cnn` / `-dxm-cnn=<0..1.5>` | Disables or tunes `DXM-SR` neural residual & silhouette AA strength (default `0.80`). |
@@ -375,6 +397,7 @@ dx12-metal/
 - **[Apple Metal 4, MetalFX & Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)** — *Apple Inc.*: Explicit Metal 4 command queues/argument tables/residency sets, `MTL4FXTemporalScaler`, DXIL → Metal IR conversion with GS→Mesh emulation, and Apple's [TBDR](https://developer.apple.com/documentation/metal/tailor-your-apps-for-apple-gpus-and-tile-based-deferred-rendering) & EDR engineering guides.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** & **[DirectX-Headers](https://github.com/microsoft/DirectX-Headers)** — *Microsoft*: DXIL disassembly/assembly for Apple7 shader patching, `dxilconv` (`SM5 DXBC → DXIL`), and D3D12/DXGI C++ headers.
 - **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** & **FSR 4 Research** — *AMD GPUOpen*: Public FidelityFX Upscaler & Frame Generation ABI implemented in `src/ffx_metalfx`, and temporal jitter cadence principles (`jitter.x` 2-frame residual scheduling).
+- **[Recall](https://github.com/AsherJN/recall)** — *`AsherJN`*: Overwatch on Apple Silicon; its Wine mouselook patch (Apache-2.0, frozen pointer + raw `GCMouse` input) is ported in `patches/wine-winemac-mouselook-protium-0.6.1.patch`.
 - **[fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)** — *`UzenUPoZiTiV4ik`*: Pioneering macOS Metal upscaling & ANR neural frame-generation runtime research that informed our external ANR V2 graph integration.
 - **[OptiScaler](https://github.com/optiscaler/OptiScaler)** — *`cdozdil` & the OptiScaler community*: Middleware upscaler/FG interception patterns, HUD-less UI handling, and Reversed-Z camera insights across Unreal Engine titles.
 - **HelixSR** & **[Epic Games Unreal Engine macOS Engineering Blog](https://www.unrealengine.com/en-US/tech-blog/bringing-unreal-engine-on-macos-up-to-feature-parity-with-windowsprogress-report)**: Studied during upscaler A/B benchmarking and UE5 Nanite/Lumen/VSM memory and performance tuning on Apple Silicon.

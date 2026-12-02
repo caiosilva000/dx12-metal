@@ -16,6 +16,7 @@ verb=${1:-}; shift || true
 #   -dxm-metalfx / -dxm-no-metalfx       DXM-CleanSR-v3 + MetalFX behind the game's FSR on / off
 #   -dxm-anr-fg[=2x|3x]                  ANR FG-V.B20 neural 2x/3x frame generation (default on when runtime installed)
 #   -dxm-no-anr-fg                       bypass ANR frame generation (1x native present; Option+G / F9 toggles live)
+#   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
@@ -71,6 +72,8 @@ for a in "$@"; do
         -dxm-anr-fg=3|-dxm-anr-fg=3x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=3 ;;
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
+        -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
+        -dxm-mouselook) D3D12METAL_MOUSELOOK=1 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-capture) D3D12METAL_CAPTURE=1 ;;
@@ -253,6 +256,15 @@ case $verb in
                 done
             fi
         fi
+        # Mouselook (patches/wine-winemac-mouselook-protium-0.6.1.patch, ported from Recall, Apache-2.0):
+        # while a game hides and confines or re-centres the cursor, the Mac pointer is frozen and the
+        # mouse's own motion (GCMouse, every report) reaches the game, without Wine warping the pointer
+        # on the main thread. On by default for the game's executable (WINEMAC_MOUSELOOK lists exe
+        # names); -dxm-no-mouselook turns it off. Only the patched winemac.so in our runtime reads it.
+        if [ "${D3D12METAL_MOUSELOOK:-1}" = 1 ] && [ -z "${WINEMAC_MOUSELOOK:-}" ]; then
+            ml_exe=${ue_exe:-${1:-}}
+            [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
+        fi
         # DLSS -> MetalFX was removed on 2026-11-30 (the user's choice: MetalFX through the game's FSR
         # instead). Files an older version put in place go away: our NGX core next to the game, our
         # nvapi64.dll in the prefix.
@@ -341,7 +353,7 @@ case $verb in
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|MTL|WINE_FSYNC)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINEMAC|FSR4)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi

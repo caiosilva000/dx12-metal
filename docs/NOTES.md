@@ -3232,3 +3232,25 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Test kit moved out of the session scratchpad (wiped twice): `~/projects/protium-release/testkit` (`e33shot.sh`,
   `anr_ab.sh`, image tools, settings backups). Runs turn display capture off while testing (killing a captured
   full-screen game can leave the screen locked) and restore it after.
+
+## 2026-12-02: mouselook from Recall (raw mouse, no pointer warps), ported to Protium 0.6.1's Wine
+- Recall (github.com/AsherJN/recall, Apache-2.0, Overwatch on Mac) patches winemac.drv: while a listed game
+  (`WINEMAC_MOUSELOOK`) hides and confines or re-centres the cursor, the Mac pointer is frozen
+  (`CGAssociateMouseAndMouseCursorPosition(false)`), the game's warps only record a position, and motion comes
+  from `GCMouse` at the mouse's report rate on its own queue. Their numbers: main-thread work per mouse update
+  4.1-4.3 ms -> 0.03 ms, slowest re-centre 2.5 -> 0.2 ms, up to 8,000 updates/s instead of ~120.
+- `refs/protium` was at 0.4.2; the runtime is 0.6.1 (Wine 4b27e958). Fetched the tags, made a worktree of that
+  Wine (`~/projects/wine-protium-061`, branch mouselook). The patch is for a CrossOver-style winemac with Recall's
+  `cocoa_v1` canvas: 18 of 23 cocoa_app.m hunks applied; the other 5 and one macdrv_main.c hunk were ported by
+  hand (Protium keeps raw movement after warps already; its CGAssociate goes through the Steam-overlay shim);
+  `macdrv_v1_canvas_point/scale` are identity here. `-framework GameController` added to the link.
+  Saved as `patches/wine-winemac-mouselook-protium-0.6.1.patch`.
+- Built with a copy of Protium 0.6.1's `macos/build-wine.sh` (`MAKE_TARGETS=dlls/winemac.drv/winemac.so`, a new
+  BUILD_ROOT, no Vulkan dist). Same exported symbols as Protium's winemac.so. Installed in our runtime with
+  Protium's kept as `winemac.so.protium`.
+- E33 smoke test with it: 34.7-35.6 fps, no errors, normal picture. The input stats show `"allowed":true` but
+  `"app_active":false` all along (a game started from a script never becomes the active app), so mouselook itself
+  was not entered: it needs a test with a real mouse by the player. Recall asks for Input Monitoring for GCMouse.
+- The Steam tool sets `WINEMAC_MOUSELOOK=<game exe>` by default (`-dxm-no-mouselook` off) and now prints
+  `D3D12METAL_*`, `WINEMAC_*` and `FSR4_*` variables in its log line.
+- README: comparison pictures added (plain MetalFX vs DXM-CleanSR v3, ANR network size) with the upscaler table.

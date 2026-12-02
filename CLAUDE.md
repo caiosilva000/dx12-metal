@@ -97,6 +97,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-cnn` / `-dxm-cnn=N` | turn off or adjust `DXM-CleanSR-v3` strength (default `0.80`) |
 | `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default) or `3x` (`Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
+| `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0.15` with `DXM-SR`, `0.5` without) |
 | `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s, CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
@@ -139,6 +140,13 @@ Flags (after `%command%` in Steam Launch Options):
 - **Apple Silicon P-Core QoS Steering (`backend.mm`, `D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`):**
   - Wine sets `sched_param` on Windows threads (making `pthread_set_qos_class_self_np` fail with `EPERM`) and maps UE5 `BELOW_NORMAL`/`SLIGHTLY_BELOW_NORMAL` TaskGraph workers to `UTILITY`/`BACKGROUND` QoS, which XNU's AMP scheduler sends straight to M1 Pro's 2 slow `Icestorm` E-cores even while P-cores sit idle.
   - `backend.mm` sets `TASK_FOREGROUND_APPLICATION` + Tier-0 latency/throughput policy on `mach_task_self()`, promotes **Game/Present**, **Render/Fence**, **RHI Submit**, and **ANR Presenter** threads to **Tier-1 `QOS_CLASS_USER_INTERACTIVE` (`prio 47`)** via `pthread_override_qos_class_start_np` + clearing `THREAD_BACKGROUND_POLICY`, and sweeps `task_threads()` every 2 s to lift non-system Wine/FEX/UE5 worker threads to **Tier-2 `QOS_CLASS_USER_INITIATED` (`prio >= 37`)** on the 8 `Firestorm` P-cores.
+- **Mouselook (from Recall, Apache-2.0):** `patches/wine-winemac-mouselook-protium-0.6.1.patch` on Protium 0.6.1's Wine
+  (`refs/protium` v0.6.1 → worktree `~/projects/wine-protium-061`, built with a copy of Protium's `macos/build-wine.sh`,
+  `BUILD_ROOT=~/projects/proton-macos-build-061 MAKE_TARGETS=dlls/winemac.drv/winemac.so`, no Vulkan). The patched
+  `winemac.so` is installed in `runtime-d3d12mtl/lib/wine/aarch64-unix/` (Protium's kept as `winemac.so.protium`). While a
+  game hides and confines/re-centres the cursor, the Mac pointer is frozen and `GCMouse` deltas go to the game at the
+  mouse's report rate; the tool sets `WINEMAC_MOUSELOOK=<game exe>`. `WINEMAC_INPUT_STATS=<prefix>` logs JSON lines.
+  Not yet tested with a real mouse (automated runs never make the game the active app); may need Input Monitoring.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
