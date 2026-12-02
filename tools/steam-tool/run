@@ -430,6 +430,11 @@ case $verb in
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
         # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
         [ "${D3D12METAL_CAPTURE:-1}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}
+        if [ ! -x "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" ]; then
+            { echo "=== $(date '+%F %T') ERROR: $R/Protium.app is missing (copy it back from Protium-0.6.1.dmg); the game cannot start"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+            osascript -e "display alert \"Tessera-macos\" message \"Protium.app is missing from $R. Copy it back from Protium-0.6.1.dmg.\"" >/dev/null 2>&1 &
+            exit 127
+        fi
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
         "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!

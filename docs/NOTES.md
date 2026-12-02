@@ -3426,3 +3426,10 @@ runs fused in threadgroup memory, and asked what limits it.
   sensitivity of the emulated 64-bit max test, not this change).
 - Next steps if more quality is wanted: real game motion data (disocclusions; the synthetic pans have none), a
   16-channel net once the GPU has headroom, a temporal-stability loss.
+
+## 2026-12-02 — E33 "does not start": Protium.app had vanished
+
+Steam launches ended at once with status 127 (`steam-tool.log`): `~/projects/protium-release/Protium.app` (0.6.1)
+was gone, removed between 19:58 and 20:11 by nothing in our scripts (`Protium-0.4.1.app` too; /Applications still
+has the untouched 0.4.1). Restored with `ditto` from `dl/0.6.1/Protium-0.6.1.dmg`; E33 presents again in 10 s.
+The Steam tool now logs an ERROR line and shows an alert when Protium.app is missing, instead of a silent 127.
