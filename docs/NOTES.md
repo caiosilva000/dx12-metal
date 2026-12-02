@@ -3272,3 +3272,20 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   view (Nanite-bound, ~13-17 fps) is where it should matter and is still to be measured.
 - Made a default on the user's request: the Steam tool writes `r.Nanite.MaxPixelsPerEdge=2` with Nanite on (rewritten
   each launch; `-dxm-nanite-edge=N`, 1 = UE's own).
+
+## 2026-12-02: can the Neural Engine take the upscaler's neural pass? (probe, `tests/bench/ane/`)
+- CleanSR runs on the GPU (Metal compute after MetalFX, 0.6 ms / 0.25 ms on reuse frames), not on AMX. AMX
+  (CPU matrix unit) does not suit per-pixel image work and would add GPU<->CPU round trips.
+- No coremltools here: `mkmodel.py` writes legacy NeuralNetwork .mlmodel protobufs by hand (residual conv nets,
+  fp16 weights, [3,1117,1728] in/out); `anebench.swift` compiles them at run time and times `prediction` per
+  compute-unit setting. Random weights (speed only).
+  | net | CPU | GPU (Core ML) | Neural Engine |
+  |---|---|---|---|
+  | small (1,555 params, CleanSR-sized) | 84 ms | 9.1 ms | 8.6 ms |
+  | big (29,507 params, 4x 32-channel 3x3) | 376 ms | 33.9 ms | 20.5 ms |
+  fp16 inputs/outputs: the same (fixed costs: ANE layout copies, bandwidth).
+- With a heavy GPU load running (ANR bench loop): the ANE times do not change (20.5-21.2 ms) while Core ML's GPU
+  path slows to 44 ms; the GPU load slowed ~10 % (9.5 -> 10.5 ms median, noisy) from shared memory bandwidth.
+- Verdict: moving CleanSR (0.6 ms of GPU) to the ANE loses (9 ms latency + sync, bandwidth). A larger network
+  (~30k params) could run beside the GPU at ~20 ms with one frame of extra latency, but needs trained weights
+  (a dataset of native/upscaled E33 frames and a training setup) to be better than CleanSR; not started.
