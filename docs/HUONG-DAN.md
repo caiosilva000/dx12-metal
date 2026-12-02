@@ -19,10 +19,10 @@ Mở **Terminal** và chạy lần lượt (cần có sẵn Protium, Metal Shade
 mục *Requirements* trong [README](../README.md)):
 
 ```bash
-git clone https://github.com/suservu123/dx12-metal.git ~/dx12-metal && cd ~/dx12-metal
+git clone https://github.com/suservu123/tessera-macos.git ~/tessera-macos && cd ~/tessera-macos
 tools/fetch_deps.sh                 # tải mã nguồn DirectX-Headers và DXC
 # build DXC một lần (khoảng 4 phút): xem bước 2 mục "Building" trong README
-make -f x64.mk install              # build dx12-metal, cài vào bản sao runtime của Protium
+make -f x64.mk install              # build Tessera-macos, cài vào bản sao runtime của Protium
 tools/install_steam_tool.sh         # thêm công cụ vào Steam (không cần quyền admin)
 ```
 
@@ -31,7 +31,7 @@ Sau đó trong **Steam**:
 1. **Thoát Steam hẳn** rồi mở lại để Steam nhận công cụ mới.
 2. Chuột phải vào game → **Properties…** → **Compatibility**.
 3. Tích **Force the use of a specific Steam Play compatibility tool**.
-4. Chọn **`D3D12 -> Metal 4 (dx12-metal, experimental)`**.
+4. Chọn **`Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)`**.
 5. Bấm **Play**. Lần đầu tải lâu (vài phút) vì phải dịch shader; các lần sau nhanh.
 
 Công cụ thứ hai **Metal via Direct3D 11 (DXMT, stable)** là runtime của Protium chạy game bằng
@@ -47,7 +47,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | **Mặc định:** Nanite bật (giả lập trên M1), upscale MetalFX bật | *(để trống)* |
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
-| Hiện fps, tải GPU và thông số dx12-metal trên màn hình | `%command% -dxm-hud` |
+| Hiện fps, tải GPU và thông số Tessera-macos trên màn hình | `%command% -dxm-hud` |
 | Dùng FSR gốc của game thay MetalFX (mặc định: chọn FSR trong game là upscale bằng MetalFX) | `%command% -dxm-no-metalfx` |
 | Frame gen bằng MetalFX thay cho frame gen FSR của AMD (mặc định là của AMD) | `%command% -dxm-metalfx-fg` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
@@ -56,7 +56,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 
 **Frame generation:** bật **FSR / AMD Frame Generation** trong menu đồ hoạ của game.
-dx12-metal sẽ thực hiện nó bằng MetalFX.
+Tessera-macos sẽ thực hiện nó bằng MetalFX.
 
 Có thể kết hợp nhiều flag, ví dụ `%command% -dxm-fast-shadows -dxm-hud -dxm-lumen`. Muốn quay về
 mặc định thì xoá trống ô Launch Options.
@@ -111,9 +111,9 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |
 | `-dxm-no-mouselook` | Tắt chế độ chuột kiểu Recall (mặc định: game nhận chuyển động chuột trực tiếp khi ẩn con trỏ; lần đầu macOS có thể hỏi quyền Input Monitoring) |
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |
-| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của dx12-metal: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
+| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của Tessera-macos: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
 | `-dxm-retina` | Độ phân giải Retina thật |
-| `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho dx12-metal |
+| `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho Tessera-macos |
 | `-dxm-profile` | Ghi thống kê GPU vào log mỗi 2 giây |
 | `-dxm-profile-ms=<ms>` | Ghi thêm mọi lần submit chậm hơn `<ms>` mili giây, kèm tên shader |
 | `-dxm-no-shader-cache` | Dịch lại toàn bộ shader (rất chậm, chỉ để thử nghiệm) |
@@ -143,15 +143,15 @@ trong log rồi bỏ qua. Muốn quay về như cũ thì xoá trống ô Launch 
   - `~/projects/protium-release/logs/steam-tool.log`.
 - **Tóm tắt lỗi và báo cáo crash** của game Unreal:
   ```bash
-  ~/dx12-metal/tools/game_status.sh 1903340
+  ~/tessera-macos/tools/game_status.sh 1903340
   ```
 - **Chạy thử không cần bấm Play** (Steam vẫn phải đang mở và đăng nhập):
   ```bash
-  ~/dx12-metal/tools/run_game.sh 1903340
+  ~/tessera-macos/tools/run_game.sh 1903340
   ```
 - **Cài lại công cụ** (ví dụ sau khi Steam cập nhật):
   ```bash
-  ~/dx12-metal/tools/install_steam_tool.sh
+  ~/tessera-macos/tools/install_steam_tool.sh
   ```
 
 ## Thiết lập Unreal tự động
@@ -190,7 +190,7 @@ Chế độ 6 của game = 576×373 → 1728×1117 khi chọn FSR.
 | FSR 4.1.2 bản đầy đủ (exact / lossy) | — | game thoát / lỗi GPU |
 | XeSS | 2.5 | phép int8 ~460 ms/khung |
 
-Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (dx12-metal làm bằng MetalFX), bật **Frame Generation** nếu muốn.
+Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (Tessera-macos làm bằng MetalFX), bật **Frame Generation** nếu muốn.
 
 ## Giới hạn hiện tại
 

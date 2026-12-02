@@ -1,6 +1,6 @@
 # Tessera-macos
 
-**Windows games on Apple Silicon through Metal: our native Direct3D 12 → Metal 4 layer, plus DXMT (Direct3D 10/11), KosmicKrisp (Vulkan) and wined3d (Direct3D 8/9, OpenGL), behind one Steam Play tool that picks the path from the game.** (Formerly *dx12-metal*.)
+**Windows games on Apple Silicon through Metal: our native Direct3D 12 → Metal 4 layer, plus DXMT (Direct3D 10/11), KosmicKrisp (Vulkan) and wined3d (Direct3D 8/9, OpenGL), behind one Steam Play tool that picks the path from the game.** (Formerly *Tessera-macos*.)
 
 | The game uses | Tessera-macos runs it with |
 |---|---|
@@ -43,7 +43,7 @@ Optimized on **MacBook Pro M1 Pro (16-core Apple7 GPU, 16 GB unified memory, mac
 
 ## 1. System Architecture
 
-`dx12-metal` splits execution cleanly across the Windows PE boundary (`ARM64X` DLLs running natively alongside `x86-64` game code under FEX) and a native macOS `arm64` Metal 4 unix library (`d3d12.so`), crossing Wine's boundary only once per command-queue submission.
+Tessera-macos splits execution cleanly across the Windows PE boundary (`ARM64X` DLLs running natively alongside `x86-64` game code under FEX) and a native macOS `arm64` Metal 4 unix library (`d3d12.so`), crossing Wine's boundary only once per command-queue submission.
 
 ```mermaid
 flowchart TB
@@ -296,7 +296,7 @@ make -f x64.mk install && make -f x64.mk test
 tools/install_steam_tool.sh
 ```
 
-Restart **Steam**, right-click a game → **Properties → Compatibility** → tick *Force the use of a specific Steam Play compatibility tool* → select **`D3D12 -> Metal 4 (dx12-metal, experimental)`**.
+Restart **Steam**, right-click a game → **Properties → Compatibility** → tick *Force the use of a specific Steam Play compatibility tool* → select **`D3D12 -> Metal 4 (Tessera-macos, experimental)`**.
 
 ---
 
@@ -356,7 +356,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 ## 7. Repository Layout & Test Suites
 
 ```text
-dx12-metal/
+tessera-macos/
 ├── include/            # d3d12mtl_abi.h (PE <-> Unix stream ABI) & d3d12mtl_metalfx.h (private MetalFX GUIDs)
 ├── src/
 │   ├── frontend/       # ARM64X d3d12.dll: COM devices, heaps, PSOs, command recording, swapchain hotkey
@@ -390,10 +390,10 @@ dx12-metal/
 
 ## 8. Credits, Prior Art & References
 
-`dx12-metal` stands on the shoulders of extraordinary open-source and platform engineering across the Wine, Proton, Linux/macOS graphics, and upscaling communities. Deepest gratitude and respect go to the authors and maintainers of:
+Tessera-macos stands on the shoulders of extraordinary open-source and platform engineering across the Wine, Proton, Linux/macOS graphics, and upscaling communities. Deepest gratitude and respect go to the authors and maintainers of:
 
 ### Runtime, Wine & CPU Emulation Foundation
-- **[Protium](https://github.com/0xLeathery/protium)** — *Ethan Hurst (`0xLeathery`)*: The native macOS port of Valve's Proton providing the Wine 11 `ARM64EC` runtime, macOS `fsync`, `steamplay-launch`, and notarized FEX loader that host `dx12-metal`.
+- **[Protium](https://github.com/0xLeathery/protium)** — *Ethan Hurst (`0xLeathery`)*: The native macOS port of Valve's Proton providing the Wine 11 `ARM64EC` runtime, macOS `fsync`, `steamplay-launch`, and notarized FEX loader that host Tessera-macos.
 - **[Valve Proton](https://github.com/ValveSoftware/Proton)** — *Valve Corporation & CodeWeavers*: Steam Play compatibility tool architecture, prefix lifecycle, and Steam client bridging.
 - **[Wine](https://gitlab.winehq.org/wine/wine)** & **CrossOver `winemac.drv`** — *Alexandre Julliard, CodeWeavers & the Wine team*: The PE/Unix split (`__wine_unix_call`) and macOS Cocoa `CAMetalLayer` window integration (`macdrv_functions`).
 - **[FEX-Emu](https://github.com/FEX-Emu/FEX)** — *Ryan Houdek (`Sonicadvance1`) & the FEX-Emu team*: Fast `x86-64 → ARM64EC` JIT leveraging Apple Silicon hardware TSO and shared-memory JIT telemetry.
@@ -421,5 +421,5 @@ dx12-metal/
 
 ## License
 
-`dx12-metal` is free software licensed under the **GNU Lesser General Public License v2.1 or later** ([LICENSE](LICENSE)).
+Tessera-macos is free software licensed under the **GNU Lesser General Public License v2.1 or later** ([LICENSE](LICENSE)).
 Upstream components in the runtime and build tree (Protium, Wine, FEX-Emu, DXMT, Microsoft DirectX-Headers / DXC, AMD FidelityFX API headers, and Apple Metal Shader Converter) retain their respective licenses and copyrights. Game titles and diagnostic screenshots in `docs/` belong to their respective owners and are used strictly to document interoperability.

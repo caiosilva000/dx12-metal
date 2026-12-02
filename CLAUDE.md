@@ -4,7 +4,7 @@ Read this first. It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab
 bottom). Open NOTES only for the history of a specific subsystem.
 
 ## What this is
-- **Tessera-macos** (renamed from dx12-metal on 2026-12-02; the repo and env names `D3D12MTL_*`/`D3D12METAL_*` keep the
+- **Tessera-macos** (renamed from dx12-metal on 2026-12-02; env names `D3D12MTL_*`/`D3D12METAL_*`, library names and the local checkout `~/Tessera-macos` keep the
   old name): Direct3D 12 → **Metal 4** for Windows games on Apple Silicon, under Wine, plus one Steam tool
   (`tessera-macos`, mode `auto`) that detects each game's API (`tools/steam-tool/detect_api.py`) and runs D3D12 on our
   layer, D3D10/11 on DXMT, Vulkan on KosmicKrisp, D3D8/9/OpenGL on wined3d (the last three from Protium's runtime).
@@ -18,7 +18,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   64-bit atomics, no ray-tracing hardware, TBDR.
 - Games: **Clair Obscur: Expedition 33** (Steam 1903340, UE 5.4) and **Lies of P** (1627720,
   UE 4.27). Both playable. **Cyberpunk 2077** (1091500, REDengine) reaches its menus.
-- Repo: github.com/suservu123/dx12-metal (public). Licence LGPL-2.1.
+- Repo: github.com/suservu123/tessera-macos (public; renamed from dx12-metal, GitHub redirects the old URL). Licence LGPL-2.1.
 
 ## Working rules (from the user)
 - **Reply in simple Vietnamese.** Code, comments, NOTES and README are in English

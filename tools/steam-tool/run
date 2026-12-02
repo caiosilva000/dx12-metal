@@ -1,6 +1,6 @@
 #!/bin/bash
 # Steam Play compatibility tool "d3d12-metal": runs a Windows game with Protium's Wine and launcher,
-# but with d3d12.dll/dxgi.dll replaced by dx12-metal (Direct3D 12 straight to Metal 4).
+# but with d3d12.dll/dxgi.dll replaced by Tessera-macos (Direct3D 12 straight to Metal 4).
 # Steam calls "<this> <verb> <game.exe> [args...]". Installed by tools/install_steam_tool.sh.
 # D3D12METAL_MODE (from d3d12-metal.conf): "dx12" = our D3D12 (experimental), "dx11" = Protium's
 # own runtime with the game told to use Direct3D 11 (DXMT, D3D11 -> Metal), for games that crash

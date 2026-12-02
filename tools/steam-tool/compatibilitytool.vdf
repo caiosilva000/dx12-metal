@@ -5,7 +5,7 @@
     "d3d12-metal"
     {
       "install_path" "."
-      "display_name" "D3D12 → Metal 4 (dx12-metal)"
+      "display_name" "Tessera-macos"
       "from_oslist" "windows"
       "to_oslist" "macos"
     }
