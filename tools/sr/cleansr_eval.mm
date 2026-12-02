@@ -7,7 +7,7 @@
 #include <vector>
 #include <filesystem>
 #include <algorithm>
-struct Params { float strength, mvx, mvy; uint32_t mvw, mvh; float omx, omy; float crisp, edge; uint32_t pad[3]; };
+struct Params { float strength, mvx, mvy; uint32_t mvw, mvh; float omx, omy; float crisp, edge, clean; uint32_t pad[2]; };
 static std::vector<uint8_t> ppm(const char *p, int &w, int &h) { FILE *f = fopen(p, "rb"); fscanf(f, "P6 %d %d 255", &w, &h); fgetc(f);
   std::vector<uint8_t> d((size_t)w * h * 3); fread(d.data(), 1, d.size(), f); fclose(f); return d; }
 static float dec(float v) { return v <= .04045f ? v / 12.92f : powf((v + .055f) / 1.055f, 2.4f); }
@@ -41,7 +41,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     md.usage = MTLTextureUsageShaderRead; md.storageMode = MTLStorageModeShared; id<MTLTexture> tmv = [dev newTextureWithDescriptor:md];
     if (has_mv) { std::vector<__fp16> h16((size_t)W * H * 2); FILE *f = fopen(mvp.c_str(), "rb"); fread(h16.data(), 2, h16.size(), f); fclose(f);
       std::vector<float> f32(h16.begin(), h16.end()); [tmv replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:f32.data() bytesPerRow:W * 8]; }
-    Params p = {strength, 1, 1, has_mv || getenv("MV_ALWAYS") ? (uint32_t)W : 0u, (uint32_t)H, 1, 1, getenv("CRISP") ? (float)atof(getenv("CRISP")) : 1.0f, getenv("EDGE") ? (float)atof(getenv("EDGE")) : 0.0f, {0, 0, 0}};
+    Params p = {strength, 1, 1, has_mv || getenv("MV_ALWAYS") ? (uint32_t)W : 0u, (uint32_t)H, 1, 1, getenv("CRISP") ? (float)atof(getenv("CRISP")) : 1.0f, getenv("EDGE") ? (float)atof(getenv("EDGE")) : 0.0f, getenv("CLEAN") ? (float)atof(getenv("CLEAN")) : 0.0f, {0, 0}};
     for (int rep = 0; rep < 3; rep++) {
       id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
       [ce setComputePipelineState:pso]; [ce setTexture:ti atIndex:0]; [ce setTexture:to atIndex:1]; [ce setTexture:tdlt atIndex:2]; [ce setTexture:tmv atIndex:3];

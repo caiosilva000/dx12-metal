@@ -3480,3 +3480,36 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
     still frames (it hits every thin horizontal line).
   - Jitter Y sign (`D3D12MTL_MFX_JY=-1`): no change; X flipped made it worse (2.11), so the axes are right.
 - `docs/img/cmp_sr_hair_walk.jpg`: v6 vs v5 vs FSR 3.1 while strafing.
+
+## 2026-12-02 (night): less grain with FSR 4.1.2 as the yardstick; ANR ghosting check
+- Yardstick: FSR 4.1.2 Lite exact (`fsr4-cyboman` build) in E33, ~11 fps, same save and views. Metrics on screenshots
+  (scratch `imgcmp`): sharpness (Laplacian variance), grain (mean |luma − 3×3 median|), streak ratio.
+- Native E33 frames are themselves gritty and offline v5 reproduces native well; FSR 4 is much smoother than native.
+  In game at 50 % scale (864×559 → 1728×1117) the frames carry per-pixel render noise (dithered foliage and hair,
+  stochastic shadows/GI) that the training pairs never had, and v5 sharpened it. Still foliage crop, grain: FSR 4 3.61,
+  MetalFX alone 4.25, v5 (CRISP 1) 9–10; with the CNN alone (CRISP 0) 7.3, so most of it is the CNN.
+- Fix: `tools/sr/mfxpairs.mm NOISE=a` multiplies each low-res pixel by (1 + a·u), u uniform in [−1, 1], new per pixel
+  and frame. Pairs at a = 0.15/0.2/0.25/0.3, scale 0.588 and 0.5, 8–32 accumulated frames; `train5.py sep8` (12k steps).
+  Held-out noisy pairs (a = 0.2, scale 0.5): 33.73 dB vs v4 31.72 (+2.0).
+- In game (grid of live variants, same view):
+
+| variant | still crop grain | full-frame grain / sharpness / streak |
+|---|---|---|
+| FSR 4.1.2 | 3.61 | 2.82 / 761 / 1.39 |
+| MetalFX alone | 4.25 | |
+| old v5, CRISP 1 | 9.3–10.0 | |
+| v5n (noise), CRISP 1 | 7.05 | 5.47 / 3554 / 1.43 |
+| v5n2 (2nd noise run), CRISP 1 | 6.88 | 5.34 / 3328 / 1.53 |
+| **v5n, CRISP 0.5 (new default)** | **6.03** | 4.56 / 2595 / 1.45 |
+| v5n2, CRISP 0.5 | 5.41 | 4.29 / 2279 / 1.56 |
+
+  Walking (strafe) face crop: v5 5.07, v5n 3.80, FSR 4 3.19. Walking full frame streak: v5n 1.45, v5n2 1.60, FSR 4
+  1.40, so v5n2 was dropped. New defaults: noise-trained weights (`D3D12MTL_MFX_NN_W`, default 1; 0 = old weights) and
+  `D3D12MTL_MFX_CRISP` 0.5. Still sharper than FSR 4 (which is softer than native), with about half the extra grain of
+  old v5. `docs/img/cmp_sr_v5n_fsr4.jpg`: top FSR 4.1.2 / v5n / v5n2, bottom MetalFX alone / v5n CRISP 0.5 / v5n2 CRISP 0.5.
+- Rejected: a checker (Nyquist) remover after the CNN (`D3D12MTL_MFX_CLEAN=k`, kept, default 0): removes the checker
+  but leaves row streaks and costs PSNR; a coherence-gated variant had no effect.
+- ANR ghosting (`anr_ab.sh`, ANR 2x, camera turn by `keysend mouse:6000:0:750` and strafing): generated frames match
+  the real frames around the character's silhouette and foliage, no trails seen; network scale 0.8 vs 1 looks the same
+  (turning: 27.4 vs 23.7 rendered fps). The blotchy jacket highlights while turning are in the real frames too
+  (MetalFX in fast motion), not frame generation. 0 GPU errors.

@@ -38,11 +38,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     int x1 = std::min(W - 1, x0 + 1), y1 = std::min(H - 1, y0 + 1); float fx = std::min(1.f, std::max(0.f, x - x0)), fy = std::min(1.f, std::max(0.f, y - y0));
     auto at = [&](int xx, int yy) { return src[((size_t)yy * W + xx) * 3 + c] / 255.f; };
     return (at(x0, y0) * (1 - fx) + at(x1, y0) * fx) * (1 - fy) + (at(x0, y1) * (1 - fx) + at(x1, y1) * fx) * fy; };
+  const float noise = getenv("NOISE") ? atof(getenv("NOISE")) : 0.f;
+  uint32_t seed = 12345u; for (const char *q = argv[1]; *q; q++) seed = seed * 31u + (uint8_t)*q;
   for (int k = 0; k < frames; k++) {
     float jx = halton(k + 1, 2) - .5f, jy = halton(k + 1, 3) - .5f;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
       float sx = (x + .5f + jx) * W / w, sy = (y + .5f + jy) * H / h;
-      for (int c = 0; c < 3; c++) lo[((size_t)y * w + x) * 4 + c] = (__fp16)sample(sx, sy, c);
+      // NOISE=a: the game's per-frame render noise (dithered hair and foliage, stochastic shadows/GI), which the
+      // native frames lack: luminance x (1 + a u), u uniform in [-1, 1], new for every pixel and frame.
+      float nz = 1.f; if (noise > 0) { seed = seed * 1664525u + 1013904223u; nz = 1.f + noise * ((seed >> 8) * (2.f / 16777216.f) - 1.f); }
+      for (int c = 0; c < 3; c++) lo[((size_t)y * w + x) * 4 + c] = (__fp16)(sample(sx, sy, c) * nz);
       lo[((size_t)y * w + x) * 4 + 3] = (__fp16)1.f; }
     [color replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:lo.data() bytesPerRow:w * 8];
     sc.colorTexture = color; sc.depthTexture = depth; sc.motionTexture = motion; sc.outputTexture = out;

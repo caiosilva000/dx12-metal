@@ -347,7 +347,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` (default) or `3x` mode (`Option + G` / `F9` still switches live). |
 | `-dxm-amd-fg` | Uses AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR. |
 | `-dxm-no-nn` / `-dxm-nn=N` / `-dxm-nn-ver=5\|6` | `DXM-SR` v4 only (no learned CNN) / strength of the learned CNN residual (default `1`) / v6 (motion-aware; sharper on synthetic pans but it grains dithered hair while walking) instead of v5 (default). |
-| `-dxm-no-sr` (old `-dxm-no-cnn`) / `-dxm-sr-crisp=N` / `-dxm-cnn=N` | Disables `DXM-SR` / sets its detail gain (default `1.0`) / adds the v3 CNN residual (default `0`, off). |
+| `-dxm-no-sr` (old `-dxm-no-cnn`) / `-dxm-sr-crisp=N` / `-dxm-cnn=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`) / adds the v3 CNN residual (default `0`, off). |
 | `-dxm-no-metalfx` | Restores the game's original AMD FSR compute DLL instead of MetalFX + `DXM-SR`. |
 | `-dxm-no-nanite` | Disables UE5 Nanite 64-bit atomic emulation on M1 (uses fallback meshes). |
 | `-dxm-fast-shadows` | Uses cascaded shadow maps (`CSM`) instead of UE5 Virtual Shadow Maps (`VSM`). |

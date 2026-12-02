@@ -23,9 +23,10 @@ struct DxmCnnParams {
   uint32_t mv_h;
   float out_to_mv_x;
   float out_to_mv_y;
-  float crisp;    // gated detail gain on mid-contrast texture (D3D12MTL_MFX_CRISP, default 1.0)
+  float crisp;    // gated detail gain on mid-contrast texture (D3D12MTL_MFX_CRISP, default 0.5)
   float edge_aa;  // tangent AA along silhouettes (D3D12MTL_MFX_EDGE_AA, default 0: offline it cost PSNR)
-  uint32_t pad[3];
+  float clean;    // checker (Nyquist) removal strength after the CNN (D3D12MTL_MFX_CLEAN)
+  uint32_t pad[2];
 };
 static_assert(sizeof(DxmCnnParams) == 48, "DxmCnnParams ABI");
 
@@ -64,6 +65,7 @@ alignas(16) static const uint16_t kDxmCleanV3WeightsBits[452] = {
 // DXM-SR v5 luma CNN (sep8: 3x3 1->8, 2x [dw3x3 + pw 8x8], 1x1 8->1), DxmV5W layout, fp16 bits.
 // Trained with MLX on E33 MetalFX-vs-native pairs (testkit/sr/train5.py); regenerate with tools/sr/gen_v5_weights.py.
 #include "metalfx_v5_weights.inc"
+#include "metalfx_v5n_weights.inc"
 // DXM-SR v6 (sep8m: v5 + a motion-magnitude input), DxmV6W2 layout; tools/sr/gen_v5_weights.py --v6.
 #include "metalfx_v6_weights.inc"
 
@@ -95,7 +97,8 @@ struct DxmCnnParams {
   float out_to_mv_y;
   float crisp;
   float edge_aa;
-  uint pad[3];
+  float clean;
+  uint pad[2];
 };
 
 static constexpr constant float kLogScale = 0.0813755f;
@@ -109,6 +112,18 @@ static inline float rgb_to_mulaw_f(float3 rgb) {
   rgb = max(rgb, 0.0f);
   float yl = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
   return fast::log2(150.0f * yl + 1.0f) * kLogScale;
+}
+
+// The checkerboard (Nyquist) component of the MetalFX luma at the pixel: the [1 -2 1]x[1 -2 1] / 16 filter, which
+// answers a 1-px checker of amplitude a with a and smooth ramps and straight edges with ~0. At a 2x upscale the
+// game's per-pixel grit (dithering, specular aliasing) reaches MetalFX's output as a faint checker, and the detail
+// gain and CNN amplified it into the gritty foliage seen against FSR 4 (D3D12MTL_MFX_CLEAN removes k x it).
+static inline float dxm_checker(threadgroup const half *y_tile, uint2 tid2) {
+  uint r = (tid2.y + 2u) * 22u + (tid2.x + 2u);
+  float a = (float)y_tile[r], b = (float)y_tile[r + 1u], c = (float)y_tile[r + 2u];
+  float d = (float)y_tile[r + 22u], e = (float)y_tile[r + 23u], f = (float)y_tile[r + 24u];
+  float g = (float)y_tile[r + 44u], h = (float)y_tile[r + 45u], i = (float)y_tile[r + 46u];
+  return (4.0f * e - 2.0f * (b + d + f + h) + (a + c + g + i)) * 0.0625f;
 }
 
 static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
@@ -520,7 +535,7 @@ kernel void dxm_clean_sr_v5(texture2d<half, access::sample> src [[texture(0)]],
   half4 base = apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, 0.0f, P);
   float3 rgb = max(float3(base.rgb), 0.0f);
   float y4 = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
-  float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f);
+  float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f) - dxm_checker(y_tile, tid2) * P.clean;
   float yn = (fast::exp2(max(vn, 0.0f) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
   float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
   dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);
@@ -615,7 +630,7 @@ static inline void dxm_v6_body(texture2d<half, access::sample> src, texture2d<ha
   half4 base = apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, 0.0f, P);
   float3 rgb = max(float3(base.rgb), 0.0f);
   float y4 = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
-  float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f);
+  float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f) - dxm_checker(y_tile, tid2) * P.clean;
   float yn = (fast::exp2(max(vn, 0.0f) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
   float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
   dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);
@@ -638,6 +653,7 @@ struct DxmCnnState {
   id<MTLComputePipelineState> pso_v5;
   id<MTLComputePipelineState> pso_v6;
   id<MTLBuffer> weights_v5;
+  id<MTLBuffer> weights_v5n; // the same net trained with game-like render noise (default; D3D12MTL_MFX_NN_W=0 = clean-pair weights)
   id<MTLBuffer> weights_v6;
   id<MTLBuffer> weights;
   struct Scratch {
@@ -697,6 +713,10 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
                                          length:sizeof(kDxmV5WeightsBits)
                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     d->add(st->weights_v5);
+    st->weights_v5n = [d->mtl newBufferWithBytes:kDxmV5nWeightsBits
+                                          length:sizeof(kDxmV5nWeightsBits)
+                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    d->add(st->weights_v5n);
     st->weights_v6 = [d->mtl newBufferWithBytes:kDxmV6WeightsBits
                                          length:sizeof(kDxmV6WeightsBits)
                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];

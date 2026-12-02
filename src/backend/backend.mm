@@ -2021,7 +2021,7 @@ private:
     // alone (gated detail + stipple denoise); D3D12MTL_MFX_CNN (live, default 0) > 0 adds v3's CNN residual.
     const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
     float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.0);
-    float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 1.0);
+    float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
     // D3D12MTL_MFX_NN (live, default 1; 0 = v4): the learned luma residual's strength on top of the v4 landing;
     // D3D12MTL_MFX_NN_VER (live, default 5): 5 = static-trained sep8, 6 = motion-aware sep8m (it turned
     // MetalFX's dithered-hair noise into horizontal grain while walking; NOTES 2026-12-02)
@@ -2091,7 +2091,8 @@ private:
       pp->out_to_mv_y = key.dmv ? 1.0f : ((float)mv_h / (float)std::max<NSUInteger>(output.height, 1));
       pp->crisp = sr_crisp;
       pp->edge_aa = (float)live_value("D3D12MTL_MFX_EDGE_AA", 0.0);
-      pp->pad[0] = pp->pad[1] = pp->pad[2] = 0;
+      pp->clean = (float)live_value("D3D12MTL_MFX_CLEAN", 0.0);
+      pp->pad[0] = pp->pad[1] = 0;
 
       const bool direct_write = (output.usage & MTLTextureUsageShaderWrite) != 0;
       id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
@@ -2104,7 +2105,7 @@ private:
       [cnn_args setTexture:dst_tex.gpuResourceID atIndex:1];
       [cnn_args setTexture:cnn_sc->cnn_delta.gpuResourceID atIndex:2];
       if (reuse || use_v6) [cnn_args setTexture:motion.gpuResourceID atIndex:3];
-      [cnn_args setAddress:use_v6 ? cnn->weights_v6.gpuAddress : use_v5 ? cnn->weights_v5.gpuAddress : cnn->weights.gpuAddress atIndex:0];
+      [cnn_args setAddress:use_v6 ? cnn->weights_v6.gpuAddress : use_v5 ? (live_value("D3D12MTL_MFX_NN_W", 1.0) > 0.5 ? cnn->weights_v5n : cnn->weights_v5).gpuAddress : cnn->weights.gpuAddress atIndex:0];
       [cnn_args setAddress:p_va atIndex:1];
       [after setArgumentTable:cnn_args];
       [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
