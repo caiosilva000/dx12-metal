@@ -37,6 +37,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
   - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
   - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
+  - `pacing.mm`: presentation pacing: app/window state (active, minimized, hidden by Mission Control/Spaces → presents skip drawables), display sync always on (`D3D12MTL_ALLOW_TEARING=1` / `-dxm-allow-tearing` follows the game's VSync off), frame latency limit (`D3D12MTL_MAX_FRAME_LATENCY`, `-dxm-low-latency`), display capture guard.
   - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`: shader tasks, FEX, CPU % + live `MHz` / `W`, GPU passes/% + live `MHz` / `W`, `DXM-SR` `Active`/`Off` + `in -> out` resolution, `ANR 2x/3x Frame Gen` `Active`/`Inactive` + `Base -> Output` fps).
   - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
@@ -98,6 +99,8 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-cnn` / `-dxm-cnn=N` | turn off or adjust `DXM-CleanSR-v3` strength (default `0.80`) |
 | `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default) or `3x` (`Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
+| `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |
+| `-dxm-allow-tearing` | follow the game's VSync off (tears full screen); by default presents are display-synced |
 | `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0.15` with `DXM-SR`, `0.5` without) |

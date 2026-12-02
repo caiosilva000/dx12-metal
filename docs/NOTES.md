@@ -3315,3 +3315,20 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Next: real (MetalFX output, native) pairs. `tools/sr/mfxpairs.mm` feeds jittered low-res renders of a native frame
   through `MTLFXTemporalScaler` with zero motion; its output is still too dark and blurry (wrong inputs to fix).
   Tools in `tools/sr/` (no weights in git).
+
+## 2026-12-02: tearing, Mission Control freeze, frame latency, pacing.mm
+- Tearing with the game's VSync off (native and 2x/3x at ~30 fps, user report): the present set
+  `displaySyncEnabled = (sync_interval > 0)`, so VSync off tore in direct-to-display. Now always display-synced
+  (`D3D12MTL_ALLOW_TEARING=1` / `-dxm-allow-tearing` for the old behaviour).
+- 5-6 s freeze after Mission Control (swipe up) and choosing the game again (user report; the session's log was
+  overwritten by test runs, so not reproduced). Likely CAMetalLayer waiting for drawables of an invisible window
+  (`nextDrawable` times out after 1 s, frame generation asks for 2-3 a frame). Now an
+  `NSWindowDidChangeOcclusionStateNotification` observer marks the window hidden, presents skip drawables like an
+  inactive app's, and every `nextDrawable` over 200 ms is logged with the app/window state. To confirm by the player.
+- Frame latency limit `D3D12MTL_MAX_FRAME_LATENCY` (live): E33 fps 34.8 (off) / 35.6 (1) / 35.8 (2), i.e. no cost.
+  Measured queue: ~1.8 presented frames unfinished at each present (the current one included) with or without the
+  limit: Unreal's RHI already keeps only ~0.8 frame ahead; limit 1 waits ~2 ms a frame. Opt-in `-dxm-low-latency`.
+- Shader warm-up (option 3) not built: a session has ~5,000 pipelines, all from the disk cache, Metal compiles them
+  in 7.1 s total in the background and only ~19 are not ready in time; the long frames are loading screens.
+- `src/backend/pacing.mm` (new): app/window state, display sync, the latency limit and the capture guard moved out
+  of present.mm (889 lines now).

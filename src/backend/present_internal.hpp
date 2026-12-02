@@ -1,4 +1,5 @@
 #pragma once
+#include <deque>
 // Internal header shared between src/backend/present.mm and src/backend/framegen.mm.
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
@@ -13,6 +14,7 @@ namespace d3d12mtl::backend {
 struct AnrState;
 
 struct SwapChain {
+  std::deque<uint64_t> latency_marks; // D3D12MTL_MAX_FRAME_LATENCY: queue timeline value after each present
   Device *device;
   void *metal_view = nullptr;
   CAMetalLayer *layer = nil;
@@ -71,6 +73,13 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 bool present_fg_allowed();
 bool present_app_active();
+
+// pacing.mm
+void ensure_app_lifecycle_observers();
+std::string pacing_state_text();
+bool pacing_display_sync(uint32_t sync_interval);
+void pacing_after_present(SwapChain *S, Queue *q);
+void capture_guard(SwapChain *S);
 bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src);
 
 // framegen.mm entry points used by present.mm
