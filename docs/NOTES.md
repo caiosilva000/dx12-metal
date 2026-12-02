@@ -3452,3 +3452,31 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
 - Test: `D3D12MTL_TEST_PQ_STALL=N` makes present N wait for an event nobody signals; `make -f x64.mk test` runs
   `m1c_window` with it (watchdog fires after 1.0 s, 300/300 frames complete, 0 GPU errors). E33 with ANR 2x,
   display captured, simulated Cmd+Tab: 0 GPU errors.
+
+## 2026-12-02: grain on hair while walking (the user's video) → DXM-SR back to v5
+- Symptom: walking in E33 (50 % render scale, MetalFX + DXM-SR v6), many 1-px horizontal dashes on hair and the face.
+- Metric (`streak`, scratch tool): over a 200×160 crop of hair + face, the ratio of the mean |vertical 2nd difference| to the
+  mean |horizontal 2nd difference| of luma, plus mean max(0, |d2y| − |d2x|). One screenshot per live variant while
+  strafing (`e33shot.sh` with `SH_<variant>='KS hold:a|d:13000 &'`, `WIN=10`). Single frames vary with the walk phase,
+  so each variant was taken 2–4 times and compared with the same view.
+
+| variant | streak ratio |
+|---|---|
+| AMD FSR 3.1 (game's own DLL) | 1.18 |
+| DXM-SR off / v4 (no CNN) | 1.24–1.53 / 1.29–1.43 |
+| **v5** | **1.14–1.36** |
+| v6 (was default) | 1.48–1.99 |
+
+- In one session with the same view: CRISP=0 NN=1 (v6) streak energy 20.0 against 8.1 with DXM-SR off. The detail gain alone
+  adds little (7.9). v6's motion input is the cause: its moving training pairs are analytic pans of native frames, where
+  MetalFX is only blurrier, so it learned "moving → sharpen harder"; in the game the moving MetalFX output also carries the
+  dither noise of hair cards, which it sharpened into dashes. **Default `D3D12MTL_MFX_NN_VER` is 5 again**; v6 stays
+  behind `-dxm-nn-ver=6`. Making v6 safe needs moving pairs captured in the game (with the dither noise).
+- Tried and rejected on the way (not kept):
+  - Motion-vector dilation before MetalFX (each pixel takes the motion of the nearest depth in 3×3, as FSR does): ratio
+    the same with and without (v5: 1.22/1.27 on, 1.14/1.36 off).
+  - A destreak step in the landing: damp the detail gain / CNN residual where a moving pixel is a vertical but not a
+    horizontal extremum. −0.28 dB on moving pairs, no visible gain; detecting it without the motion gate cost 1.9–4 dB on
+    still frames (it hits every thin horizontal line).
+  - Jitter Y sign (`D3D12MTL_MFX_JY=-1`): no change; X flipped made it worse (2.11), so the axes are right.
+- `docs/img/cmp_sr_hair_walk.jpg`: v6 vs v5 vs FSR 3.1 while strafing.

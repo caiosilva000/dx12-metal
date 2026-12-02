@@ -2023,9 +2023,10 @@ private:
     float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.0);
     float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 1.0);
     // D3D12MTL_MFX_NN (live, default 1; 0 = v4): the learned luma residual's strength on top of the v4 landing;
-    // D3D12MTL_MFX_NN_VER (live, default 6): 6 = motion-aware sep8m, 5 = the static-trained v5
+    // D3D12MTL_MFX_NN_VER (live, default 5): 5 = static-trained sep8, 6 = motion-aware sep8m (it turned
+    // MetalFX's dithered-hair noise into horizontal grain while walking; NOTES 2026-12-02)
     float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
-    const int sr_nn_ver = (int)live_value("D3D12MTL_MFX_NN_VER", 6.0);
+    const int sr_nn_ver = (int)live_value("D3D12MTL_MFX_NN_VER", 5.0);
     if (in_w >= output.width && in_h >= output.height) { // gentle on 1.0x DLAA
       cnn_strength *= 0.35f;
       sr_crisp *= 0.35f;
