@@ -40,7 +40,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, cross-queue `zero_new_textures` sync, MetalFX + `DXM-SR` upscale, Apple Silicon P-core QoS steering.
-  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, ±0.5-range halo clamp); the v3 CNN residual + 2-frame reuse and silhouette tangent AA stay behind live switches.
+  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default **v5** = v4 landing + our own MLX-trained sep8 luma CNN (`dxm_clean_sr_v5`, weights in `metalfx_v5_weights.inc`, training in `tools/sr/`); v4 = `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, ±0.5-range halo clamp); the v3 CNN residual + 2-frame reuse and silhouette tangent AA stay behind live switches.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
   - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
   - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
@@ -74,7 +74,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## Defaults (Steam tool, as of 2026-12-02)
 On by default:
-- **`DXM-SR` (`DXM-CleanSR-v4`) + MetalFX upscaling** through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_CRISP=1.0`, `D3D12MTL_MFX_CNN=0`, `D3D12MTL_MFX_EDGE_AA=0`).
+- **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1`, `D3D12MTL_MFX_CRISP=1.0`, `D3D12MTL_MFX_CNN=0`, `D3D12MTL_MFX_EDGE_AA=0`).
   **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
   `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and `r.Tonemapper.Sharpen=0` (v4 already restores detail; 0.5 without DXM-SR).
 - **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable `2x ↔ 3x`)**: whenever
@@ -103,6 +103,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-lumen` | Lumen in light settings |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
+| `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of v5's learned residual (default 1) |
 | `-dxm-no-sr` (old `-dxm-no-cnn`) / `-dxm-sr-crisp=N` / `-dxm-cnn=N` | DXM-SR off / detail gain (default `1.0`) / add v3's CNN residual (default `0`) |
 | `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default) or `3x` (`Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
@@ -139,6 +140,7 @@ Flags (after `%command%` in Steam Launch Options):
   (`D3D12MTL_ATOMIC64_EMU`, only on Apple7).
 - **Upscaling & Neural Super-Resolution (`backend.mm` + `metalfx_cnn.inc`):**
   - FFX upscale dispatch runs `MTL4FXTemporalScaler` into an intermediate texture (`cnn_sc->mfx_out`), followed by **`DXM-CleanSR-v4`** (default since 2026-12-02): the v3 landing alone, no CNN. Gated detail gain `CRISP × foliage_crisp × (y − tent(y))` on mid-contrast texture, VSM stipple denoise, hard clamp to the 3×3 range ± 0.5 × range. Offline (`testkit/sr/cleansr_eval`, 41 point-sampled MetalFX frames vs native): **+2.94 dB** vs MetalFX alone, where v3 at 0.8 was −0.86 dB (its tanh soft clamp and edge AA cost PSNR, the CNN residual added nothing); 0.84 vs 1.68 ms there. In E33 34.5 fps vs 33.9 (v3) vs 34.9 (off).
+  - **v5 (default, `D3D12MTL_MFX_NN=1`)**: v4 + a learned luma residual. Net: 3x3 1→8, 2× [dw 3x3 + pw 8×8], 1×1 8→1, LeakyReLU 0.125, on the mu-law luma of the MetalFX output (22×22 tile, 16×16 out); `dv` is added to the v4 output's mu-law luma, RGB scaled by the luma ratio, `|dv| ≤ 0.25`. Trained with MLX (`tools/sr/train5.py`, MSE in sRGB vs native) on 121 native E33 frames (`tools/sr/capture.sh`) → MetalFX pairs at 58.8 % (32 and 8 accumulated frames). Held-out session (41 frames): MetalFX 31.73 dB, v4 +2.94, **v5 +6.06**; 4-frame (unconverged) pairs: v4 +0.65, v5 +0.99. Offline 1.78 vs 0.81 ms; in E33 ~2–3 % fps below v4, visibly crisper (`docs/img/cmp_sr_v5_*.jpg`). Retrain: capture → `mkpairs.sh` → dump v4 (`cleansr_eval` `DUMPDIR`) → `train5.py sep8` → `export5.py` → `gen_v5_weights.py`.
   - v3 (`D3D12MTL_MFX_CNN>0`, rest of this block) is kept for experiments.
   - **2-Frame Temporal Residual Reuse (`D3D12MTL_MFX_CNN_CADENCE=1`, inspired by FSR 4.1.2 `jitter.x < 0` cadence):**
     - On `jitter.x >= 0` frames (or after reset / >0.25 EV `preExposure` jump / previous reuse), `dxm_clean_sr_v3` runs the full CNN (`1.23 ms` at `1728×1117`) and writes the signed FP16 residual `(rgb_sr - rgb_mfx)` into `cnn_delta` (`RGBA16Float`).

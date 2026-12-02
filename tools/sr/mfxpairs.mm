@@ -19,17 +19,21 @@ int main(int argc, char **argv) { @autoreleasepool {
   MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
   d.colorTextureFormat = MTLPixelFormatRGBA16Float; d.depthTextureFormat = MTLPixelFormatR32Float;
   d.motionTextureFormat = MTLPixelFormatRG16Float; d.outputTextureFormat = MTLPixelFormatRGBA16Float;
-  d.inputWidth = w; d.inputHeight = h; d.outputWidth = W; d.outputHeight = H; d.autoExposureEnabled = NO;
+  d.inputWidth = w; d.inputHeight = h; d.outputWidth = W; d.outputHeight = H; d.autoExposureEnabled = getenv("AE") && getenv("AE")[0] == '1';
   id<MTLFXTemporalScaler> sc = [d newTemporalScalerWithDevice:dev];
   auto tex = [&](MTLPixelFormat f, int tw, int th, MTLTextureUsage u) {
     MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:tw height:th mipmapped:NO];
     t.usage = u; t.storageMode = MTLStorageModeShared; return [dev newTextureWithDescriptor:t]; };
   id<MTLTexture> color = tex(MTLPixelFormatRGBA16Float, w, h, sc.colorTextureUsage), depth = tex(MTLPixelFormatR32Float, w, h, sc.depthTextureUsage);
   id<MTLTexture> motion = tex(MTLPixelFormatRG16Float, w, h, sc.motionTextureUsage), out = tex(MTLPixelFormatRGBA16Float, W, H, sc.outputTextureUsage);
+  id<MTLTexture> expo = tex(MTLPixelFormatR16Float, 1, 1, MTLTextureUsageShaderRead);
+  { __fp16 one = 1; [expo replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one bytesPerRow:2]; }
   std::vector<float> dz((size_t)w * h, 0.5f); [depth replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:dz.data() bytesPerRow:w * 4];
   std::vector<uint16_t> mz((size_t)w * h * 2, 0); [motion replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:mz.data() bytesPerRow:w * 4];
   std::vector<__fp16> lo((size_t)w * h * 4);
   auto sample = [&](float x, float y, int c) {   // bilinear on the native frame, pixel-centre coordinates
+    if (getenv("NEAREST")) { int xi = std::max(0, std::min(W - 1, (int)floorf(x))), yi = std::max(0, std::min(H - 1, (int)floorf(y)));
+      return src[((size_t)yi * W + xi) * 3 + c] / 255.f; }
     x -= .5f; y -= .5f; int x0 = std::max(0, std::min(W - 1, (int)floorf(x))), y0 = std::max(0, std::min(H - 1, (int)floorf(y)));
     int x1 = std::min(W - 1, x0 + 1), y1 = std::min(H - 1, y0 + 1); float fx = std::min(1.f, std::max(0.f, x - x0)), fy = std::min(1.f, std::max(0.f, y - y0));
     auto at = [&](int xx, int yy) { return src[((size_t)yy * W + xx) * 3 + c] / 255.f; };
@@ -42,8 +46,9 @@ int main(int argc, char **argv) { @autoreleasepool {
       lo[((size_t)y * w + x) * 4 + 3] = (__fp16)1.f; }
     [color replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:lo.data() bytesPerRow:w * 8];
     sc.colorTexture = color; sc.depthTexture = depth; sc.motionTexture = motion; sc.outputTexture = out;
-    sc.jitterOffsetX = jx; sc.jitterOffsetY = jy; sc.motionVectorScaleX = 1; sc.motionVectorScaleY = 1;
+    { const float js = getenv("JS") ? atof(getenv("JS")) : 1.f; sc.jitterOffsetX = js * jx; sc.jitterOffsetY = js * jy; } sc.motionVectorScaleX = 1; sc.motionVectorScaleY = 1;
     sc.inputContentWidth = w; sc.inputContentHeight = h; sc.reset = k == 0; sc.preExposure = 1;
+    if (!getenv("AE") || getenv("AE")[0] != '1') sc.exposureTexture = expo;
     id<MTLCommandBuffer> cb = [q commandBuffer]; [sc encodeToCommandBuffer:cb]; [cb commit]; [cb waitUntilCompleted];
   }
   std::vector<__fp16> o((size_t)W * H * 4); [out getBytes:o.data() bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];

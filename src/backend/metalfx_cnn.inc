@@ -61,6 +61,10 @@ alignas(16) static const uint16_t kDxmCleanV3WeightsBits[452] = {
   0xa010u, 0x0000u, 0x0000u, 0x0000u,
 };
 
+// DXM-SR v5 luma CNN (sep8: 3x3 1->8, 2x [dw3x3 + pw 8x8], 1x1 8->1), DxmV5W layout, fp16 bits.
+// Trained with MLX on E33 MetalFX-vs-native pairs (testkit/sr/train5.py); regenerate with tools/sr/gen_v5_weights.py.
+#include "metalfx_v5_weights.inc"
+
 NSString *const kDxmFastCnnSource = @R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -428,12 +432,105 @@ kernel void dxm_clean_sr_v3_reuse(texture2d<half,  access::sample> src        [[
   }
   dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res, P), gid2);
 }
+
+// DXM-SR v5: v4 landing + a learned sep8 luma CNN residual (trained on MetalFX vs native frames).
+struct DxmV5W {
+  half4 c1[9][2]; half4 c1b[2];
+  half4 d2[9][2]; half4 d2b[2];
+  half4 p2[8][2]; half4 p2b[2];
+  half4 d3[9][2]; half4 d3b[2];
+  half4 p3[8][2]; half4 p3b[2];
+  half4 hw[2];    half  hb; half pad[3];
+};
+
+static inline void v5_pw(half4 xl, half4 xh, constant half4 (*p)[2], constant half4 *b, thread half4 &ol, thread half4 &oh) {
+  ol = lrelu4(b[0] + half4(dot(xl, p[0][0]) + dot(xh, p[0][1]), dot(xl, p[1][0]) + dot(xh, p[1][1]),
+                           dot(xl, p[2][0]) + dot(xh, p[2][1]), dot(xl, p[3][0]) + dot(xh, p[3][1])));
+  oh = lrelu4(b[1] + half4(dot(xl, p[4][0]) + dot(xh, p[4][1]), dot(xl, p[5][0]) + dot(xh, p[5][1]),
+                           dot(xl, p[6][0]) + dot(xh, p[6][1]), dot(xl, p[7][0]) + dot(xh, p[7][1])));
+}
+
+kernel void dxm_clean_sr_v5(texture2d<half, access::sample> src [[texture(0)]],
+                            texture2d<half, access::write>  dst [[texture(1)]],
+                            constant DxmV5W &V                  [[buffer(0)]],
+                            constant DxmCnnParams &P            [[buffer(1)]],
+                            uint2 tid2 [[thread_position_in_threadgroup]],
+                            uint2 gid2 [[thread_position_in_grid]],
+                            uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half y_tile[22 * 22];
+  threadgroup half y_tent[20 * 20];
+  threadgroup half4 f1_lo[20 * 20], f1_hi[20 * 20];
+  threadgroup half4 f2_lo[18 * 18], f2_hi[18 * 18];
+
+  const int w = (int)src.get_width();
+  const int h = (int)src.get_height();
+  const int base_x = (int)(tg2.x * 16u) - 3;
+  const int base_y = (int)(tg2.y * 16u) - 3;
+  const uint flat = tid2.y * 16u + tid2.x;
+
+  for (uint idx = flat; idx < 484u; idx += 256u) {
+    int ly = (int)(idx / 22u), lx = (int)(idx % 22u);
+    int gx = clamp(base_x + lx, 0, w - 1);
+    int gy = clamp(base_y + ly, 0, h - 1);
+    y_tile[idx] = (half)rgb_to_mulaw_f(float3(src.read(uint2(gx, gy)).rgb));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Layer 1 (3x3, 1 -> 8) on 20x20, and the v4 landing's tent on the same grid
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    uint ty = idx / 20u, tx = idx % 20u;
+    uint r = ty * 22u + tx;
+    half t[9] = {y_tile[r], y_tile[r + 1u], y_tile[r + 2u], y_tile[r + 22u], y_tile[r + 23u], y_tile[r + 24u],
+                 y_tile[r + 44u], y_tile[r + 45u], y_tile[r + 46u]};
+    y_tent[idx] = ((t[0] + 2.0h * t[1] + t[2]) + 2.0h * (t[3] + 2.0h * t[4] + t[5]) + (t[6] + 2.0h * t[7] + t[8])) * 0.0625h;
+    half4 sl = V.c1b[0], sh = V.c1b[1];
+    for (uint k = 0; k < 9u; k++) { sl = fma(half4(t[k]), V.c1[k][0], sl); sh = fma(half4(t[k]), V.c1[k][1], sh); }
+    f1_lo[idx] = lrelu4(sl); f1_hi[idx] = lrelu4(sh);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Layer 2 (depthwise 3x3 + pointwise 8x8) on 18x18
+  for (uint idx = flat; idx < 324u; idx += 256u) {
+    uint my = idx / 18u, mx = idx % 18u;
+    uint r = my * 20u + mx;
+    half4 dl = V.d2b[0], dh = V.d2b[1];
+    for (uint ky = 0; ky < 3u; ky++) for (uint kx = 0; kx < 3u; kx++) {
+      uint q = r + ky * 20u + kx, k = ky * 3u + kx;
+      dl = fma(f1_lo[q], V.d2[k][0], dl); dh = fma(f1_hi[q], V.d2[k][1], dh);
+    }
+    half4 ol, oh; v5_pw(dl, dh, V.p2, V.p2b, ol, oh);
+    f2_lo[idx] = ol; f2_hi[idx] = oh;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if ((int)gid2.x >= w || (int)gid2.y >= h) return;
+
+  // Layer 3 (depthwise 3x3 + pointwise 8x8) + head (8 -> 1) in registers
+  uint r = tid2.y * 18u + tid2.x;
+  half4 dl = V.d3b[0], dh = V.d3b[1];
+  for (uint ky = 0; ky < 3u; ky++) for (uint kx = 0; kx < 3u; kx++) {
+    uint q = r + ky * 18u + kx, k = ky * 3u + kx;
+    dl = fma(f2_lo[q], V.d3[k][0], dl); dh = fma(f2_hi[q], V.d3[k][1], dh);
+  }
+  half4 ol, oh; v5_pw(dl, dh, V.p3, V.p3b, ol, oh);
+  float dv = (float)(V.hb + dot(ol, V.hw[0]) + dot(oh, V.hw[1])) * P.strength;
+
+  half4 base = apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, 0.0f, P);
+  float3 rgb = max(float3(base.rgb), 0.0f);
+  float y4 = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
+  float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f);
+  float yn = (fast::exp2(max(vn, 0.0f) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+  float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
+  dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);
+}
 )";
 
 struct DxmCnnState {
   id<MTLComputePipelineState> pso;
   id<MTLComputePipelineState> pso_reuse;
   id<MTLComputePipelineState> pso_v4;
+  id<MTLComputePipelineState> pso_v5;
+  id<MTLBuffer> weights_v5;
   id<MTLBuffer> weights;
   struct Scratch {
     MTLPixelFormat fmt;
@@ -477,6 +574,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     st->pso = make_pso(@"dxm_clean_sr_v3");
     st->pso_reuse = make_pso(@"dxm_clean_sr_v3_reuse");
     st->pso_v4 = make_pso(@"dxm_clean_sr_v4");
+    st->pso_v5 = make_pso(@"dxm_clean_sr_v5");
     if (!st->pso || !st->pso_v4) {
       BERR("DXM-CleanSR-v3 PSO compile failed: %s", err.localizedDescription.UTF8String);
       by_dev[d] = st;
@@ -486,6 +584,10 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
                                       length:sizeof(kDxmCleanV3WeightsBits)
                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     d->add(st->weights);
+    st->weights_v5 = [d->mtl newBufferWithBytes:kDxmV5WeightsBits
+                                         length:sizeof(kDxmV5WeightsBits)
+                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    d->add(st->weights_v5);
     by_dev[d] = st;
     BLOG("DXM-CleanSR-v3 neural super-resolution + temporal-reuse pipeline ready (%zu B weights)",
          sizeof(kDxmCleanV3WeightsBits));

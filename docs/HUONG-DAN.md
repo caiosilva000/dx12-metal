@@ -99,6 +99,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Game Unreal: làm nét sau upscale. Mặc định 0 khi có DXM-SR (DXM-SR đã làm nét), 0.5 khi tắt DXM-SR |
+| `-dxm-no-nn` | Tắt mạng CNN tự huấn luyện (v5), chỉ giữ v4 (nhanh hơn ~2–3 %, kém nét hơn) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | Tắt DXM-SR (lớp làm nét sau MetalFX) / chỉnh độ nét của nó (mặc định 1.0) |
 | `-dxm-metalfx-fg` | Frame gen bằng MetalFX thay cho frame gen FSR của AMD (mặc định là của AMD, sạch hơn) |
 | `-dxm-vendor-amd` | Báo GPU AMD. Mặc định đã bật với game có frame gen FSR (như Expedition 33); tên hồ sơ cài đặt được đổi theo nên cài đặt không bị reset |

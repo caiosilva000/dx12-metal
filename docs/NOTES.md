@@ -3373,3 +3373,27 @@ New default `dxm_clean_sr_v4`: tile + tent, landing only, `CRISP=1.0`, clamp ±0
 E33 greenhouse, one session, live A/B 25 s each, Sharpen 0: off 35.0 / 34.7, v4 34.5 / 34.5, v3 (CNN 0.8, crisp 0.24,
 edge AA 1, new clamp) 33.9. 0 GPU errors. Crops (`docs/img/cmp_sr_v4_*.jpg`): v4 crisper than off without halos;
 the v3 CNN looks crunchy with jagged edges. Caveat: offline pairs are static LDR; watch for shimmer in motion.
+
+## 2026-12-02: DXM-SR v5, our own trained CNN (default)
+
+Data: 121 native-resolution E33 frames from a new capture (`tools/sr/capture.sh`, QM=0, DXM-SR off, turns and walks),
+each made into MetalFX pairs at 58.8 % with 32 and 8 accumulated Halton frames (`mkpairs.sh`, point-sampled, jitter
+sign −1). v4 outputs dumped as fp16 (`cleansr_eval` `DUMPDIR`) and used as the base. `train5.py`: MLX, residual dv on the
+v4 output's mu-law luma, loss MSE in sRGB vs native, 32×64² crops, Adam 2e-3 cosine, 6000 steps (~3 min).
+Validation: the earlier capture session (pairsN, 41 frames), never trained on.
+
+| model (MAC/px) | held-out ΔPSNR vs v4 |
+|---|---|
+| sep8, head zero-init | +0.005 (no gradient into the body: zero head; fixed with 0.05× init) |
+| full8 (~1400) | +3.86 (trained on pairsN split, optimistic) |
+| sep8 (~430) | +3.92 (same split) |
+| sep16 | +4.22 (same split) |
+| full16 (~5000) | +4.14 (same split) |
+| **sep8 on the new capture → pairsN** | **+3.04** (shader: 37.79 dB vs MetalFX 31.73, v4 34.67) |
+
+A global affine fit in mu-law gains +0.005 dB, so the gain is spatial detail, not a brightness bias. On 4-frame
+(unconverged) pairs v5 is still above v4 (+0.99 vs +0.65 over MetalFX). The Metal kernel matches MLX to 0.02 dB.
+E33 live A/B (25 s each, heat drift during the run): off 34.8/32.5, v4 34.1/34.5, v5 33.6/32.7, 0 GPU errors.
+Crops: v5 clearly resolves the railing pattern, rock texture and far boats with no halos.
+Next: cheaper kernel (1.78 ms offline vs 0.81 for v4; threadgroup memory 13 KB), temporal-stability loss, data from
+more scenes and Lies of P.

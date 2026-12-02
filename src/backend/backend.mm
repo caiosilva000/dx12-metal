@@ -2022,9 +2022,12 @@ private:
     const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
     float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.0);
     float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 1.0);
+    // D3D12MTL_MFX_NN (live, default 1; 0 = v4): v5's learned luma residual strength on top of the v4 landing
+    float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
     if (in_w >= output.width && in_h >= output.height) { // gentle on 1.0x DLAA
       cnn_strength *= 0.35f;
       sr_crisp *= 0.35f;
+      sr_nn *= 0.35f;
     }
     DxmCnnState::Scratch *cnn_sc = nullptr;
     id<MTL4ArgumentTable> cnn_args = nil;
@@ -2066,6 +2069,7 @@ private:
       const bool exp_jump = cnn_sc->prev_pre_exp > 0.0f &&
                             std::fabs(std::log2(std::max(cur_pre_exp, 1e-6f) / std::max(cnn_sc->prev_pre_exp, 1e-6f))) > 0.25f;
       const bool use_cnn = cnn_strength > 0.0f;
+      const bool use_v5 = !use_cnn && sr_nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
       const bool reuse = use_cnn && cadence_on && cnn->pso_reuse && !sc.reset && !exp_jump &&
                          cnn_sc->delta_valid && !cnn_sc->prev_reused && (sc.jitterOffsetX < -1e-5f);
       cnn_sc->prev_pre_exp = cur_pre_exp;
@@ -2074,7 +2078,7 @@ private:
       uint64_t p_va = up_.alloc(sizeof(DxmCnnParams), 16, (void **)&pp);
       const NSUInteger mv_w = std::min<NSUInteger>(key.dmv ? output.width : in_w, motion.width);
       const NSUInteger mv_h = std::min<NSUInteger>(key.dmv ? output.height : in_h, motion.height);
-      pp->strength = cnn_strength;
+      pp->strength = use_v5 ? sr_nn : cnn_strength;
       pp->mv_to_out_x = key.dmv ? sc.motionVectorScaleX : (sc.motionVectorScaleX * (float)output.width / (float)std::max<NSUInteger>(in_w, 1));
       pp->mv_to_out_y = key.dmv ? sc.motionVectorScaleY : (sc.motionVectorScaleY * (float)output.height / (float)std::max<NSUInteger>(in_h, 1));
       pp->mv_w = (uint32_t)mv_w;
@@ -2091,12 +2095,12 @@ private:
       id<MTL4ComputeCommandEncoder> after = [cb_ computeCommandEncoder];
       [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
       [after waitForFence:fence beforeEncoderStages:MTLStageDispatch];
-      [after setComputePipelineState:!use_cnn ? cnn->pso_v4 : reuse ? cnn->pso_reuse : cnn->pso];
+      [after setComputePipelineState:use_v5 ? cnn->pso_v5 : !use_cnn ? cnn->pso_v4 : reuse ? cnn->pso_reuse : cnn->pso];
       [cnn_args setTexture:cnn_sc->mfx_out.gpuResourceID atIndex:0];
       [cnn_args setTexture:dst_tex.gpuResourceID atIndex:1];
       [cnn_args setTexture:cnn_sc->cnn_delta.gpuResourceID atIndex:2];
       if (reuse) [cnn_args setTexture:motion.gpuResourceID atIndex:3];
-      [cnn_args setAddress:cnn->weights.gpuAddress atIndex:0];
+      [cnn_args setAddress:use_v5 ? cnn->weights_v5.gpuAddress : cnn->weights.gpuAddress atIndex:0];
       [cnn_args setAddress:p_va atIndex:1];
       [after setArgumentTable:cnn_args];
       [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
@@ -2118,7 +2122,7 @@ private:
         cnn_sc->delta_valid = true;
         cnn_sc->prev_reused = false;
       }
-      if (tsprof_) ts_mark(!use_cnn ? "DXM-CleanSR-v4" : reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
+      if (tsprof_) ts_mark(use_v5 ? "DXM-SR-v5" : !use_cnn ? "DXM-CleanSR-v4" : reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
       sum_->encoders++;
     }
     note_hdr_scene_format(color.pixelFormat == MTLPixelFormatRGBA16Float);
