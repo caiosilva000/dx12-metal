@@ -254,6 +254,32 @@ int main() {
     HR(marks->Map(0, nullptr, (void **)&m));
     CHECK(m[1] == 0xcafef00du && m[3] == 0xdeadbeefu, "WriteBufferImmediate: %08x %08x", m[1], m[3]);
     marks->Unmap(0, nullptr);
+    // Markers around a copy (written inside the copy's open compute encoder) and the copy itself
+    {
+      D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD};
+      ID3D12Resource *src = nullptr;
+      HR(dev->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &wd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&src));
+      uint32_t *s = nullptr;
+      HR(src->Map(0, nullptr, (void **)&s));
+      for (int i = 0; i < 64; i++) s[i] = 0x100 + i;
+      src->Unmap(0, nullptr);
+      HR(alloc->Reset());
+      HR(list->Reset(alloc, nullptr));
+      D3D12_WRITEBUFFERIMMEDIATE_PARAMETER a[1] = {{va + 20, 0xa1u}}, b[2] = {{va + 24, 0xb2u}, {va + 28, 0xb3u}};
+      l2->WriteBufferImmediate(1, a, nullptr);
+      list->CopyBufferRegion(marks, 128, src, 0, 64);
+      l2->WriteBufferImmediate(2, b, nullptr);
+      HR(list->Close());
+      queue->ExecuteCommandLists(1, lists);
+      HR(queue->Signal(fence, 3));
+      HR(fence->SetEventOnCompletion(3, nullptr));
+      HR(marks->Map(0, nullptr, (void **)&m));
+      CHECK(m[5] == 0xa1u && m[6] == 0xb2u && m[7] == 0xb3u && m[32] == 0x100 && m[47] == 0x10f,
+            "WriteBufferImmediate around a copy: %x %x %x, copy %x %x", m[5], m[6], m[7], m[32], m[47]);
+      marks->Unmap(0, nullptr);
+      src->Release();
+    }
     l2->Release();
     marks->Release();
   }

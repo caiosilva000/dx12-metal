@@ -71,7 +71,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h $(B)/shaders/stencilread_cs.h $(B)/shaders/vsread_vs.h $(B)/shaders/vsread_ps.h $(B)/shaders/nullread_cs.h $(B)/shaders/oob_cs.h \
                   $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h $(B)/shaders/atomic64_cs66.h $(B)/shaders/waveappend_cs66.h $(B)/shaders/listinc_cs.h $(B)/shaders/append_cs.h $(B)/shaders/bindless_cs66.h \
                   $(B)/shaders/missinginput_vs.h $(B)/shaders/missinginput_ps.h $(B)/shaders/fullscreen_vs.h $(B)/shaders/fullscreen_ps.h $(B)/shaders/atomic64ps_vs.h $(B)/shaders/atomic64ps_ps66.h $(B)/shaders/native16_cs16.h \
-                  $(B)/shaders/latevertex_cs.h $(B)/shaders/latevertex_vs.h $(B)/shaders/latevertex_ps.h
+                  $(B)/shaders/latevertex_cs.h $(B)/shaders/latevertex_vs.h $(B)/shaders/latevertex_ps.h $(B)/shaders/tilecount_cs.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
 $(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
@@ -103,6 +103,7 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m2_mesh
 	MTL_DEBUG_LAYER=1 $(B)/m3_compat
 	MTL_DEBUG_LAYER=1 $(B)/m3_indirect
+	MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_indirect
 	MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
 	FORMATS_FIRST=3 MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
 	MTL_DEBUG_LAYER=1 $(B)/m3_null

@@ -11,6 +11,7 @@
 #include "../common/formats.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <mutex>
@@ -198,12 +199,17 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     if (peek_enabled()) dbg_note_srv(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl0, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
     if (trace_enabled()) {
       char info[200];
-      snprintf(info, sizeof(info), "texture %p %llux%ux%u dim %u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u@%u view dim %u type %u slices %u@%u",
-               (void *)r, (unsigned long long)rd.Width, rd.Height, rd.DepthOrArraySize, rd.Dimension, rd.Format,
+      snprintf(info, sizeof(info), "texture %p h%#llx %llux%ux%u dim %u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u@%u view dim %u type %u slices %u@%u",
+               (void *)r, (unsigned long long)r->handle(), (unsigned long long)rd.Width, rd.Height, rd.DepthOrArraySize, rd.Dimension, rd.Format,
                desc ? desc->Format : 0, fmt, desc ? desc->Shader4ComponentMapping : 0, nlvl, lvl0,
                desc ? desc->ViewDimension : 0, type, nsl, sl0);
       dbg_note_texture(id, info);
     }
+  } else {
+    static std::atomic<int> logged{0};
+    if (logged++ < 20)
+      D3D12MTL_ERR("SRV left null: no view of texture %p (%llux%u dim %u fmt %u, view fmt %u type %u mips %u@%u slices %u@%u)",
+                   (void *)r, (unsigned long long)rd.Width, rd.Height, rd.Dimension, rd.Format, fmt, type, nlvl, lvl0, nsl, sl0);
   }
 }
 
@@ -237,6 +243,12 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     }
     UavInfo u;
     bool typed = !desc->Buffer.StructureByteStride && !(desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW);
+    static const bool log_ei = getenv_any("D3D12MTL_LOG_EI") != nullptr;
+    static std::atomic<int> logged{0};
+    if (log_ei && logged++ < 3000)
+      D3D12MTL_ERR("buffer UAV of %p (%llu B): fmt %u first %llu num %u stride %u flags %u counter %p", (void *)r,
+                   (unsigned long long)r->desc().Width, desc->Format, (unsigned long long)desc->Buffer.FirstElement,
+                   desc->Buffer.NumElements, desc->Buffer.StructureByteStride, desc->Buffer.Flags, (void *)counter);
     uint32_t elem = desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride
                     : typed ? format_info(desc->Format).bytes : 4;
     u.format = typed ? desc->Format : DXGI_FORMAT_UNKNOWN;
@@ -279,6 +291,13 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     if (r->atomic_buffer_va()) {
       d->gpu_va = r->atomic_buffer_va();
       d->metadata = r->atomic_buffer_size() & 0xffffffffull;
+    }
+    if (trace_enabled()) {
+      const auto &rd = r->desc();
+      char info[200];
+      snprintf(info, sizeof(info), "UAV of texture %p (handle %#llx) %llux%u res fmt %u view fmt %u level %u", (void *)r,
+               (unsigned long long)r->handle(), (unsigned long long)rd.Width, rd.Height, rd.Format, fmt, lvl);
+      dbg_note_texture(id, info);
     }
     if (peek_enabled()) dbg_note_uav(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
   }

@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <set>
+#include <string>
 #include <cstring>
 
 namespace d3d12mtl {
@@ -69,6 +72,7 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
   if (p->is_compute()) {
     emit<d3dmtl_cmd_set_compute_pso>(D3DMTL_CMD_SET_COMPUTE_PSO)->pso = p->handle();
     traced_cs_ = p->traced() ? p : nullptr;
+    cur_cs_ = p;
     peek_inputs_ = false;
     if (const char *only = peek_enabled() ? getenv_any("D3D12MTL_PEEK_ONLY") : nullptr) {
       for (const char *q = only; *q;) {
@@ -83,6 +87,7 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
   }
   p->fill(emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO));
   traced_pso_ = p->traced() ? p : nullptr;
+  cur_pso_ = p;
   skip_draws_ = p->skipped();
 }
 
@@ -140,6 +145,15 @@ void CommandList::trace_args(RootState &st, const char *what, PipelineState *pso
           if (const float *bf = e[0] ? (const float *)dbg_cpu(e[0], 64) : nullptr)
             D3D12MTL_ERR("trace:       buffer: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", bf[0], bf[1], bf[2],
                          bf[3], bf[4], bf[5], bf[6], bf[7], bf[8], bf[9], bf[10], bf[11], bf[12], bf[13], bf[14], bf[15]);
+          if (const char *rows = getenv_any("D3D12MTL_TRACE_ROWS"); rows && e[0])
+            for (const char *q = rows; *q;) {
+              int r = atoi(q);
+              if (const uint32_t *pr = (const uint32_t *)dbg_cpu(e[0] + r * 16, 16))
+                D3D12MTL_ERR("trace:       c%d = %g %g %g %g | %u %u %u %u", r, ((const float *)pr)[0], ((const float *)pr)[1],
+                             ((const float *)pr)[2], ((const float *)pr)[3], pr[0], pr[1], pr[2], pr[3]);
+              while (*q && *q != ',') q++;
+              if (*q) q++;
+            }
         }
       }
     } else {
@@ -235,6 +249,39 @@ void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
   c->z = z;
   if (peek_enabled()) peek_outputs();
   if (traced_cs_) trace_args(cmp_, "dispatch", traced_cs_);
+  trace_uses(cmp_, "dispatch", cur_cs_);
+}
+
+// D3D12MTL_TRACE_TEX=<substring> (with D3D12MTL_TRACE_PS set so descriptors are noted): logs, once
+// per pipeline and texture, every draw/dispatch whose descriptor tables hold a texture whose
+// description contains the substring (e.g. "1728x1117 res fmt 27"); render targets are logged by
+// D3D12MTL_LOG_TEXTURES.
+void CommandList::trace_uses(RootState &st, const char *what, PipelineState *pso) {
+  static const char *want = getenv_any("D3D12MTL_TRACE_TEX");
+  if (!want || !st.sig) return;
+  static std::mutex m;
+  static std::set<std::string> &seen = *new std::set<std::string>;
+  RootSignature *rs = st.sig;
+  for (UINT i = 0; i < rs->num_params(); i++) {
+    if (rs->param_type(i) != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
+    uint64_t v = 0;
+    uint32_t off = rs->param_offset(i);
+    if (off + 8 > st.bytes.size()) continue;
+    memcpy(&v, st.bytes.data() + off, 8);
+    const uint8_t *p = nullptr;
+    int n = 64;
+    for (; n > 0 && !(p = dbg_cpu(v, (uint64_t)n * 24)); n /= 2) {}
+    for (int k = 0; p && k < n; k++) {
+      const uint64_t *e = (const uint64_t *)(p + k * 24);
+      if (!e[1]) continue;
+      std::string info = dbg_texture(e[1]);
+      if (info.empty() || info.find(want) == std::string::npos) continue;
+      char key[400];
+      snprintf(key, sizeof(key), "%s %s %p param %u [%d] %s", what, pso ? pso->trace_hash() : "-", (void *)pso, i, k, info.c_str());
+      std::lock_guard<std::mutex> g(m);
+      if (seen.insert(key).second) D3D12MTL_ERR("uses: %s (%s, list %p)", key, pso ? pso->ps_name().c_str() : "-", (void *)this);
+    }
+  }
 }
 
 // D3D12MTL_PEEK_DIR: after a dispatch, ask the backend to copy every texture UAV in the bound
@@ -267,6 +314,16 @@ void CommandList::peek_tables(RootState &st, bool compute) {
       DbgUav u;
       // inputs too for the pipeline named by D3D12MTL_TRACE_PS
       if (!e[1] || !(dbg_uav(e[1], &u) || ((!compute || traced_cs_ || peek_inputs_) && dbg_srv(e[1], &u)))) continue;
+      // D3D12MTL_PEEK_TEX=<substring>: only textures whose description (D3D12MTL_TRACE_PS notes) contains it
+      // ('_' stands for a space).
+      static const std::string only_tex = [] {
+        std::string v = getenv_any("D3D12MTL_PEEK_TEX") ? getenv_any("D3D12MTL_PEEK_TEX") : "";
+        std::replace(v.begin(), v.end(), '_', ' ');
+        return v;
+      }();
+      if (!only_tex.empty() && dbg_texture(e[1]).find(only_tex) == std::string::npos) continue;
+      if (!only_tex.empty() && compute && cur_cs_ && cur_cs_->trace_count++ < 2)
+        D3D12MTL_ERR("peek: dispatch %s (%s) binds %s", cur_cs_->trace_hash(), cur_cs_->ps_name().c_str(), dbg_texture(e[1]).c_str());
       bool dup = false;
       for (int j = 0; j < nseen; j++) dup |= seen[j] == e[1];
       if (dup || nseen >= 16) continue;
@@ -325,6 +382,15 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
     auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
     c->rt[i] = {d->texture, d->level, d->slice, d->layers, 0};
     bound_[num_bound_++] = d->resource;
+    static const bool log_rt = getenv_any("D3D12MTL_LOG_TEXTURES") != nullptr;
+    if (log_rt && d->resource) {
+      static std::mutex m;
+      static std::set<uint64_t> &seen = *new std::set<uint64_t>;
+      std::lock_guard<std::mutex> g(m);
+      if (seen.insert(d->resource).second)
+        D3D12MTL_ERR("render target %u: handle %#llx view fmt %u (list %p)", i, (unsigned long long)d->resource, d->mtl_format,
+                     (void *)this);
+    }
   }
   if (dsv) {
     auto *d = reinterpret_cast<const RtvDescriptor *>(dsv->ptr);
@@ -354,6 +420,7 @@ void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT inst
                                                          UINT start_instance) {
   if (skip_draws_) return;
   if (traced_pso_) trace_draw();
+  trace_uses(gfx_, "draw", cur_pso_);
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw_indexed>(D3DMTL_CMD_DRAW_INDEXED);
   c->primitive = primitive_;
@@ -434,6 +501,11 @@ void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_P
 void STDMETHODCALLTYPE CommandList::WriteBufferImmediate(UINT n, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params,
                                                          const D3D12_WRITEBUFFERIMMEDIATE_MODE *) {
   if (!n || !params) return;
+  static const bool log_ei = getenv_any("D3D12MTL_LOG_EI") != nullptr;
+  static std::atomic<int> wi_logged{0};
+  if (log_ei && wi_logged < 2000)
+    for (UINT i = 0; i < n; i++, wi_logged++)
+      D3D12MTL_ERR("write immediate %#llx = %u (list %p)", (unsigned long long)params[i].Dest, params[i].Value, (void *)this);
   auto *c = emit<d3dmtl_cmd_write_immediate>(D3DMTL_CMD_WRITE_IMMEDIATE, sizeof(d3dmtl_write_immediate) * n);
   c->count = n;
   auto *w = reinterpret_cast<d3dmtl_write_immediate *>(c + 1);
@@ -475,11 +547,25 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
   memcpy(c->patches, s->patches, sizeof(c->patches));
   c->args_va = args->GetGPUVirtualAddress() + args_offset;
   c->count_va = count ? count->GetGPUVirtualAddress() + count_offset : 0;
+  if (dispatch && peek_enabled()) peek_outputs();
+  static const bool log_ei = getenv_any("D3D12MTL_LOG_EI") != nullptr;
+  if (log_ei) {
+    static std::mutex m;
+    static std::set<std::string> &seen = *new std::set<std::string>;
+    char key[200];
+    snprintf(key, sizeof(key), "%s args %p+%llu (va %#llx) count %p+%llu max %u stride %u patches %u pso %s", dispatch ? "dispatch" : "draw",
+             (void *)args, (unsigned long long)args_offset, (unsigned long long)c->args_va, (void *)count, (unsigned long long)count_offset, max_count, s->stride,
+             s->num_patches, dispatch && cur_cs_ ? cur_cs_->ps_name().c_str() : "-");
+    std::lock_guard<std::mutex> g(m);
+    if (seen.insert(key).second) D3D12MTL_ERR("EI: %s", key);
+  }
+  trace_uses(dispatch ? cmp_ : gfx_, dispatch ? "indirect dispatch" : "indirect draw", dispatch ? cur_cs_ : cur_pso_);
 }
 
 void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances, UINT start_vertex, UINT start_instance) {
   if (skip_draws_) return;
   if (traced_pso_) trace_draw();
+  trace_uses(gfx_, "draw", cur_pso_);
   flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);
   c->primitive = primitive_;
@@ -574,6 +660,11 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
 
 void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT64 dst_off, ID3D12Resource *pSrc,
                                                      UINT64 src_off, UINT64 bytes) {
+  static const bool log_ei = getenv_any("D3D12MTL_LOG_EI") != nullptr;
+  static std::atomic<int> cb_logged{0};
+  if (log_ei && bytes <= 4096 && cb_logged++ < 2000)
+    D3D12MTL_ERR("copy buffer %p+%llu <- %p+%llu, %llu B (list %p)", (void *)pDst, (unsigned long long)dst_off, (void *)pSrc,
+                 (unsigned long long)src_off, (unsigned long long)bytes, (void *)this);
   auto *c = emit<d3dmtl_cmd_copy_buffer>(D3DMTL_CMD_COPY_BUFFER);
   c->src = static_cast<Resource *>(pSrc)->handle();
   c->dst = static_cast<Resource *>(pDst)->handle();
@@ -958,6 +1049,10 @@ void CommandList::clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res
 void STDMETHODCALLTYPE CommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                                                  ID3D12Resource *res, const UINT values[4], UINT,
                                                                  const D3D12_RECT *) {
+  static const bool log_ei = getenv_any("D3D12MTL_LOG_EI") != nullptr;
+  static std::atomic<int> cu_logged{0};
+  if (log_ei && res && static_cast<Resource *>(res)->is_buffer() && cu_logged++ < 2000)
+    D3D12MTL_ERR("clear UAV uint of buffer %p: %u %u %u %u (list %p)", (void *)res, values[0], values[1], values[2], values[3], (void *)this);
   clear_uav(cpu, res, values, false); // rects: the whole view is cleared
 }
 

@@ -4,8 +4,12 @@
 //  Right half: no count buffer -> all three -> blue.
 //  Dispatch: signature {DISPATCH} with a count buffer of 1, the M2 compute shader -> its results,
 //  after an empty indirect dispatch under other root constants (one batched pre-pass for both).
+//  Tile counts: a shader resets dispatch arguments through a typed RWBuffer<uint> view of the
+//  argument buffer and counts tiles into them with InterlockedAdd, and two indirect dispatches
+//  run one group per counted tile (Cyberpunk 2077's post-process tiles; its frame was black).
 #include "test_common.hpp"
 #include "compute_cs.h"
+#include "tilecount_cs.h"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
 
@@ -191,6 +195,81 @@ int main() {
     if (out[i] != i * 3 + 1) bad++;
   CHECK(bad == 0, "indirect dispatch with a count buffer: output[i] = i*3+1 (out[10]=%u, %u wrong)", out[10], bad);
   readback->Unmap(0, nullptr);
+
+  // ---- tile counts through a typed UAV of the argument buffer, then two indirect dispatches ----
+  {
+    D3D12_DESCRIPTOR_RANGE tr = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0};
+    D3D12_ROOT_PARAMETER tp[2] = {};
+    tp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    tp[0].Constants.Num32BitValues = 2;
+    tp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    tp[1].DescriptorTable = {1, &tr};
+    ID3D12RootSignature *troot = make_root_signature(g.dev, {2, tp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC tcd = {};
+    tcd.pRootSignature = troot;
+    tcd.CS = {tilecount_cs, tilecount_cs_len};
+    ID3D12PipelineState *tpso = nullptr;
+    HR(g.dev->CreateComputePipelineState(&tcd, __uuidof(ID3D12PipelineState), (void **)&tpso));
+    ID3D12Resource *targs = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 24, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *tout = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 1024, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *trb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 2048, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_DESCRIPTOR_HEAP_DESC thd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap *theap = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&thd, __uuidof(ID3D12DescriptorHeap), (void **)&theap));
+    D3D12_CPU_DESCRIPTOR_HANDLE th = cpu_start(theap);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC tu = {};
+    tu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    tu.Format = DXGI_FORMAT_R32_UINT;
+    tu.Buffer.NumElements = 6;
+    g.dev->CreateUnorderedAccessView(targs, nullptr, &tu, th);
+    tu.Format = DXGI_FORMAT_UNKNOWN;
+    tu.Buffer.NumElements = 256;
+    tu.Buffer.StructureByteStride = 4;
+    th.ptr += g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g.dev->CreateUnorderedAccessView(tout, nullptr, &tu, th);
+    g.begin();
+    g.list->SetDescriptorHeaps(1, &theap);
+    g.list->SetPipelineState(tpso);
+    g.list->SetComputeRootSignature(troot);
+    g.list->SetComputeRootDescriptorTable(1, gpu_start(theap));
+    D3D12_RESOURCE_BARRIER ub = {};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    for (UINT mode = 0; mode < 2; mode++) {
+      const UINT k2[2] = {mode, 0};
+      g.list->SetComputeRoot32BitConstants(0, 2, k2, 0);
+      g.list->Dispatch(mode ? 3 : 1, 1, 1); // 192 threads: 100 in class A, 30 in class B
+      g.list->ResourceBarrier(1, &ub);
+    }
+    D3D12_RESOURCE_BARRIER ab = transition(targs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    g.list->ResourceBarrier(1, &ab);
+    const UINT ka[2] = {2, 0xa};
+    g.list->SetComputeRoot32BitConstants(0, 2, ka, 0);
+    g.list->ExecuteIndirect(csig, 1, targs, 0, nullptr, 0); // 100 groups -> out[0..99] = 0xa
+    g.list->ResourceBarrier(1, &ub);
+    const UINT kb[2] = {2, 0xb};
+    g.list->SetComputeRoot32BitConstants(0, 2, kb, 0);
+    g.list->ExecuteIndirect(csig, 1, targs, 12, nullptr, 0); // 30 groups -> out[0..29] = 0xb
+    D3D12_RESOURCE_BARRIER cb2[2] = {transition(targs, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                     transition(tout, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+    g.list->ResourceBarrier(2, cb2);
+    g.list->CopyBufferRegion(trb, 0, targs, 0, 24);
+    g.list->CopyBufferRegion(trb, 1024, tout, 0, 1024);
+    g.submit_and_wait();
+    uint8_t *m = nullptr;
+    HR(trb->Map(0, nullptr, (void **)&m));
+    const uint32_t *ta = reinterpret_cast<const uint32_t *>(m), *to = reinterpret_cast<const uint32_t *>(m + 1024);
+    CHECK(ta[0] == 100 && ta[1] == 1 && ta[2] == 1 && ta[3] == 30 && ta[4] == 1 && ta[5] == 1,
+          "tile counts by InterlockedAdd on a typed UAV of the argument buffer: {%u,%u,%u} {%u,%u,%u}, want {100,1,1} {30,1,1}",
+          ta[0], ta[1], ta[2], ta[3], ta[4], ta[5]);
+    UINT tbad = 0;
+    for (UINT i = 0; i < 100; i++) tbad += to[i] != (i < 30 ? 0xbu : 0xau);
+    CHECK(tbad == 0, "indirect dispatches over the counted tiles: out[0]=%x out[50]=%x (%u wrong)", to[0], to[50], tbad);
+    trb->Unmap(0, nullptr);
+    for (auto *o : {(IUnknown *)theap, (IUnknown *)trb, (IUnknown *)tout, (IUnknown *)targs, (IUnknown *)tpso, (IUnknown *)troot})
+      o->Release();
+  }
 
   for (auto *o : {(IUnknown *)heap, (IUnknown *)direct, (IUnknown *)output, (IUnknown *)input, (IUnknown *)csig,
                   (IUnknown *)cpso, (IUnknown *)croot, (IUnknown *)rtv_heap, (IUnknown *)readback, (IUnknown *)rt,

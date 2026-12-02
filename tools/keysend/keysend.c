@@ -1,6 +1,7 @@
 // keysend.exe: presses keys in a running Unreal game under the same Wine prefix (for testing
 // without a keyboard). Usage: keysend.exe enter down up left right esc space w a s d wait:MS hold:KEY:MS
 //   mouse:DX:DY[:STEPS]  relative mouse move in STEPS steps (camera turn)
+//   click:X:Y            left click at client pixel (X, Y)
 //   keysend.exe list     prints every top-level window (hidden dialogs, disabled owners)
 #include <windows.h>
 #include <stdio.h>
@@ -51,11 +52,31 @@ int main(int argc, char **argv) {
     return 0;
   }
   HWND w = FindWindowA("UnrealWindow", NULL);
-  if (!w) { printf("no UnrealWindow\n"); return 1; }
+  if (!w) w = FindWindowA("W2ViewportClass", NULL); // Cyberpunk 2077 (REDengine)
+  if (!w) { printf("no game window (UnrealWindow / W2ViewportClass)\n"); return 1; }
   SetForegroundWindow(w); SetActiveWindow(w); SetFocus(w);
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strncmp(a, "wait:", 5)) { Sleep(atoi(a + 5)); continue; }
+    if (!strncmp(a, "click:", 6)) {
+      POINT p = {0, 0};
+      sscanf(a + 6, "%ld:%ld", &p.x, &p.y);
+      ClientToScreen(w, &p);
+      SetForegroundWindow(w);
+      SetCursorPos(p.x - 4, p.y); Sleep(100);
+      INPUT in = {0};
+      in.type = INPUT_MOUSE;
+      for (int k = 0; k < 4; k++) { // real move events too: games that track raw deltas see the pointer arrive
+        in.mi.dx = 1; in.mi.dy = 0; in.mi.dwFlags = MOUSEEVENTF_MOVE; SendInput(1, &in, sizeof(in)); Sleep(30);
+      }
+      SetCursorPos(p.x, p.y); Sleep(250);
+      in.mi.dx = 0;
+      in.type = INPUT_MOUSE;
+      in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; SendInput(1, &in, sizeof(in)); Sleep(80);
+      in.mi.dwFlags = MOUSEEVENTF_LEFTUP; SendInput(1, &in, sizeof(in)); Sleep(150);
+      printf("click %ld %ld\n", p.x, p.y);
+      continue;
+    }
     if (!strncmp(a, "mouse:", 6)) {
       int dx = 0, dy = 0, steps = 20;
       sscanf(a + 6, "%d:%d:%d", &dx, &dy, &steps);

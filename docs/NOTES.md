@@ -3513,3 +3513,35 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   the real frames around the character's silhouette and foliage, no trails seen; network scale 0.8 vs 1 looks the same
   (turning: 27.4 vs 23.7 rendered fps). The blotchy jacket highlights while turning are in the real frames too
   (MetalFX in fast motion), not frame generation. 0 GPU errors.
+
+## 2026-12-03: Cyberpunk 2077 in game (black frame fixed, markers batched)
+- **Black frame:** every frame of Cyberpunk was black (menus and game). Its post-process tiling: a classifier CS
+  (`h:87e161f9ebf460e9`, 8×8 threads over a 108×70 R8 tile mask) counts tiles with `InterlockedAdd` into a 24-byte
+  `RWBuffer<uint>` (R32_UINT view, 6 elements), which two ExecuteIndirect tile shaders use as their dispatch
+  arguments; they write the final RGBA8 target. A typed view is a Metal texture buffer of width `16k + elem_off`
+  and the DXIL patch (`dxil_fix_typed_offsets`, only with libdxcompiler) adds `width & 15` to every index. A buffer
+  smaller than 16 elements got k = 0, width = 6: every index moved by 6, the counts went past the end, the indirect
+  dispatches were empty. Fix: every buffer gets a 256-byte tail (`kTypedViewTail`, room for the 15 extra elements of
+  a 16-byte format), so the view is always `16 + elem_off` wide; views that still do not fit are logged.
+  Test: `m3_indirect` "tile counts through a typed UAV of the argument buffer", now also run with
+  `D3D12MTL_DXCOMPILER_PATH` (without DXC the patch is off, and the test passed before the fix).
+  Ruled out on the way (cpbisect): sync-all, late vertex, sync PSO, no deferred clears, list merge, EI batching.
+- Debug switches added (all env-gated): `D3D12MTL_LOG_EI` (ExecuteIndirect args/count buffers, WriteBufferImmediate,
+  small CopyBufferRegion, buffer UAV clears), `D3D12MTL_TRACE_TEX=<substring>` (draws/dispatches binding a texture),
+  `D3D12MTL_LOG_TEXTURES` (render targets, creation/destruction), `D3D12MTL_PEEK_TEX` (peek only some textures,
+  `_` = space), `D3D12MTL_TRACE_ROWS` (constant buffer rows for `D3D12MTL_TRACE_PS`), `D3D12MTL_EI_STATS` dumps the
+  last 30 EI records per queue in the profile report.
+- **Markers:** Cyberpunk writes ~460 `WriteBufferImmediate` markers a frame (crash breadcrumbs). Each ended the open
+  encoder (splitting render passes) and made its own compute encoder. Now they are collected and written by one
+  `write_immediate` dispatch inside the open compute encoder, the next compute encoder, or at the end of the submit
+  (a render pass that continues into the next list keeps them pending). Bar of the first Streetkid scene, same view:
+  **19–20 → 30.5 fps** (FSR 2 Performance, Low, 1728×1117, not through the Steam tool); markers 465 encoders → 122
+  flushes a frame. `m3_compat` checks markers around a copy.
+- New Game: title → New Game → Regular Start → Normal → Streetkid → body → appearance → attributes → confirm reaches
+  the first scene and gameplay (`testkit/cpnew.sh`; with a save the first menu item is Continue). `keysend` now finds
+  Cyberpunk's window (`W2ViewportClass`) and has `click:X:Y` (client pixels; it also sends small relative moves, the
+  game's menus ignore a bare `SetCursorPos`).
+- Open: the bathroom mirror of the first scene shows no reflection (dark glass with streaks). `D3D12MTL_PEEK_DIR`
+  hung the game there (render thread stuck on a queue lock while the peeked frame was written; Cyberpunk's own
+  watchdog/error reporter is running) — use screenshots / traces instead for it.
+- Remaining encoders a frame in the bar: render passes ~140, clear RTV ~60, compute ~80. GPU ~85–89 % busy.

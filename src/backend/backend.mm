@@ -408,6 +408,13 @@ public:
     const bool keep = keep_compute && list_merge() &&
                       (kind_ == Kind::Compute || (kind_ == Kind::Render && render_list_merge() && !pass_uav_ && (gfx_.rts.num_rts || gfx_.rts.dsv.texture)));
     if (profile_on() && kind_ == Kind::Render && keep_compute) (keep ? g_render_kept : g_render_not_kept_uav)++;
+    // Markers still pending: written now unless a render pass goes on into the next list.
+    if (!wi_pending_.empty() && (!keep || kind_ != Kind::Render)) {
+      if (kind_ == Kind::Render) end_encoder();
+      compute();
+      flush_write_immediate();
+      if (keep) return;
+    }
     if (!keep) end_encoder();
   }
 
@@ -645,24 +652,14 @@ private:
       break;
     }
     case D3DMTL_CMD_WRITE_IMMEDIATE: {
+      // Markers (Cyberpunk 2077: ~460 a frame, for its crash reports). They no longer get an encoder
+      // each (and no longer split render passes): written inside the open compute encoder, else kept
+      // for the next compute encoder or the end of the submit.
       auto *c = reinterpret_cast<const d3dmtl_cmd_write_immediate *>(h);
       if (!c->count) break;
-      void *cpu;
-      uint64_t base = up_.alloc(sizeof(d3dmtl_write_immediate) * c->count + 16, 16, &cpu);
-      memcpy(cpu, c + 1, sizeof(d3dmtl_write_immediate) * c->count);
-      uint32_t *n = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(cpu) + sizeof(d3dmtl_write_immediate) * c->count);
-      *n = c->count;
-      flush_clears();
-      end_encoder();
-      id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
-      g_enc_site[0]++;
-      apply_pending_barrier(enc);
-      [enc setComputePipelineState:queue_->write_immediate];
-      [queue_->aux_args setAddress:base atIndex:0];
-      [queue_->aux_args setAddress:base + sizeof(d3dmtl_write_immediate) * c->count atIndex:1];
-      [enc setArgumentTable:queue_->aux_args];
-      [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-      [enc endEncoding];
+      const auto *w = reinterpret_cast<const d3dmtl_write_immediate *>(c + 1);
+      wi_pending_.insert(wi_pending_.end(), w, w + c->count);
+      if (kind_ == Kind::Compute) flush_write_immediate();
       break;
     }
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
@@ -1862,8 +1859,30 @@ private:
       apply_pending_barrier(compute_);
       [compute_ setArgumentTable:queue_->args];
       cmp_.pso_dirty = true; // pipeline state does not survive encoders
+      if (!wi_pending_.empty()) flush_write_immediate();
     }
     return compute_;
+  }
+
+  // Pending WriteBufferImmediate values, written by one thread of write_immediate in the open
+  // compute encoder (ordered after its queue barrier; markers need no more).
+  std::vector<d3dmtl_write_immediate> wi_pending_;
+  void flush_write_immediate() {
+    if (wi_pending_.empty() || kind_ != Kind::Compute) return;
+    const uint32_t n = (uint32_t)wi_pending_.size();
+    void *cpu;
+    const uint64_t base = up_.alloc(sizeof(d3dmtl_write_immediate) * n + 16, 16, &cpu);
+    memcpy(cpu, wi_pending_.data(), sizeof(d3dmtl_write_immediate) * n);
+    memcpy(static_cast<uint8_t *>(cpu) + sizeof(d3dmtl_write_immediate) * n, &n, 4);
+    wi_pending_.clear();
+    g_enc_site[0]++; // (counts flushes now, not encoders)
+    [compute_ setComputePipelineState:queue_->write_immediate];
+    [queue_->aux_args setAddress:base atIndex:0];
+    [queue_->aux_args setAddress:base + sizeof(d3dmtl_write_immediate) * n atIndex:1];
+    [compute_ setArgumentTable:queue_->aux_args];
+    [compute_ dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [compute_ setArgumentTable:queue_->args];
+    cmp_.pso_dirty = true;
   }
 
   void bind_heaps() {
@@ -3418,21 +3437,29 @@ uint32_t heap_create(d3dmtl_heap_create *a) {
   return D3DMTL_OK;
 }
 
+constexpr uint64_t kTypedViewTail = 256;
 uint32_t buffer_create(d3dmtl_buffer_create *a) {
   Device *d = dev(a->device);
   MTLResourceOptions opts = MTLResourceHazardTrackingModeUntracked |
       (a->storage == D3DMTL_STORAGE_SHARED ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate);
   id<MTLBuffer> b = nil;
   a->placed = 0;
+  // Typed buffer views are texture buffers whose width encodes the element offset (16 k + offset,
+  // see buffer_view_create): they need up to 15 elements (240 bytes) past the view's end. Without
+  // this tail, a view of a small buffer (Cyberpunk 2077's 24-byte RWBuffer<uint> of indirect
+  // dispatch arguments) had width 6, its shaders added 6 to every index, and all writes to it
+  // fell outside: no post-process tile ran and every frame was black.
+  const uint64_t padded = a->size + kTypedViewTail;
   if (a->heap) { // a placed resource: in the heap at its offset (its memory may alias other resources')
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
+    const uint64_t at = a->heap_offset + heap_pad(heap);
     if (heap.storageMode == ((opts & MTLResourceStorageModeShared) ? MTLStorageModeShared : MTLStorageModePrivate))
-      b = [heap newBufferWithLength:a->size options:opts offset:a->heap_offset + heap_pad(heap)];
+      b = [heap newBufferWithLength:(at + padded <= heap.size ? padded : a->size) options:opts offset:at];
     if (b) a->placed = 1;
     else placed_fallback("buffer", a->size, a->heap_offset, heap.size);
   }
   if (!b) {
-    b = [d->mtl newBufferWithLength:a->size options:opts];
+    b = [d->mtl newBufferWithLength:padded options:opts];
     if (!b) return D3DMTL_E_OUTOFMEMORY;
     d->add(b);
   }
@@ -3648,7 +3675,12 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
     NSUInteger k = ((NSUInteger)a->elements + 15) / 16;
     if (16 * k + elem_off > max_w) k = max_w >= elem_off ? (max_w - elem_off) / 16 : 0;
     if (k) width = 16 * k + elem_off;
-    else if (elem_off) BERR("typed buffer view: offset %u elements cannot be encoded (%u elements)", elem_off, a->elements);
+    else if (width & 15) { // the shaders would shift every index by (width & 15)
+      static std::atomic<int> n{0};
+      if (n++ < 10)
+        BERR("typed buffer view: %u elements at offset %u do not fit a 16 k + offset width in a %lu-byte buffer", a->elements,
+             elem_off, (unsigned long)buf.length);
+    }
   }
   MTLTextureDescriptor *td = [MTLTextureDescriptor
       textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->pixel_format
@@ -3739,6 +3771,16 @@ std::string pass_profile_report(double frames) {
     if (!es.empty()) BLOG("encoders a frame by site:%s", es.c_str());
   }
   if (const uint64_t u = g_ei_unhoisted.exchange(0)) BLOG("indirect draws with a pre-pass encoder of their own: %.1f a frame", u / std::max(1.0, frames));
+  // D3D12MTL_EI_STATS=1: the indirect workloads of the last few submits of every queue.
+  if (getenv("D3D12MTL_EI_STATS")) {
+    std::vector<Queue *> qs;
+    { std::lock_guard<std::mutex> g(g_sync_lock); qs = g_queues; }
+    for (Queue *q : qs) {
+      uint64_t done = q->timeline.signaledValue;
+      BLOG("indirect stats, queue %p (submits %llu..%llu):", (void *)q, (unsigned long long)(done > 30 ? done - 30 : 0), (unsigned long long)done);
+      dump_ei(q, done > 30 ? done - 30 : 0, done);
+    }
+  }
   std::lock_guard<std::mutex> g(g_pp_lock);
   if (g_pp.empty()) return "";
   std::vector<std::pair<double, std::string>> v;

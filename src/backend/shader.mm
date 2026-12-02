@@ -931,6 +931,11 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
   P->id = ++pso_counter;
   P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
   if (psName) snprintf(a->error, sizeof(a->error), "%s #%u", psName.UTF8String, P->id); // on success: the PS entry name
+  if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2) && a->ps) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t i = 0; i < a->ps_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->ps)[i]) * 1099511628211ull;
+    if (strtoull(want + 2, nullptr, 16) == h) BERR("trace: graphics PSO #%u root signature: %s", P->id, reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig)->text.c_str());
+  }
   else a->error[0] = 0;
   // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
   // matching pipelines (for disassembly with dxc -dumpbin).

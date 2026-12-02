@@ -455,6 +455,8 @@ private:
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
   class PipelineState *traced_pso_ = nullptr, *traced_cs_ = nullptr;
+  class PipelineState *cur_pso_ = nullptr, *cur_cs_ = nullptr; // D3D12MTL_TRACE_TEX
+  void trace_uses(RootState &st, const char *what, PipelineState *pso);
   bool peek_inputs_ = false;
   d3dmtl_handle bound_[D3DMTL_MAX_RTS + 1] = {}; // resources bound as render targets / depth (barrier hazards)
   UINT num_bound_ = 0; // D3D12MTL_PEEK_ONLY matches the compute pipeline: peek its SRVs too
@@ -504,6 +506,7 @@ public:
   bool traced() const { return traced_; }
   bool skipped() const { return skipped_; }
   const std::string &ps_name() const { return ps_name_; }
+  const char *trace_hash() const { return trace_hash_; }
   mutable int trace_count = 0;
   d3dmtl_handle handle() const { return handle_; }
   // The SET_PSO record for this pipeline, including encoder-side raster state.
@@ -520,6 +523,7 @@ private:
   uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
   bool traced_ = false;
   bool skipped_ = false;
+  char trace_hash_[24] = {};
   std::string ps_name_;
   float depth_bias_ = 0, depth_bias_slope_ = 0, depth_bias_clamp_ = 0;
 };

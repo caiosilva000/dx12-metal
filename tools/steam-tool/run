@@ -299,13 +299,23 @@ case $verb in
                 done
             fi
         fi
+        # The game's own executable when Steam starts something else and it is not Unreal: a launcher in
+        # the install folder (Cyberpunk 2077: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe). The
+        # game's binary folder is the one with AMD's FidelityFX DLLs; its largest .exe is the game.
+        game_exe=${ue_exe:-}
+        if [ -z "$game_exe" ] && [ "$mode" = dx12 ]; then
+            ffx_any=$(find "$exe_dir" -maxdepth 3 -name 'amd_fidelityfx_*_dx12.dll*' 2>/dev/null | head -1)
+            if [ -n "$ffx_any" ]; then
+                game_exe=$(ls -S "$(dirname "$ffx_any")"/*.exe 2>/dev/null | head -1)
+            fi
+        fi
         # Mouselook (patches/wine-winemac-mouselook-protium-0.6.1.patch, ported from Recall, Apache-2.0):
         # while a game hides and confines or re-centres the cursor, the Mac pointer is frozen and the
         # mouse's own motion (GCMouse, every report) reaches the game, without Wine warping the pointer
         # on the main thread. On by default for the game's executable (WINEMAC_MOUSELOOK lists exe
         # names); -dxm-no-mouselook turns it off. Only the patched winemac.so in our runtime reads it.
         if [ "${D3D12METAL_MOUSELOOK:-1}" = 1 ] && [ -z "${WINEMAC_MOUSELOOK:-}" ]; then
-            ml_exe=${ue_exe:-${1:-}}
+            ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi
         # DLSS -> MetalFX was removed on 2026-11-30 (the user's choice: MetalFX through the game's FSR
@@ -313,7 +323,7 @@ case $verb in
         # nvapi64.dll in the prefix.
         if [ "$mode" = dx12 ]; then
             game_dir=$exe_dir
-            [ -n "${ue_exe:-}" ] && game_dir=$(dirname "$ue_exe")
+            [ -n "${game_exe:-}" ] && game_dir=$(dirname "$game_exe")
             [ -f "$game_dir/nvngx.dll" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$game_dir/nvngx.dll" && rm -f "$game_dir/nvngx.dll"
             nvapi="$data/pfx/drive_c/windows/system32/nvapi64.dll"
             [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi" && rm -f "$nvapi"
@@ -321,7 +331,7 @@ case $verb in
         # MetalFX behind FSR (D3D12METAL_METALFX=1, the default). Games on AMD's FidelityFX API load
         # amd_fidelityfx_*_dx12.dll from their own folder; ours does the upscale with MetalFX's temporal
         # scaler (src/ffx_metalfx). The game's own file is kept as .orig and put back otherwise.
-        if [ "$mode" = dx12 ] && [ -n "${ue_exe:-}" ]; then
+        if [ "$mode" = dx12 ] && [ -n "${game_exe:-}" ]; then
             # The upscaler DLL (FSR 3.1/4, or the single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced
             # by ours: upscaling with MetalFX's temporal scaler. Frame generation stays AMD's own
             # (amd_fidelityfx_framegeneration_dx12.dll; Expedition 33: 62-64 fps shown vs ~38 without,
@@ -334,14 +344,14 @@ case $verb in
             fi
             [ "${D3D12MTL_ANR_FG:-0}" != 0 ] && D3D12METAL_METALFX_FG=1 && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
             export D3D12METAL_METALFX_FG=${D3D12METAL_METALFX_FG:-0}
-            fgdll="$(dirname "$ue_exe")/amd_fidelityfx_framegeneration_dx12.dll"
+            fgdll="$(dirname "$game_exe")/amd_fidelityfx_framegeneration_dx12.dll"
             # Games offer FSR frame generation by GPU vendor (Expedition 33: AMD only): report AMD
             # when the game ships AMD's frame generation, unless a vendor was chosen.
             if [ -f "$fgdll" ] || [ -f "$fgdll.orig" ]; then
                 export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x1002}
             fi
             for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
-                ffx="$(dirname "$ue_exe")/$name"
+                ffx="$(dirname "$game_exe")/$name"
                 want=${D3D12METAL_METALFX:-1}
                 [ "$name" = amd_fidelityfx_framegeneration_dx12.dll ] && [ "${D3D12METAL_METALFX_FG:-0}" != 1 ] && want=0
                 if [ "$want" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then

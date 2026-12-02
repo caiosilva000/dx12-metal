@@ -327,6 +327,7 @@ HRESULT PipelineState::init_compute() {
       h = (h ^ static_cast<const uint8_t *>(cdesc_.CS.pShaderBytecode)[i]) * 1099511628211ull;
     char hs[24];
     snprintf(hs, sizeof(hs), "h:%016llx", (unsigned long long)h);
+    memcpy(trace_hash_, hs, sizeof(hs));
     traced_ = want && (strstr(a.error, want) || !strcmp(want, hs));
     ps_name_ = a.error;
     if (traced_) D3D12MTL_ERR("trace: compute pipeline %p (%s) matches", (void *)this, a.error);
@@ -454,6 +455,7 @@ HRESULT PipelineState::init() {
       h = (h ^ static_cast<const uint8_t *>(desc_.PS.pShaderBytecode)[i]) * 1099511628211ull;
     char hs[24];
     snprintf(hs, sizeof(hs), "h:%016llx", (unsigned long long)h);
+    memcpy(trace_hash_, hs, sizeof(hs));
     traced_ = want && (strstr(a.error, want) || !strcmp(want, hs));
     ps_name_ = a.error;
     if (traced_) D3D12MTL_ERR("trace: pipeline %p (%s) matches", (void *)this, a.error);
