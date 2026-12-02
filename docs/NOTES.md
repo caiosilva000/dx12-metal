@@ -3270,3 +3270,5 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   MaxPixelsPerEdge=2 moves more clusters from HW raster (our emulated pixel shader) to the compute raster; the
   pictures look the same in the standing view. Not made a default yet: +1-3 % in this view; the busy greenhouse
   view (Nanite-bound, ~13-17 fps) is where it should matter and is still to be measured.
+- Made a default on the user's request: the Steam tool writes `r.Nanite.MaxPixelsPerEdge=2` with Nanite on (rewritten
+  each launch; `-dxm-nanite-edge=N`, 1 = UE's own).

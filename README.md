@@ -302,6 +302,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 |---|---|
 | *(empty)* | **Recommended defaults:** `DXM-SR` upscaling, `ANR 2x` FG (when in-game FG is on), emulated Nanite, VSM, SSGI, P-core QoS, Direct Display Capture, HDR10 EDR. |
 | `-dxm-hud` | Enables Metal Performance HUD + custom telemetry (`D3D12 -> Metal 4` shader tasks, FEX JIT `ms/s`, **CPU/GPU `%`, `MHz` & `Watts`**, draws/dispatches, **`DXM-SR`** scale, **`ANR 2x/3x`** FPS). |
+| `-dxm-nanite-edge=N` | UE5 `r.Nanite.MaxPixelsPerEdge` (default `2` on M1: more clusters go to Nanite's compute rasteriser instead of the emulated HW-raster pixel shader; +3 % in *Expedition 33*, same picture; `1` = UE's own). |
 | `-dxm-no-mouselook` | Turns off mouselook: by default the game gets the mouse's own motion (`GCMouse`, every report) while it hides the cursor, instead of Wine warping the Mac pointer (ported from [Recall](https://github.com/AsherJN/recall); needs our patched `winemac.so`). |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`; `1` = full). |
 | `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` (default) or `3x` mode (`Option + G` / `F9` still switches live). |

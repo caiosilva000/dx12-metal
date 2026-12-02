@@ -78,7 +78,7 @@ On by default:
   `CAMetalLayer`'s hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
   Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
-- Nanite, emulated on M1 (`D3D12METAL_NANITE`), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
+- Nanite, emulated on M1 (`D3D12METAL_NANITE`), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
 - virtual shadow maps
 - screen-space GI
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
@@ -90,6 +90,7 @@ Flags (after `%command%` in Steam Launch Options):
 | Flag | Effect |
 |---|---|
 | `-dxm-no-nanite` | Nanite off |
+| `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (default 2; 1 = UE's own) |
 | `-dxm-fast-shadows` | cascaded shadows |
 | `-dxm-lumen` | Lumen in light settings |
 | `-dxm-skincache` | GPU skin cache back on |

@@ -20,6 +20,7 @@ verb=${1:-}; shift || true
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
+#   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
 #   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
@@ -56,6 +57,7 @@ for a in "$@"; do
         -dxm-cnn=*) export D3D12MTL_MFX_CNN=${a#-dxm-cnn=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
+        -dxm-nanite-edge=*) D3D12METAL_NANITE_EDGE=${a#-dxm-nanite-edge=} ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
         -dxm-no-fast-shadows) D3D12METAL_FAST_SHADOWS=0 ;;
         -dxm-skincache) D3D12METAL_SKINCACHE=1 ;;
@@ -228,7 +230,11 @@ case $verb in
                 # Nanite's streaming pool (576 MB in Expedition 33) is allocated even with r.Nanite=0:
                 # 64 MB then, 256 MB with Nanite on (same picture and fps, Metal 4.1 -> 3.2 GB).
                 if [ $ue5 = 1 ]; then
-                    if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256"
+                    # r.Nanite.MaxPixelsPerEdge=2 (default 1 in UE): coarser clusters, more of them go to Nanite's
+                    # compute rasteriser instead of the HW raster pixel shader with our 64-bit atomic emulation.
+                    # Expedition 33, greenhouse: 35.2 -> 36.3 fps (mean of 3 launches each), same picture
+                    # (2026-12-02). -dxm-nanite-edge=N picks another value (1 = UE's own).
+                    if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256 r.Nanite.MaxPixelsPerEdge=${D3D12METAL_NANITE_EDGE:-2}"
                     else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
                 fi
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
@@ -241,7 +247,7 @@ case $verb in
                 fi
                 for kv in $kvs; do
                     grep -Fxq "$kv" "$ini" && continue
-                    case "${kv%%=*}" in r.Nanite|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
+                    case "${kv%%=*}" in r.Nanite|r.Nanite.MaxPixelsPerEdge|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
                         if grep -qi "^${kv%%=*}=" "$ini"; then
                             key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                             sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue
