@@ -56,7 +56,8 @@ for a in "$@"; do
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
-        -dxm-no-cnn) export D3D12MTL_MFX_CNN=0 ;;
+        -dxm-no-sr|-dxm-no-cnn) export D3D12MTL_MFX_SR=0 ;;
+        -dxm-sr-crisp=*) export D3D12MTL_MFX_CRISP=${a#-dxm-sr-crisp=} ;;
         -dxm-cnn=*) export D3D12MTL_MFX_CNN=${a#-dxm-cnn=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
@@ -226,10 +227,10 @@ case $verb in
                 # default; forcing r.PostProcessing.PreferCompute=1 on UE4 routes post-processing onto experimental
                 # compute UAVs (causing black skin on Medium/High). Restrict PreferCompute=1 to UE5 only.
                 [ $ue5 = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
-                # Sharpening after the upscale: DXM-SR restores coherent detail while suppressing shadow stipple;
-                # keep a subtle post-tonemap sharpen (0.15) with DXM-SR, or 0.5 when DXM-SR / MetalFX is off.
-                def_sharp=0.15
-                [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_CNN:-0.80}" = 0 ] && def_sharp=0.5
+                # Sharpening after the upscale: DXM-SR v4 already restores gated detail (it runs before the
+                # tonemapper's sharpen), so none on top; 0.5 when DXM-SR / MetalFX is off.
+                def_sharp=0
+                [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
                 kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"

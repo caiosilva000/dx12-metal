@@ -3345,3 +3345,31 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   atomics on buffers only; Nanite's are on a 64-bit texture). Not testable here (M1 Pro only).
 - HUD: CPU/GPU clock and power lines hidden (the user's choice); `D3D12MTL_HUD_POWER=1` brings them back; HUD line ids
   `io.github.tessera-macos.*`.
+
+## 2026-12-02: DXM-CleanSR-v4 (no CNN) is the default
+
+Offline kit: `~/projects/protium-release/testkit/sr` (`mfxpairs` makes 32-frame Halton-jittered, point-sampled
+MetalFX outputs plus native ground truth in `runs/pairsN`; `cleansr_eval <dir> <strength> <metal> ` with env
+`KERNEL`, `CRISP`, `EDGE` gives PSNR in linear light). MetalFX alone: 31.73 dB.
+
+| variant | ΔPSNR |
+|---|---|
+| v3 as shipped (CNN 0.8, tanh soft clamp, edge AA, crisp 0.24) | −0.86 |
+| v3 at 0.4 / 0.2 | −0.38 / −0.36 |
+| no tanh clamp, no edge AA, crisp 0.24, CNN 0.2 | +1.10 |
+| same, crisp 1.0, CNN 0 | +2.95 |
+| crisp 0.8 / 1.3 | +2.63 / +2.93 |
+| crisp 1.0 + hard clamp ±0 / ±0.25 / ±0.5 range | +1.35 / +2.76 / +2.94 |
+| crisp 1.0, no stipple denoise | +3.02 (static pairs have no VSM stipple; kept) |
+| edge AA 1.0 on top | +2.89 |
+| CNN 0.8 with the new landing | −2.73 |
+
+So the tanh clamp towards the range midpoint and the tangent AA flattened detail, and the CNN residual never helped.
+New default `dxm_clean_sr_v4`: tile + tent, landing only, `CRISP=1.0`, clamp ±0.5 range, edge AA 0; 0.84 ms vs
+1.68 ms offline. Live switches: `D3D12MTL_MFX_SR`, `D3D12MTL_MFX_CRISP`, `D3D12MTL_MFX_EDGE_AA`, `D3D12MTL_MFX_CNN`
+(default now 0; >0 runs v3 with reuse). Tool: `-dxm-no-sr` (old `-dxm-no-cnn`), `-dxm-sr-crisp=N`; UE
+`r.Tonemapper.Sharpen` default 0 with DXM-SR (the pass runs before the tonemapper, so the two sharpenings stacked).
+
+E33 greenhouse, one session, live A/B 25 s each, Sharpen 0: off 35.0 / 34.7, v4 34.5 / 34.5, v3 (CNN 0.8, crisp 0.24,
+edge AA 1, new clamp) 33.9. 0 GPU errors. Crops (`docs/img/cmp_sr_v4_*.jpg`): v4 crisper than off without halos;
+the v3 CNN looks crunchy with jagged edges. Caveat: offline pairs are static LDR; watch for shimmer in motion.

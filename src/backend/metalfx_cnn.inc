@@ -23,9 +23,11 @@ struct DxmCnnParams {
   uint32_t mv_h;
   float out_to_mv_x;
   float out_to_mv_y;
-  uint32_t pad;
+  float crisp;    // gated detail gain on mid-contrast texture (D3D12MTL_MFX_CRISP, default 1.0)
+  float edge_aa;  // tangent AA along silhouettes (D3D12MTL_MFX_EDGE_AA, default 0: offline it cost PSNR)
+  uint32_t pad[3];
 };
-static_assert(sizeof(DxmCnnParams) == 32, "DxmCnnParams ABI");
+static_assert(sizeof(DxmCnnParams) == 48, "DxmCnnParams ABI");
 
 alignas(16) static const uint16_t kDxmCleanV3WeightsBits[452] = {
   0x2ea3u, 0x3942u, 0x3387u, 0xbaa3u, 0xa85cu, 0xb716u, 0x34e6u, 0x3435u, 0xacdeu, 0xb54eu, 0xb508u, 0xaffeu, 0xad1du, 0x3733u, 0x36c9u, 0xb476u,
@@ -85,7 +87,9 @@ struct DxmCnnParams {
   uint mv_h;
   float out_to_mv_x;
   float out_to_mv_y;
-  uint pad;
+  float crisp;
+  float edge_aa;
+  uint pad[3];
 };
 
 static constexpr constant float kLogScale = 0.0813755f;
@@ -106,7 +110,8 @@ static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
                                            threadgroup const half *y_tent,
                                            uint2 tid2,
                                            uint2 gid2,
-                                           float dy_res) {
+                                           float dy_res,
+                                           constant DxmCnnParams &P) {
   uint iy = tid2.y + 3u, ix = tid2.x + 3u;
   uint ty = tid2.y + 2u, tx = tid2.x + 2u;
   uint row = (iy - 1u) * 22u + (ix - 1u);
@@ -158,13 +163,13 @@ static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
   float stipple = clamp(shadow_zone * incoh * smoothstep(0.008f, 0.050f, hf_dev) + 0.65f * is_outlier * incoh, 0.0f, 1.0f);
 
   // Restrict tangent AA strictly to high-contrast geometric silhouettes so dense grass is never smeared
-  float edge_aa  = smoothstep(0.15f, 0.32f, rng) * smoothstep(0.68f, 0.90f, coh) * (is_line ? 0.20f : 1.0f);
+  float edge_aa  = smoothstep(0.15f, 0.32f, rng) * smoothstep(0.68f, 0.90f, coh) * (is_line ? 0.20f : 1.0f) * P.edge_aa;
   float sil_damp = smoothstep(0.14f, 0.30f, rng) * smoothstep(0.60f, 0.86f, coh);
 
   float foliage_crisp = (1.0f - stipple) * (1.0f - sil_damp) *
                         smoothstep(0.012f, 0.060f, rng) * (1.0f - smoothstep(0.22f, 0.36f, rng));
   dy_res = dy_res * (1.0f - 0.90f * sil_damp) * (1.0f - 0.92f * stipple) * (is_line ? 1.05f : 0.94f)
-         + 0.24f * foliage_crisp * ((float)yc - yt);
+         + P.crisp * foliage_crisp * ((float)yc - yt);
 
   half4 rgba = src.read(gid2);
   float3 rgb_base = max(float3(rgba.rgb), 0.0f);
@@ -203,9 +208,9 @@ static inline half4 apply_clean_v3_landing(texture2d<half, access::sample> src,
     v_base = rgb_to_mulaw_f(rgb_base);
   }
 
-  float m0 = 0.5f * ((float)mn + (float)mx);
-  float E  = 1.06f * (0.5f * rng) + 0.008f;
-  float v_new = max(0.0f, m0 + E * fast::tanh((v_base + dy_res - m0) / E));
+  // Hard halo limit at half the local range past the 3x3 min/max. The old tanh soft clamp towards
+  // the range midpoint flattened texture (offline: -0.9 dB vs MetalFX alone; this landing: +2.9 dB).
+  float v_new = max(0.0f, clamp(v_base + dy_res, (float)mn - 0.5f * rng, (float)mx + 0.5f * rng));
   float yl_new = (fast::exp2(v_new * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
 
   float yl_old = 0.25f * rgb_base.r + 0.5f * rgb_base.g + 0.25f * rgb_base.b;
@@ -318,7 +323,46 @@ kernel void dxm_clean_sr_v3(texture2d<half, access::sample> src       [[texture(
 
   float dy_res = (float)(W.b4 + dot(a3_lo, W.W4_lo) + dot(a3_hi, W.W4_hi)) * P.strength;
   delta_out.write(half4((half)clamp(dy_res, -2.0f, 2.0f), 0.0h, 0.0h, 0.0h), gid2);
-  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res), gid2);
+  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res, P), gid2);
+}
+
+// DXM-CleanSR-v4 (default): the landing alone, no CNN residual. Offline on 41 point-sampled
+// MetalFX frames vs native (testkit/sr/cleansr_eval): +2.94 dB, where v3 at 0.8 was -0.86 dB.
+kernel void dxm_clean_sr_v4(texture2d<half, access::sample> src [[texture(0)]],
+                            texture2d<half, access::write>  dst [[texture(1)]],
+                            constant DxmCnnParams &P            [[buffer(1)]],
+                            uint2 tid2 [[thread_position_in_threadgroup]],
+                            uint2 gid2 [[thread_position_in_grid]],
+                            uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half y_tile[22 * 22];
+  threadgroup half y_tent[20 * 20];
+
+  const int w = (int)src.get_width();
+  const int h = (int)src.get_height();
+  const int base_x = (int)(tg2.x * 16u) - 3;
+  const int base_y = (int)(tg2.y * 16u) - 3;
+  const uint flat = tid2.y * 16u + tid2.x;
+
+  for (uint idx = flat; idx < 484u; idx += 256u) {
+    int ly = (int)(idx / 22u), lx = (int)(idx % 22u);
+    int gx = clamp(base_x + lx, 0, w - 1);
+    int gy = clamp(base_y + ly, 0, h - 1);
+    y_tile[idx] = (half)rgb_to_mulaw_f(float3(src.read(uint2(gx, gy)).rgb));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    uint ty = idx / 20u, tx = idx % 20u;
+    uint r = ty * 22u + tx;
+    half r0 = y_tile[r + 0u]  + 2.0h * y_tile[r + 1u]  + y_tile[r + 2u];
+    half r1 = y_tile[r + 22u] + 2.0h * y_tile[r + 23u] + y_tile[r + 24u];
+    half r2 = y_tile[r + 44u] + 2.0h * y_tile[r + 45u] + y_tile[r + 46u];
+    y_tent[idx] = (r0 + 2.0h * r1 + r2) * 0.0625h;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if ((int)gid2.x >= w || (int)gid2.y >= h) return;
+  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, 0.0f, P), gid2);
 }
 
 // FSR 4.1.2-style temporal reuse pass on jitter.x < 0 frames:
@@ -382,13 +426,14 @@ kernel void dxm_clean_sr_v3_reuse(texture2d<half,  access::sample> src        [[
       }
     }
   }
-  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res), gid2);
+  dst.write(apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, dy_res, P), gid2);
 }
 )";
 
 struct DxmCnnState {
   id<MTLComputePipelineState> pso;
   id<MTLComputePipelineState> pso_reuse;
+  id<MTLComputePipelineState> pso_v4;
   id<MTLBuffer> weights;
   struct Scratch {
     MTLPixelFormat fmt;
@@ -431,7 +476,8 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     };
     st->pso = make_pso(@"dxm_clean_sr_v3");
     st->pso_reuse = make_pso(@"dxm_clean_sr_v3_reuse");
-    if (!st->pso) {
+    st->pso_v4 = make_pso(@"dxm_clean_sr_v4");
+    if (!st->pso || !st->pso_v4) {
       BERR("DXM-CleanSR-v3 PSO compile failed: %s", err.localizedDescription.UTF8String);
       by_dev[d] = st;
       return nullptr;

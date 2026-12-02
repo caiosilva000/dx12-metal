@@ -2017,12 +2017,18 @@ private:
     const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
     const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
 
-    // D3D12MTL_MFX_CNN (live, default 0.80; 0 disables): DXM-CleanSR-v3 band-limited neural SR + tangent AA
-    float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.80);
-    if (in_w >= output.width && in_h >= output.height) cnn_strength *= 0.35f; // gentle on 1.0x DLAA
+    // DXM-SR after MetalFX. D3D12MTL_MFX_SR (live, default 1; 0 off). The default is v4, the landing
+    // alone (gated detail + stipple denoise); D3D12MTL_MFX_CNN (live, default 0) > 0 adds v3's CNN residual.
+    const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
+    float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.0);
+    float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 1.0);
+    if (in_w >= output.width && in_h >= output.height) { // gentle on 1.0x DLAA
+      cnn_strength *= 0.35f;
+      sr_crisp *= 0.35f;
+    }
     DxmCnnState::Scratch *cnn_sc = nullptr;
     id<MTL4ArgumentTable> cnn_args = nil;
-    DxmCnnState *cnn = (cnn_strength > 0.0f)
+    DxmCnnState *cnn = sr_on
                            ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &cnn_sc, &cnn_args)
                            : nullptr;
     bool did_reuse = false;
@@ -2059,7 +2065,8 @@ private:
       const float cur_pre_exp = sc.preExposure;
       const bool exp_jump = cnn_sc->prev_pre_exp > 0.0f &&
                             std::fabs(std::log2(std::max(cur_pre_exp, 1e-6f) / std::max(cnn_sc->prev_pre_exp, 1e-6f))) > 0.25f;
-      const bool reuse = cadence_on && cnn->pso_reuse && !sc.reset && !exp_jump &&
+      const bool use_cnn = cnn_strength > 0.0f;
+      const bool reuse = use_cnn && cadence_on && cnn->pso_reuse && !sc.reset && !exp_jump &&
                          cnn_sc->delta_valid && !cnn_sc->prev_reused && (sc.jitterOffsetX < -1e-5f);
       cnn_sc->prev_pre_exp = cur_pre_exp;
 
@@ -2074,7 +2081,9 @@ private:
       pp->mv_h = (uint32_t)mv_h;
       pp->out_to_mv_x = key.dmv ? 1.0f : ((float)mv_w / (float)std::max<NSUInteger>(output.width, 1));
       pp->out_to_mv_y = key.dmv ? 1.0f : ((float)mv_h / (float)std::max<NSUInteger>(output.height, 1));
-      pp->pad = 0;
+      pp->crisp = sr_crisp;
+      pp->edge_aa = (float)live_value("D3D12MTL_MFX_EDGE_AA", 0.0);
+      pp->pad[0] = pp->pad[1] = pp->pad[2] = 0;
 
       const bool direct_write = (output.usage & MTLTextureUsageShaderWrite) != 0;
       id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
@@ -2082,7 +2091,7 @@ private:
       id<MTL4ComputeCommandEncoder> after = [cb_ computeCommandEncoder];
       [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
       [after waitForFence:fence beforeEncoderStages:MTLStageDispatch];
-      [after setComputePipelineState:reuse ? cnn->pso_reuse : cnn->pso];
+      [after setComputePipelineState:!use_cnn ? cnn->pso_v4 : reuse ? cnn->pso_reuse : cnn->pso];
       [cnn_args setTexture:cnn_sc->mfx_out.gpuResourceID atIndex:0];
       [cnn_args setTexture:dst_tex.gpuResourceID atIndex:1];
       [cnn_args setTexture:cnn_sc->cnn_delta.gpuResourceID atIndex:2];
@@ -2099,14 +2108,17 @@ private:
                      toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
       }
       [after endEncoding];
-      if (reuse) {
+      if (!use_cnn) {
+        cnn_sc->delta_valid = false; // v4 writes no residual
+        cnn_sc->prev_reused = false;
+      } else if (reuse) {
         cnn_sc->prev_reused = true;
         did_reuse = true;
       } else {
         cnn_sc->delta_valid = true;
         cnn_sc->prev_reused = false;
       }
-      if (tsprof_) ts_mark(reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
+      if (tsprof_) ts_mark(!use_cnn ? "DXM-CleanSR-v4" : reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
       sum_->encoders++;
     }
     note_hdr_scene_format(color.pixelFormat == MTLPixelFormatRGBA16Float);
