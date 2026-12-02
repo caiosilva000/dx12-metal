@@ -4,7 +4,14 @@ Read this first. It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab
 bottom). Open NOTES only for the history of a specific subsystem.
 
 ## What this is
-- dx12-metal: Direct3D 12 → **Metal 4** for Windows games on Apple Silicon, under Wine.
+- **Tessera-macos** (renamed from dx12-metal on 2026-12-02; the repo and env names `D3D12MTL_*`/`D3D12METAL_*` keep the
+  old name): Direct3D 12 → **Metal 4** for Windows games on Apple Silicon, under Wine, plus one Steam tool
+  (`tessera-macos`, mode `auto`) that detects each game's API (`tools/steam-tool/detect_api.py`) and runs D3D12 on our
+  layer, D3D10/11 on DXMT, Vulkan on KosmicKrisp, D3D8/9/OpenGL on wined3d (the last three from Protium's runtime).
+  `-dxm-api=…` forces; a D3D12 start failing within 30 s falls back to D3D11 (`<prefix>/tessera-api`). The old tools
+  `d3d12-metal` (dx12) and `d3d12-metal-dx11` stay installed for games set to them.
+- GPU families: detected up to Apple12; 64-bit atomic emulation below Apple9 (M1, M2), native from M3 (untested).
+  HUD clock/power lines hidden by default (`D3D12MTL_HUD_POWER=1`).
 - Built on **Protium** (github.com/0xLeathery/protium): its Wine 11 (ARM64EC + FEX, hardware TSO,
   macOS fsync) and Steam Play launcher. We replace only the D3D12 path.
 - Target hardware: **MacBook Pro M1 Pro, 16-core GPU, 16 GB, macOS 27.3**. Apple7 GPU family: no

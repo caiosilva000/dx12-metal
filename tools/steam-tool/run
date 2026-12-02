@@ -16,6 +16,7 @@ verb=${1:-}; shift || true
 #   -dxm-metalfx / -dxm-no-metalfx       DXM-CleanSR-v3 + MetalFX behind the game's FSR on / off
 #   -dxm-anr-fg[=2x|3x]                  ANR FG-V.B20 neural 2x/3x frame generation (default on when runtime installed)
 #   -dxm-no-anr-fg                       bypass ANR frame generation (1x native present; Option+G / F9 toggles live)
+#   -dxm-api=dx12|dx11|vulkan|dx9|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
@@ -77,6 +78,7 @@ for a in "$@"; do
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
+        -dxm-api=*) D3D12METAL_API=${a#-dxm-api=}; [ "$D3D12METAL_API" = auto ] || D3D12METAL_MODE=auto ;;
         -dxm-low-latency) export D3D12MTL_MAX_FRAME_LATENCY=${D3D12MTL_MAX_FRAME_LATENCY:-1} ;;
         -dxm-allow-tearing) export D3D12MTL_ALLOW_TEARING=1 ;;
         -dxm-mouselook) D3D12METAL_MOUSELOOK=1 ;;
@@ -114,11 +116,36 @@ case $verb in
         mkdir -p "$data" "$R/logs"
         # our own prefix, never the one Steam or another tool made for this game
         export STEAM_COMPAT_DATA_PATH=$data
-        mode=${D3D12METAL_MODE:-dx12}
+        mode=${D3D12METAL_MODE:-auto}
         extra=()
+        # Tessera-macos picks the path from the game itself (mode "auto", 2026-12-02): detect_api.py reads
+        # the executables' imports and the DLL names they load (Unreal loads its RHI modules at run time).
+        #   dx12         -> our D3D12 -> Metal 4 layer (runtime-d3d12mtl)
+        #   dx11 / dx10  -> DXMT, D3D11 -> Metal (Protium's runtime)
+        #   vulkan       -> KosmicKrisp, Vulkan -> Metal (Protium's runtime)
+        #   dx9 / OpenGL -> Wine's wined3d (Protium's runtime)
+        # -dxm-api=dx12|dx11|vulkan|dx9 forces one; a D3D12 start that fails within 30 s makes the next start
+        # use D3D11 (remembered in <prefix>/tessera-api; -dxm-api=auto forgets it).
+        api_file=$data/tessera-api
+        if [ "$mode" = auto ]; then
+            [ "${D3D12METAL_API:-}" = auto ] && { rm -f "$api_file"; D3D12METAL_API=""; }
+            api=${D3D12METAL_API:-}
+            [ -z "$api" ] && [ -f "$api_file" ] && api=$(cat "$api_file")
+            if [ -z "$api" ]; then
+                gdir=$(dirname "${1:-.}")
+                cands=()
+                [ -f "${1:-}" ] && cands+=("$1")
+                while IFS= read -r f; do cands+=("$f"); done < <(find "$gdir" -maxdepth 5 -iname "*.exe" -size +1M -print0 2>/dev/null | xargs -0 ls -S 2>/dev/null | head -4)
+                api=$(python3 -I "$(dirname "$0")/detect_api.py" ${cands[@]+"${cands[@]}"} 2>/dev/null || echo unknown)
+            fi
+            case $api in dx12) mode=dx12 ;; *) mode=dx11 ;; esac
+            detected_api=$api
+        fi
         if [ "$mode" = dx11 ]; then
             export WINE_INSTALL=$R/Protium.app/Contents/SharedSupport/runtime
-            extra=(-dx11)
+            # Unreal games choose their RHI by argument; others get no extra argument
+            [ -d "$(dirname "${1:-.}")/Engine/Binaries" ] && extra=(-dx11)
+            [ "${D3D12METAL_MODE:-auto}" = dx11 ] && extra=(-dx11)
         else
             export WINE_INSTALL=$R/runtime-d3d12mtl
             # Unreal Engine (its executables live in <Project>/Binaries/Win64): RDG's transient
@@ -181,6 +208,8 @@ case $verb in
                     LC_ALL=C grep -F -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
                     [ -n "$ue_sig" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
                 fi
+                # UE4 games start in D3D11 unless asked (Lies of P): D3D12 needs -dx12 on their command line
+                if [ $ue5 = 0 ]; then case " $* " in *" -dx12 "*|*" -dx11 "*|*" -d3d12 "*) ;; *) extra+=(-dx12) ;; esac; fi
                 # UE5 reads <AppData>/Local/<Project>/Saved/Config/Windows; UE4 reads .../WindowsNoEditor,
                 # and some UE4 games (Lies of P) keep Saved/ in the install folder instead.
                 if [ $ue5 = 1 ]; then
@@ -361,10 +390,10 @@ case $verb in
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
-            { echo "launch flags: mode=$mode metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
+            { echo "launch flags: mode=$mode api=${detected_api:-forced} metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINEMAC|FSR4)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
-              echo "game command: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+              echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
         # Not exec: once the game quits, its prefix's wineserver and helper processes (services,
@@ -400,7 +429,14 @@ case $verb in
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
         "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
+        t_start=$SECONDS
         wait "$child"; status=$?
+        # auto mode: a D3D12 start that failed quickly falls back to D3D11 (DXMT) next time
+        if [ "${D3D12METAL_MODE:-auto}" = auto ] && [ "$mode" = dx12 ] && [ -z "${D3D12METAL_API:-}" ] && \
+           [ "$status" != 0 ] && [ $((SECONDS - t_start)) -lt 30 ] && [ ! -f "$api_file" ]; then
+            echo dx11 > "$api_file"
+            { echo "=== D3D12 failed after $((SECONDS - t_start)) s (status $status): this game starts with D3D11 (DXMT) next time (-dxm-api=auto to retry)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+        fi
         # Steam's "Stop" kills this script; a game that quits by itself ends up here
         cleanup
         { echo "=== $(date '+%F %T') game exited ($status); wineserver of $compat/pfx stopped"; } >> "$R/logs/steam-tool.log" 2>/dev/null

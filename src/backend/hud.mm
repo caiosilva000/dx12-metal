@@ -479,7 +479,7 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   // Shader tasks: pipelines waiting for or in background compilation (hitches in new places).
   const uint32_t compiling = pso_in_flight();
   snprintf(b, sizeof(b), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
-  lines.push_back({"io.github.dx12-metal.api", "D3D12 -> Metal 4", b, compiling ? kHudOrange : UINT32_MAX});
+  lines.push_back({"io.github.tessera-macos.api", "D3D12 -> Metal 4", b, compiling ? kHudOrange : UINT32_MAX});
   // FEX: time spent translating x86 code to ARM, per second.
   FexStats fx;
   if (fex_read(&fx)) {
@@ -487,14 +487,16 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
       const double jit_ms = fx.jit_cycles >= hud.fex_last.jit_cycles
                                 ? (fx.jit_cycles - hud.fex_last.jit_cycles) * 1000.0 / (double)cycle_frequency() / dt : 0;
       snprintf(b, sizeof(b), "%.0f ms/s", jit_ms);
-      lines.push_back({"io.github.dx12-metal.fex", "FEX", b, jit_ms > 50 ? kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.fex", "FEX", b, jit_ms > 50 ? kHudOrange : UINT32_MAX});
     } else
-      lines.push_back({"io.github.dx12-metal.fex", "FEX", "-"});
+      lines.push_back({"io.github.tessera-macos.fex", "FEX", "-"});
     hud.fex_last = fx;
     hud.fex_have_last = true;
   }
+  // CPU/GPU clock and power lines: off by default since 2026-12-02 (the user's choice); D3D12MTL_HUD_POWER=1 shows them.
+  static const bool show_pwr = getenv("D3D12MTL_HUD_POWER") && getenv("D3D12MTL_HUD_POWER")[0] == '1';
   double cpu_mhz = 0, cpu_w = 0, gpu_mhz = 0, gpu_w = 0;
-  const bool have_pwr = power_sample(dt, &cpu_mhz, &cpu_w, &gpu_mhz, &gpu_w);
+  const bool have_pwr = show_pwr && power_sample(dt, &cpu_mhz, &cpu_w, &gpu_mhz, &gpu_w);
 
   // The process's CPU use: all its threads, in % of all cores.
   struct rusage ru;
@@ -504,14 +506,14 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
       static const unsigned cores = std::max(1u, (unsigned)[NSProcessInfo processInfo].activeProcessorCount);
       const double pct = (cpu_s - hud.cpu_last) / dt / cores * 100.0;
       snprintf(b, sizeof(b), "%.0f%%", std::max(0.0, pct));
-      lines.push_back({"io.github.dx12-metal.cpu", "CPU usage", b, pct > 90 ? kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.cpu", "CPU usage", b, pct > 90 ? kHudOrange : UINT32_MAX});
     } else
-      lines.push_back({"io.github.dx12-metal.cpu", "CPU usage", "-"});
+      lines.push_back({"io.github.tessera-macos.cpu", "CPU usage", "-"});
     hud.cpu_last = cpu_s;
   }
   if (have_pwr && (cpu_mhz > 0.0 || cpu_w > 0.0)) {
     snprintf(b, sizeof(b), "%.0f MHz  %.1f W", cpu_mhz, cpu_w);
-    lines.push_back({"io.github.dx12-metal.cpupwr", "CPU clock / power", b});
+    lines.push_back({"io.github.tessera-macos.cpupwr", "CPU clock / power", b});
   }
   // GPU work per real frame and the GPU's busy share.
   uint64_t draws, dispatches, encoders, gpu_us;
@@ -519,22 +521,22 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const double frames = std::max(1.0, real_fps * dt);
   const double busy = gpu_us / 1e6 / dt;
   snprintf(b, sizeof(b), "%.0f passes  %.0f%%", encoders / frames, std::min(100.0, busy * 100));
-  lines.push_back({"io.github.dx12-metal.gpu", "GPU usage", b, busy > 0.95 ? kHudOrange : UINT32_MAX});
+  lines.push_back({"io.github.tessera-macos.gpu", "GPU usage", b, busy > 0.95 ? kHudOrange : UINT32_MAX});
   if (have_pwr && (gpu_mhz > 0.0 || gpu_w > 0.0)) {
     snprintf(b, sizeof(b), "%.0f MHz  %.1f W", gpu_mhz, gpu_w);
-    lines.push_back({"io.github.dx12-metal.gpupwr", "GPU clock / power", b});
+    lines.push_back({"io.github.tessera-macos.gpupwr", "GPU clock / power", b});
   }
   snprintf(b, sizeof(b), "%.0f draws", draws / frames);
-  lines.push_back({"io.github.dx12-metal.work", "Per frame", b});
+  lines.push_back({"io.github.tessera-macos.work", "Per frame", b});
   snprintf(b, sizeof(b), "%.0f dispatches", dispatches / frames);
-  lines.push_back({"io.github.dx12-metal.work2", "", b});
+  lines.push_back({"io.github.tessera-macos.work2", "", b});
   const uint64_t up = g_hud_up.load();
   const uint32_t up_flags = g_hud_up_flags.load();
   const bool upscaling = up && now - g_hud_up_time.load() < 1.0;
   const bool cnn_on = (up_flags & 1u) != 0;
   const char *sr_name = (!upscaling || cnn_on) ? "DXM-SR" : "MetalFX Upscale";
   const char *sr_val = !upscaling ? "Off" : cnn_on ? "Active" : "Temporal";
-  lines.push_back({"io.github.dx12-metal.mfx", sr_name, sr_val, upscaling ? kHudGreen : UINT32_MAX});
+  lines.push_back({"io.github.tessera-macos.mfx", sr_name, sr_val, upscaling ? kHudGreen : UINT32_MAX});
   // The upscale mode, named by the render scale as DLSS/FSR presets go, and input -> output size.
   const unsigned in_w = upscaling ? (unsigned)(up & 0xffff) : width, in_h = upscaling ? (unsigned)((up >> 16) & 0xffff) : height;
   const unsigned out_w = upscaling ? (unsigned)((up >> 32) & 0xffff) : width, out_h = upscaling ? (unsigned)((up >> 48) & 0xffff) : height;
@@ -545,14 +547,14 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
     snprintf(b, sizeof(b), "%ux%u -> %ux%u", in_w, in_h, out_w, out_h);
   else
     snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
-  lines.push_back({"io.github.dx12-metal.res", mode, b});
+  lines.push_back({"io.github.tessera-macos.res", mode, b});
   const int fg_mode = fg_effective_mode();
   const char *fg_label = fg_mode >= 3 ? "ANR 3x Frame Gen" : "ANR 2x Frame Gen";
-  lines.push_back({"io.github.dx12-metal.fg", fg_label, fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
+  lines.push_back({"io.github.tessera-macos.fg", fg_label, fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
                    fg_active ? kHudGreen : kHudRed});
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);
-    lines.push_back({"io.github.dx12-metal.fgfps", "Base -> Output", b});
+    lines.push_back({"io.github.tessera-macos.fgfps", "Base -> Output", b});
   }
   hud_set_lines(lines);
   static int n;

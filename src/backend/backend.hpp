@@ -330,7 +330,9 @@ void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<
 
 inline bool emulate_atomic64(const Device *d) {
   static const bool force = getenv("D3D12MTL_ATOMIC64_EMU") && getenv("D3D12MTL_ATOMIC64_EMU")[0] == '2';
-  return atomic64_emulation() && (force || d->apple_family < 8);
+  // Apple7 (M1) has no 64-bit atomics; Apple8 (M2) has them on buffers only, and Nanite's are on a 64-bit
+  // texture (2026-12-02: emulated below Apple9 / M3 to be safe; native from M3 on, untested here).
+  return atomic64_emulation() && (force || d->apple_family < 9);
 }
 
 } // namespace d3d12mtl::backend

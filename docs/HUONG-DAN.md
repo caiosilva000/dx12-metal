@@ -1,7 +1,17 @@
-# Hướng dẫn chơi game Steam bằng dx12-metal (tiếng Việt)
+# Hướng dẫn chơi game Steam bằng Tessera-macos (tiếng Việt)
 
-dx12-metal thay `d3d12.dll`/`dxgi.dll` của Wine: game Windows dùng Direct3D 12 sẽ chạy thẳng
-trên **Metal 4** của Mac. Tài liệu kỹ thuật đầy đủ (tiếng Anh): [README.md](../README.md).
+Tessera-macos (tên cũ dx12-metal) là **một** Steam tool duy nhất, tự nhận game dùng API nào rồi chọn đường chạy:
+
+| Game dùng | Chạy bằng |
+|---|---|
+| Direct3D 12 | lớp D3D12 → Metal 4 của dự án (MetalFX + DXM-SR, frame gen ANR) |
+| Direct3D 10 / 11 | DXMT (có sẵn trong Protium) |
+| Vulkan | KosmicKrisp (Vulkan → Metal, có sẵn trong Protium) |
+| Direct3D 8 / 9, OpenGL | wined3d của Wine |
+
+Trong Steam chọn **Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)** ở mục Compatibility. Muốn ép một đường thì thêm
+`-dxm-api=dx12`, `dx11`, `vulkan` hoặc `dx9`. Nếu game D3D12 thoát ngay trong 30 giây đầu, lần sau tool tự chuyển sang
+D3D11 (thêm `-dxm-api=auto` để thử lại D3D12). Chip M1 đến M5/M6 đều được nhận; mới thử thật trên M1 Pro. Tài liệu kỹ thuật đầy đủ (tiếng Anh): [README.md](../README.md).
 
 ## ① Cài vào Steam (làm một lần)
 

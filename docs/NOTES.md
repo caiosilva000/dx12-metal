@@ -3332,3 +3332,16 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   in 7.1 s total in the background and only ~19 are not ready in time; the long frames are loading screens.
 - `src/backend/pacing.mm` (new): app/window state, display sync, the latency limit and the capture guard moved out
   of present.mm (889 lines now).
+
+## 2026-12-02: Tessera-macos: one Steam tool for every API; M2-M6; HUD
+- Renamed to Tessera-macos (the user's choice). One tool `tessera-macos` (mode `auto`): `detect_api.py` reads the PE
+  import table of the game's executables plus the DLL names in their bytes (UE loads its RHI modules at run time);
+  E33, Lies of P and Cyberpunk come out `dx12`, their small launchers `unknown` (the tool also scans the four largest
+  .exe in the game folder). dx12 -> runtime-d3d12mtl (ours); dx11/vulkan/dx9/unknown -> Protium's runtime (DXMT,
+  KosmicKrisp, wined3d) with `-dx11` only for Unreal games. UE4 games on D3D12 get `-dx12` (Lies of P needed it by
+  hand). A D3D12 start that exits non-zero within 30 s writes `dx11` to `<prefix>/tessera-api`. Our patched winemac.so
+  (mouselook, no Vulkan) stays in our runtime only, so Vulkan games use Protium's own.
+- GPU families: detection loop up to Apple12 (M6 and later); 64-bit atomic emulation now below Apple9 (M2 has 64-bit
+  atomics on buffers only; Nanite's are on a 64-bit texture). Not testable here (M1 Pro only).
+- HUD: CPU/GPU clock and power lines hidden (the user's choice); `D3D12MTL_HUD_POWER=1` brings them back; HUD line ids
+  `io.github.tessera-macos.*`.

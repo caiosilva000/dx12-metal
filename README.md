@@ -1,6 +1,18 @@
-# dx12-metal
+# Tessera-macos
 
-**Native Direct3D 12 → Metal 4 translation layer for Windows games on Apple Silicon.**
+**Windows games on Apple Silicon through Metal: our native Direct3D 12 → Metal 4 layer, plus DXMT (Direct3D 10/11), KosmicKrisp (Vulkan) and wined3d (Direct3D 8/9, OpenGL), behind one Steam Play tool that picks the path from the game.** (Formerly *dx12-metal*.)
+
+| The game uses | Tessera-macos runs it with |
+|---|---|
+| Direct3D 12 | our D3D12 → Metal 4 layer (MetalFX + DXM-SR upscaling, ANR frame generation) |
+| Direct3D 10 / 11 | DXMT (D3D11 → Metal), from Protium's runtime |
+| Vulkan | KosmicKrisp (Vulkan → Metal), from Protium's runtime |
+| Direct3D 8 / 9, OpenGL | Wine's wined3d, from Protium's runtime |
+
+The tool reads the game's executables (imports and the DLLs they load at run time, `tools/steam-tool/detect_api.py`);
+`-dxm-api=dx12|dx11|vulkan|dx9` forces a path, and a D3D12 start that fails within 30 s falls back to D3D11 next time.
+GPU families: Apple7 (M1) through Apple10+ (M5 and later) are detected at run time; 64-bit atomics (Nanite) are
+emulated below Apple9 (M1, M2) and native from M3 (only M1 Pro is tested).
 
 [![API](https://img.shields.io/badge/Graphics-Direct3D_12_%E2%86%92_Metal_4-0A84FF?style=flat-square)](#1-system-architecture)
 [![Arch](https://img.shields.io/badge/ABI-ARM64X_%2B_FEX_JIT-30D158?style=flat-square)](#1-system-architecture)
@@ -12,7 +24,7 @@ Optimized on **MacBook Pro M1 Pro (16-core Apple7 GPU, 16 GB unified memory, mac
 🇻🇳 Hướng dẫn tiếng Việt: [docs/HUONG-DAN.md](docs/HUONG-DAN.md) · 📓 Lab notebook: [docs/NOTES.md](docs/NOTES.md) · 🏛️ Initial design: [ARCHITECTURE.md](ARCHITECTURE.md)
 
 > [!IMPORTANT]
-> **Built on [Protium](https://github.com/0xLeathery/protium)** (Ethan Hurst's native macOS port of Valve's Proton). `dx12-metal` runs inside a copy of Protium's notarized Wine 11 + FEX runtime and replaces the graphics stack (`vkd3d-proton → Vulkan → MoltenVK`) with a direct **Direct3D 12 → Metal 4** implementation. Experimental research project; not affiliated with Apple, Microsoft, AMD, Valve, or Epic Games.
+> **Built on [Protium](https://github.com/0xLeathery/protium)** (Ethan Hurst's native macOS port of Valve's Proton). Tessera-macos runs inside a copy of Protium's notarized Wine 11 + FEX runtime and replaces the graphics stack (`vkd3d-proton → Vulkan → MoltenVK`) with a direct **Direct3D 12 → Metal 4** implementation. Experimental research project; not affiliated with Apple, Microsoft, AMD, Valve, or Epic Games.
 
 ---
 

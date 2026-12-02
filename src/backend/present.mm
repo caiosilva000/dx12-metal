@@ -252,7 +252,7 @@ void fill_adapter(id<MTLDevice> mtl, d3dmtl_device_create *a) {
   }
   a->argument_buffers_tier = (uint32_t)mtl.argumentBuffersSupport;
   a->gpu_family_apple = 0;
-  for (int n = 10; n >= 1; n--)
+  for (int n = 12; n >= 1; n--)
     if ([mtl supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) { a->gpu_family_apple = n; break; }
 }
 
