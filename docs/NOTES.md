@@ -3433,3 +3433,22 @@ Steam launches ended at once with status 127 (`steam-tool.log`): `~/projects/pro
 was gone, removed between 19:58 and 20:11 by nothing in our scripts (`Protium-0.4.1.app` too; /Applications still
 has the untouched 0.4.1). Restored with `ditto` from `dl/0.6.1/Protium-0.6.1.dmg`; E33 presents again in 10 s.
 The Steam tool now logs an ERROR line and shows an alert when Protium.app is missing, instead of a silent 127.
+
+## 2026-12-02 — Frozen after Cmd+Tab (the user's report): present watchdog, presents on their own queue
+
+- The user's log (Steam, ANR 2x FG, display captured): Cmd+Tab away ~9.6 s and back, the game paused itself (8 draws a
+  frame, FG "Inactive"), `ANR frame generation: present queue did not finish in 0.5 s`, then
+  `GPU error ... MTL4CommandQueueErrorTimeout (1) ... GPU time 3.998 s` on a game command buffer and every later one
+  failed (0.000 s each): frozen for good. With FG off the normal present path did `waitForDrawable` on the **game**
+  queue; a drawable macOS did not hand back stalled it past Metal's timeout.
+- Not reproduced with the test hooks (`D3D12MTL_TEST_CMDTAB` 1/2/3, display captured or not, Finder activated by
+  AppleScript, Esc menu): none makes Wine/the game lose focus as a real Cmd+Tab does (FG kept running). System
+  Events key presses timed out (no automation permission).
+- Fix: presents on their own queue by default (`D3D12MTL_PRESENT_QUEUE`, now default 1; measured equal before:
+  36.26 vs 36.24, today with ANR 2x 61.5 vs 60.9 fps). The game queue only waits on the present queue's shared
+  event, and a **present watchdog** thread (`d3d12mtl.present_watchdog`, 4 Hz) signals that event from the CPU
+  when the present queue makes no progress for 1 s, then the next present starts a new queue (the stuck one is
+  kept alive in `pq_graveyard`). A stuck drawable can now cost a second of display, not the game.
+- Test: `D3D12MTL_TEST_PQ_STALL=N` makes present N wait for an event nobody signals; `make -f x64.mk test` runs
+  `m1c_window` with it (watchdog fires after 1.0 s, 300/300 frames complete, 0 GPU errors). E33 with ANR 2x,
+  display captured, simulated Cmd+Tab: 0 GPU errors.

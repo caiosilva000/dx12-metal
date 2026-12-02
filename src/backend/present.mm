@@ -30,6 +30,8 @@
 #import <objc/runtime.h>
 #include <cstring>
 #include <map>
+#include <thread>
+#include <unordered_set>
 #include <algorithm>
 
 namespace d3d12mtl::backend {
@@ -383,10 +385,49 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   return D3DMTL_OK;
 }
 
+// Present watchdog: a present queue that makes no progress for 1 s (a drawable macOS never hands back)
+// would leave the game queue waiting on pq_ev until Metal kills it for a GPU timeout and every later
+// command buffer fails (the frozen game after Cmd+Tab, 2026-12-02). Signal pq_ev from the CPU instead,
+// so the game queue goes on, and let the next present start a new queue.
+static std::mutex &pq_watch_lock() { static std::mutex &m = *new std::mutex; return m; }
+static std::unordered_set<SwapChain *> &pq_watched() { static auto &s = *new std::unordered_set<SwapChain *>; return s; }
+static void pq_watch(SwapChain *S) {
+  std::lock_guard<std::mutex> g(pq_watch_lock());
+  pq_watched().insert(S);
+  static bool started = false;
+  if (started) return;
+  started = true;
+  std::thread([] {
+    pthread_setname_np("d3d12mtl.present_watchdog");
+    for (;;) {
+      usleep(250000);
+      std::lock_guard<std::mutex> g(pq_watch_lock());
+      const double now = CACurrentMediaTime();
+      for (SwapChain *S : pq_watched()) {
+        id<MTLSharedEvent> ev = S->pq_ev;
+        if (!ev || S->pq_forced.load()) continue;
+        const uint64_t sig = ev.signaledValue, want = S->pq_val.load();
+        if (sig != S->pq_seen || sig >= want) { S->pq_seen = sig; S->pq_progress_t = now; continue; }
+        if (now - S->pq_progress_t < 1.0) continue;
+        BERR("present: the present queue made no progress for %.1f s (at %llu of %llu; a drawable not handed back?): "
+             "releasing the game queue, a new present queue follows",
+             now - S->pq_progress_t, (unsigned long long)sig, (unsigned long long)want);
+        S->pq_forced.store(true);
+        ev.signaledValue = want;
+      }
+    }
+  }).detach();
+}
+static void pq_unwatch(SwapChain *S) {
+  std::lock_guard<std::mutex> g(pq_watch_lock());
+  pq_watched().erase(S);
+}
+
 uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->handle);
   if (!S) return D3DMTL_OK;
   S->fg_shutting_down.store(true, std::memory_order_release);
+  pq_unwatch(S);
   if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000]; // presents still on their queue
   if (S->probe && (S->probe_queue || S->pq)) {
     if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
@@ -565,11 +606,31 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
 
   std::lock_guard<std::mutex> g(q->lock);
   q->device->commit_residency();
-  const bool own_pq = live_value("D3D12MTL_PRESENT_QUEUE", 0) != 0;
+  const bool own_pq = live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0;
+  if (S->pq && S->pq_forced.load()) { // the watchdog released a stuck present queue: start a new one
+    std::lock_guard<std::mutex> wg(pq_watch_lock());
+    S->pq_graveyard.push_back(S->pq);
+    S->pq_graveyard.push_back(S->pq_ev);
+    for (auto &a : S->pq_allocs) S->pq_graveyard.push_back(a.first);
+    S->pq_allocs.clear();
+    S->pq = nil;
+    S->pq_ev = nil;
+    S->pq_val = 0;
+    S->pq_prev_done = 0;
+    S->pq_seen = 0;
+    S->pq_forced.store(false);
+  }
   if (own_pq && !S->pq) {
-    S->pq = [q->device->mtl newMTL4CommandQueue];
-    [S->pq addResidencySet:q->device->residency];
-    S->pq_ev = [q->device->mtl newSharedEvent];
+    id<MTL4CommandQueue> nq = [q->device->mtl newMTL4CommandQueue];
+    [nq addResidencySet:q->device->residency];
+    id<MTLSharedEvent> nev = [q->device->mtl newSharedEvent];
+    {
+      std::lock_guard<std::mutex> wg(pq_watch_lock());
+      S->pq = nq;
+      S->pq_ev = nev;
+      S->pq_progress_t = CACurrentMediaTime();
+    }
+    pq_watch(S);
     BLOG("present: on its own queue (D3D12MTL_PRESENT_QUEUE)");
   }
   id<MTL4CommandAllocator> alloc = nil;
@@ -640,6 +701,14 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (own_pq) {
     // the present queue: after everything the game queue has been given, then the drawable
     [S->pq waitForEvent:q->timeline value:q->submits];
+    // D3D12MTL_TEST_PQ_STALL=N (tests only): present N waits for an event nobody signals, as a drawable
+    // that macOS never hands back would; the watchdog must keep the game queue going.
+    static const long stall_at = getenv("D3D12MTL_TEST_PQ_STALL") ? atol(getenv("D3D12MTL_TEST_PQ_STALL")) : 0;
+    if (stall_at > 0 && S->presents + 1 == (uint64_t)stall_at) {
+      static id<MTLSharedEvent> never = [q->device->mtl newSharedEvent];
+      BLOG("present: test stall of the present queue at present %ld", stall_at);
+      [S->pq waitForEvent:never value:1];
+    }
     [S->pq waitForDrawable:drawable];
     id<MTL4CommandBuffer> cbs[] = {cb};
     [S->pq commit:cbs count:1];

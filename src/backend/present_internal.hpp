@@ -55,11 +55,18 @@ struct SwapChain {
   dispatch_semaphore_t fg_backlog = nil;
   std::atomic<uint64_t> fg_jobs_done{0};
   double fg_wait_backlog = 0; // game thread seconds waiting for the worker (profile)
-  // D3D12MTL_PRESENT_QUEUE (live): normal presents on their own queue.
+  // D3D12MTL_PRESENT_QUEUE (live, default 1): normal presents on their own queue, so a drawable that macOS
+  // never hands back (seen after Cmd+Tab with display capture) cannot stall the game queue: the present
+  // watchdog (present.mm) force-signals pq_ev when the present queue makes no progress for 1 s.
   id<MTL4CommandQueue> pq;
   id<MTLSharedEvent> pq_ev;
-  uint64_t pq_val = 0, pq_prev_done = 0;
+  std::atomic<uint64_t> pq_val{0};
+  uint64_t pq_prev_done = 0;
   std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
+  std::atomic<bool> pq_forced{false};      // set by the watchdog: replace the stuck present queue
+  uint64_t pq_seen = 0;                    // watchdog: last signaled value it saw, and when it changed
+  double pq_progress_t = 0;
+  std::vector<id> pq_graveyard;            // stuck queues and their allocators, kept alive
   int fg_ring_slot = 0, fg_ring_prev = -1;
   std::atomic<bool> fg_shutting_down{false};
   AnrState *anr = nullptr;
