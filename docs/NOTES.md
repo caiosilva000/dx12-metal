@@ -3254,3 +3254,19 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - The Steam tool sets `WINEMAC_MOUSELOOK=<game exe>` by default (`-dxm-no-mouselook` off) and now prints
   `D3D12METAL_*`, `WINEMAC_*` and `FSR4_*` variables in its log line.
 - README: comparison pictures added (plain MetalFX vs DXM-CleanSR v3, ANR network size) with the upscaler table.
+
+## 2026-12-02: optimisation pass, where the GPU goes now (E33 greenhouse, FSR Balanced, CleanSR, no FG)
+- 35.5 fps (28.1 ms). GPU idle on the game queue only 0.8 ms a frame: GPU-bound.
+- `D3D12MTL_DISPATCH_PROFILE` (timestamps around every dispatch) costs ~7 ms a frame itself (34.2 -> 30.2 fps):
+  its "(before a dispatch)" 9.6 ms is mostly the measurement's own serialisation. Use the pass profile alone.
+- Pass profile (23.2 ms of encoders a frame): HWRasterize (Nanite HW raster, atomic64 emulation) 5.9 ms,
+  base pass Main/MainPS 2.8, Main/Main 2.2 + 2.0 + 1.1, water 1.2, MetalFX 1.1, CleanSR 0.6 (+0.25 reuse).
+- Engine.ini A/B, one launch each (`testkit/ini_ab.sh`):
+  | cvar | fps (launches) |
+  |---|---|
+  | none | 35.3, 35.5, 34.9 (mean 35.2) |
+  | r.Nanite.MaxPixelsPerEdge=2 | 37.5, 35.8, 35.6 (mean 36.3, +3 %; the 37.5 looks like an outlier) |
+  | r.Shadow.NaniteLODBias=2 | 35.0 (no gain) |
+  MaxPixelsPerEdge=2 moves more clusters from HW raster (our emulated pixel shader) to the compute raster; the
+  pictures look the same in the standing view. Not made a default yet: +1-3 % in this view; the busy greenhouse
+  view (Nanite-bound, ~13-17 fps) is where it should matter and is still to be measured.
