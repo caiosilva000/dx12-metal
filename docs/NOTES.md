@@ -3205,3 +3205,30 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   The FSR 4 network runs at output size and its fp8/int8 maths has no hardware on M1, so it would cost the same
   behind the DLSS setting (OptiScaler-style) as behind FSR. AMD's FG screenshots standing still are clean; not yet
   checked while turning.
+
+## 2026-12-02: ANR frame generation at a smaller network size (`D3D12MTL_ANR_SCALE`, default 0.8)
+- `tests/bench/anr_bench.mm`: the ANR runtime alone on synthetic 1728x1117 SRGB8 frames, one `encode_frame` per
+  real frame as framegen.mm does, GPU time from commit feedback. Per real frame: 2x 6.2 ms, 3x 7.8 ms (the pair
+  pass ~3.1 ms, each phase ~2.4 ms); at 1296x838 4.2 / 5.8; at 1152x745 3.4 / 4.7; at 864x559 3.5 / 4.6 (fixed
+  costs dominate below 2/3). The frame-generation cost comes straight off the real frame rate (same GPU queue).
+- Implemented: the network runs at `scale x` the output size; `anr_import` downsamples the colour (bilinear) and
+  maps depth/motion from render size to the network grid; `anr_export` upsamples the generated frame with a
+  5-tap contrast-adaptive sharpen (`D3D12MTL_ANR_SHARP`) and composites the HUD at full size; the direct
+  import/export shortcuts are off while scaled; frame constants use the network size.
+- Expedition 33 (FSR Balanced 58.8 %, FG on, greenhouse, live A/B, 0 GPU errors):
+  | ANR | shown / real fps | generated-frame sharpness |
+  |---|---|---|
+  | 2x full | 58.3-60.9 / 29.1-30.4 | |
+  | 2x 0.8, sharp 2 | 62.4-63.8 / 31.2-31.9 | |
+  | 2x 2/3, sharp 1 | 61.6-61.8 / 30.8-30.9 | |
+  | 3x full | 75.6-78.5 / 25.2-26.2 | 1576 |
+  | 3x 0.8, sharp 2 | 82.9-83.5 / 27.6-27.8 | 960 |
+  | 3x 2/3, sharp 4 | 87.2-88.5 / 29.1-29.5 | 457 (visibly soft; sharpening cannot recover it) |
+  Default 0.8 (+7 % real fps in 3x, +5 % in 2x); `-dxm-anr-scale=1` for full size.
+- The uncommitted DAG barrier change (byte-range overlap on the packed scratch arena instead of one "arena" id)
+  gives byte-identical output to full barriers (`FSR4_ANR_DAG_BARRIER=0`) in the bench, deterministic run to run;
+  it saves ~2 % (7.90 vs 8.08 ms). Committed with it: `MTLMathModeFast` for the JIT-compiled ANR kernels.
+- The unused fused present shader (`present_anr_gen_fs`, WIP) was dropped: the export pass does the upsample.
+- Test kit moved out of the session scratchpad (wiped twice): `~/projects/protium-release/testkit` (`e33shot.sh`,
+  `anr_ab.sh`, image tools, settings backups). Runs turn display capture off while testing (killing a captured
+  full-screen game can leave the screen locked) and restore it after.

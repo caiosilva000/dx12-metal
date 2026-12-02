@@ -1255,6 +1255,7 @@ struct Runtime::Impl {
                     if (!mslSrc) return fail(error, "ANR v2 unreadable kernel source: " + utf8(srcFile));
                     MTLCompileOptions *opts = [MTLCompileOptions new];
                     opts.languageVersion = MTLLanguageVersion3_1;
+                    opts.mathMode = MTLMathModeFast;
                     useLib = [device newLibraryWithSource:mslSrc options:opts error:&metalError];
                     if (useLib) g_libraryCache.emplace(srcKey, useLib);
                 }
@@ -1417,20 +1418,35 @@ struct Runtime::Impl {
                     slotStages.push_back(std::move(stage));
                 }
 
-                // Compute minimal barrier placement from exact read/write resource DAG.
+                // Compute minimal barrier placement from exact read/write resource DAG
+                // (including exact byte-interval overlap on packed scratchArena buffers).
+                using ByteRange = std::pair<size_t, size_t>;
                 std::set<std::string> dirty, readSinceBar;
+                std::vector<ByteRange> dirtyArena, readArena;
+                auto overlaps = [](const std::vector<ByteRange> &list, ByteRange r) {
+                    for (const auto &e : list)
+                        if (r.first < e.second && e.first < r.second) return true;
+                    return false;
+                };
                 for (size_t i = 0; i < slotStages.size(); ++i) {
                     Stage &st = slotStages[i];
                     const Kernel &k = kernels.at(st.kernel);
                     std::set<std::string> reads, writes;
+                    std::vector<ByteRange> rArena, wArena;
                     for (const Binding &b : k.bindings) {
                         if (b.kind == BindKind::Buffer) {
                             auto bit = st.buffers.find(b.name);
                             if (bit == st.buffers.end()) continue;
-                            // Logical buffer IDs alone miss WAR/WAW on reused arena bytes.
-                            std::string id = offsets[bit->second] == SIZE_MAX ? "b:" + std::to_string(bit->second) : "arena";
-                            if (b.writable) { writes.insert(id); reads.insert(id); }
-                            else { reads.insert(id); }
+                            const unsigned bidx = bit->second;
+                            if (offsets[bidx] == SIZE_MAX) {
+                                std::string id = "b:" + std::to_string(bidx);
+                                if (b.writable) { writes.insert(id); reads.insert(id); }
+                                else { reads.insert(id); }
+                            } else {
+                                ByteRange br{offsets[bidx], offsets[bidx] + sizes[bidx]};
+                                if (b.writable) { wArena.push_back(br); rArena.push_back(br); }
+                                else { rArena.push_back(br); }
+                            }
                         } else if (b.kind == BindKind::Texture || b.kind == BindKind::StorageTexture) {
                             auto iit = st.images.find(b.name);
                             if (iit == st.images.end()) continue;
@@ -1442,13 +1458,19 @@ struct Runtime::Impl {
                     bool hazard = false;
                     for (const auto &r : reads) if (dirty.count(r)) { hazard = true; break; }
                     if (!hazard) for (const auto &w : writes) if (dirty.count(w) || readSinceBar.count(w)) { hazard = true; break; }
+                    if (!hazard) for (const auto &r : rArena) if (overlaps(dirtyArena, r)) { hazard = true; break; }
+                    if (!hazard) for (const auto &w : wArena) if (overlaps(dirtyArena, w) || overlaps(readArena, w)) { hazard = true; break; }
                     st.needsBarrier = (i > 0 && hazard);
                     if (st.needsBarrier) {
                         dirty.clear();
                         readSinceBar.clear();
+                        dirtyArena.clear();
+                        readArena.clear();
                     }
                     dirty.insert(writes.begin(), writes.end());
                     readSinceBar.insert(reads.begin(), reads.end());
+                    dirtyArena.insert(dirtyArena.end(), wArena.begin(), wArena.end());
+                    readArena.insert(readArena.end(), rArena.begin(), rArena.end());
                 }
             }
         }

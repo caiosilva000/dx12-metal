@@ -16,6 +16,7 @@ verb=${1:-}; shift || true
 #   -dxm-metalfx / -dxm-no-metalfx       DXM-CleanSR-v3 + MetalFX behind the game's FSR on / off
 #   -dxm-anr-fg[=2x|3x]                  ANR FG-V.B20 neural 2x/3x frame generation (default on when runtime installed)
 #   -dxm-no-anr-fg                       bypass ANR frame generation (1x native present; Option+G / F9 toggles live)
+#   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
@@ -69,6 +70,7 @@ for a in "$@"; do
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=2 ;;
         -dxm-anr-fg=3|-dxm-anr-fg=3x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=3 ;;
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
+        -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
         -dxm-retina) D3D12METAL_RETINA=1 ;;
         -dxm-capture) D3D12METAL_CAPTURE=1 ;;

@@ -24,8 +24,10 @@ struct AnrConvert {
   float white_nits;
   uint32_t ui_mode;
   float ui_noise_floor;
+  uint32_t anr_w, anr_h; // the network's size (D3D12MTL_ANR_SCALE); width/height are the output's
+  float sharp;           // export: contrast-adaptive sharpening of the upscaled generated frame
 };
-static_assert(sizeof(AnrConvert) == 36, "AnrConvert ABI");
+static_assert(sizeof(AnrConvert) == 48, "AnrConvert ABI");
 
 struct AnrState {
   std::unique_ptr<anr::Runtime> rt;
@@ -47,6 +49,7 @@ struct AnrState {
   uint64_t slot_done[4] = {};
   unsigned next_slot = 0;
   uint32_t w = 0, h = 0;
+  uint32_t aw = 0, ah = 0; // the network's size (D3D12MTL_ANR_SCALE)
   int color_enc = -1;
   MTLPixelFormat out_fmt = MTLPixelFormatInvalid;
   MTLPixelFormat src_fmt = MTLPixelFormatInvalid;
@@ -140,7 +143,22 @@ struct AnrConvert {
   float whiteNits;
   uint uiMode;
   float uiNoiseFloor;
+  uint anrWidth, anrHeight;
+  float sharp;
 };
+inline bool scaled(constant AnrConvert &p) { return p.anrWidth != p.width || p.anrHeight != p.height; }
+// Bilinear fetch from a read-only texture at a pixel-centre position `pos` (in that texture's pixels).
+inline float4 bilinear(texture2d<float, access::read> t, float2 pos) {
+  float2 q = pos - .5f;
+  float2 f = fract(q);
+  int2 i = int2(floor(q));
+  int2 hi = int2(t.get_width() - 1, t.get_height() - 1);
+  float4 a = t.read(uint2(clamp(i, int2(0), hi)));
+  float4 b = t.read(uint2(clamp(i + int2(1, 0), int2(0), hi)));
+  float4 c = t.read(uint2(clamp(i + int2(0, 1), int2(0), hi)));
+  float4 d = t.read(uint2(clamp(i + int2(1, 1), int2(0), hi)));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 inline float3 pq_encode(float3 linear, float nits) {
   float3 y = max(linear, 0.f) * (nits / 10000.f);
   float3 p = pow(clamp(y, 0.f, 1.f), float3(2610.f / 16384.f));
@@ -153,8 +171,8 @@ inline float3 pq_decode(float3 code, float nits) {
 inline float3 srgb_decode(float3 v) { return select(pow((max(v, 0.f) + .055f) / 1.055f, float3(2.4f)), v / 12.92f, v <= .04045f); }
 inline float3 srgb_encode(float3 v) { return select(1.055f * pow(max(v, 0.f), float3(1.f / 2.4f)) - .055f, 12.92f * v, v <= .0031308f); }
 inline uint2 depth_motion_coord(uint2 gid, constant AnrConvert &p) {
-  if (p.renderWidth == p.width && p.renderHeight == p.height) return gid;
-  return min(uint2((float2(gid) + .5f) * float2(p.renderWidth, p.renderHeight) / float2(p.width, p.height)),
+  if (p.renderWidth == p.anrWidth && p.renderHeight == p.anrHeight) return gid;
+  return min(uint2((float2(gid) + .5f) * float2(p.renderWidth, p.renderHeight) / float2(p.anrWidth, p.anrHeight)),
              uint2(p.renderWidth - 1u, p.renderHeight - 1u));
 }
 
@@ -171,10 +189,11 @@ kernel void anr_import(texture2d<float, access::read> color       [[texture(0)]]
                        texture2d<float, access::write> depthCopy  [[texture(4)]],
                        texture2d<float, access::write> motionCopy [[texture(5)]],
                        constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= p.width || gid.y >= p.height) return;
+  if (gid.x >= p.anrWidth || gid.y >= p.anrHeight) return;
   const uint enc = p.encoding & 3u;
   const bool nativePass = (p.encoding & 8u) != 0u;
-  float3 rgb = color.read(gid).rgb;
+  float3 rgb = scaled(p) ? bilinear(color, (float2(gid) + .5f) * float2(p.width, p.height) / float2(p.anrWidth, p.anrHeight)).rgb
+                         : color.read(gid).rgb;
   if ((p.encoding & 16u) != 0u && enc == 1u) rgb = srgb_encode(rgb);
   if (!nativePass) {
     if (enc == 1u) rgb = srgb_decode(rgb);
@@ -196,7 +215,7 @@ kernel void anr_import_dm(texture2d<float, access::read> depth       [[texture(1
                           texture2d<float, access::write> depthCopy  [[texture(4)]],
                           texture2d<float, access::write> motionCopy [[texture(5)]],
                           constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= p.width || gid.y >= p.height) return;
+  if (gid.x >= p.anrWidth || gid.y >= p.anrHeight) return;
   uint2 low = depth_motion_coord(gid, p);
   float z = depth.read(low).x;
   if (!isfinite(z)) z = p.depthReversed ? 0.f : 1.f;
@@ -214,7 +233,25 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
   if (gid.x >= p.width || gid.y >= p.height) return;
   const uint enc = p.encoding & 3u;
   const bool nativePass = (p.encoding & 8u) != 0u;
-  float3 rgb = pq.read(gid).rgb;
+  float3 rgb;
+  if (scaled(p)) {
+    // The network ran smaller: bilinear back to the output size, then contrast-adaptive sharpening
+    // (5 taps one output pixel apart, limited to the neighbourhood's range), in the network's encoding.
+    const float2 k = float2(p.anrWidth, p.anrHeight) / float2(p.width, p.height);
+    const float2 c0 = (float2(gid) + .5f) * k;
+    float3 c = bilinear(pq, c0).rgb;
+    if (p.sharp > 0.f) {
+      float3 n = bilinear(pq, c0 - float2(0, k.y)).rgb, s = bilinear(pq, c0 + float2(0, k.y)).rgb;
+      float3 w = bilinear(pq, c0 - float2(k.x, 0)).rgb, e = bilinear(pq, c0 + float2(k.x, 0)).rgb;
+      float3 mn = min(c, min(min(n, s), min(w, e))), mx = max(c, max(max(n, s), max(w, e)));
+      float3 amp = sqrt(clamp(min(mn, max(1.f - mx, 0.f)) / max(mx, 1.e-4f), 0.f, 1.f));
+      float3 wt = -amp * (0.125f * p.sharp);
+      c = clamp((c + wt * (n + s + w + e)) / (1.f + 4.f * wt), mn, mx);
+    }
+    rgb = c;
+  } else {
+    rgb = pq.read(gid).rgb;
+  }
   if (!nativePass && enc != 2u) {
     rgb = pq_decode(rgb, p.whiteNits);
     if (enc == 1u) rgb = srgb_encode(rgb);
@@ -411,13 +448,27 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                       : 1;
   const MTLPixelFormat out_fmt = anr_writeable_out_format(src.pixelFormat);
 
+  // D3D12MTL_ANR_SCALE (live, default 0.8): the network runs at this fraction of the output size and its
+  // frames are upscaled and sharpened (D3D12MTL_ANR_SHARP, default 2) in the export pass; real frames stay
+  // at full size. Cost per real frame (tests/bench/anr_bench.mm): 1728x1117 2x 6.2 ms, 3x 7.8 ms; at 2/3
+  // size 3.4 / 4.7 ms. Expedition 33, 3x (2026-12-02): full 77.6 shown / 25.9 real fps, 0.8 83.2 / 27.7,
+  // 2/3 87.9 / 29.3 but visibly soft generated frames. 1 = full size. The runtime takes 640x360 at least.
+  const double anr_scale = std::clamp(live_value("D3D12MTL_ANR_SCALE", 0.8), 0.25, 1.0);
+  uint32_t aw = uw, ah = uh;
+  if (anr_scale < 0.999) {
+    aw = std::max<uint32_t>(640, (uint32_t)std::lround(uw * anr_scale));
+    ah = std::max<uint32_t>(360, (uint32_t)std::lround(uh * anr_scale));
+    if (aw >= uw || ah >= uh) aw = uw, ah = uh;
+  }
+  const bool anr_scaled = aw != uw || ah != uh;
+
   if (!S->anr) S->anr = new AnrState{};
   AnrState *A = S->anr;
-  const bool need_init = !A->rt || A->w != uw || A->h != uh || A->color_enc != color_enc || A->out_fmt != out_fmt ||
+  const bool need_init = !A->rt || A->w != uw || A->h != uh || A->aw != aw || A->ah != ah || A->color_enc != color_enc || A->out_fmt != out_fmt ||
                          A->src_fmt != src.pixelFormat;
   if (need_init) {
     char key_buf[128];
-    snprintf(key_buf, sizeof(key_buf), "%ux%u:%d:%lu:%lu", uw, uh, color_enc, (unsigned long)out_fmt,
+    snprintf(key_buf, sizeof(key_buf), "%ux%u:%ux%u:%d:%lu:%lu", uw, uh, aw, ah, color_enc, (unsigned long)out_fmt,
              (unsigned long)src.pixelFormat);
     if (A->fail_key == key_buf) return false;
 
@@ -441,8 +492,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                                : color_enc == 0 ? anr::Encoding::SCRGB16
                                                 : anr::Encoding::PQ10;
     std::string err;
-    if (!rt->initialize(err, uw, uh, v2_enc, anr::PhaseMode::ThreeX)) {
-      BERR("ANR frame generation: init %ux%u failed (%s); falling back to MetalFX", uw, uh, err.c_str());
+    if (!rt->initialize(err, aw, ah, v2_enc, anr::PhaseMode::ThreeX)) {
+      BERR("ANR frame generation: init %ux%u failed (%s); falling back to MetalFX", aw, ah, err.c_str());
       A->fail_key = key_buf;
       return false;
     }
@@ -470,18 +521,19 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                                  : rt->encoding() == anr::Encoding::SRGB8 ? MTLPixelFormatRGBA8Unorm
                                  : rt->encoding() == anr::Encoding::SCRGB16 ? MTLPixelFormatRGBA16Float
                                                                             : MTLPixelFormatRGB10A2Unorm;
-    auto mk_tex = [&](MTLPixelFormat fmt, MTLTextureUsage extra = MTLTextureUsageShaderWrite) -> id<MTLTexture> {
-      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:uw height:uh mipmapped:NO];
+    auto mk_tex = [&](MTLPixelFormat fmt, MTLTextureUsage extra = MTLTextureUsageShaderWrite, bool net = false) -> id<MTLTexture> {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:net ? aw : uw
+                                                                                   height:net ? ah : uh mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
       td.usage = MTLTextureUsageShaderRead | extra;
       id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
       if (t) d->add(t);
       return t;
     };
-    A->color = mk_tex(int_fmt);
-    A->depth = mk_tex(MTLPixelFormatR32Float);
-    A->motion = mk_tex(MTLPixelFormatRG16Float);
-    A->generated = mk_tex(int_fmt);
+    A->color = mk_tex(int_fmt, MTLTextureUsageShaderWrite, true);
+    A->depth = mk_tex(MTLPixelFormatR32Float, MTLTextureUsageShaderWrite, true);
+    A->motion = mk_tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderWrite, true);
+    A->generated = mk_tex(int_fmt, MTLTextureUsageShaderWrite, true);
     for (int s = 0; s < 2; s++) {
       for (int k = 0; k < 3; k++)
         A->out[s][k] = mk_tex(out_fmt, MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
@@ -533,6 +585,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     A->rt = std::move(rt);
     A->w = uw;
     A->h = uh;
+    A->aw = aw;
+    A->ah = ah;
     A->color_enc = color_enc;
     A->out_fmt = out_fmt;
     A->src_fmt = src.pixelFormat;
@@ -542,8 +596,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     const int eff_m = mult >= 3 ? 3 : 2;
     g_osd_mode.store(eff_m, std::memory_order_release);
     g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
-    BERR("ANR frame generation: %s (%s) ready at %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
-         A->rt->release_name().c_str(), A->rt->backend_name().c_str(), uw, uh, rw, rh,
+    BERR("ANR frame generation: %s (%s) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
+         A->rt->release_name().c_str(), A->rt->backend_name().c_str(), uw, uh, aw, ah, rw, rh,
          color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m);
   }
   d->commit_residency();
@@ -579,9 +633,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                                                   : (color_enc == 2 && clean_src.pixelFormat == MTLPixelFormatRGB10A2Unorm));
   const bool dm_native = depth.pixelFormat == MTLPixelFormatR32Float && motion.pixelFormat == MTLPixelFormatRG16Float &&
                          rw == uw && rh == uh;
-  const bool direct_import = color_native && dm_native;
-  const bool dm_only_import = !direct_import && is_v2 && color_native;
-  const bool direct_export = (ui_mode == 0) && !out_linear &&
+  // A smaller network needs the import (downsample) and the export (upsample) passes.
+  const bool direct_import = !anr_scaled && color_native && dm_native;
+  const bool dm_only_import = !anr_scaled && !direct_import && is_v2 && color_native;
+  const bool direct_export = !anr_scaled && (ui_mode == 0) && !out_linear &&
                              (is_v2 ? format_matches_anr_v2_native(out_fmt, A->rt->encoding())
                                     : (color_enc == 2 && out_fmt == MTLPixelFormatRGB10A2Unorm));
 
@@ -628,10 +683,11 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   }
   A->rt->set_frame_slot(slot);
 
-  AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor};
+  const float anr_sharp = anr_scaled ? (float)std::clamp(live_value("D3D12MTL_ANR_SHARP", 2.0), 0.0, 4.0) : 0.f;
+  AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor, aw, ah, anr_sharp};
   memcpy(A->constants[slot].contents, &conv, sizeof(conv));
   uint8_t hard_frame[204];
-  pack_anr_frame_constants(uw, uh, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
+  pack_anr_frame_constants(aw, ah, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
 
   auto submit = [&](id<MTL4CommandBuffer> cb, id<MTL4CommandAllocator> alloc, id<CAMetalDrawable> drawable, double after) {
     [cb endCommandBuffer];
@@ -648,7 +704,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     q->allocators.push_back({alloc, q->submits});
   };
 
-  const MTLSize h_groups = MTLSizeMake((uw + 15) / 16, (uh + 15) / 16, 1);
+  const MTLSize h_groups = MTLSizeMake((uw + 15) / 16, (uh + 15) / 16, 1);   // export: output size
+  const MTLSize n_groups = MTLSizeMake((aw + 15) / 16, (ah + 15) / 16, 1);   // import: network size
   const MTLSize h_threads = MTLSizeMake(16, 16, 1);
   anr::FrameExtras extras;
   if (!direct_import) {
@@ -660,7 +717,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       for (unsigned i = 0; i < 6; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
       [enc setComputePipelineState:dm_only_import ? A->pso_import_dm : A->pso_import];
       [enc setArgumentTable:args];
-      [enc dispatchThreadgroups:h_groups threadsPerThreadgroup:h_threads];
+      [enc dispatchThreadgroups:n_groups threadsPerThreadgroup:h_threads];
     };
   }
   if (!direct_export) {
