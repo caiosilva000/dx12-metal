@@ -35,10 +35,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:W height:H mipmapped:NO];
     dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; id<MTLTexture> tdlt = [dev newTextureWithDescriptor:dd];
     [ti replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:in.data() bytesPerRow:W * 8];
-    Params p = {strength, 1, 1, (uint32_t)W, (uint32_t)H, 1, 1, getenv("CRISP") ? (float)atof(getenv("CRISP")) : 1.0f, getenv("EDGE") ? (float)atof(getenv("EDGE")) : 0.0f, {0, 0, 0}};
+    // optional per-pixel motion (output px) for v6: <base>.mv.f16, W x H x 2 fp16
+    std::string mvp = mp.substr(0, mp.size() - 8) + ".mv.f16"; bool has_mv = std::filesystem::exists(mvp);
+    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float width:W height:H mipmapped:NO];
+    md.usage = MTLTextureUsageShaderRead; md.storageMode = MTLStorageModeShared; id<MTLTexture> tmv = [dev newTextureWithDescriptor:md];
+    if (has_mv) { std::vector<__fp16> h16((size_t)W * H * 2); FILE *f = fopen(mvp.c_str(), "rb"); fread(h16.data(), 2, h16.size(), f); fclose(f);
+      std::vector<float> f32(h16.begin(), h16.end()); [tmv replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:f32.data() bytesPerRow:W * 8]; }
+    Params p = {strength, 1, 1, has_mv || getenv("MV_ALWAYS") ? (uint32_t)W : 0u, (uint32_t)H, 1, 1, getenv("CRISP") ? (float)atof(getenv("CRISP")) : 1.0f, getenv("EDGE") ? (float)atof(getenv("EDGE")) : 0.0f, {0, 0, 0}};
     for (int rep = 0; rep < 3; rep++) {
       id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-      [ce setComputePipelineState:pso]; [ce setTexture:ti atIndex:0]; [ce setTexture:to atIndex:1]; [ce setTexture:tdlt atIndex:2];
+      [ce setComputePipelineState:pso]; [ce setTexture:ti atIndex:0]; [ce setTexture:to atIndex:1]; [ce setTexture:tdlt atIndex:2]; [ce setTexture:tmv atIndex:3];
       [ce setBuffer:wb offset:0 atIndex:0]; [ce setBytes:&p length:sizeof(p) atIndex:1];
       [ce dispatchThreadgroups:MTLSizeMake((W + 15) / 16, (H + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
       [ce endEncoding]; [cb commit]; [cb waitUntilCompleted]; if (rep == 2) { gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000; }

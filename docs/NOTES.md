@@ -3397,3 +3397,32 @@ E33 live A/B (25 s each, heat drift during the run): off 34.8/32.5, v4 34.1/34.5
 Crops: v5 clearly resolves the railing pattern, rock texture and far boats with no halos.
 Next: cheaper kernel (1.78 ms offline vs 0.81 for v4; threadgroup memory 13 KB), temporal-stability loss, data from
 more scenes and Lies of P.
+
+## 2026-12-02 — DXM-SR v6: motion-aware CNN (study after reading how PSSR 2 / FSR 4 work)
+
+PSSR 2 (PS5 Pro, 2026) is FSR 4's network re-implemented in INT8 (FSR 4 uses FP8); Sony's aim is a "fully fused"
+net that stays on chip. INT8 is no help on M1 (no int8 dot products), so the study stayed with our fp16 net that already
+runs fused in threadgroup memory, and asked what limits it.
+
+- Error budget (41 held-out still frames, v4 output): replacing luma with native's → 45.8 dB (v4 34.3); replacing
+  chroma → +0.5 dB. Luma-only output is right.
+- Capacity, still frames, 3000 steps, same split (seed noise ~0.4 dB): sep8 +3.5/+3.9, sep8x3 +4.0, sep16 +4.2,
+  dilated sep8x3d +3.4, sep8x4d did not train, sep12x3d +3.7, sep16x3d +3.8. Little left from size alone.
+- **Moving camera.** New pair generator `tools/sr/mfxpairs2.mm` (+ `mkmotion.py`): the native frame seen through an
+  analytic camera pan (1–16 native px/frame, mostly horizontal) or zoom (0.5–2 %/frame), with exact motion vectors
+  (prev − cur, render px; the other sign costs MetalFX 4 dB) into `MTLFXTemporalScaler`; crops to the region valid in
+  every frame. On these, MetalFX drops from 31.7 to 27.7 dB and **v5 only adds +1.2 dB** (vs +6.1 still): v5 learned
+  still-frame detail.
+- Training on static + moving pairs (`train5.py`, val = held-out still | held-out moving, gain over v4):
+  sep8 +1.86 | +0.70; **sep8m** (motion magnitude input) +2.76 | +0.82; sep8x3m +2.19 | +0.85. With the last low-res
+  frame as input as well (as FSR 4 / PSSR see the current samples): sep8ml — | +0.95, sep16m +3.18 | +1.00,
+  sep16ml — | +1.32. The last frame and width help in motion, but the 16-channel net costs ~3× the CNN (~−7 % fps).
+- Shipped **v6 = sep8m**, 12k steps on 2×121 moving + 40 static pairs. Shader `dxm_clean_sr_v6`, matches MLX exactly
+  (30.274 dB both). Held-out: still +6.23 dB over MetalFX (v5 +6.06), moving +1.93 (v5 +1.55); 26 moving frames
+  +1.57 (v5 +1.17), v6 better on 24 of 26. Offline 1.93 ms vs v5 1.61 (motion read once per 2×2 px; per pixel it was
+  +0.4 ms in game). E33 live A/B, one session: v5 33.4 / 32.6, v6 33.3 / 33.1, v4 34.2, off 32.5 fps (heat drift);
+  pass profile 1.55 (v6) vs 1.14 ms (v5). 0 GPU errors. Default; `D3D12MTL_MFX_NN_VER=5` / `-dxm-nn-ver=5` for v5.
+- Side note: `m4_atomic64` failed 2 of 3 runs while MLX training loaded the GPU, passed when idle (pre-existing timing
+  sensitivity of the emulated 64-bit max test, not this change).
+- Next steps if more quality is wanted: real game motion data (disocclusions; the synthetic pans have none), a
+  16-channel net once the GPU has headroom, a temporal-stability loss.

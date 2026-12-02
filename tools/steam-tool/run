@@ -60,6 +60,7 @@ for a in "$@"; do
         -dxm-sr-crisp=*) export D3D12MTL_MFX_CRISP=${a#-dxm-sr-crisp=} ;;
         -dxm-no-nn) export D3D12MTL_MFX_NN=0 ;;
         -dxm-nn=*) export D3D12MTL_MFX_NN=${a#-dxm-nn=} ;;
+        -dxm-nn-ver=*) export D3D12MTL_MFX_NN_VER=${a#-dxm-nn-ver=} ;;
         -dxm-cnn=*) export D3D12MTL_MFX_CNN=${a#-dxm-cnn=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;

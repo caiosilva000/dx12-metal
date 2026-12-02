@@ -64,6 +64,8 @@ alignas(16) static const uint16_t kDxmCleanV3WeightsBits[452] = {
 // DXM-SR v5 luma CNN (sep8: 3x3 1->8, 2x [dw3x3 + pw 8x8], 1x1 8->1), DxmV5W layout, fp16 bits.
 // Trained with MLX on E33 MetalFX-vs-native pairs (testkit/sr/train5.py); regenerate with tools/sr/gen_v5_weights.py.
 #include "metalfx_v5_weights.inc"
+// DXM-SR v6 (sep8m: v5 + a motion-magnitude input), DxmV6W2 layout; tools/sr/gen_v5_weights.py --v6.
+#include "metalfx_v6_weights.inc"
 
 NSString *const kDxmFastCnnSource = @R"(
 #include <metal_stdlib>
@@ -523,6 +525,110 @@ kernel void dxm_clean_sr_v5(texture2d<half, access::sample> src [[texture(0)]],
   float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
   dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);
 }
+
+// DXM-SR v6: v5's sep8 luma CNN plus a motion-magnitude input channel
+// (log2(1 + |motion| in output px) / 4), trained on static and moving-camera MetalFX pairs
+// (testkit/sr/mfxpairs2 + train5.py sep8m). The body is templated on the block count L (3 blocks were
+// measured too: not worth it).
+struct DxmV6Block { half4 dw[9][2]; half4 dwb[2]; half4 pw[8][2]; half4 pwb[2]; };
+struct DxmV6Head { half4 hw[2]; half hb; half pad[3]; };
+struct DxmV6W2 { half4 c1[9][2]; half4 c1m[9][2]; half4 c1b[2]; DxmV6Block b[2]; DxmV6Head hd; };
+
+template <uint L, typename W>
+static inline void dxm_v6_body(texture2d<half, access::sample> src, texture2d<half, access::write> dst,
+                               texture2d<float, access::read> motion, constant W &V, constant DxmCnnParams &P,
+                               uint2 tid2, uint2 gid2, uint2 tg2,
+                               threadgroup half *y_cnn, threadgroup half *m_cnn, threadgroup half *y_tile, threadgroup half *y_tent,
+                               threadgroup half4 *fa_lo, threadgroup half4 *fa_hi, threadgroup half4 *fb_lo, threadgroup half4 *fb_hi) {
+  constexpr uint R = L + 1u;          // halo
+  constexpr uint T = 16u + 2u * R;    // CNN input tile
+  const int w = (int)src.get_width(), h = (int)src.get_height();
+  const int base_x = (int)(tg2.x * 16u) - (int)R, base_y = (int)(tg2.y * 16u) - (int)R;
+  const uint flat = tid2.y * 16u + tid2.x;
+  const bool use_m = P.mv_w > 0u;
+  for (uint idx = flat; idx < T * T; idx += 256u) {
+    int ly = (int)(idx / T), lx = (int)(idx % T);
+    int gx = clamp(base_x + lx, 0, w - 1), gy = clamp(base_y + ly, 0, h - 1);
+    y_cnn[idx] = (half)rgb_to_mulaw_f(float3(src.read(uint2(gx, gy)).rgb));
+  }
+  // motion magnitude once per 2x2 output pixels (the motion field is render resolution anyway)
+  constexpr uint TH = T / 2u;
+  for (uint idx = flat; idx < TH * TH; idx += 256u) {
+    int ly = (int)(idx / TH) * 2, lx = (int)(idx % TH) * 2;
+    half m = 0.0h;
+    if (use_m) {
+      int gx = clamp(base_x + lx, 0, w - 1), gy = clamp(base_y + ly, 0, h - 1);
+      uint2 mp = uint2(min((uint)((float)gx * P.out_to_mv_x), P.mv_w - 1u), min((uint)((float)gy * P.out_to_mv_y), P.mv_h - 1u));
+      float2 mv = motion.read(mp).xy * float2(P.mv_to_out_x, P.mv_to_out_y);
+      m = (half)min(fast::log2(1.0f + length(mv)) * 0.25f, 2.0f);
+    }
+    uint q = (uint)ly * T + (uint)lx;
+    m_cnn[q] = m; m_cnn[q + 1u] = m; m_cnn[q + T] = m; m_cnn[q + T + 1u] = m;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  // the v4 landing's 22x22 luma tile (halo 3) and 20x20 tent
+  for (uint idx = flat; idx < 484u; idx += 256u) {
+    uint ly = idx / 22u, lx = idx % 22u; y_tile[idx] = y_cnn[(ly + R - 3u) * T + lx + R - 3u];
+  }
+  // layer 1 (3x3, 2 -> 8) on (T-2)^2
+  constexpr uint T1 = T - 2u;
+  for (uint idx = flat; idx < T1 * T1; idx += 256u) {
+    uint r = (idx / T1) * T + idx % T1;
+    half4 sl = V.c1b[0], sh = V.c1b[1];
+    for (uint k = 0; k < 9u; k++) {
+      uint q = r + (k / 3u) * T + k % 3u;
+      sl = fma(half4(y_cnn[q]), V.c1[k][0], sl); sh = fma(half4(y_cnn[q]), V.c1[k][1], sh);
+      sl = fma(half4(m_cnn[q]), V.c1m[k][0], sl); sh = fma(half4(m_cnn[q]), V.c1m[k][1], sh);
+    }
+    fa_lo[idx] = lrelu4(sl); fa_hi[idx] = lrelu4(sh);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    uint r = (idx / 20u) * 22u + idx % 20u;
+    half t[9] = {y_tile[r], y_tile[r + 1u], y_tile[r + 2u], y_tile[r + 22u], y_tile[r + 23u], y_tile[r + 24u],
+                 y_tile[r + 44u], y_tile[r + 45u], y_tile[r + 46u]};
+    y_tent[idx] = ((t[0] + 2.0h * t[1] + t[2]) + 2.0h * (t[3] + 2.0h * t[4] + t[5]) + (t[6] + 2.0h * t[7] + t[8])) * 0.0625h;
+  }
+  // middle blocks in threadgroup memory, ping-pong a -> b -> a
+  uint S = T1;
+  threadgroup half4 *in_lo = fa_lo, *in_hi = fa_hi, *out_lo = fb_lo, *out_hi = fb_hi;
+  for (uint b = 0; b + 1u < L; b++) {
+    const uint S2 = S - 2u;
+    for (uint idx = flat; idx < S2 * S2; idx += 256u) {
+      uint r = (idx / S2) * S + idx % S2;
+      half4 dl = V.b[b].dwb[0], dh = V.b[b].dwb[1];
+      for (uint k = 0; k < 9u; k++) { uint q = r + (k / 3u) * S + k % 3u; dl = fma(in_lo[q], V.b[b].dw[k][0], dl); dh = fma(in_hi[q], V.b[b].dw[k][1], dh); }
+      half4 ol, oh; v5_pw(dl, dh, V.b[b].pw, V.b[b].pwb, ol, oh);
+      out_lo[idx] = ol; out_hi[idx] = oh;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup half4 *t0 = in_lo, *t1 = in_hi; in_lo = out_lo; in_hi = out_hi; out_lo = t0; out_hi = t1; S = S2;
+  }
+  if ((int)gid2.x >= w || (int)gid2.y >= h) return;
+  // last block + head in registers (S == 18)
+  uint r = tid2.y * S + tid2.x;
+  half4 dl = V.b[L - 1u].dwb[0], dh = V.b[L - 1u].dwb[1];
+  for (uint k = 0; k < 9u; k++) { uint q = r + (k / 3u) * S + k % 3u; dl = fma(in_lo[q], V.b[L - 1u].dw[k][0], dl); dh = fma(in_hi[q], V.b[L - 1u].dw[k][1], dh); }
+  half4 ol, oh; v5_pw(dl, dh, V.b[L - 1u].pw, V.b[L - 1u].pwb, ol, oh);
+  float dv = (float)(V.hd.hb + dot(ol, V.hd.hw[0]) + dot(oh, V.hd.hw[1])) * P.strength;
+
+  half4 base = apply_clean_v3_landing(src, y_tile, y_tent, tid2, gid2, 0.0f, P);
+  float3 rgb = max(float3(base.rgb), 0.0f);
+  float y4 = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
+  float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f);
+  float yn = (fast::exp2(max(vn, 0.0f) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+  float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
+  dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);
+}
+
+kernel void dxm_clean_sr_v6(texture2d<half, access::sample> src [[texture(0)]], texture2d<half, access::write> dst [[texture(1)]],
+                            texture2d<float, access::read> motion [[texture(3)]],
+                            constant DxmV6W2 &V [[buffer(0)]], constant DxmCnnParams &P [[buffer(1)]],
+                            uint2 tid2 [[thread_position_in_threadgroup]], uint2 gid2 [[thread_position_in_grid]], uint2 tg2 [[threadgroup_position_in_grid]]) {
+  threadgroup half y_cnn[22 * 22], m_cnn[22 * 22], y_tile[22 * 22], y_tent[20 * 20];
+  threadgroup half4 fa_lo[20 * 20], fa_hi[20 * 20], fb_lo[18 * 18], fb_hi[18 * 18];
+  dxm_v6_body<2u>(src, dst, motion, V, P, tid2, gid2, tg2, y_cnn, m_cnn, y_tile, y_tent, fa_lo, fa_hi, fb_lo, fb_hi);
+}
 )";
 
 struct DxmCnnState {
@@ -530,7 +636,9 @@ struct DxmCnnState {
   id<MTLComputePipelineState> pso_reuse;
   id<MTLComputePipelineState> pso_v4;
   id<MTLComputePipelineState> pso_v5;
+  id<MTLComputePipelineState> pso_v6;
   id<MTLBuffer> weights_v5;
+  id<MTLBuffer> weights_v6;
   id<MTLBuffer> weights;
   struct Scratch {
     MTLPixelFormat fmt;
@@ -575,6 +683,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     st->pso_reuse = make_pso(@"dxm_clean_sr_v3_reuse");
     st->pso_v4 = make_pso(@"dxm_clean_sr_v4");
     st->pso_v5 = make_pso(@"dxm_clean_sr_v5");
+    st->pso_v6 = make_pso(@"dxm_clean_sr_v6");
     if (!st->pso || !st->pso_v4) {
       BERR("DXM-CleanSR-v3 PSO compile failed: %s", err.localizedDescription.UTF8String);
       by_dev[d] = st;
@@ -588,9 +697,13 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
                                          length:sizeof(kDxmV5WeightsBits)
                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     d->add(st->weights_v5);
+    st->weights_v6 = [d->mtl newBufferWithBytes:kDxmV6WeightsBits
+                                         length:sizeof(kDxmV6WeightsBits)
+                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    d->add(st->weights_v6);
     by_dev[d] = st;
-    BLOG("DXM-CleanSR-v3 neural super-resolution + temporal-reuse pipeline ready (%zu B weights)",
-         sizeof(kDxmCleanV3WeightsBits));
+    BLOG("DXM-SR pipelines ready (v3 %zu B weights; v5 %s, v6 %s)", sizeof(kDxmCleanV3WeightsBits),
+         st->pso_v5 ? "ok" : "FAILED", st->pso_v6 ? "ok" : "FAILED");
   }
   if (!st->pso || !st->weights) return nullptr;
 
