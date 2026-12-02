@@ -3299,3 +3299,7 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   and foliage at this scale. Nothing adopted.
 - VRS was dropped: Metal has no per-pixel shading-rate API (only rasterization rate maps, which shrink the physical
   render target and need a separate resolve), so D3D12 VRS cannot be mapped faithfully.
+- Parallel encoding with frame generation (open work 5) checked first: with ANR 2x (63.2 shown / 31.6 real) and 3x
+  (88.1 / 29.4) the game's threads wait for the GPU ~980 ms of every second (fence waits, 2.05 ms each), and the
+  game never waits for the frame generation thread (0.0-0.1 ms). GPU-bound with FG too: parallel encoding would
+  not raise fps here. Not built.
