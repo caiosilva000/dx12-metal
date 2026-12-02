@@ -95,6 +95,11 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
 | `-dxm-foliage=0.5` | Giảm mật độ cỏ cây của game UE5 (mặc định 1). E33 ở Native: +11 % |
+| `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (mặc định 2: +3 % ở E33, hình không đổi; 1 = mặc định của Unreal) |
+| `-dxm-anr-scale=N` | Kích thước mạng ANR so với màn hình (mặc định 0.8: +5–7 % fps thật khi bật frame gen, khung tạo thêm hơi mềm; 1 = đầy đủ, nét nhất) |
+| `-dxm-low-latency` | Chỉ cho tối đa 1 khung chờ trên GPU (giảm trễ khoảng 2 ms; Unreal vốn đã giữ hàng đợi ngắn) |
+| `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |
+| `-dxm-no-mouselook` | Tắt chế độ chuột kiểu Recall (mặc định: game nhận chuyển động chuột trực tiếp khi ẩn con trỏ; lần đầu macOS có thể hỏi quyền Input Monitoring) |
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |
 | `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của dx12-metal: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
 | `-dxm-retina` | Độ phân giải Retina thật |
