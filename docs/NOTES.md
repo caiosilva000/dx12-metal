@@ -3303,3 +3303,15 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   (88.1 / 29.4) the game's threads wait for the GPU ~980 ms of every second (fence waits, 2.05 ms each), and the
   game never waits for the frame generation thread (0.0-0.1 ms). GPU-bound with FG too: parallel encoding would
   not raise fps here. Not built.
+
+## 2026-12-02: experimental ANE refiner (option 4), first round
+- MLX 0.29.3 + numpy in `~/projects/protium-release/testkit/venv` (user approved the download).
+- Data: 41 native 1728x1117 E33 frames from different camera angles (keysend `mouse:` turns, `w` walks).
+- Net: the 29.5k-param "big" layout from the ANE probe. Training 3,000 steps (96x96 patches, batch 16): 4.3 min.
+  Held-out L1 vs bilinear-from-58.8 %: 0.0193 vs 0.0268 (first degradation), 0.0211 vs 0.0280 (sharpened + grain).
+- On a real MetalFX Balanced frame (ANE, 20.5-21.5 ms): both models over-sharpen (oil-paint look on foliage and
+  cloth); at 30-50 % strength still not better than CleanSR. The synthetic inputs are much softer than MetalFX's
+  output, so the net learns to add far too much detail.
+- Next: real (MetalFX output, native) pairs. `tools/sr/mfxpairs.mm` feeds jittered low-res renders of a native frame
+  through `MTLFXTemporalScaler` with zero motion; its output is still too dark and blurry (wrong inputs to fix).
+  Tools in `tools/sr/` (no weights in git).
