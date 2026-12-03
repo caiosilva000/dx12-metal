@@ -1,6 +1,7 @@
 import CoreML
 import Foundation
-let H = 1117, W = 1728
+let env = ProcessInfo.processInfo.environment
+let H = Int(env["ANE_H"] ?? "") ?? 1117, W = Int(env["ANE_W"] ?? "") ?? 1728
 func bench(_ path: String, _ units: MLComputeUnits, _ name: String) {
   do {
     let compiled = try MLModel.compileModel(at: URL(fileURLWithPath: path))

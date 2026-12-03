@@ -3615,3 +3615,35 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   settings: build `a894b7d` (before Cyberpunk) 33.5 / 33.5 / 33.3 fps, current build 33.7 / 33.6 / 33.5 fps (same within
   noise). The queue lock from the peek fix polled every 200 µs when contended; it is now a `std::timed_mutex` (waiters
   wake at once, the holder is still logged after 3 s).
+
+## 2026-12-03: SPAN (Swift Parameter-free Attention Network) tried, not adopted
+The user's spec: replace MetalFX with SPAN (Wan et al. 2024: conv3x3 head, SPAB blocks of 3 conv3x3 with
+`(out3 + x) * (sigmoid(out3) - 0.5)` parameter-free attention, conv + PixelShuffle, bilinear global skip), fp16 on the
+Neural Engine through Core ML. Measured both ways it could fit.
+- **(A) SPAN instead of MetalFX** (`tools/sr/span_sisr.py`): single-frame 2x from the native frame point-sampled at 50 %
+  (121 frames of cap2 for training, the 41 held-out pairsN frames for scoring, MetalFX 50 % output of the same frames).
+  | | PSNR vs native |
+  |---|---|
+  | bilinear | 24.92 dB |
+  | SPAN C=16, 4 blocks (30k params), 6000 steps | 26.22 dB |
+  | SPAN C=48, 6 blocks (381k params, the spec's size), 4000 steps | 26.21 dB |
+  | **MetalFX temporal, 50 %** | **30.88 dB** |
+  A 12x bigger net gains nothing: one frame does not hold the detail; MetalFX gathers it from many jittered frames
+  (and anti-aliases). A spatial upscaler cannot replace a temporal one in a game, whatever its size.
+- **Neural Engine** (`tests/bench/ane`, `mkmodel.py H W span C L`, input 864x558, body only, no copies/PixelShuffle):
+  SPAN C=16 L=4 14.0 ms, C=48 L=6 81 ms (Core ML GPU 61 / 172 ms while MLX training ran; CPU 183 / 789 ms). Plus the
+  ANE costs found before (layout copies, sync, one frame of latency).
+- **(B) SPAN body as the DXM-SR residual after MetalFX + v4** (`train5.py spanCxL`, same data/steps as sep8 = v5's net,
+  pC32+pC8 → pairsN, 4000 steps):
+  | net | MAC/px | held-out | vs v4 |
+  |---|---|---|---|
+  | sep8 (v5) | ~390 | 37.21 dB | +2.55 |
+  | span8x1 | ~1840 | 37.32 dB | +2.66 |
+  | span16x1 | ~7140 | 37.63 dB | +2.97 |
+  | span8x2 | ~3590 | 37.68 dB | +3.03 |
+  +0.1 to +0.5 dB for 5-18x the arithmetic, plus a wider halo (7 px for 2 blocks against 3) in the 16x16-tile
+  kernel. Estimated from v5's fused kernel (1.1-1.8 ms): ~5-15 ms a frame on M1 Pro, i.e. -15 to -30 % fps at 30 fps.
+  (MLX timings of these small nets are bandwidth-bound and do not rank them; no Metal kernel written.) Same finding as
+  the earlier 16-channel / 3-block runs, and bigger nets sharpened dithered noise into grain in game.
+- Verdict: not adopted. MetalFX stays the upscaler and v5 the residual; the open levers are temporal (moving pairs from
+  the game, stability loss), not a bigger spatial net.
