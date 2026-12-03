@@ -14,7 +14,4 @@ into `src/backend/metalfx_v{5,6}_weights.inc`. The data and the venv live in `~/
    (motion input); also `sepCxL[d][m][l]` variants used in the experiments.
 5. `export5.py` (v5) / `export6.py` (v6) → `.bin`, then `gen_v5_weights.py [--v6] w.bin > src/backend/metalfx_v6_weights.inc`.
 
-`span_sisr.py`: SPAN as a single-frame 2x upscaler against MetalFX at 50 % (rejected, NOTES 2026-12-03);
-`train5.py spanCxL`: SPAN blocks as the residual net.
-
 Older pieces: `train.py` / `export.py` / `anerun.swift` (a Core ML refiner on the Neural Engine, ~21 ms a frame: rejected).

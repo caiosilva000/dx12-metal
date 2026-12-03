@@ -28,7 +28,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - **Push to GitHub after each finished batch of work** (`git push`, no need to ask). Keep this file
   and the README current.
 - Every commit message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-- Log findings and measurements in `docs/NOTES.md`.
+- Log findings and measurements in `docs/NOTES.md`, but only work that is kept: an experiment that brings no gain is
+  dropped (code and notes), not recorded.
 - Check Metal 4 / MetalFX APIs against the SDK headers (`xcrun --show-sdk-path`).
 - **GPU safety:** synchronisation experiments go into unit tests first. In a game, always run a
   watchdog that kills it on `GPU error`. Removing barriers once hung the GPU and WindowServer.

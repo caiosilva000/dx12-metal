@@ -49,14 +49,12 @@ class Net(nn.Module):
         super().__init__()
         s.arch = arch
         import re
-        m = re.match(r'(full|sep|span)(\d+)(?:x(\d+))?(d?)(m?)(l?)$', arch)
+        m = re.match(r'(full|sep)(\d+)(?:x(\d+))?(d?)(m?)(l?)$', arch)
         kind, C, L, dil = m.group(1), int(m.group(2)), int(m.group(3) or 2), m.group(4) == 'd'
         s.C = C; s.kind = kind; s.chans = [0] + ([1] if m.group(5) else []) + ([2] if m.group(6) else []); s.nin = len(s.chans)
         s.c1 = nn.Conv2d(s.nin, C, 3)
         if kind == 'full':
             s.c2 = nn.Conv2d(C, C, 3); s.c3 = nn.Conv2d(C, C, 3); s.halo = 3
-        elif kind == 'span':   # SPAN (Wan et al. 2024): L SPAB blocks of 3 full 3x3 convs, parameter-free attention
-            s.blocks = [[nn.Conv2d(C, C, 3) for _ in range(3)] for _ in range(L)]; s.halo = 1 + 3 * L
         else:
             ds = [2 ** i if dil else 1 for i in range(L)]
             s.dw = [nn.Conv2d(C, C, 3, dilation=d, groups=C) for d in ds]
@@ -68,9 +66,6 @@ class Net(nn.Module):
         x = lrelu(s.c1(y[..., s.chans]))
         if s.kind == 'full':
             x = lrelu(s.c2(x)); x = lrelu(s.c3(x))
-        elif s.kind == 'span':
-            for a, b, c in s.blocks:   # out3 = c(act(b(act(a(x))))), x' = (out3 + x) * (sigmoid(out3) - 0.5)
-                o = c(lrelu(b(lrelu(a(x))))); x = (o + x[:, 3:-3, 3:-3]) * (mx.sigmoid(o) - 0.5)
         else:
             for d, p in zip(s.dw, s.pw): x = lrelu(p(d(x)))
         return s.head(x)

@@ -33,25 +33,6 @@ def model(spec, H, W, path):
     desc=vlen(1,feature('image',[3,H,W]))+vlen(10,feature('out',[3,H,W]))
     m=vint(1,4)+vlen(2,desc)+vlen(500,nn)
     open(path,'wb').write(m); print(path, params, 'params')
-def span(C, L, H, W, path):
-    # SPAN body at the low-res size: conv 3->C, L SPAB blocks ((o + f) * (sigmoid(o) - 0.5)), conv C->12 (PixelShuffle 2 input)
-    layers=[]; params=0
-    l,p=conv('h','image','f0',3,C,3); layers+=l; params+=p; f='f0'
-    for i in range(L):
-        l,p=conv('a%d'%i,f,'a%d'%i,C,C,3,'leaky'); layers+=l; params+=p
-        l,p=conv('b%d'%i,'a%d'%i,'b%d'%i,C,C,3,'leaky'); layers+=l; params+=p
-        l,p=conv('o%d'%i,'b%d'%i,'o%d'%i,C,C,3); layers+=l; params+=p
-        layers.append(vstr(1,'s%d'%i)+vstr(2,'o%d'%i)+vstr(3,'s%d'%i)+vlen(130,vlen(40,b'')))
-        layers.append(vstr(1,'sm%d'%i)+vstr(2,'s%d'%i)+vstr(3,'sm%d'%i)+vlen(230,vflt(1,-0.5)))
-        layers.append(vstr(1,'r%d'%i)+vstr(2,'o%d'%i)+vstr(2,f)+vstr(3,'r%d'%i)+vlen(230,vflt(1,0.0)))
-        layers.append(vstr(1,'m%d'%i)+vstr(2,'r%d'%i)+vstr(2,'sm%d'%i)+vstr(3,'f%d'%(i+1))+vlen(231,vflt(1,1.0)))
-        f='f%d'%(i+1)
-    l,p=conv('t',f,'out',C,12,3); layers+=l; params+=p
-    nn=b''.join(vlen(1,l) for l in layers)
-    desc=vlen(1,feature('image',[3,H,W]))+vlen(10,feature('out',[12,H,W]))
-    open(path,'wb').write(vint(1,4)+vlen(2,desc)+vlen(500,nn)); print(path, params, 'params')
 H,W=int(sys.argv[1]),int(sys.argv[2])
-if len(sys.argv) > 3:   # mkmodel.py h w span C L
-    span(int(sys.argv[4]), int(sys.argv[5]), H, W, 'span%s_%s.mlmodel' % (sys.argv[4], sys.argv[5])); sys.exit()
 model([(8,3),(16,3),(8,1),(3,1)],H,W,'small.mlmodel')
 model([(32,3),(32,3),(32,3),(32,3),(3,3)],H,W,'big.mlmodel')
