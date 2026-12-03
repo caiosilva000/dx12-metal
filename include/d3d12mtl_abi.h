@@ -488,12 +488,8 @@ struct d3dmtl_cmd_barrier {
   uint64_t after_stages;           /* MTLStages: producers to wait for */
   uint64_t before_stages;          /* MTLStages: consumers that wait */
   uint32_t visibility;             /* MTL4VisibilityOptions */
-  uint32_t flags;                  /* D3DMTL_BARRIER_* */
+  uint32_t flags;                  /* reserved, 0 */
 };
-/* The batch may make a render pass's own output visible to it (a bound render target or depth
- * buffer, a resource made a UAV, a UAV barrier, aliasing, a barrier on all resources): the
- * replayer must end the pass. Without it the barrier's producers all ran before the pass began. */
-#define D3DMTL_BARRIER_PASS_HAZARD 1u
 
 struct d3dmtl_cmd_clear_rtv {
   struct d3dmtl_cmd_header h;

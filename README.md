@@ -113,7 +113,7 @@ flowchart TB
 |---|---|---|
 | **Direct3D 12 → Metal 4 Core** | Records `ID3D12GraphicsCommandList` calls into a compact binary stream on the PE side and replays them into `MTL4CommandBuffer`s. Descriptor heaps map 1:1 to shared `MTLBuffer`s of MSC `IRDescriptorTableEntry` structs. Deferred RTV/DSV clears fold into TBDR `MTLLoadActionClear`. Cross-queue `zero_event` tracking orders new-resource zeroing across graphics/compute queues. | `0.47 µs` CPU per `ExecuteIndirect` draw (batched GPU pre-pass); `+44%` FPS after aligning `QueryVideoMemoryInfo` to Metal's working set; `+29%` FPS from batched indirect compute runs. |
 | **Shader Pipeline & M1 Emulation** | Legacy `SM5` (`DXBC`) converts via macOS-ported `dxilconv`. Before Apple's **Metal Shader Converter (MSC)** runs, `dxil_patch.cpp` rewrites DXIL via DXC to: **(1)** emulate missing Apple7 64-bit `InterlockedMax` using `3 × 32-bit` atomics + early-Z load skip on buffer-backed textures; **(2)** encode sub-16B `Buffer<T>` offsets into view width (`16k + off`). Geometry shaders run on Metal 4 **Mesh Pipelines**. PSOs compile asynchronously on worker threads (`8 ms` grace window). | Enables **UE5 Nanite** on M1 GPUs (`13 → 17.5 fps` in heavy geometry with full foliage), fixes UE4 GS shadows/fog (*Lies of P*), and eliminates unaligned skin-cache stalls. |
-| **`DXM-SR` Hybrid Super-Resolution** | Drop-in `amd_fidelityfx_upscaler_dx12.dll` routes game FSR 3.1/4 inputs (`Color`, `Depth`, `MotionVectors`, `Jitter`) to `MTL4FXTemporalScaler`, followed by **DXM-SR v5**: our own small CNN (trained with MLX on Expedition 33 MetalFX-vs-native frames; a motion-aware v6 is behind `-dxm-nn-ver=6`) on top of **`DXM-CleanSR-v4`**'s gated detail restoration on mid-contrast texture with a hard halo clamp, plus targeted VSM shadow-stipple denoising (the older v3 FP16 CNN residual with 2-frame reuse stays behind `-dxm-cnn=N`). | `+8–10%` higher FPS than native FSR 3.1 compute; **+6.1 dB PSNR** over plain MetalFX on held-out still frames, +1.2 dB while the camera moves (v6 +6.2 / +1.6 offline but grainy hair in the game, v4 +2.9); ~2–3 % fps below v4. |
+| **`DXM-SR` Hybrid Super-Resolution** | Drop-in `amd_fidelityfx_upscaler_dx12.dll` routes game FSR 3.1/4 inputs (`Color`, `Depth`, `MotionVectors`, `Jitter`) to `MTL4FXTemporalScaler`, followed by **DXM-SR v5**: our own small CNN (trained with MLX on Expedition 33 MetalFX-vs-native frames) on top of **`DXM-CleanSR-v4`**'s gated detail restoration on mid-contrast texture with a hard halo clamp, plus targeted VSM shadow-stipple denoising. | `+8–10%` higher FPS than native FSR 3.1 compute; **+6.1 dB PSNR** over plain MetalFX on held-out still frames, +1.2 dB while the camera moves (v4 alone +2.9); ~2–3 % fps below v4. |
 | **`ANR FG-V.B20` `2x / 3x` Frame Gen** | 33-dispatch packed FP16 optical-flow + frame-synthesis network running in-order on `q->mtl` (zero dual-queue contention on M1), paired with an async `QOS_CLASS_USER_INTERACTIVE` presenter queue (`CAMetalLayer` 3-drawable ceiling). Includes Reversed-Z camera plane protection, adaptive HUD-less UI compositing, and live **`Option + G` / `F9`** `2x ↔ 3x` switching with an on-screen Metal OSD badge. | *Expedition 33*: `~35 fps` base → **`~57 fps` (`2x`)** → **`77–99 fps` (`3x`)** with `0.0 ms` game-thread stall. |
 | **HDR10 EDR & Window Lifecycle** | Keeps 10-bit SDR (`R10G10B10A2_UNORM` + `G22_P709`) on integer `BGR10A2Unorm + sRGB` to prevent double-gamma gray washout. When HDR10 PQ (`G2084_P2020` or UE `RGBA16Float` HDR scene output) is active, `present_pq_edr_fs` decodes **ST.2084 PQ + BT.2020 → Extended Linear sRGB (`nits / 203`)** on an `RGBA16Float` EDR layer. Passive `NSNotificationCenter` observers release drawables during `Cmd+Tab` to prevent Wine/Cocoa deadlocks. | Pure `0-nit` mini-LED blacks and `1000-nit` XDR highlights in both Direct-to-Display and Composited modes; freeze-free `Cmd+Tab`. |
 | **P-Core QoS & Hardware HUD** | Two-tier Mach/pthread QoS steering pins **Game/Present**, **Render/Fence**, **Submit**, and **ANR Presenter** threads to Tier-1 `USER_INTERACTIVE` (`prio 47`) and sweeps UE TaskGraph workers to Tier-2 `USER_INITIATED` (`prio >= 37`) on Firestorm P-cores off M1's 2 E-cores. Custom `MTLHUDService` metrics show live FEX JIT `ms/s`, unprivileged **CPU/GPU `MHz` & `Watts`** (`pmgr` + `IOReport` + `AppleSMC`), `DXM-SR`, and `ANR 2x/3x` status. | `96%` P-core residency in *Expedition 33*; full hardware telemetry without `sudo`. |
@@ -221,35 +221,11 @@ Measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)** at `
 ### Upscaling: FSR 3.1 vs MetalFX / DXM-SR (`1728×1117`)
 ![Upscaling comparison](docs/img/cmp_upscale.jpg)
 
-### Moving camera: MetalFX vs `v5` vs `v6` vs native (offline, 2026-12-02)
-Left to right: MetalFX only, **v5 (default)**, v6 (`-dxm-nn-ver=6`, motion-aware), native. Held-out frames with a simulated
-camera pan or walk (`tools/sr/mfxpairs2.mm`), crops at 2×. 26 moving frames: v5 +1.17 dB over MetalFX, **v6 +1.57 dB**.
-![MetalFX vs v5 vs v6 vs native, leaves](docs/img/cmp_sr_v6_motion_leaves.jpg)
-![MetalFX vs v5 vs v6 vs native, railing](docs/img/cmp_sr_v6_motion_rail.jpg)
-
-### Walking in the game: v6 vs v5 (default) vs AMD FSR 3.1 (2026-12-02)
-v6 won offline, but in the game it turned MetalFX's noise on dithered hair into 1-px horizontal grain while the
-character walked (the synthetic pans never contain that noise). Left to right: v6, **v5**, the game's own FSR 3.1;
-E33 at 50 % render scale, strafing, crops at 2×. Streak ratio (vertical / horizontal 2nd difference of luma on the
-hair): v6 1.48–1.99, **v5 1.14–1.36**, FSR 3.1 1.18.
-![v6 vs v5 vs FSR 3.1, hair while walking](docs/img/cmp_sr_hair_walk.jpg)
-
 ### Plain MetalFX vs `v4` vs `v5` (learned CNN) (same session, standing, 2026-12-02)
-Left: MetalFX only, **34.8 fps**. Middle: v4 (`-dxm-no-nn`), **34.1–34.5 fps**. Right: **v5**, **~33.6 fps** (v6 measures the same): railing pattern, rock texture and the far boats resolve. Crops at 2×.
+Left: MetalFX only, **34.8 fps**. Middle: v4 (`-dxm-no-nn`), **34.1–34.5 fps**. Right: **v5**, **~33.6 fps**: railing pattern, rock texture and the far boats resolve. Crops at 2×.
 Held-out frames, PSNR vs native: MetalFX 31.73 dB, v4 +2.94 dB, **v5 +6.06 dB**.
 ![MetalFX vs v4 vs v5, flowers](docs/img/cmp_sr_v5_flowers.jpg)
 ![MetalFX vs v4 vs v5, railing](docs/img/cmp_sr_v5_rail.jpg)
-
-### Plain MetalFX vs `DXM-CleanSR v3` vs `v4` (same session, standing, 2026-12-02, no Unreal sharpen)
-Left: MetalFX only (`-dxm-no-sr`), **34.9 fps**. Middle: v3's CNN residual (`-dxm-cnn=0.8`), **33.9 fps**, over-sharpened and jagged edges. Right: **`v4` (default)**, **34.5 fps**: detail back without halos. Crops at 2×.
-Offline against native-resolution frames (41 MetalFX frames, PSNR): MetalFX 31.73 dB, v3 −0.86 dB, **v4 +2.94 dB**.
-![MetalFX vs v3 vs v4, flowers](docs/img/cmp_sr_v4_flowers.jpg)
-![MetalFX vs v3 vs v4, railing](docs/img/cmp_sr_v4_rail.jpg)
-
-### Plain MetalFX vs `DXM-CleanSR v3` (earlier, FSR Balanced 58.8 %, standing, 2026-12-02)
-Left: MetalFX only (`-dxm-no-cnn`), **35.0 / 34.6 fps**, sharpness 1296 / 1157. Right: MetalFX + `DXM-CleanSR v3` (default), **34.0 / 34.2 fps**, sharpness 1822 / 1769 (Laplacian variance of luma, centre 60 %).
-![MetalFX vs CleanSR, character](docs/img/cmp_cleansr_character.jpg)
-![MetalFX vs CleanSR, background](docs/img/cmp_cleansr_background.jpg)
 
 ### Upscalers compared (*Expedition 33*, greenhouse, quality mode 6 = 576×373 for FSR, 2026-11-30)
 | Upscaler / frame generation | fps (shown) | Picture |
@@ -258,9 +234,6 @@ Left: MetalFX only (`-dxm-no-cnn`), **35.0 / 34.6 fps**, sharpness 1296 / 1157. 
 | FSR 3.1 (AMD's DLL) | 37.5 | a little more hair and leaf detail |
 | MetalFX + AMD FSR frame generation | 64.1 | clean standing |
 | TSR | 23.5 | smoothest, softest |
-| FSR 4.1.2 Lite exact / lossy ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides)) | 10.8 / 12.7 | network ~50-70 ms a frame (no fp8/int8 hardware on M1) |
-| FSR 4.1.2 full exact / lossy | — | game quits / GPU error |
-| XeSS (DP4a) | 2.5 | int8 dot products ~460 ms a frame |
 
 ### ANR network size (`-dxm-anr-scale`, *Expedition 33*, 3x, 2026-12-02)
 Generated frames, left to right: full size **77.6 shown / 25.9 real fps** · **0.8 + sharpening (default) 83.2 / 27.7** · 2/3 87.9 / 29.3 (visibly soft). In 2x: full ~59.6 / 29.8, 0.8 63.1 / 31.5. The real frames are always full size; ghosting while turning is not measured yet.
@@ -274,9 +247,6 @@ Generated frames, left to right: full size **77.6 shown / 25.9 real fps** · **0
 
 ### Virtual Shadow Maps vs Cascaded Shadows
 ![Shadows comparison](docs/img/cmp_shadows.jpg)
-
-### Neural / MetalFX Frame Interpolation (`Generated` vs `Next Real Frame`)
-![Frame generation](docs/img/cmp_framegen.jpg)
 
 ### UE4 Geometry-Shader Shadows Emulated via Metal 4 Mesh Pipelines (*Lies of P*)
 ![Lies of P GS shadows](docs/img/lies_of_p_gs_shadows.png)
@@ -346,8 +316,8 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`; `1` = full). |
 | `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` (default) or `3x` mode (`Option + G` / `F9` still switches live). |
 | `-dxm-amd-fg` | Uses AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR. |
-| `-dxm-no-nn` / `-dxm-nn=N` / `-dxm-nn-ver=5\|6` | `DXM-SR` v4 only (no learned CNN) / strength of the learned CNN residual (default `1`) / v6 (motion-aware; sharper on synthetic pans but it grains dithered hair while walking) instead of v5 (default). |
-| `-dxm-no-sr` (old `-dxm-no-cnn`) / `-dxm-sr-crisp=N` / `-dxm-cnn=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`) / adds the v3 CNN residual (default `0`, off). |
+| `-dxm-no-nn` / `-dxm-nn=N` | `DXM-SR` v4 only (no learned CNN) / strength of the learned CNN residual (default `1`). |
+| `-dxm-no-sr` / `-dxm-sr-crisp=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`). |
 | `-dxm-no-metalfx` | Restores the game's original AMD FSR compute DLL instead of MetalFX + `DXM-SR`. |
 | `-dxm-no-nanite` | Disables UE5 Nanite 64-bit atomic emulation on M1 (uses fallback meshes). |
 | `-dxm-fast-shadows` | Uses cascaded shadow maps (`CSM`) instead of UE5 Virtual Shadow Maps (`VSM`). |
@@ -368,8 +338,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `D3D12MTL_PASS_PROFILE=1` | Per-encoder Metal 4 GPU timestamp profiler (logs top 25 passes every `5 s`). |
 | `D3D12MTL_LIVE_FILE=<path>` | Hot-reloads `NAME=value` pairs twice per second for single-session A/B benchmarking. |
 | `D3D12MTL_TRACE_FILE=<path>` / `D3D12MTL_TRACE=<s>` | Records submit/commit/GPU/fence timelines for GPU idle-gap analysis. |
-| `D3D12MTL_MFX_SR=0` / `D3D12MTL_MFX_CRISP=N` / `D3D12MTL_MFX_EDGE_AA=N` | Live: `DXM-SR` off / detail gain (1.0) / silhouette tangent AA (0, off). |
-| `D3D12MTL_MFX_CNN_CADENCE=0` | With `D3D12MTL_MFX_CNN>0`: no 2-frame residual reuse (full CNN every frame). |
+| `D3D12MTL_MFX_SR=0` / `D3D12MTL_MFX_CRISP=N` / `D3D12MTL_MFX_NN=N` | Live: `DXM-SR` off / detail gain (0.5) / learned CNN strength (1; 0 = v4 only). |
 | `D3D12MTL_QOS=0` / `D3D12MTL_PCORE_QOS=0` | Disables Tier-1/Tier-2 Firestorm P-core QoS thread steering. |
 | `D3D12MTL_SCREENSHOT_DIR=<dir>` | Touch `<dir>/shot` to dump full-resolution `PPM` frames (real + ANR generated phases). |
 | `D3D12MTL_PEEK_DIR=<dir>` | Dumps per-render-pass intermediate thumbnails to bisect rendering bugs. |
@@ -392,7 +361,7 @@ tessera-macos/
 │   ├── wine/           # Wine PE entry points & __wine_unix_call dispatch tables
 │   └── backend/        # Native macOS arm64 d3d12.so (Metal 4):
 │       ├── backend.mm          # Stream replay, barriers, batched ExecuteIndirect, resources, P-core QoS
-│       ├── metalfx_cnn.inc     # DXM-SR: CleanSR-v4 (default) + v3 CNN residual kernels, shadow denoiser
+│       ├── metalfx_cnn.inc     # DXM-SR: CleanSR-v4 landing + v5 learned CNN, shadow denoiser
 │       ├── shader.mm           # MSC root signatures, GS->Mesh pipelines, async PSO compiler, disk cache
 │       ├── dxil_patch.cpp      # DXC-based DXIL rewrites (M1 64-bit UMax emulation & typed-buffer offsets)
 │       ├── present.mm          # CAMetalLayer, HDR10 PQ->EDR shader, FG OSD, capture & Cmd+Tab guards

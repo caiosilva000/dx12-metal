@@ -181,20 +181,9 @@ int rewrite(std::string &ir, std::string &err) {
   std::vector<std::string> out;
   out.reserve(L.size() + atomics * 24);
   int k = 0;
-  // D3D12MTL_A64_BRANCH=1: losers skip the low-word atomics behind a branch. The block holding
-  // the atomic is split; phis that named it as a predecessor then name the block that now ends
-  // with its terminator. Measured slower in Expedition 33 (17.3 vs 17.9 fps), so off by default.
-  static const bool branchy = getenv("D3D12MTL_A64_BRANCH") && getenv("D3D12MTL_A64_BRANCH")[0] == '1';
-  static const bool exact = getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1';
   // Default on since 2026-11-30 (E33 at native: 19.15 vs 18.05 fps, twice; same picture and unit-test
   // error rate). D3D12MTL_A64_EARLYZ=0 turns it off.
   static const bool earlyz = !getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0';
-  // D3D12MTL_A64_ROV=1: in pixel shaders the buffer becomes a rasterizer-ordered view (Metal raster
-  // order group, through Metal Shader Converter): overlapping fragments run their accesses in order,
-  // so a plain load, a 64-bit max computed with selects and a store replace the three atomics. Exact,
-  // no atomics. Compute shaders keep the atomics.
-  static const bool rov_on = getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1';
-  const bool rov = rov_on && ir.find("!{!\"ps\", i32 6") != std::string::npos;
   static const std::regex label_re(R"(^; <label>:(\d+).*)");
   std::string cur_orig = "0";
   std::map<std::string, std::string> last_block; // original block number -> block ending with its terminator
@@ -208,9 +197,9 @@ int rewrite(std::string &ir, std::string &err) {
     if (l.compare(0, 7, "define ") == 0) cur_orig = "0";
     else if (l.compare(0, 10, "; <label>:") == 0 && std::regex_match(l, m, label_re)) cur_orig = m[1];
     if (std::regex_match(l, m, annot_re) && bases.count(m[2])) {
-      // RawBuffer (11) | UAV (bit 12), with ROV (bit 13) in the ROV mode
+      // RawBuffer (11) | UAV (bit 12)
       out.push_back("  " + m[1].str() + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + m[2].str() +
-                    ", %dx.types.ResourceProperties { i32 " + (rov ? "12299" : "4107") + ", i32 0 })");
+                    ", %dx.types.ResourceProperties { i32 4107, i32 0 })");
       continue;
     }
     if (std::regex_match(l, m, load_re) && handles.count(m[2])) {
@@ -218,75 +207,6 @@ int rewrite(std::string &ir, std::string &err) {
       offset(p, m[4], m[5]);
       out.push_back("  " + m[1].str() + " = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " +
                     m[2].str() + ", i32 " + p + "lo, i32 undef, i8 3, i32 8)");
-      continue;
-    }
-    if (rov && std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
-      std::string p = "%a64e." + std::to_string(k++) + ".", h = m[2], v = m[7];
-      offset(p, m[4], m[5]);
-      out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
-      out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
-      out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
-      out.push_back("  " + p + "ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " + h + ", i32 " + p +
-                    "lo, i32 undef, i8 3, i32 8)");
-      out.push_back("  " + p + "cl = extractvalue %dx.types.ResRet.i32 " + p + "ld, 0");
-      out.push_back("  " + p + "ch = extractvalue %dx.types.ResRet.i32 " + p + "ld, 1");
-      out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "ch");
-      out.push_back("  " + p + "eq = icmp eq i32 " + p + "vh, " + p + "ch");
-      out.push_back("  " + p + "lgt = icmp ugt i32 " + p + "vl, " + p + "cl");
-      out.push_back("  " + p + "lmax = select i1 " + p + "lgt, i32 " + p + "vl, i32 " + p + "cl");
-      out.push_back("  " + p + "leq = select i1 " + p + "eq, i32 " + p + "lmax, i32 " + p + "cl");
-      out.push_back("  " + p + "nl = select i1 " + p + "gt, i32 " + p + "vl, i32 " + p + "leq");
-      out.push_back("  " + p + "nh = select i1 " + p + "gt, i32 " + p + "vh, i32 " + p + "ch");
-      out.push_back("  call void @dx.op.rawBufferStore.i32(i32 140, %dx.types.Handle " + h + ", i32 " + p + "lo, i32 undef, i32 " + p +
-                    "nl, i32 " + p + "nh, i32 undef, i32 undef, i8 3, i32 8)");
-      out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
-      continue;
-    }
-    // D3D12MTL_A64_NOOP=1 (measurement only, wrong picture): the atomics are dropped.
-    static const bool noop = getenv("D3D12MTL_A64_NOOP") && getenv("D3D12MTL_A64_NOOP")[0] == '1';
-    if (noop && std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
-      out.push_back("  " + m[1].str() + " = add i64 " + m[7].str() + ", 0");
-      continue;
-    }
-    // D3D12MTL_A64_EXACT=1 (option, off by default): the winner of the high word exchanges its ids in, then reads
-    // the high word again; if a nearer surface won meanwhile and our ids are still there, a
-    // compare-exchange puts back what we replaced (the other winner's ids, when its exchange came
-    // first). Ties take the larger id with a max. Still no loops. tests/m4_atomic64 (32 writers per
-    // pixel at once): ids from a farther surface 267 -> 193 of 2560 pixels, but lost ties 32 -> 179
-    // (an exchange can overwrite a tie's larger id). Chains of three winners still go wrong: exact
-    // results need a lock or a loop, which risks a GPU hang.
-    if (exact && std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
-      std::string p = "%a64e." + std::to_string(k++) + ".", h = m[2], v = m[7], blk = p.substr(1);
-      offset(p, m[4], m[5]);
-      auto op = [&](const std::string &name, int code, const std::string &addr, const std::string &val) {
-        out.push_back("  " + p + name + " = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 " +
-                      std::to_string(code) + ", i32 " + addr + ", i32 undef, i32 undef, i32 " + val + ")");
-      };
-      out.push_back("  " + p + "hi = add i32 " + p + "lo, 4");
-      out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
-      out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
-      out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
-      op("oh", 7, p + "hi", p + "vh");                                   // UMax on the depth word
-      out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
-      out.push_back("  " + p + "eq = icmp eq i32 " + p + "vh, " + p + "oh");
-      out.push_back("  br i1 " + p + "gt, label %" + blk + "w, label %" + blk + "t");
-      out.push_back(blk + "w:");                                         // we raised the depth
-      op("prev", 8, p + "lo", p + "vl");                                 // Exchange our ids in
-      op("now", 2, p + "hi", "0");                                       // read the depth again (Or 0)
-      out.push_back("  " + p + "lost = icmp ne i32 " + p + "now, " + p + "vh");
-      out.push_back("  br i1 " + p + "lost, label %" + blk + "r, label %" + blk + "j");
-      out.push_back(blk + "r:");                                         // a nearer surface won meanwhile
-      out.push_back("  " + p + "cas = call i32 @dx.op.atomicCompareExchange.i32(i32 79, %dx.types.Handle " + h + ", i32 " + p +
-                    "lo, i32 undef, i32 undef, i32 " + p + "vl, i32 " + p + "prev)");
-      out.push_back("  br label %" + blk + "j");
-      out.push_back(blk + "t:");                                         // equal depth: the larger id
-      out.push_back("  br i1 " + p + "eq, label %" + blk + "e, label %" + blk + "j");
-      out.push_back(blk + "e:");
-      op("max", 7, p + "lo", p + "vl");
-      out.push_back("  br label %" + blk + "j");
-      out.push_back(blk + "j:");
-      last_block[cur_orig] = blk + "j";
-      out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
       continue;
     }
     if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
@@ -313,20 +233,11 @@ int rewrite(std::string &ir, std::string &err) {
       out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
       out.push_back("  " + p + "ge = icmp uge i32 " + p + "vh, " + p + "oh");
       out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
-      if (branchy) {
-        out.push_back("  br i1 " + p + "ge, label %" + blk + "w, label %" + blk + "j");
-        out.push_back(blk + "w:");
-      }
       out.push_back("  " + p + "and = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 1, i32 " + p +
                     "lo, i32 undef, i32 undef, i32 " + p + "mask)");
       out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 0");
       out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
                     "lo, i32 undef, i32 undef, i32 " + p + "nl)");
-      if (branchy) {
-        out.push_back("  br label %" + blk + "j");
-        out.push_back(blk + "j:");
-        last_block[cur_orig] = blk + "j";
-      }
       if (earlyz) {
         out.push_back("  br label %" + blk + "z");
         out.push_back(blk + "z:");
@@ -394,7 +305,6 @@ int rewrite(std::string &ir, std::string &err) {
       for (auto &[b, bind] : base_bind) {
         if (!bases.count(b) || f[3] != "i32 " + bind.first || f[4] != "i32 " + bind.second) continue;
         f[6] = "i32 11"; // ResourceKind::RawBuffer
-        if (rov) f[9] = "i1 true"; // rasterizer ordered view
         f[10] = "null";  // no element type
         std::string nb;
         for (size_t i = 0; i < f.size(); i++) nb += (i ? ", " : "") + f[i];

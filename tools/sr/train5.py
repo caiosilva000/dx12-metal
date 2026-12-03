@@ -1,5 +1,5 @@
 # DXM-SR v5: a small luma CNN that predicts a mu-law luma residual on top of the v4 landing output.
-# usage: train5.py ARCH STEPS out.npz  (env TRAIN="pairs_dir:v4_dir,..." VAL="pairs_dir:v4_dir")
+# usage: train5.py STEPS out.npz  (env TRAIN="pairs_dir:v4_dir,..." VAL="pairs_dir:v4_dir[;...]")
 # Input  : mu-law luma of the MetalFX output, 22x22 halo for a 16x16 output (3 valid 3x3 layers).
 # Output : dv added to the v4 output's mu-law luma; RGB scaled by the luma ratio (as the shader does).
 # Loss   : MSE in sRGB-encoded RGB against the native frame (the PSNR metric of cleansr_eval).
@@ -19,55 +19,27 @@ def load_set(spec):
     out = []
     for part in spec.split(','):
         pd, vd = part.split(':')
-        files = sorted(glob.glob(pd + '/*.mfx.ppm'))
-        step = int(os.environ.get('EVERY_' + os.path.basename(pd), '1'))
-        for mp in files[::step]:
+        for mp in sorted(glob.glob(pd + '/*.mfx.ppm')):
             b = os.path.basename(mp)[:-8]
             m = dec(load_ppm(mp)); g = load_ppm(mp[:-8] + '.gt.ppm'); H, W, _ = m.shape
             v4 = np.fromfile(vd + '/' + b + '.out.f16', np.float16).reshape(H, W, 4)[..., :3].astype(np.float32)
-            mvp = mp[:-8] + '.mv.f16'
-            mv = np.fromfile(mvp, np.float16).reshape(H, W, 2).astype(np.float32) if os.path.exists(mvp) else np.zeros((H, W, 2), np.float32)
-            mm = np.log2(1 + np.sqrt((mv ** 2).sum(-1))) * 0.25   # 0 static, 1 at 15 px/frame
-            lrp = mp[:-8] + '.lr.ppm'
-            if os.path.exists(lrp):   # the last low-res frame, bilinear on the output grid (jitter-corrected), mu-law luma
-                lr = luma(dec(load_ppm(lrp))); jx, jy, cx, cy, NW, NH = [float(t) for t in open(mp[:-8] + '.jit').read().split()]
-                lh, lw = lr.shape
-                u = (np.arange(W) + cx + .5) * lw / NW - .5 - jx; v = (np.arange(H) + cy + .5) * lh / NH - .5 - jy
-                u = np.clip(u, 0, lw - 1.001); v = np.clip(v, 0, lh - 1.001); u0 = u.astype(int); v0 = v.astype(int); fu = u - u0; fv = (v - v0)[:, None]
-                a = lr[v0][:, u0] * (1 - fu) + lr[v0][:, u0 + 1] * fu; b = lr[v0 + 1][:, u0] * (1 - fu) + lr[v0 + 1][:, u0 + 1] * fu
-                ll = mulaw(a * (1 - fv) + b * fv)
-            else:
-                ll = mulaw(luma(m))
-            out.append((np.stack([mulaw(luma(m)), mm, ll], -1).astype(np.float16), np.maximum(v4, 0).astype(np.float16), (g * 255).astype(np.uint8)))
+            out.append((mulaw(luma(m))[..., None].astype(np.float16), np.maximum(v4, 0).astype(np.float16), (g * 255).astype(np.uint8)))
     return out
 
 def lrelu(x): return mx.where(x >= 0, x, x * 0.125)
 class Net(nn.Module):
-    # arch: "full8" = 3x3 1->C, 3x3 C->C, 3x3 C->C, 1x1 C->1 ; "sepC" = 3x3 1->C, 2x [dw3x3 + pw CxC], 1x1 C->1
-    # "sepCxL" = L dw/pw blocks; suffix "d" = dilations 1,2,4,.. on the dw convs (wider receptive field)
-    def __init__(s, arch):
+    # sep8 (v5): 3x3 1->8, 2x [dw3x3 + pw 8x8], 1x1 8->1 (valid convs: a 3-pixel halo)
+    def __init__(s, C=8):
         super().__init__()
-        s.arch = arch
-        import re
-        m = re.match(r'(full|sep)(\d+)(?:x(\d+))?(d?)(m?)(l?)$', arch)
-        kind, C, L, dil = m.group(1), int(m.group(2)), int(m.group(3) or 2), m.group(4) == 'd'
-        s.C = C; s.kind = kind; s.chans = [0] + ([1] if m.group(5) else []) + ([2] if m.group(6) else []); s.nin = len(s.chans)
-        s.c1 = nn.Conv2d(s.nin, C, 3)
-        if kind == 'full':
-            s.c2 = nn.Conv2d(C, C, 3); s.c3 = nn.Conv2d(C, C, 3); s.halo = 3
-        else:
-            ds = [2 ** i if dil else 1 for i in range(L)]
-            s.dw = [nn.Conv2d(C, C, 3, dilation=d, groups=C) for d in ds]
-            s.pw = [nn.Conv2d(C, C, 1) for _ in ds]
-            s.halo = 1 + sum(ds)
+        s.c1 = nn.Conv2d(1, C, 3)
+        s.dw = [nn.Conv2d(C, C, 3, groups=C) for _ in range(2)]
+        s.pw = [nn.Conv2d(C, C, 1) for _ in range(2)]
+        s.halo = 3
         s.head = nn.Conv2d(C, 1, 1)
         s.head.weight = s.head.weight * 0.05; s.head.bias = mx.zeros_like(s.head.bias)
-    def __call__(s, y):  # y: N,H,W,2 (luma, motion) -> dv: N,H-2*halo,W-2*halo,1
-        x = lrelu(s.c1(y[..., s.chans]))
-        if s.kind == 'full':
-            x = lrelu(s.c2(x)); x = lrelu(s.c3(x))
-        else:
-            for d, p in zip(s.dw, s.pw): x = lrelu(p(d(x)))
+    def __call__(s, y):  # y: N,H,W,1 mu-law luma -> dv: N,H-6,W-6,1
+        x = lrelu(s.c1(y))
+        for d, p in zip(s.dw, s.pw): x = lrelu(p(d(x)))
         return s.head(x)
 
 def apply(dv, v4):  # dv N,h,w,1 ; v4 N,h,w,3 linear -> sRGB-encoded
@@ -98,10 +70,10 @@ def psnr_full(net, data):
     return 10 * np.log10(1 / (se / n)), 10 * np.log10(1 / (se0 / n))
 
 if __name__ == '__main__':
-    arch, steps, outp = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    steps, outp = int(sys.argv[1]), sys.argv[2]
     tr = load_set(os.environ['TRAIN']); vas = [load_set(v) for v in os.environ['VAL'].split(';')]; va = vas[0]
-    print(arch, len(tr), 'train', len(va), 'val', flush=True)
-    mx.random.seed(1); net = Net(arch); mx.eval(net.parameters())
+    print(len(tr), 'train', len(va), 'val', flush=True)
+    mx.random.seed(1); net = Net(); mx.eval(net.parameters())
     sched = optim.cosine_decay(2e-3, steps, 1e-5)
     opt = optim.Adam(learning_rate=sched)
     def loss_fn(m, y, v4, g): return mx.mean((apply(m(y), v4) - g) ** 2)
@@ -114,4 +86,4 @@ if __name__ == '__main__':
             r = ' | '.join(f'{p:.3f} dB (v4 {p0:.3f}, {p - p0:+.3f})' for p, p0 in (psnr_full(net, v) for v in vas))
             print(f'{it} loss {acc / 1000:.6f} val {r} {time.time() - t0:.0f}s', flush=True); acc = 0
     flat = dict((k.replace('.', '_'), np.array(v)) for k, v in nn.utils.tree_flatten(net.parameters()))
-    np.savez(outp, arch=arch, **flat)
+    np.savez(outp, **flat)

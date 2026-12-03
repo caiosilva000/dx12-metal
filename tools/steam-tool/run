@@ -56,12 +56,10 @@ for a in "$@"; do
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
-        -dxm-no-sr|-dxm-no-cnn) export D3D12MTL_MFX_SR=0 ;;
+        -dxm-no-sr) export D3D12MTL_MFX_SR=0 ;;
         -dxm-sr-crisp=*) export D3D12MTL_MFX_CRISP=${a#-dxm-sr-crisp=} ;;
         -dxm-no-nn) export D3D12MTL_MFX_NN=0 ;;
         -dxm-nn=*) export D3D12MTL_MFX_NN=${a#-dxm-nn=} ;;
-        -dxm-nn-ver=*) export D3D12MTL_MFX_NN_VER=${a#-dxm-nn-ver=} ;;
-        -dxm-cnn=*) export D3D12MTL_MFX_CNN=${a#-dxm-cnn=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-nanite-edge=*) D3D12METAL_NANITE_EDGE=${a#-dxm-nanite-edge=} ;;
@@ -333,10 +331,9 @@ case $verb in
         # scaler (src/ffx_metalfx). The game's own file is kept as .orig and put back otherwise.
         if [ "$mode" = dx12 ] && [ -n "${game_exe:-}" ]; then
             # The upscaler DLL (FSR 3.1/4, or the single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced
-            # by ours: upscaling with MetalFX's temporal scaler. Frame generation stays AMD's own
-            # (amd_fidelityfx_framegeneration_dx12.dll; Expedition 33: 62-64 fps shown vs ~38 without,
-            # 2026-11-30, cleaner than MetalFX's interpolator); -dxm-metalfx-fg (D3D12METAL_METALFX_FG=1)
-            # puts ours there too (MetalFX frame interpolation).
+            # by ours: upscaling with MetalFX's temporal scaler. Frame generation is ANR when its runtime
+            # is installed (D3D12METAL_METALFX_FG=1), else AMD's own amd_fidelityfx_framegeneration_dx12.dll
+            # (-dxm-amd-fg keeps AMD's).
             ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
             if [ -f "$R/anr_runtime_v20/manifest.json" ] && [ -z "${D3D12METAL_METALFX_FG+x}" ]; then
                 D3D12METAL_METALFX_FG=1

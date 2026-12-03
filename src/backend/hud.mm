@@ -28,7 +28,6 @@ namespace d3d12mtl::backend {
 namespace {
 std::atomic<uint64_t> g_hud_up{0};       // in_w | in_h << 16 | out_w << 32 | out_h << 48
 std::atomic<uint32_t> g_hud_up_flags{0}; // bit 0: DXM-CleanSR-v3 active
-std::atomic<double> g_hud_up_reuse_time{0};
 std::atomic<double> g_hud_up_time{0};
 
 // FEX's live statistics (FEX_PROFILESTATS=1, which the Steam tool sets with -dxm-hud): FEX keeps per
@@ -565,11 +564,10 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   }
 }
 
-void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active, bool cnn_reuse) {
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active) {
   const double now = CACurrentMediaTime();
   g_hud_up.store((uint64_t)(in_w & 0xffff) | (uint64_t)(in_h & 0xffff) << 16 | (uint64_t)(out_w & 0xffff) << 32 | (uint64_t)(out_h & 0xffff) << 48);
   g_hud_up_flags.store(cnn_active ? 1u : 0u);
-  if (cnn_reuse) g_hud_up_reuse_time.store(now);
   g_hud_up_time.store(now);
 }
 

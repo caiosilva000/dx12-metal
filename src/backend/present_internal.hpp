@@ -33,28 +33,12 @@ struct SwapChain {
   double fps_t0 = 0, fps_last = 0, fps_worst = 0;
   uint64_t fps_n = 0;
   Queue *probe_queue = nullptr;
-  // MetalFX frame generation (framegen.mm)
-  id<MTL4FXFrameInterpolator> fg;
-  id<MTLTexture> fg_prev, fg_out;
-  id<MTLTexture> fg_prev_src;
+  // frame generation (framegen.mm, ANR)
   bool fg_paused = false; // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
-  id<MTLFence> fg_fence;
-  MTLPixelFormat fg_key_color = MTLPixelFormatInvalid, fg_key_depth = MTLPixelFormatInvalid, fg_key_motion = MTLPixelFormatInvalid;
-  NSUInteger fg_key_in_w = 0, fg_key_in_h = 0, fg_key_out_w = 0, fg_key_out_h = 0;
-  bool fg_have_prev = false;
   double fg_last = 0, fg_period = 0;   // real-frame period (smoothed), for pacing the real frame
   uint64_t fg_generated = 0;
   double fg_wait_drawable = 0; // CPU seconds in nextDrawable (profile)
-  id<MTL4CommandQueue> fg_q;
-  id<MTLSharedEvent> fg_ev;
-  uint64_t fg_ev_val = 0;
-  std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> fg_allocs;
-  id<MTLTexture> fg_ring_c[3], fg_ring_d[3], fg_ring_m[3];
-  std::atomic<uint64_t> fg_ring_free_at[3] = {};
-  dispatch_queue_t fg_worker = nil; // D3D12MTL_FG_ASYNC: the frame generation queue's work and presents
-  dispatch_semaphore_t fg_backlog = nil;
-  std::atomic<uint64_t> fg_jobs_done{0};
-  double fg_wait_backlog = 0; // game thread seconds waiting for the worker (profile)
+  double fg_wait_backlog = 0;  // game thread seconds waiting for the ANR presenter (profile)
   // D3D12MTL_PRESENT_QUEUE (live, default 1): normal presents on their own queue, so a drawable that macOS
   // never hands back (seen after Cmd+Tab with display capture) cannot stall the game queue: the present
   // watchdog (present.mm) force-signals pq_ev when the present queue makes no progress for 1 s.
@@ -67,7 +51,6 @@ struct SwapChain {
   uint64_t pq_seen = 0;                    // watchdog: last signaled value it saw, and when it changed
   double pq_progress_t = 0;
   std::vector<id> pq_graveyard;            // stuck queues and their allocators, kept alive
-  int fg_ring_slot = 0, fg_ring_prev = -1;
   std::atomic<bool> fg_shutting_down{false};
   AnrState *anr = nullptr;
 };

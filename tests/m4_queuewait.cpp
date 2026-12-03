@@ -1,6 +1,6 @@
 // M4 cross-queue fence waits (ID3D12CommandQueue::Wait), as games order their async compute work:
 //  1. a wait for a value already reached (the CPU saw it): the data written before the signal on
-//     the other queue is read correctly (D3D12MTL_SKIP_MET_WAITS=1 leaves such waits out);
+//     the other queue is read correctly;
 //  2. a wait queued before the other queue signals: the reading queue still waits for the writer.
 // Queue A (direct) copies a pattern into a GPU buffer and signals; queue B (compute) waits, copies
 // the buffer to a readback buffer. Each round has its own pattern.

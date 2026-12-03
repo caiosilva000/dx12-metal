@@ -41,7 +41,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, cross-queue `zero_new_textures` sync, MetalFX + `DXM-SR` upscale, Apple Silicon P-core QoS steering.
-  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default **v5** = v4 landing + our own MLX-trained sep8 luma CNN (`dxm_clean_sr_v5`, weights in `metalfx_v5_weights.inc`, training in `tools/sr/`); v6 = the same net plus a motion input (`dxm_clean_sr_v6`, `D3D12MTL_MFX_NN_VER=6`, default for one day: it amplified dithered-hair grain while walking); v4 = `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, ±0.5-range halo clamp); the v3 CNN residual + 2-frame reuse and silhouette tangent AA stay behind live switches.
+  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default **v5** = v4 landing + our own MLX-trained sep8 luma CNN (`dxm_clean_sr_v5`, weights in `metalfx_v5_weights.inc`, training in `tools/sr/`); v4 = `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, ±0.5-range halo clamp).
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
   - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
   - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
@@ -65,7 +65,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 35 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 32 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
   2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
@@ -77,7 +77,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## Defaults (Steam tool, as of 2026-12-02)
 On by default:
-- **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1`, `D3D12MTL_MFX_NN_VER=5`, `D3D12MTL_MFX_CRISP=0.5`, `D3D12MTL_MFX_NN_W=1` (noise-trained v5 weights), `D3D12MTL_MFX_CNN=0`, `D3D12MTL_MFX_EDGE_AA=0`).
+- **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1` (0 = v4 only), `D3D12MTL_MFX_CRISP=0.5`).
   **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
   `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and `r.Tonemapper.Sharpen=0` (v4 already restores detail; 0.5 without DXM-SR).
 - **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable `2x ↔ 3x`)**: whenever
@@ -106,8 +106,8 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-lumen` | Lumen in light settings |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
-| `-dxm-no-nn` / `-dxm-nn=N` / `-dxm-nn-ver=5\|6` | v4 only / strength of the learned residual (default 1) / v6 (motion-aware) instead of v5 |
-| `-dxm-no-sr` (old `-dxm-no-cnn`) / `-dxm-sr-crisp=N` / `-dxm-cnn=N` | DXM-SR off / detail gain (default `0.5`) / add v3's CNN residual (default `0`) |
+| `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
+| `-dxm-no-sr` / `-dxm-sr-crisp=N` | DXM-SR off / detail gain (default `0.5`) |
 | `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default) or `3x` (`Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
 | `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |
@@ -139,17 +139,12 @@ Flags (after `%command%` in Steam Launch Options):
 - Unaligned typed buffer views: the view width is `16k + elem_off`, and the DXIL adds
   `GetDimensions & 15` to the index. `m3_formats FORMATS_FIRST=3` tests it.
 - Nanite on M1: 64-bit `UMax` becomes 3 × 32-bit atomics, skipped when a plain load shows a nearer surface (EARLYZ,
-  default since 2026-11-30, +6 % at native; `D3D12MTL_A64_ROV=1` raster-ordered exact variant, slower) on a buffer-backed texture
+  default since 2026-11-30, +6 % at native) on a buffer-backed texture
   (`D3D12MTL_ATOMIC64_EMU`, only on Apple7).
 - **Upscaling & Neural Super-Resolution (`backend.mm` + `metalfx_cnn.inc`):**
-  - FFX upscale dispatch runs `MTL4FXTemporalScaler` into an intermediate texture (`cnn_sc->mfx_out`), followed by **`DXM-CleanSR-v4`** (default since 2026-12-02): the v3 landing alone, no CNN. Gated detail gain `CRISP × foliage_crisp × (y − tent(y))` on mid-contrast texture, VSM stipple denoise, hard clamp to the 3×3 range ± 0.5 × range. Offline (`testkit/sr/cleansr_eval`, 41 point-sampled MetalFX frames vs native): **+2.94 dB** vs MetalFX alone, where v3 at 0.8 was −0.86 dB (its tanh soft clamp and edge AA cost PSNR, the CNN residual added nothing); 0.84 vs 1.68 ms there. In E33 34.5 fps vs 33.9 (v3) vs 34.9 (off).
-  - **Since 2026-12-02 night: noise-trained v5 weights + CRISP 0.5 by default (FSR 4.1.2 as the yardstick).** The game's per-pixel render noise (dithered foliage/hair, stochastic shadows) at 50 % scale was amplified by v5 into grit (foliage grain 9–10 vs FSR 4.1.2 Lite 3.6, MetalFX alone 4.3). Retrained the same net on pairs with `NOISE=0.15–0.3` (`mfxpairs.mm`: luma × (1 + a·u) per pixel and frame, scales 0.5 and 0.588): noisy held-out +2.0 dB over v4. In game, still foliage grain 9.3 → 7.05 (CRISP 1) → 6.03 (CRISP 0.5); walking face 5.07 → 3.80 (FSR4 3.19). A second run (v5n2) had a worse walking streak (1.60 vs 1.45) and was dropped. `D3D12MTL_MFX_NN_W=0` = the old clean-pair weights; `D3D12MTL_MFX_CLEAN=k` (checker removal, default 0) left rows of streaks, rejected.
-  - **v5 (default, `D3D12MTL_MFX_NN_VER=5`)**: v4 + a learned luma residual. Net: 3x3 1→8, 2× [dw 3x3 + pw 8×8], 1×1 8→1, LeakyReLU 0.125, on the mu-law luma of the MetalFX output (22×22 tile, 16×16 out); `dv` is added to the v4 output's mu-law luma, RGB scaled by the luma ratio, `|dv| ≤ 0.25`. Trained with MLX (`tools/sr/train5.py`, MSE in sRGB vs native) on 121 native E33 frames (`tools/sr/capture.sh`) → MetalFX pairs at 58.8 % (32 and 8 accumulated frames). Held-out session (41 frames): MetalFX 31.73 dB, v4 +2.94, **v5 +6.06**; 4-frame (unconverged) pairs: v4 +0.65, v5 +0.99. Offline 1.78 vs 0.81 ms; in E33 ~2–3 % fps below v4, visibly crisper (`docs/img/cmp_sr_v5_*.jpg`). Retrain: capture → `mkpairs.sh` → dump v4 (`cleansr_eval` `DUMPDIR`) → `train5.py sep8` → `export5.py` → `gen_v5_weights.py`.
-  - **v6 (`D3D12MTL_MFX_NN_VER=6`, not default since 2026-12-02)**: v5's net + a 2nd input channel, `log2(1 + |motion| in output px) / 4` (the game's motion vectors, read once per 2×2 pixels; motion texture at index 3). Trained (`train5.py sep8m`, 12k steps) on static pairs + 242 **moving-camera** pairs made by `tools/sr/mfxpairs2.mm` / `mkmotion.py` (analytic pans 1–16 px/frame and zooms, exact motion vectors into MetalFX). Held-out: still frames +6.23 dB over MetalFX (v5 +6.06), moving frames +1.57 dB (v5 +1.17; MetalFX itself drops ~3.5 dB in motion). Offline 1.93 vs 1.61 ms (v5); in E33 1.55 vs 1.14 ms, fps the same within noise. Measured and rejected: 3 blocks (+0.5 dB still, nothing in motion), dilations (worse), 16 channels (+0.13 dB motion), + the last low-res frame as input (+0.08 at 8 ch, +0.45 dB motion with 16 ch, but ~3× the CNN cost); luma is the bottleneck (perfect luma → 45.8 dB, perfect chroma +0.5). **In the game it turned MetalFX's dithered-hair noise into 1-px horizontal grain while walking** (streak ratio d2y/d2x on hair+face crops: v6 1.48–1.99, v5 1.14–1.36, AMD FSR 3.1 1.18, DXM-SR off ~1.24–1.5): the synthetic pans never show that noise, so it learned "moving → sharpen harder". Back to v5 by default; v6 needs moving pairs captured in the game. Rejected while chasing it: motion-vector dilation before MetalFX (nearest-depth 3×3, as FSR does: no change), a motion-gated vertical-extremum destreak (−0.28 dB on moving pairs, no visible gain).
-  - v3 (`D3D12MTL_MFX_CNN>0`, rest of this block) is kept for experiments.
-  - **2-Frame Temporal Residual Reuse (`D3D12MTL_MFX_CNN_CADENCE=1`, inspired by FSR 4.1.2 `jitter.x < 0` cadence):**
-    - On `jitter.x >= 0` frames (or after reset / >0.25 EV `preExposure` jump / previous reuse), `dxm_clean_sr_v3` runs the full CNN (`1.23 ms` at `1728×1117`) and writes the signed FP16 residual `(rgb_sr - rgb_mfx)` into `cnn_delta` (`RGBA16Float`).
-    - On `jitter.x < 0` frames (strictly alternating, never two reuses in a row), `dxm_clean_sr_v3_reuse` (`0.65 ms`, **−47 % GPU time**) inspects a `2×2` motion neighborhood, gates disocclusions via motion divergence, bilinearly reprojects `cnn_delta`, clamps to local `3×3` luma range, and applies edge-tangent AA (`~0.94 ms` average).
+  - FFX upscale dispatch runs `MTL4FXTemporalScaler` into an intermediate texture (`cnn_sc->mfx_out`), followed by the **`DXM-CleanSR-v4`** landing: gated detail gain `CRISP × foliage_crisp × (y − tent(y))` on mid-contrast texture, VSM stipple denoise, hard clamp to the 3×3 range ± 0.5 × range. Offline (`tools/sr/cleansr_eval`, 41 point-sampled MetalFX frames vs native): **+2.94 dB** vs MetalFX alone, 0.84 ms. In E33 34.5 fps vs 34.9 (off).
+  - **Since 2026-12-02 night: noise-trained v5 weights + CRISP 0.5 by default (FSR 4.1.2 as the yardstick).** The game's per-pixel render noise (dithered foliage/hair, stochastic shadows) at 50 % scale was amplified by v5 into grit (foliage grain 9–10 vs FSR 4.1.2 Lite 3.6, MetalFX alone 4.3). Retrained the same net on pairs with `NOISE=0.15–0.3` (`mfxpairs.mm`: luma × (1 + a·u) per pixel and frame, scales 0.5 and 0.588): noisy held-out +2.0 dB over v4. In game, still foliage grain 9.3 → 7.05 (CRISP 1) → 6.03 (CRISP 0.5); walking face 5.07 → 3.80 (FSR4 3.19).
+  - **v5 (default)**: v4 + a learned luma residual. Net: 3x3 1→8, 2× [dw 3x3 + pw 8×8], 1×1 8→1, LeakyReLU 0.125, on the mu-law luma of the MetalFX output (22×22 tile, 16×16 out); `dv` is added to the v4 output's mu-law luma, RGB scaled by the luma ratio, `|dv| ≤ 0.25`. Trained with MLX (`tools/sr/train5.py`, MSE in sRGB vs native) on 121 native E33 frames (`tools/sr/capture.sh`) → MetalFX pairs at 58.8 % (32 and 8 accumulated frames). Held-out session (41 frames): MetalFX 31.73 dB, v4 +2.94, **v5 +6.06**; 4-frame (unconverged) pairs: v4 +0.65, v5 +0.99. Offline 1.78 vs 0.81 ms; in E33 ~2–3 % fps below v4, visibly crisper (`docs/img/cmp_sr_v5_*.jpg`). Retrain: capture → `mkpairs.sh` → dump v4 (`cleansr_eval` `DUMPDIR`) → `train5.py STEPS out.npz` → `export5.py` → `gen_v5_weights.py`.
 - **`ANR FG-V.B20` Neural Multi-Frame Generation (`framegen.mm` + `anr_runtime.mm`):**
   - Loads packed V2 graphs (`program_{srgb8,pq10,scrgb16}.json` + `weights_*.bin`, `33` dispatches per frame) from `$FSR4_ANR_RUNTIME` (`~/projects/protium-release/anr_runtime_v20`), compiling either `.metallib` or JIT `.metal` sources (`MTLLanguageVersion3_1` fallback when `xcrun metal` is absent; weights are external and never committed to git).
   - **In-order GPU compute + Async Drawable Presenter:** ANR compute runs **in-order on `q->mtl`** (4-slot import/export ring, 2-set ping-pong output textures) to avoid dual-queue GPU contention on M1 Pro, while `d3d12mtl.anr_present` (`QOS_CLASS_USER_INTERACTIVE`) + `A->pq` handle `[CAMetalLayer nextDrawable]`, 1-triangle drawable blit + OSD (`present_osd_fs`), and `presentAfterMinimumDuration:` pacing off the game thread (`0.0 ms` game-thread stall, `0.0 ms` GPU idle waiting for CPU).
@@ -194,13 +189,12 @@ Flags (after `%command%` in Steam Launch Options):
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 - **2026-11-30 perf pass (native + x64 Wine tests + E33 75 s smoke pass, 0 GPU errors):**
   - `shader.mm`: set `threadGroupSizeIsMultipleOfThreadExecutionWidth=YES` when TG size % 32 == 0; in-memory `MTLLibrary` cache (`mem_lib_cache`) in `convert()` avoids redundant disk reads/`newLibraryWithData:` across PSOs sharing shaders.
-  - `backend.mm` (EI): `ei_stats` buffer/atomics gated behind `D3D12MTL_EI_STATS=1`; `ei_prepare` copies root args as 32-bit `uint` and skips `i >= n || bad`; unhoisted fallback now uses `fill_ei_params` (fixes OOB `Params` read); `hoist_ei_prepass()` reuses an open compute encoder before `begin_render_pass()`; skips redundant leading in-encoder barrier on newly opened compute encoders.
+  - `backend.mm` (EI): `ei_stats` buffer/atomics gated behind `D3D12MTL_EI_STATS=1`; `ei_prepare` copies root args as 32-bit `uint` and skips `i >= n || bad`; unhoisted fallback now uses `fill_ei_params` (fixes OOB `Params` read); skips redundant leading in-encoder barrier on newly opened compute encoders.
   - `backend.mm` (draw/submit): `zero_vb` bound once in `queue_create()` and stores static draw uniforms (`0/1/2` at +16/+32/+48), removing per-draw/EI uniform uploads; `rt_size()` called only when viewport/scissor dirty; root-arg/`FILL_U64` zeroing only clears padding; `zero_new_textures()` uses GPU-side `waitForEvent:` on the submit queue instead of blocking CPU.
   - `cmdlist.cpp` / `frontend.hpp`: skip pure read-only→read-only `ResourceBarrier` transitions (excluding `COMMON`); keep `gfx_`/`cmp_` root-arg vector capacity across `Reset()`; drop duplicate `memset` in `emit<T>()`.
   - `dxgi.cpp`: `GetDisplayModeList1` filters out modes larger than the current desktop (`rcMonitor`), preventing games from picking unswitchable Retina modes (e.g. 3456×2234) when `WINE_MAC_RETINA=0`.
   - `present.mm`: `capture_guard()` snaps screen-sized borderless windows displaced below the menu bar back to the screen frame, refreshes Wine fullscreen levels, and enforces `layer.opaque=YES`, `contentsScale` matching `drawableSize/bounds`, `win.opaque=YES`, `win.hasShadow=NO` for Direct-to-Display.
-  - `backend.mm` (defaults): gated `hoist_ei_prepass` compute-encoder reuse behind `D3D12MTL_EI_REUSE_COMPUTE=0` so early chunk commits stay immediate; reverted experimental ping-pong `late_fence[2]`, `DiscardResource` DontCare, stage-specialized MSC flags, and `FS_NOLOAD=1`/`SKIP_MET_WAITS=1` defaults to preserve rendering correctness.
-  - `ffx_metalfx/upscaler.cpp` + `tools/steam-tool/run`: single-DLL SDK 1.1 games (e.g. Lies of P's `amd_fidelityfx_dx12.dll`) now keep MetalFX upscaling and forward FG + swap chain calls (`>= 0x20000`) to `<self>.orig` (AMD's own FSR FG) by default unless `-dxm-metalfx-fg` (`D3D12METAL_METALFX_FG=1`).
+  - `ffx_metalfx/upscaler.cpp` + `tools/steam-tool/run`: single-DLL SDK 1.1 games (e.g. Lies of P's `amd_fidelityfx_dx12.dll`) now keep MetalFX upscaling and forward FG + swap chain calls (`>= 0x20000`) to `<self>.orig` (AMD's own FSR FG) unless ANR runs (`D3D12METAL_METALFX_FG=1`).
   - `dxgi.cpp` / `dxgi_common.hpp` / `swapchain.cpp` / `present.mm`: **10-bit SDR vs HDR10 PQ → Extended Linear EDR (`2026-12-02`):**
     - `DXGI_FORMAT_R10G10B10A2_UNORM` defaults to integer `MTLPixelFormatBGR10A2Unorm` (94) + `kCGColorSpaceSRGB` in SDR (`G22_NONE_P709`, e.g. Expedition 33 & Lies of P `HDR: OFF`) so macOS never double-gammas SDR pixels.
     - `dxgi.cpp` reports true ITU-R BT.2020 primaries alongside `G2084_NONE_P2020` plus `DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_FULLSCREEN | WINDOWED` so Unreal `HDRGetMetaData` / `EnsureColorSpace` recognizes Rec.2020 HDR10.
@@ -208,7 +202,7 @@ Flags (after `%command%` in Steam Launch Options):
   - **2026-12-02 visual, stability & HUD fixes:**
     - **Lies of P black character skin on Medium/High fixed (`backend.mm` + `tools/steam-tool/run`):** `Queue::zero_waited` ensures *every* D3D12 queue waits for `d->zero_event` (`d->zero_serial`) even when another queue drained `d->zero_pending`, preventing `zero_queue` clears from racing and wiping once-initialized textures like UE4's `SubsurfaceProfile` skin LUT to `(0,0,0,0)`; `r.PostProcessing.PreferCompute=1` is now restricted to UE5 (`ue5=1`) and automatically removed from UE4 `Engine.ini` files.
     - **Cmd+Tab freeze fixed (`present.mm` + `framegen.mm`):** `NSNotificationCenter` app/window observers (`present_app_active()` / `present_fg_allowed()`) bypass `CAMetalLayer` drawable waits and ANR multi-drawable `presentAfterMinimumDuration:` while backgrounded or within `0.65 s` of reactivation, and bound `A->sem` waits so Win32 threads never deadlock against Wine's synchronous main-thread activation messages.
-    - **Expedition 33 shadow stipple & grass clarity (`metalfx_cnn.inc` + `tools/steam-tool/run`):** `DXM-SR` (`apply_clean_v3_landing`) removes the unconditional 35% 3×3 tent blur on textured pixels and narrows tangent AA strictly to high-contrast silhouettes (`rng >= 0.15`, `coh >= 0.68`, `±0.80/1.55 px`) so grass/foliage stay crisp, while selectively denoising incoherent low-luma VSM shadow stipple + 1-px salt-and-pepper outliers; UE5 also gets 2-ray×4-sample VSM SMRT + `r.MipMapLODBias=-0.5`.
+    - **Expedition 33 shadow stipple & grass clarity (`metalfx_cnn.inc` + `tools/steam-tool/run`):** `DXM-SR` (`apply_clean_landing`) removes the unconditional 35% 3×3 tent blur on textured pixels so grass/foliage stay crisp, while selectively denoising incoherent low-luma VSM shadow stipple + 1-px salt-and-pepper outliers; UE5 also gets 2-ray×4-sample VSM SMRT + `r.MipMapLODBias=-0.5`.
     - **Metal HUD telemetry (`hud.mm`):** unprivileged live CPU/GPU `MHz` + `W` via `IOKit` `pmgr` DVFS tables, `libIOReport.dylib` (`PCPU`/`ECPU`/`GPUPH` residency + `GPU Energy`), and `AppleSMC` (`PCPC`/`PHPC` CPU package Watts).
 
 ## Measured status (Expedition 33, M1 Pro, Low, 1728×1117, MetalFX)
@@ -230,31 +224,11 @@ Flags (after `%command%` in Steam Launch Options):
 - **Lies of P:** ~27–31 fps on a cool Mac, ~22 after hours of tests; MetalFX upscaling +8 % over its FSR 3 (22.6/22.9 vs 21.1/21.0, alternating runs); MetalFX frame generation 45–49 shown, 23–25 rendered.
 - **MetalFX is the default for every game** (the user's decision); do not switch games back to FSR.
 - **Upscalers compared, 2026-11-30 (E33 greenhouse, mode 6 = 576×373 for FSR):** MetalFX via FSR 38.3, FSR 3.1 37.5,
-  MetalFX + AMD FSR FG 64.1 shown, FSR 3.1 + AMD FG 62.3, (old) MetalFX via DLSS 864×559 31.5, TSR 23.5,
-  FSR 4.1.2 Lite (fsr4-shader-performance-overrides) 10.8 / 12.7 (exact/lossy), full FSR 4.1.2 quits or GPU error, XeSS 2.5.
-- **2026-12-01, `DXM-CleanSR-v3` (2F reuse) + `ANR FG-V.B20` (`2x`/`3x`, async presenter), E33 greenhouse (1728×1117):**
-  - Base (no FG): **`34.6–35.0 fps`**, clean anti-aliased foliage/fences (`DXM-CleanSR-v3`: `1.23 ms` full / `0.65 ms` reuse, 0 GPU errors).
+  MetalFX + AMD FSR FG 64.1 shown, FSR 3.1 + AMD FG 62.3, (old) MetalFX via DLSS 864×559 31.5, TSR 23.5.
+- **2026-12-01, `DXM-SR` + `ANR FG-V.B20` (`2x`/`3x`, async presenter), E33 greenhouse (1728×1117):**
+  - Base (no FG): **`34.6–35.0 fps`**, 0 GPU errors.
   - **`ANR 2x`:** **`56.8–57.1 fps`** displayed (`28.4–28.6` rendered, `0.0 ms` game-thread wait).
   - **`ANR 3x`:** **`77.0–77.9 fps`** displayed (`25.7–26.0` rendered; **`99.0 fps`** peak at `33.0` rendered, `0.0 ms` GPU idle waiting for CPU). (`ANR 4x` rejected: exceeds 3-drawable `CAMetalLayer` pool, `54.4 ms` drawable wait, `72.6 fps`.)
-
-## Measured and rejected (do not redo)
-- Limiting the game to 8 or 6 cores (`WINE_CPU_TOPOLOGY`): the busy view got −15 %.
-- FEX multiblock or no SMC checks: no change (GPU-bound).
-- Cascaded shadows without Nanite: +2 %, loses shadows.
-- Render scale 33 %: +6 % only.
-- Async compute: no gain, artefacts.
-- Pass merge: no gain.
-- msync: Protium's macOS fsync already covers it.
-- FSR4 native on M1: too slow.
-- XeSS (DP4a, int8 dot products): ~460 ms a frame in E33 (2.5 fps); M1 has no int8 dot-product hardware.
-- Fast math: already on. DXC/dxilconv mark non-precise ops fast and MSC keeps the flags (4.1 vs 12.6 ms
-  without them in a test kernel); Mullion's converter is stricter, not faster.
-- `shouldMaximizeConcurrentCompilation`: already 10 threads here.
-- UE gives no `DiscardResource` / render-pass hints, so load/store savings need look-ahead.
-- Frame generation on its own queue / worker thread (`D3D12MTL_FG_QUEUE=1`): no gain on M1 (the interpolator,
-  7.5 ms, slows to 14 ms when overlapping the game; 2026-11-30).
-- Faster fence wake-ups: the CPU sees a GPU fence ~0.1 ms after it is reached (18 waits a frame, ~4 % at most).
-- DXBC 16-bit min precision (`D3D12MTL_DXBC_MINPREC=1`) in Lies of P: no gain (22.8 vs 22.6 fps), identical picture.
 
 ## Open work, roughly by value
 1. Use the pass profile (`D3D12MTL_PASS_PROFILE=1`) to pick GPU targets: HWRasterize (Nanite HW raster,

@@ -1,6 +1,5 @@
 // M4 64-bit atomic max from a pixel shader (Nanite's hardware rasteriser), emulated on M1
-// (D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1). With D3D12MTL_A64_ROV=1 the visibility buffer is
-// a rasterizer-ordered view and the max a plain read-modify-write: the result must be exact. 64
+// (D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1): the depth (high word) must be exact. 64
 // instances of a triangle cover a 16x8 target (no render targets), each pixel of each instance
 // does InterlockedMax with (depth << 32 | instance + 1); depths tie often. 20 runs.
 #include "test_common.hpp"
@@ -16,7 +15,6 @@ static uint32_t hash32(uint32_t x) {
 
 int main() {
   const UINT W = 16, H = 8, N = 64;
-  const bool rov = getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1';
   Gpu g;
   HR(g.init());
   D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
@@ -107,11 +105,8 @@ int main() {
     readback->Unmap(0, nullptr);
   }
   CHECK(bad_hi == 0, "pixel-shader 64-bit InterlockedMax, high word (depth), 20 runs x 128 pixels: %u wrong", bad_hi);
-  if (rov)
-    CHECK(bad_px == 0, "raster-ordered (D3D12MTL_A64_ROV=1): whole value exact: %u of %u pixels differ (first got %016llx, want %016llx)",
-          bad_px, 20 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);
-  else
-    printf("info: three-atomic emulation: %u of %u pixels differ in the low word\n", bad_px, 20 * W * H);
+  printf("info: three-atomic emulation: %u of %u pixels differ in the low word (first got %016llx, want %016llx)\n", bad_px,
+         20 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);
   readback->Release(); heap->Release(); cheap->Release(); tex->Release(); pso->Release(); root->Release();
   g.release();
   return finish("m4_atomic64ps");

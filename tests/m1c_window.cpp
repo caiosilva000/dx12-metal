@@ -6,9 +6,9 @@
 // RENDER_TARGET->PRESENT barrier, ExecuteCommandLists, Present(1, 0).
 //
 // Checks: every Present returns S_OK, GetCurrentBackBufferIndex alternates, frames complete.
-// Frames 100-199 run with MetalFX frame generation (our private FG GUID on the list, zero depth and
-// motion): each presents a generated frame and the real one (with D3D12MTL_FG_QUEUE=1 through the
-// frame generation queue and its worker thread); the last frames are normal again, so the present probe still checks the last.
+// Frames 100-199 run with frame generation (our private FG GUID on the list, zero depth and
+// motion): each presents a generated frame and the real one when the ANR runtime is present;
+// the last frames are normal again, so the present probe still checks the last.
 // Prints the average frame time (about 16.7 ms on a 60 Hz display with vsync).
 // D3D12MTL_TEST_HOLD_MS=n keeps the last frame on screen for n ms (to look at or screenshot it).
 #include <windows.h>

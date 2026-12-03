@@ -1,5 +1,7 @@
-// cleansr_eval <dir with NN.mfx.ppm / NN.gt.ppm> [strength=0.8] [metal file] : PSNR of MetalFX alone and of MetalFX + CleanSR
-// against the native frames, and GPU time per frame. Colour in linear light (sRGB decoded), as in the game's HDR buffer.
+// cleansr_eval <dir with NN.mfx.ppm / NN.gt.ppm> [strength=1] [metalfx_cnn.inc] : PSNR of MetalFX alone and of MetalFX +
+// DXM-SR (KERNEL=dxm_clean_sr_v5 default, or dxm_clean_sr_v4) against the native frames, and GPU time per frame.
+// Colour in linear light (sRGB decoded), as in the game's HDR buffer. The kernels are read from the backend's
+// src/backend/metalfx_cnn.inc; WEIGHTS=<export5.py .bin> (v5). CRISP (default 0.5), DUMPDIR / DUMP write the outputs.
 #import <Metal/Metal.h>
 #include <cmath>
 #include <cstdio>
@@ -7,19 +9,23 @@
 #include <vector>
 #include <filesystem>
 #include <algorithm>
-struct Params { float strength, mvx, mvy; uint32_t mvw, mvh; float omx, omy; float crisp, edge, clean; uint32_t pad[2]; };
+struct Params { float strength, crisp; uint32_t pad[2]; };
 static std::vector<uint8_t> ppm(const char *p, int &w, int &h) { FILE *f = fopen(p, "rb"); fscanf(f, "P6 %d %d 255", &w, &h); fgetc(f);
   std::vector<uint8_t> d((size_t)w * h * 3); fread(d.data(), 1, d.size(), f); fclose(f); return d; }
 static float dec(float v) { return v <= .04045f ? v / 12.92f : powf((v + .055f) / 1.055f, 2.4f); }
 static float enc(float v) { v = fminf(fmaxf(v, 0.f), 1.f); return v <= .0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - .055f; }
 int main(int argc, char **argv) { @autoreleasepool {
-  std::string dir = argv[1]; float strength = argc > 2 ? atof(argv[2]) : .8f;
-  std::string metal = argc > 3 ? argv[3] : std::string(getenv("HOME")) + "/projects/protium-release/testkit/sr/cleansr.metal";
+  std::string dir = argv[1]; float strength = argc > 2 ? atof(argv[2]) : 1.f;
+  std::string inc = argc > 3 ? argv[3] : std::string(getenv("HOME")) + "/dx12-metal/src/backend/metalfx_cnn.inc";
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [dev newCommandQueue];
-  NSError *e = nil; NSString *src = [NSString stringWithContentsOfFile:@(metal.c_str()) encoding:NSUTF8StringEncoding error:nil];
+  NSError *e = nil; NSString *all = [NSString stringWithContentsOfFile:@(inc.c_str()) encoding:NSUTF8StringEncoding error:nil];
+  NSRange a = [all rangeOfString:@"@R\"("], b = [all rangeOfString:@")\";" options:NSBackwardsSearch];
+  if (!all || a.location == NSNotFound || b.location == NSNotFound) { printf("no kernel source in %s\n", inc.c_str()); return 1; }
+  NSString *src = [all substringWithRange:NSMakeRange(a.location + a.length, b.location - a.location - a.length)];
   id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&e]; if (!lib) { printf("compile: %s\n", e.localizedDescription.UTF8String); return 1; }
-  id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(getenv("KERNEL") ? getenv("KERNEL") : "dxm_clean_sr_v3")] error:&e];
-  NSData *wd = [NSData dataWithContentsOfFile:@(getenv("WEIGHTS") ? getenv("WEIGHTS") : (std::string(getenv("HOME")) + "/projects/protium-release/testkit/sr/cleansr_weights.bin").c_str())];
+  id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(getenv("KERNEL") ? getenv("KERNEL") : "dxm_clean_sr_v5")] error:&e];
+  NSData *wd = getenv("WEIGHTS") ? [NSData dataWithContentsOfFile:@(getenv("WEIGHTS"))] : nil;
+  if (!wd) wd = [NSMutableData dataWithLength:1024]; // v4 reads no weights
   id<MTLBuffer> wb = [dev newBufferWithBytes:wd.bytes length:wd.length options:0];
   std::vector<std::string> files; for (auto &de : std::filesystem::directory_iterator(dir)) { auto p = de.path().string(); if (p.size() > 8 && p.substr(p.size() - 8) == ".mfx.ppm") files.push_back(p); }
   std::sort(files.begin(), files.end());
@@ -32,19 +38,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; td.storageMode = MTLStorageModeShared;
     id<MTLTexture> ti = [dev newTextureWithDescriptor:td], to = [dev newTextureWithDescriptor:td];
-    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:W height:H mipmapped:NO];
-    dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; id<MTLTexture> tdlt = [dev newTextureWithDescriptor:dd];
     [ti replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:in.data() bytesPerRow:W * 8];
-    // optional per-pixel motion (output px) for v6: <base>.mv.f16, W x H x 2 fp16
-    std::string mvp = mp.substr(0, mp.size() - 8) + ".mv.f16"; bool has_mv = std::filesystem::exists(mvp);
-    MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float width:W height:H mipmapped:NO];
-    md.usage = MTLTextureUsageShaderRead; md.storageMode = MTLStorageModeShared; id<MTLTexture> tmv = [dev newTextureWithDescriptor:md];
-    if (has_mv) { std::vector<__fp16> h16((size_t)W * H * 2); FILE *f = fopen(mvp.c_str(), "rb"); fread(h16.data(), 2, h16.size(), f); fclose(f);
-      std::vector<float> f32(h16.begin(), h16.end()); [tmv replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:f32.data() bytesPerRow:W * 8]; }
-    Params p = {strength, 1, 1, has_mv || getenv("MV_ALWAYS") ? (uint32_t)W : 0u, (uint32_t)H, 1, 1, getenv("CRISP") ? (float)atof(getenv("CRISP")) : 1.0f, getenv("EDGE") ? (float)atof(getenv("EDGE")) : 0.0f, getenv("CLEAN") ? (float)atof(getenv("CLEAN")) : 0.0f, {0, 0}};
+    Params p = {strength, getenv("CRISP") ? (float)atof(getenv("CRISP")) : 0.5f, {0, 0}};
     for (int rep = 0; rep < 3; rep++) {
       id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-      [ce setComputePipelineState:pso]; [ce setTexture:ti atIndex:0]; [ce setTexture:to atIndex:1]; [ce setTexture:tdlt atIndex:2]; [ce setTexture:tmv atIndex:3];
+      [ce setComputePipelineState:pso]; [ce setTexture:ti atIndex:0]; [ce setTexture:to atIndex:1];
       [ce setBuffer:wb offset:0 atIndex:0]; [ce setBytes:&p length:sizeof(p) atIndex:1];
       [ce dispatchThreadgroups:MTLSizeMake((W + 15) / 16, (H + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
       [ce endEncoding]; [cb commit]; [cb waitUntilCompleted]; if (rep == 2) { gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000; }
@@ -58,6 +56,6 @@ int main(int argc, char **argv) { @autoreleasepool {
       float t = gt[i * 3 + c], a = m[i * 3 + c], b = enc(out[i * 4 + c]) * 255; se_m += (a - t) * (a - t); se_c += (b - t) * (b - t); n++; }
     frames++;
   }
-  printf("strength %.2f: MetalFX %.3f dB, +CleanSR %.3f dB (%+.3f), %.2f ms/frame GPU, %d frames\n", strength,
+  printf("strength %.2f: MetalFX %.3f dB, +DXM-SR %.3f dB (%+.3f), %.2f ms/frame GPU, %d frames\n", strength,
          10 * log10(65025 / (se_m / n)), 10 * log10(65025 / (se_c / n)), 10 * log10(se_m / se_c), gpu / frames, frames);
 } return 0; }

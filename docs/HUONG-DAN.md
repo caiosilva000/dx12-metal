@@ -100,10 +100,9 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 |---|---|
 | `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Game Unreal: làm nét sau upscale. Mặc định 0 khi có DXM-SR (DXM-SR đã làm nét), 0.5 khi tắt DXM-SR |
-| `-dxm-no-nn` | Tắt mạng CNN tự huấn luyện (v6), chỉ giữ v4 (nhanh hơn ~2–3 %, kém nét hơn) |
-| `-dxm-nn-ver=6` | Dùng mạng v6 (có thêm thông tin chuyển động) thay cho v5 (mặc định). v6 nét hơn chút khi lia camera nhưng làm tóc nổi hạt khi đi bộ |
+| `-dxm-no-nn` | Tắt mạng CNN tự huấn luyện (v5), chỉ giữ v4 (nhanh hơn ~2–3 %, kém nét hơn) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | Tắt DXM-SR (lớp làm nét sau MetalFX) / chỉnh độ nét của nó (mặc định 0.5) |
-| `-dxm-metalfx-fg` | Frame gen bằng MetalFX thay cho frame gen FSR của AMD (mặc định là của AMD, sạch hơn) |
+| `-dxm-amd-fg` | Dùng frame gen FSR gốc của AMD thay cho ANR |
 | `-dxm-vendor-amd` | Báo GPU AMD. Mặc định đã bật với game có frame gen FSR (như Expedition 33); tên hồ sơ cài đặt được đổi theo nên cài đặt không bị reset |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
@@ -189,10 +188,6 @@ Chế độ 6 của game = 576×373 → 1728×1117 khi chọn FSR.
 | FSR 3.1 + frame gen FSR của AMD | 62.3 | sạch khi đứng yên |
 | MetalFX qua DLSS (đã bỏ), 864×559 | 31.5 | nét nhất nhưng lấm tấm |
 | TSR | 23.5 | mịn nhất, mềm nhất |
-| FSR 4.1.2 Lite exact (fsr4-shader-performance-overrides) | 10.8 | mạng nơ-ron ~70 ms/khung (M1 không có fp8/int8) |
-| FSR 4.1.2 Lite lossy | 12.7 | |
-| FSR 4.1.2 bản đầy đủ (exact / lossy) | — | game thoát / lỗi GPU |
-| XeSS | 2.5 | phép int8 ~460 ms/khung |
 
 Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (Tessera-macos làm bằng MetalFX), bật **Frame Generation** nếu muốn.
 

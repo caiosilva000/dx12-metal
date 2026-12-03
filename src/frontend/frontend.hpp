@@ -459,8 +459,6 @@ private:
   class PipelineState *cur_pso_ = nullptr, *cur_cs_ = nullptr; // D3D12MTL_TRACE_TEX
   void trace_uses(RootState &st, const char *what, PipelineState *pso);
   bool peek_inputs_ = false;
-  d3dmtl_handle bound_[D3DMTL_MAX_RTS + 1] = {}; // resources bound as render targets / depth (barrier hazards)
-  UINT num_bound_ = 0; // D3D12MTL_PEEK_ONLY matches the compute pipeline: peek its SRVs too
   bool skip_draws_ = false; // D3D12MTL_SKIP_PS
   void trace_draw();
   void trace_args(RootState &st, const char *what, PipelineState *pso);

@@ -4,49 +4,6 @@ Newest first. Each entry says what was verified (and how) versus what is still a
 
 ---
 
-## 2026-11-28 — Experimental voxel-cone GI + bitmask shadows (not wired into the layer)
-
-`experimental/lighting_override/`, written at the user's request as a Lumen/VSM replacement:
-- `VoxelInject.metal`: 64^3 grid injected from depth + lit colour every 4th frame. One packed word
-  per voxel (stamp | luminance | RGB565) merged with `atomic_fetch_max` (1 MB), plus decay.
-  `voxel_resolve` expands it to an RGBA16F 3D texture (averaged mips, for cones) and an R8 occupancy
-  texture (max mips, for shadow rays).
-- `LightingKernels.metal`: `bitmask_shadow` (8 cone rays x 6 steps, one bit each,
-  `popcount` → penumbra) and `voxel_cone_gi` (4 screen-space steps reusing last frame, else
-  4 diffuse cones + 1 specular cone).
-- `LightingHook.mm`: classifies compute dispatches by entry-point prefix and thread-group size,
-  cached per pipeline id:
-  - `VirtualShadowMapProjection` → shadow kernel into its UAV;
-  - `ScreenProbeIntegrate` → GI kernel into its UAV;
-  - other VSM / Lumen passes → dropped;
-  - everything else → runs normally.
-  Objective-C++ because Metal 4 is Objective-C only here. No allocation per dispatch.
-- `test_lighting.mm`: a synthetic top-down scene at 1130x636 run through the hook. Results:
-  - classification correct (VSM / ScreenProbe replaced, Lumen scene dropped, TSR passed through);
-  - shadow band where expected (visibility 0.27 next to the box, 1.0 on the far floor);
-  - GI finite;
-  - **~1.2-1.5 ms GPU per frame** on the M1 Pro once warm (2.9 ms in the first frames).
-
-Bugs found while testing:
-- Writing each mip through its own texture view, then reading the next level through another
-  view, was not ordered by a Dispatch→Dispatch barrier, with or without `ResourceAlias`: mip 1
-  came out a quarter written, mip 2 empty. Writing and reading the whole texture with a level
-  argument fixed it.
-- Averaged mips thin a one-voxel surface to 1/2^mip, so shadow rays need max-mipped occupancy.
-- The far samples must be lifted by one coarse cell, or the start surface shadows itself.
-
-**Why it is not wired in:**
-- UE's lighting reads these passes' outputs in engine-specific formats. The VSM projection writes
-  packed shadow-mask bits, and Lumen's integrate pass feeds later Lumen passes. Writing our float
-  results into those UAVs is only an approximation.
-- The camera matrices must be read from UE's View uniform buffer at per-version offsets.
-- Screen-injected voxels only know surfaces the camera saw: occluders behind or beside the view
-  cast no shadow, unlike VSM.
-- Expedition 33 already runs with SSGI instead of Lumen, and with `D3D12METAL_FAST_SHADOWS=1`
-  without VSM. That leaves little to replace there.
-
----
-
 ## 2026-11-28 — Memory trimmed for 16 GB Macs; the Nanite quit is a crash in Nanite streaming
 
 **Memory.**
@@ -129,46 +86,6 @@ merge was dry-run with bash: an earlier zsh test failed only because zsh does no
 
 ---
 
-## 2026-11-28 — Review of a proposed "UE5 on Apple silicon" optimization plan
-
-A plan the user forwarded, checked item by item against this project and its measurements:
-
-- **CPU translation**
-  - *AOT cache of translated blocks*: already there. FEX's disk cache (`RWCacheDB_*.foz` in the
-    prefix) is active.
-  - *Thunking PhysX/math/SIMD to native*: not applicable. UE5 uses Chaos, linked into the game
-    executable; FEX thunks exist for host libraries (GL/Vulkan on Linux), not for code inside a
-    Windows .exe.
-  - *Hardware TSO*: already on (`FEX_HARDWARE_TSO`, `thread_set_x86_64_compat`).
-  - *Zero copy / everything Shared*: upload and readback heaps are already shared memory.
-    GPU-only resources stay Private on purpose: that allows lossless compression and is faster on
-    the GPU.
-- **Shaders and threads**
-  - *Precompiled binary archive*: MSC output is cached on disk, and Metal caches its GPU
-    binaries. A warm start compiles 4703 pipelines in ~4 s, so an MTL4Archive gains little.
-  - *Pin to P-cores / QoS user-interactive*: tried. Wine threads refuse the QoS change (EPERM);
-    raising the sched priority instead gave no fps change. macOS has no core pinning.
-- **Nanite**
-  - *M2+ native 64-bit atomics*: now done. The emulation applies only to Apple7
-    (`emulate_atomic64`). Apple8+ keeps the shaders' own atomics, and `D3D12MTL_ATOMIC64_EMU=2`
-    forces the emulation. Not testable here (M1).
-  - *SIMD-group pre-reduction, "85 % fewer atomics"*: it helps only when lanes of one SIMD group
-    hit the same pixel at the same time. In Nanite's rasterizers lanes mostly write different
-    pixels. The whole emulation costs ~8.5 ms per frame (17.9 fps vs 21.2 with atomics removed),
-    so no reduction can gain more than that.
-  - *Separate 32-bit depth and id buffers, lock-free*: this is what the emulation already does
-    (high and low words). Two buffers do not remove the race between the depth winner and its id
-    write.
-- **Lumen**
-  - *Software RT*: M1 has no ray-tracing hardware, so Lumen is already software. We use SSGI
-    instead (Lumen 6-27 ms per frame).
-  - *Imageblocks between Nanite and Lumen passes*: not possible from a translation layer. These
-    are separate compute passes; tile memory lives only inside one render pass.
-- **"1-2 ms target"**: not realistic. This view's frame is ~56 ms of GPU work with Nanite and
-  ~30 ms without; the translation layer's own CPU cost is ~4-6 ms per frame on another thread.
-
----
-
 ## 2026-11-28 — Speeding up the Nanite emulation: what the time is, what helped, what cannot
 
 All runs: Expedition 33, same save and greenhouse view, FSR Quality, `D3D12MTL_ATOMIC64_EMU=1`
@@ -178,8 +95,6 @@ All runs: Expedition 33, same save and greenhouse view, FSR Quality, `D3D12MTL_A
 |---|---|
 | no Nanite (reference) | ~33 |
 | emulation, straight-line (three atomics, now the default) | 17.9 |
-| emulation, branchy (`D3D12MTL_A64_BRANCH=1`: losers skip two atomics) | 17.3 |
-| atomics removed (`D3D12MTL_A64_NOOP=1`, measurement only, wrong picture) | 21.2 |
 | `r.Nanite.MaxPixelsPerEdge=2` / `=4` | 12.6 / 11.6 (slower) |
 | `r.Nanite.MinPixelsPerEdgeHW=1000` (more compute raster) | 17.3 |
 | `r.Shadow.Virtual.ResolutionLodBias{Directional,Local}=1.5` | 17.3 |
@@ -349,7 +264,6 @@ Baseline: 33.1-33.3 fps. The GPU is 98 % busy, so the game is GPU-bound. CPU in 
 |---|---|
 | Baseline | 33.1-33.3 |
 | Deferred clears (new, on by default) | 33.2 |
-| `D3D12MTL_PASS_MERGE=1` | 33.3 |
 | `D3D12MTL_COMPAT=d` | 33.7-33.9 |
 | `r.EarlyZPass=0` | 33.3 |
 
@@ -357,8 +271,6 @@ Baseline: 33.1-33.3 fps. The GPU is 98 % busy, so the game is GPU-bound. CPU in 
   encoders went 9566 → 9168 per 2 s. The fps change is within noise. Off with
   `D3D12MTL_NO_DEFER_CLEAR=1`. New test `m4_clears`: clear then partial draw, clear then copy,
   depth clear then depth test, double clear.
-- **`D3D12MTL_PASS_MERGE=1`**: render passes 3005 → 2894 per 2 s. Not enabled. The passes "ended by
-  ExecuteIndirect" are mostly natural pass changes: the first EI of a new pass ends the old one.
 - **`D3D12MTL_COMPAT=d`** keeps only bounds checks, min-LOD clamp and LOD bias, and drops
   position invariance, NaN-to-zero sampling and Inf-to-NaN positions. That is +1.5 %, not
   enabled: position invariance keeps UE's depth pre-pass and base pass identical (EQUAL depth
@@ -586,32 +498,6 @@ frame generation costs too much.
 - No unit test for DXBC yet: there is no FXC on macOS to make a fixture, and game bytecode must
   not be committed.
 
-## 2026-11-27 — steamac (SteamOS in a VM on Apple silicon) and Metal pipeline compile time
-
-`fxgl/steamac` runs Valve's ARM64 SteamOS in a libkrun VM. Graphics go Venus → KosmicKrisp
-(Mesa on Metal 4) or MoltenVK; D3D12 goes through vkd3d-proton.
-- Its DX12 path stops at SM 6.0 and feature level 12_0. vkd3d-proton needs FP32 denormal
-  preservation for SM 6.2+, which Metal lacks. Expedition 33 needs SM 6.6, so our direct
-  D3D12 → Metal 4 layer, using MSC, is the right route for it.
-- FEX runs inside the guest with **Apple TSO through kernel patches** (ACTLR_EL1 IMPDEF bit,
-  `PR_SET_MEM_MODEL`). Our runtime's FEX gets the same from the macOS side through
-  `thread_set_x86_64_compat`.
-- Robustness patterns worth keeping in mind:
-  - a descriptor the shader uses but the layout lacks reads zero and drops writes (we have bounds
-    checks now);
-  - float atomics on threadgroup memory are emulated;
-  - a damaged pipeline-cache entry is a miss, not a crash;
-  - pipelines that fail compile into placeholders whose draws are dropped (we do the same for
-    64-bit atomics).
-- It checks that Metal's runtime-compiler cache (`DARWIN_USER_CACHE_DIR/<id>/com.apple.metalfe`)
-  is writable and redirects it if not.
-- The steamac authors measure first-pass stutter at 50-100 ms per new pipeline and ~1 ms after.
-
-**Our numbers:** the fps log's `shaders:` line now includes Metal's pipeline compile time. A warm
-launch of Expedition 33 compiles 4703 pipelines in 3.8-4.4 s of total CPU, about 0.9 ms each:
-Metal's own cache of GPU binaries is working. An `MTL4Archive` of our own would save at most
-~4 s, so it is not worth it now.
-
 ## 2026-11-27 — GI without Lumen, morph targets, FEX, and the slow modes
 
 **Measurement bug (fixed):** the measure script wrote
@@ -719,35 +605,6 @@ the direction of our on-disk MSC cache.
 - Reported: dark shadows and black spots in reflections (5.1).
 - One M1 Max user switched GI to Screen Space.
 - No Nanite on any M1.
-
-## 2026-11-27 — Open: FSR runs that slide to 3.9 fps; Lumen with FSR
-
-**Slowdown that builds up over time** (seen in about 1 run in 4 with FSR, even after the
-converter flags):
-- Gameplay starts at 34 fps, then falls over ~30 s: 31 → 28 → 26 → 12 → 3.9 fps, and stays there.
-- The slowest submit is then always the GPU skin cache: SkinCacheUpdateBatchCS ×5 plus 2 MainCS
-  (recompute tangents), about 229 ms of GPU time.
-- No GPU errors. The picture is correct.
-
-**What was checked:**
-- One-frame GPU capture: `D3D12MTL_CAPTURE_DIR` plus `MTL_CAPTURE_ENABLED=1`, then touch
-  `<dir>/capture`. External `gpucapture` cannot attach, because Wine's binary is not debuggable.
-  `gpudebug` opens the 2.9 GB trace.
-- The capture shows those dispatches are tiny: 22, 5, 2, 2, 2, 40 and 22 threadgroups of 64. So
-  the time is per-thread work or waiting, not dispatch size.
-- `gpudebug` profiling needs an M3 or later, so there is no per-dispatch timing on the M1 Pro.
-- Not a memory leak. The slow run's footprint stays at 8.9 GB like a fast run's. The 13.8 GB seen
-  in the capture run came from the capture itself.
-- Not thread growth: 76 threads, flat. Residency commits cost about 5 ms/s and the throttle never
-  waits (new `cpu:` log line).
-
-**Another slow mode:** 21-22 fps with the GPU only 60-63 % busy and CPU time in submits doubled
-(16.8 vs 8.1 ms/frame), while ~13 new textures per 5 s are created and zeroed. It shows with
-Lumen off and with Lumen on alike.
-
-So the three-way Lumen comparison (off 21.8 / lite 33.0 / full 21.7 fps) is not conclusive.
-Each fast run was ~33 fps whatever the Lumen setting, which suggests that Lumen with FSR costs
-little here. That needs repeated runs.
 
 ## 2026-11-27 — What D3DMetal does by default; GPTK docs; WWDC26 session 357
 
@@ -937,64 +794,6 @@ The cold run hit a GPU stall during loading: a submit with water tile classifica
 indirect commands never finished, and the game quit. The warm run did not. A stall during heavy
 loading was seen before this change, so it is noted as an intermittent issue still to find.
 
-## 2026-11-27 — Pass overlap through a fence: tried, no gain, removed
-
-Community layers point the same way:
-- DXMT [#51](https://github.com/3Shain/dxmt/pull/51) and [#73](https://github.com/3Shain/dxmt/pull/73)
-  track hazards per resource and use one fence per encoder.
-- apple-silicon-port-factory [#41](https://github.com/mweinbach/apple-silicon-port-factory/pull/41)
-  narrows barrier stages and drops full barriers around occlusion queries (about 9 fewer passes per
-  frame in Alan Wake 2).
-- Apple's TBDR guidance (WWDC20 10632): the next pass's vertex stage should overlap the current
-  pass's fragment stage.
-
-Our implicit barrier between encoders (after and before V|F|D|B) prevents that overlap.
-
-Measured on the M1 Pro (tests/m3_formats part 13 with `TIME13=1 A13=1500 B13=400000 NO_CLEARB=1
-NO_B13=1`): pass A is fragment-heavy, about 12.5 ms alone; pass B is vertex-heavy, about 18.5 ms
-alone. They do not depend on each other.
-
-| implicit barrier between them | A + B |
-|---|---|
-| current (one queue barrier, all stages) | 30.5 ms |
-| two queue barriers, V\|D\|B -> all and F -> F\|D\|B | 30.5 ms |
-| none (probe only, unsafe) | 21 ms |
-| V\|D\|B queue barrier + **fence** F -> F (render) / D\|B (compute) | **22.7 ms** |
-
-On M1 a queue barrier that names Fragment in `beforeStages` holds back the whole next encoder,
-vertex stage included. A `waitForFence:beforeEncoderStages:Fragment` waits only in the named stage.
-
-`D3D12MTL_OVERLAP=1` implements the fence version:
-- Every render encoder signals `Queue::frag_fence` after its fragment stage. This includes the
-  clear-only passes.
-- Later encoders wait for it before Fragment (render) or Dispatch|Blit (compute).
-- Non-fragment producers still order everything through a queue barrier, so the internal encoders
-  (ExecuteIndirect pre-pass and others) keep their ordering.
-- Application barriers are unchanged.
-
-Safety: a watchdog exits the process on any GPU error or a submit over 2.5 s of GPU time.
-
-Test results:
-- All unit tests pass with it on and off, under the Metal debug layer.
-- Part 13 (a vertex shader reads the previous pass's target after a RENDER_TARGET ->
-  NON_PIXEL_SHADER_RESOURCE barrier) stays correct.
-- With every barrier removed, the same test reads black, so it does detect a missing barrier.
-
-In the game (same save point, measured back to back):
-- **Variant 1** (compute and copy encoders also wait on the fence) **hung the GPU** on the first
-  gameplay frame: a submit with 635 draws and 142 indirect, which never completed and raised no
-  GPU error. The CPU watchdog (fence wait over 5 s exits) caught it, and the Mac was unaffected.
-  Ping-ponging two fences, since one encoder must never wait on and update the same fence, did not
-  help.
-- **Variant 2** (only render passes wait on the fence): no hang, but 21.2 fps against 21.1 fps
-  baseline. No gain.
-
-The game's own barriers (render target -> SRV, UAV) separate almost every pass, so there is
-nothing left to overlap. **The code was removed.** Part 13 of the test stays.
-
-Measure script: scratchpad `measure.sh`. It retries the load keys until "Metal allocated" goes over
-2.5 GB, then samples fps for 60 s.
-
 ## 2026-11-27 — Reference run: Apple D3DMetal (GPTK) through NotProton/CrossOver 26.3
 
 Same save, same settings (Low, 100% resolution, Nanite 0, Lumen off, ReflectionMethod 2, VSM 2048,
@@ -1065,51 +864,9 @@ Takeaway for us:
 - **r.AntiAliasingMethod (FXAA or off) hangs the GPU while loading** (5 of 5 runs; the stuck
   submit holds the SSS chain, eye-adaptation histogram and FXAA). Never set it.
 - DOF/motion blur/volumetric fog/SSR off on top: no measurable gain (20.8 fps in that run).
-- Render-pass merging across barriers that cannot touch the pass's output (frontend flags
-  `D3DMTL_BARRIER_PASS_HAZARD`; backend `D3D12MTL_PASS_MERGE=1`, off by default): no gain, the
-  base pass splits are real render-target changes (new profile line: what ended each pass).
 - Submit throttle waits at most 100 ms (a 20 s wait could deadlock a queue waiting for a fence
   the same CPU thread signals later). A CPU fence wait over 10 s now logs every queue's submitted
   and completed counts, recent signals/waits and the stuck submits' pipelines.
-
-## 2026-11-27 — Experiments that failed (do not repeat)
-
-- Big Unreal cvar set (r.ScreenPercentage=50, TSR history 100, Lumen off via
-  r.DynamicGlobalIlluminationMethod=2 / r.ReflectionMethod=2, r.Shadow.Virtual.Enable=0): no fps
-  gain (~9 fps, GPU 84%), the game apparently overrides some of them, and the CSM path produced
-  GPU timeouts. It also exposed a pipeline with dual-source blend factors whose pixel shader
-  writes no second output: Metal refused it and UE died. Fixed: such pipelines are rebuilt with
-  the Source0 factors (D3D12 leaves the result undefined anyway).
-- **Relaxing the implicit barrier between encoders** (only render->render ordered) hung the GPU
-  hard enough to restart WindowServer on the user's Mac. Removed. The coarse rule stays until there
-  is per-resource hazard tracking; never test barrier removal in a full game again without a
-  watchdog.
-- `sg.*` scalability cvars in Engine.ini are ignored by Expedition 33.
-- Upscaler "Performance" + sg.ResolutionQuality=50 in GameUserSettings.ini: the scene colour got
-  *bigger* (1920x1080) and fps fell to ~8; `r.TSR.History.ScreenPercentage=100` does apply (history
-  1920x1080x4 instead of 3840x2160x4). That run hit GPU timeouts and the tiled pattern: the tiled
-  pattern follows GPU errors (aborted command buffers), not only async compute.
-- Baseline after all fixes: 11.3 fps, GPU 81% busy (~72 ms GPU per frame); d3d12mtl's CPU time in
-  submits ~4.9 ms per frame on the RHI thread; no zero-init waits in gameplay (new `fps:` line
-  fields). Lossless compression back on for all but render-target-for-clear UAV textures
-  (`D3D12MTL_GPU_OPT=2`): 11.5 fps, i.e. noise; not enabled.
-- Why the loose-barrier experiment hung the GPU: the hoisted ExecuteIndirect pre-pass encoder (and
-  the other internal encoders) relied on the implicit encoder barrier; without it a render pass
-  read indirect arguments before they were written. Any future barrier work must give internal
-  encoders explicit pending barriers first.
-- The indirect-argument filter now also drops draws whose vertex x instance count exceeds 2^28.
-- FSR: `CurrentSelectedUpscaler=FSR` gave 13.9 fps with a green cast and tiled pattern; the game
-  then rewrote the value as `FFXFSR4TemporalUpscaling` (QualityMode 2), and starting with that the
-  game quits right after its first frame (twice, no crash report). The 13.9 fps run may not have
-  used FSR at all. Back to TSR. XeSS not tried.
-- Official minimum spec (GTX 1660 / RX 5600 XT) is 1080p Low 30 fps; recommended RTX 3070 for
-  1080p High 60. The M1 Pro's 16-core GPU is about a GTX 1660 in raw compute, so 1080p native
-  Medium-High 30-40 fps is beyond the hardware even with zero translation cost.
-- **msync: not used (decision with the user: keep fsync).** marzent/wine-msync targets Wine 9 /
-  CrossOver 22-23 and does not apply to the runtime's Wine 11 (66-98 rejected hunks; Wine 11
-  reworked synchronisation). The runtime's fsync already waits in user space through macOS's
-  `os_sync_wait_on_address` (the API msync worked around before macOS 14.4), and samples show the
-  game's threads idle-waiting, not spending time in synchronisation.
 
 ## 2026-11-27 — 1.5 -> 10.6 fps: ExecuteIndirect pre-passes hoisted out of render passes
 
@@ -1176,7 +933,7 @@ new tools that look at what the GPU really sees (below); each cause was confirme
 
 5. **Lossless compression of shader-writable textures.** With everything above in place,
    `allowGPUOptimizedContents = NO` on textures with shader-write usage is still needed: two runs
-   with compression (`D3D12MTL_GPU_OPT=1`) were black, five without it were right. Not yet
+   with compression were black, five without it were right. Not yet
    understood (likely compression state vs. UAV writes under untracked hazards in Metal 4).
 
 Memory (gameplay, measured with `D3D12MTL_MEMDUMP=1`, a dump of the largest Metal allocations):
@@ -1852,57 +1609,6 @@ encoder barriers `barrierAfterQueueStages:beforeStages:visibilityOptions:`,
 - [ ] How DXMT's dxgi expects a D3D12 device/queue for swap chain creation (interface it
       queries) — needed for M1 windowed present.
 
-## 2026-11-28 — Experimental voxel GI in place of UE's SSGI pass (`D3D12MTL_SSGI_VOXEL=1`)
-
-The experimental lighting override (experimental/lighting_override) now runs in Expedition 33 as
-a replacement for UE5's screen-space GI pass. It is off by default; the Steam tool option is
-`D3D12METAL_SSGI_VOXEL=1`.
-
-**How it works:**
-- At compute PSO creation, a `MainCS` with numthreads 4,4,16 whose DXIL disassembly names
-  `IndirectDiffuseOutput` and `AmbientOcclusionOutput` is UE's SSGI pass
-  (SSRTDiffuseIndirect.usf). Its bindings t0..t4, u0, u1, b0 and b1 are looked up in the root
-  signature (`RootSignature::binds`).
-- At its dispatch, `Replayer::dispatch_ssgi` runs the kernels of `src/backend/ssgi_voxel.inc`
-  instead. They read the pass's own resources through its root arguments.
-  - inject: every 2x2 pixels, last frame's colour goes into a toroidal 64^3 grid, one atomic max
-    per pixel (stamp | luminance | RGB565, HDR stored as c/(1+max)).
-  - resolve, then 6 mip levels.
-  - gather: 5 cones of 4 taps each, writing indirect diffuse and AO.
-- Defaults: voxel 30 cm, so the grid covers 19 m around the camera. Env overrides:
-  `D3D12MTL_SSGI_VOXEL_SIZE`, `D3D12MTL_SSGI_VOXEL_SCALE` (a negative value writes a constant
-  red, as a test), `D3D12MTL_SSGI_VOXEL_AO` (0.5), `D3D12MTL_SSGI_VOXEL_AGE` (120 frames).
-  `D3D12MTL_SSGI_VOXEL_DEBUG=1` logs counters every 300 dispatches.
-
-**Finding: kernel writes to the game's UAV textures are lost.**
-- The SSGI outputs are RGBA16Float and R16Float, private, usage read|write|RT, resident.
-- A kernel compiled from MSL source reads them fine through the resource ID in the descriptor
-  (the stock pass's results read back correctly).
-- But its writes are dropped, even a write, `fence()`, read in the same thread, and even through
-  the ID copied into our own memory.
-- Writes to our own textures work in the same encoder. A stand-alone Metal 4 test (private
-  510x330 RGBA16F, usage 7, untracked, GPU-optimised contents off, view or not) also writes fine.
-- The cause is not found. Workaround: gather writes our own textures, and a blit in the compute
-  encoder copies them into the pass's UAVs. The textures are found through a weak map from
-  resource ID to texture view, filled at `texture_view_create` when the option is on.
-- Worth remembering for any future Metal-side replacement of a game pass.
-
-**Results** (greenhouse save, FSR Quality, Low, 4 camera views, watchdog, 0 GPU errors):
-
-| run | view 0 | view 1 | view 2 | view 3 |
-|---|---|---|---|---|
-| stock SSGI (base1) | 27.0 | 11.0 | 29.8 | 11.1 |
-| stock SSGI (vox4: the kernels failed to compile, so the stock pass ran) | 31.4 | 12.2 | 34.8 | 12.3 |
-| voxel GI (vox19) | 32.2 | 12.4 | 35.4 | 12.4 |
-
-- Run-to-run noise is about 10 %, so the voxel GI costs about the same as stock SSGI. Stock SSGI
-  costs ~2.5 ms; the voxel passes cost ~1-1.5 ms in the unit test.
-- The picture is close to stock SSGI. Bounce light is weak: under 1 % of pixels get more than
-  0.01, because surfaces are one-voxel shells seen by the camera only.
-- Not a visible win yet. Possible next steps: a stronger bounce (scale, more cones), keeping
-  off-screen surfaces longer, or using the grid for shadows (bitmask_shadow) where the real
-  savings are (virtual shadow maps).
-
 ## 2026-11-28 — Fixed: the "slow mode" (3.5-4 fps) was typed buffer views not 16-byte aligned
 
 **Symptom** (since 2026-11-27, about 1 run in 4): Expedition 33 slides to 3.5-4 fps. The slowest
@@ -2028,27 +1734,6 @@ GPU-bound):
   - Expedition 33 runs with MetalFX;
   - Lies of P runs (after its shader recompile).
 
-## 2026-11-28 — msync (github.com/marzent/wine-msync) evaluated: not ported
-
-- Protium's Wine is **11.0**, with Proton-style fsync and ntsync's `inproc_sync`. Its
-  `dlls/ntdll/unix/fsync.c` (1,560 lines) has a macOS back end:
-  - single waits sleep on the object's own address with `os_sync_wait_on_address` /
-    `__ulock_wait2` (shared);
-  - multi-object waits sleep on a per-process "channel" word;
-  - wineserver takes no part in waits.
-  - It is on by default (`WINEFSYNC=1`; "fsync: up and running" in the game log).
-- msync's patches target Wine 9.15-staging, Wine devel of that time, and CrossOver 22/23. They
-  are about 5,000 lines over 54 files, built on esync (server objects, protocol, ntdll), and
-  Wine 11 does not have that esync base.
-- msync's fast path for single waits is the same `__ulock_wait2`. For multi-object waits it
-  registers Mach semaphores with wineserver through Mach messages: 2-3 system calls and a
-  server hop, where Protium's fsync stays in user space.
-- Its README measures against esync (pipe file descriptors), not against an fsync like this one.
-- Porting it would mean replacing a working fsync with a big rewrite of the server's
-  synchronisation, with the risk of deadlocks, for no expected gain. Not done.
-- What decides whether synchronisation matters at all: fsync off (`-dxm-no-fsync`) against on,
-  queued as a measurement, plus `-dxm-fsync-stats` for how often threads sleep.
-
 ## 2026-11-28 — MoltenVK's techniques against this layer (Vulkan → Metal lessons for D3D12 → Metal 4)
 
 | MoltenVK | Here | Verdict |
@@ -2062,12 +1747,8 @@ GPU-bound):
 | Indirect draws: compute pre-pass into Metal indirect layouts | Same design. Now one batched dispatch per render pass, with a cursor instead of a search (0.47 µs per ExecuteIndirect, CPU). | Done. |
 | Swapchain: `maximumDrawableCount`, `displaySyncEnabled` | present.mm | Unchanged. |
 
-## 2026-11-28 — Lies of P 16-bit min precision; skin cache off by default; MetalFX frame generation works
+## 2026-11-28 — Lies of P skin cache off by default; MetalFX frame generation works
 
-- **`D3D12MTL_DXBC_MINPREC=1`** (DXBC `min16float` at 16 bits), Lies of P, alternating runs:
-  - 16-bit: 27.2 and 22.8 fps; 32-bit: 21.9 and 22.6 fps.
-  - The picture is identical, but there is no gain. An earlier "35 fps" 16-bit run never left the
-    title screen. Stays off.
 - These runs used our MetalFX DLL in place of Lies of P's FSR 3 and gave 22-29 fps, against 27-31
   in earlier runs. To check with an A/B (`-dxm-no-metalfx`); the Mac had been under test load for
   hours.
@@ -2079,8 +1760,7 @@ GPU-bound):
   - The Steam tool now sets `r.SkinCache.Mode=0` for UE5 (`-dxm-skincache` keeps the skin cache).
     An earlier run with Mode=0: 32.0 / 12.3 / 35.2 / 12.0 fps, normal picture.
 - **MetalFX frame generation:**
-  - Lies of P: 45-49 fps shown, 23-25 rendered; 0 GPU errors; the generated frames look right
-    (`docs/img/cmp_framegen.jpg`).
+  - Lies of P: 45-49 fps shown, 23-25 rendered; 0 GPU errors; the generated frames look right.
   - Expedition 33 creates no frame-generation context, with AMD's DLL or ours. It did not with
     `CurrentSelectedFrameGenerationMode=1`, borderless mode, or `r.FidelityFX.FI.Enabled=1` either.
 - **Hint counters:** Expedition 33 never calls `DiscardResource`, and has no render passes with
@@ -2141,76 +1821,6 @@ warm Mac):
   for UE5, as the Steam tool sets them. Without them Expedition 33 rejects D3D12, falls back to
   DXMT's D3D11 and stops at a dialog.
 
-
-## 2026-11-29: MetalFX behind the DLSS setting (NGX core)
-
-The user asked for the OptiScaler-style route: let games that ship DLSS turn it on, and do the
-upscale with MetalFX.
-
-- **What the games ship:** Lies of P (UE 4.27 DLSS plugin, NGX direct), Expedition 33 (UE 5.4 DLSS
-  plugin plus Streamline for DLSS-G), Cyberpunk (Streamline). All three have `nvngx_dlss.dll`.
-- **How the DLSS SDK finds the driver side** (from the game's own `nvsdk_ngx.log`,
-  `-NGXLogFileEnable`): `_nvngx.dll`, then `nvngx.dll` next to the exe; then a DXGI
-  QueryAdapterInfo path; then `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore\FullPath` +
-  `_nvngx.dll` / `nvngx.dll`. Every candidate goes through a signature check.
-- **The signature check** resolves its functions with `GetProcAddress` (not imports):
-  `CryptQueryObject`, `CryptMsgGetParam`, `CertFindCertificateInStore`, `CertGetNameStringA`,
-  `CertGetCertificateChain`, `WinVerifyTrust` and more. Our unsigned DLL first failed with
-  `CRYPT_E_NO_MATCH` (0x80092009) from `CryptQueryObject`, then with "error 0" until
-  `WinVerifyTrust` also ran on a real signed file.
-  - Patching at `D3D12CreateDevice` was too late: the loader had already resolved its pointers.
-    dxgi.dll (imported by the exe) now patches the exe's `GetProcAddress` and `CryptQueryObject`
-    imports in its `DllMain`, and all game modules (not `\windows\`) at every factory creation.
-  - For our file only (named `nvngx.dll`/`_nvngx.dll` and containing the `ngx-metalfx: ` marker):
-    `CryptQueryObject` reads the game's own NVIDIA-signed `nvngx_dlss.dll`
-    (`D3D12MTL_NGX_SIGNED_FILE`), and `WinVerifyTrust` verifies that file and returns success.
-    Wine verified NVIDIA's signature itself (verdict 0). Other files go to the real functions
-    (`m4_ngx`: another unsigned file still gets 0x800B0100).
-- **The NGX core** (`src/ngx_metalfx/nvngx.cpp`, written from the public SDK headers' names and
-  values, no NVIDIA or OptiScaler code):
-  - Exports: `NVSDK_NGX_D3D12_{Init,Init_Ext,Init_ProjectID,Shutdown,Shutdown1,GetParameters,
-    AllocateParameters,GetCapabilityParameters,DestroyParameters,GetScratchBufferSize,
-    GetFeatureRequirements,CreateFeature,ReleaseFeature,EvaluateFeature,EvaluateFeature_C}`,
-    `NVSDK_NGX_UpdateFeature`, the 16 `NVSDK_NGX_Parameter_{Set,Get}*` accessors.
-  - `NVSDK_NGX_Parameter` is called through its vtable by the game (MSVC layout). MSVC reverses
-    each overload group: slots 0–7 `Set(void*, D3D12, D3D11, int, uint, double, float, ull)`,
-    8–15 the same `Get`s, 16 `Reset`. Confirmed by tracing Lies of P (`NGX_METALFX_TRACE=1`):
-    `SetUI(Width, 1000)`, `SetI(PerfQualityValue, 3)` arrive in the right slots.
-  - UE 4.27's plugin asks availability with the old two-byte names (`"#\x01"` =
-    `SuperSampling.Available`); a table maps them to the long names.
-  - Optimal settings: 0.5 / 0.58 / 0.667 / 0.333 / 0.77 / 1.0 (Performance, Balanced, Quality,
-    Ultra Performance, Ultra Quality, DLAA). `D3D12MTL_DLSS_SCALE` overrides.
-  - Feature requirements: DLSS supported; frame generation (11) and ray reconstruction not.
-- **Motion vectors:** both UE plugins create DLSS with flags 0x49 (HDR, inverted depth, auto
-  exposure; no `MVLowRes`): the plugin dilates the motion vectors to output size (1728×1117 for a
-  1156×748 colour). Read as render-size vectors the picture smeared while turning. MetalFX on
-  macOS 27 has `outputResolutionMotionVectorsEnabled` (and `jitteredMotionVectorsEnabled`): new
-  ABI flags `D3DMTL_MFX_DISPLAY_RES_MV` / `D3DMTL_MFX_JITTERED_MV` select them; the FFX DLL maps
-  `ENABLE_DISPLAY_RES_MV` / `ENABLE_MV_JITTER_CANCELLATION` too. `r.NGX.DLSS.DilateMotionVectors=0`
-  in Engine.ini changed nothing in Lies of P.
-- **Lies of P** (`-dxm-dlss`, DLSS Quality): title 31.6 → 37 fps (it rendered native before, as
-  `DLSSMode` was reset to Off when DLSS was unavailable); in game ~27 fps (26.0, 27.6, 26.8 in three
-  runs), 1153×746 → 1728×1117. Camera turns stay sharp with output-size vectors. One shot of three
-  runs, taken as the mouse turn started, showed blocky ghosting; not seen again.
-- **Expedition 33:** with vendor 0x10DE, `CurrentSelectedUpscaler=DLSS` is kept and DLSS
-  evaluates through MetalFX in menus (75 fps at the menu). The game keys its settings on a
-  hardware profile that includes the vendor: it re-ran its benchmark and chose Epic + 1280×800
-  exclusive full screen. With Low restored, "Load game?" → Confirm did nothing (renderer alive,
-  Escape ignored too) — the same with FSR under the NVIDIA vendor, so not DLSS. An Apple-vendor
-  control run quit during startup (the known Nanite loading problem), so the comparison is open.
-  The earlier "hang after loading" with `-dxm-vendor-amd` may be the same thing.
-- **A bug the new test found:** the MetalFX upscale and the FG prepare ended their empty compute
-  encoder with `updateFence:afterEncoderStages:MTLStageAll`; Metal's debug layer aborts on that
-  (only `Dispatch | Blit` are valid there). Games run without the debug layer, so it never showed.
-- **Steam tool:** `-dxm-dlss` / `D3D12METAL_DLSS=1` (off by default): copies `nvngx.dll` next to
-  the game exe (UE: `Binaries/Win64`), finds the game's `nvngx_dlss.dll` for the signer, sets
-  `D3D12MTL_VENDOR_ID=0x10DE`. Without the flag our file is removed again (only if it is ours).
-- **Test:** `tests/m4_ngx.cpp` (x86-64 suite): the signature filter, capability parameters through
-  the C accessors, the MSVC vtable slot and the short name, the optimal-settings callback (1728×1117
-  Quality → 1152×745), and 4 evaluates of a flat colour 64×64 → 128×128 with output-size motion
-  vectors (MetalFX returns 0.250 0.500 0.750).
-- **Not done:** DLSS frame generation (Streamline's `sl.dlss_g` is loaded and dropped, since we say
-  FG is unsupported), ray reconstruction, Cyberpunk (Streamline also needs NVAPI).
 
 ## 2026-11-29: the "stuck Load game?" was the test script; FG swap-chain command list
 
@@ -2297,28 +1907,6 @@ Runs: same save, Apple vendor, Nanite emulated, load + 2 min of camera turns (`k
   - `D3D12MTL_NANITE_FIX=0` turns it off. `D3D12MTL_NANITE_MGR=<hex>` names a manager by hand for
     another build.
 
-## 2026-11-29: DLSS -> MetalFX is the default for Unreal games that ship DLSS (user's decision)
-
-- Steam tool:
-  - `D3D12METAL_DLSS` now defaults to on when the game is an Unreal game (`ue_exe` found) and
-    ships `nvngx_dlss.dll`, unless `-dxm-vendor-amd` is given.
-  - When DLSS -> MetalFX is active, the FSR DLL swap is not used: the game's own FFX DLLs come
-    back from `.orig`.
-  - The saved hardware profile is renamed to the reported vendor, so the game keeps its settings.
-  - A saved `CurrentSelectedUpscaler=FFX…` (Expedition 33) becomes `DLSS`, so MetalFX stays the
-    upscaler.
-- Kept on purpose:
-  - the FSR path for games without DLSS;
-  - `-dxm-vendor-amd`, because Expedition 33's frame generation runs through FFX (MetalFX
-    interpolation) and the game offers it only to AMD/NVIDIA/Intel, and NVIDIA's own frame
-    generation (DLSS-G through Streamline) is not provided.
-- Other engines (Cyberpunk: REDengine, Streamline + NVAPI) are not switched by default: `-dxm-dlss`
-  forces it.
-- Faster Nanite verification: one save load, then 15 min of camera turns in one session, instead
-  of many 7-minute runs that each spent ~3 min starting. The filter logs every request it drops.
-  Before the filter, nearly every such request crashed the game, so the dropped count is direct
-  evidence.
-
 ## 2026-11-29: roadmap check (barriers, store actions, encoders), measured before building
 
 Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new counters), per 2 s
@@ -2374,13 +1962,6 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
   - Expedition 33, busy view, 2-minute sessions: about 470 lists per 2 s continue an encoder (~20 a
     frame). GPU time per frame was 66.8 and 69.4 ms with it, 71.0 ms without; 12.74 and 12.38 fps
     with it, 12.12 without. That is a 2–6 % gain, the size the microbenchmark predicts.
-- **Exact 64-bit max emulation (roadmap task 5):** `D3D12MTL_A64_EXACT=1` makes the high-word
-  winner exchange its ids in, read the depth again, and compare-exchange the old ids back if a
-  nearer surface won meanwhile.
-  - `tests/m4_atomic64` now counts ids that came from a farther surface. Those fell from 267 to
-    193 of 2560 pixels at 32 writers per pixel. Lost ties (harmless) rose, and chains of three
-    winners still go wrong.
-  - Exact results need a lock or a loop, which risks a GPU hang. Kept as an option, off by default.
 - **Placed resources in MTLHeaps (roadmap task 3), `D3D12MTL_HEAP_ALIAS=1`:**
   - An ID3D12Heap becomes an `MTLHeapTypePlacement` heap (untracked, resident as a whole).
   - Buffers and textures go to their D3D12 offsets.
@@ -2464,35 +2045,6 @@ Expedition 33, busy greenhouse, DLSS → MetalFX, `D3D12MTL_PROFILE=1` (new coun
   and UAVs. Unreal's texture streaming pool (`r.Streaming.PoolSize`, already 1500 MB on 16 GB Macs)
   is the right lever.
 - *Buffer sub-allocation.* Unreal's D3D12 RHI already pools its buffers (few creations during play).
-
-## 2026-11-29: H.264 cutscenes already decode; VideoToolbox plugin built and not needed (roadmap module 4)
-
-- **The premise was wrong.** The old note "Protium's FFmpeg has no H.264 decoder" (2026-11-26) is
-  not true for the current runtime:
-  - Wine 11 plays Media Foundation video through **winedmo**, which links the runtime's
-    `libavcodec.58`. That library has the H.264 decoder: `avdec_h264` decodes Expedition 33's
-    `LoadingScreen_Loop_Petals.mp4` (H.264 1920×1080) at 300 frames in 0.08 s.
-  - winedmo only substitutes a placeholder video when `avcodec_find_decoder` fails. In 452 saved
-    game logs it only ever logged the `h264-used` tag, never `placeholder-video-used` or
-    `Failed to find decoder`. The `STEAM_COMPAT_TRANSCODED_MEDIA_PATH not set` error is about that
-    tag file only.
-  - The magenta frames were uninitialised render targets, fixed by `zero_new_textures`. The
-    "known problem" line in the README and the guide is removed.
-- **VideoToolbox through GStreamer, built anyway:**
-  - gstreamer, gst-plugins-base and gst-plugins-bad 1.22.5, the runtime's version, from the
-    tarballs on gstreamer.freedesktop.org.
-  - Built with meson in a venv, Homebrew glib 2.90 (= the runtime's), bison and flex.
-  - `-Dapplemedia=enabled`, with CFLAGS adding `lib/gstreamer-1.0/include` and LDFLAGS adding
-    `-lgstgl-1.0`.
-  - Install names rewritten to `@loader_path/../lib*.dylib` of the runtime.
-  - `vtdec` decodes the same file (300 frames in 0.19 s) when loaded in-process
-    (`GST_REGISTRY_FORK=no`).
-  - Not shipped:
-    - games use winedmo, not GStreamer;
-    - the runtime's `gst-plugin-scanner` is signed with another Team ID and refuses an ad-hoc
-      signed plugin;
-    - CPU decoding of a 1080p cutscene is cheap here.
-  - Sources and build: `~/projects/gst-src`.
 
 ## 2026-11-29: UAV counters (append/consume) implemented; large bindless tables verified (roadmap module 3)
 
@@ -2632,144 +2184,11 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Result: Lies of P FG plays again: ~40 fps shown, ~20 rendered (warm Mac after hours of tests),
   correct picture, no crash.
 
-## 2026-11-29: frame generation: previous frame without a copy; a minimum-fps guard
+## 2026-11-29: frame generation: a minimum-fps guard
 
-- `present.mm`: the interpolator's previous colour is now the previous frame's own texture when
-  it is still a different texture of the same size and format (the game's swap chain rotates its
-  buffers), not a copy of it made each frame. `D3D12MTL_FG_PREV_COPY=1` brings the copy back.
-  - Lies of P, FSR 3 FG through MetalFX, alternating runs: without the copy 39.7 / 39.5 fps shown
-    (20.7 / 20.0 rendered), with it 39.3 / 39.5 (20.0 / 20.0). GPU 2245–2251 ms busy per 2 s in
-    all four. Within noise: one 1728×1117 copy is too small to show. Kept (it costs nothing).
 - `D3D12MTL_FG_MIN_FPS=N` (off by default): frame generation pauses while fewer than N real frames
   a second are rendered and resumes above 1.15 N. Generated frames from a slow base look worse
   than none (bigger motion between frames). The log says when it pauses and resumes.
-
-## 2026-11-29: NVAPI (nvapi64.dll) for NVIDIA Streamline; HAGS reported through D3DKMT
-
-- Reference: the fsr4-native-macos project gets DLSS in CrossOver from Apple's D3DMetal, which has
-  NVAPI and NGX built in (closed source). We do the same in the open: our NGX core (already) plus
-  an NVAPI.
-- `src/nvapi/nvapi.cpp` → `nvapi64.dll` (x86-64). One export, `nvapi_QueryInterface(id)`, with the
-  ids of NVIDIA's public `nvapi_interface.h` (MIT).
-  - It reports one GPU: driver 576.02, architecture Ada (0x190), and the DXGI adapter's LUID
-    ("MTL4"). Streamline matches the LUIDs.
-  - Reflex calls are accepted (sleep mode, sleep, markers, latency).
-  - NVIDIA D3D12 extensions are unsupported (shader extension opcodes, raytracing caps, SLI).
-  - Unknown ids are null; each id is logged once to `<log>.nvapi`.
-  - `D3D12MTL_NVAPI_ARCH` and `D3D12MTL_NVAPI_DRIVER` change what is reported.
-- NVIDIA's NVAPI library loads `nvapi64.dll` **from system32 only**: next to the exe it is never
-  loaded. The Steam tool copies it into the prefix's `system32` while DLSS → MetalFX is active
-  (the GPU is reported as NVIDIA), and removes it otherwise. `-dxm-no-nvapi` leaves it out.
-- Streamline also wants hardware GPU scheduling (HAGS). It reads it from D3DKMT: it calls
-  `D3DKMTEnumAdapters2` + `D3DKMTQueryAdapterInfo(KMTQAITYPE_WDDM_2_7_CAPS)` and matches the adapter
-  by LUID.
-  - Wine answers that only for NVIDIA's Vulkan driver, and its D3DKMT LUID is not ours.
-  - `dxgi.dll` now filters both functions when they are looked up with `GetProcAddress` and the
-    GPU is reported as NVIDIA: the first adapter gets our LUID, and its caps say "supported,
-    enabled".
-  - Modules are now patched as they load (`LdrRegisterDllNotification`), so Streamline's plugins
-    get the filters before they initialise.
-- `tests/m4_nvapi` (x86-64): GPU, driver, architecture, LUIDs equal, Reflex calls, unknown ids, the
-  D3DKMT filter.
-- **Expedition 33:**
-  - Streamline initialises over our NVAPI and Reflex turns on ("low latency on"). The game plays
-    as before (20 fps in the test view).
-  - `sl.dlss_g` now loads and asks our NGX core for feature 11 (DLSS frame generation). We answer
-    "unsupported", so it unloads again.
-  - Next: DLSS-G in the NGX core, driving `MTL4FXFrameInterpolator`. NVIDIA does not publish its
-    parameter names; `NGX_METALFX_TRACE=1` will show what `sl.dlss_g` sets.
-
-## 2026-11-29: DLSS frame generation (Streamline) made by MetalFX: works, experimental (`-dxm-dlssg`)
-
-- With NVAPI in place, E33's `sl.dlss_g` asks our NGX core for feature 11. We now report it and
-  create it; each frame it calls Evaluate with ~146 parameters (`DLSSG.*`):
-  - inputs: `Backbuffer`, `HUDLess`, `UI`, `Depth`, `MVecs`, and their subrects;
-  - camera matrices, near/far/FOV, jitter, `MvecScale`, `DepthInverted`, `Reset`;
-  - outputs: `OutputReal` and `OutputInterpolated`.
-- What sl.dlss_g presents: `OutputInterpolated`, then `OutputReal`. Writing neither gave black
-  frames.
-- `OutputReal` is a copy of the back buffer.
-- `OutputInterpolated` comes from a new private MetalFX command
-  (`D3DMTL_METALFX_INTERP_GUID` → `D3DMTL_CMD_METALFX_INTERPOLATE`): `MTL4FXFrameInterpolator` with
-  our own copy of the previous `HUDLess`, the current `HUDLess`, depth, motion and `UI` (overlay,
-  not composited).
-  - Motion vectors are run through a small kernel first: non-finite values become 0. Streamline
-    marks invalid ones with FLT_MAX.
-- **Tuning by screenshots.** `D3D12MTL_DLSSG_MARK=1` puts a magenta square on generated frames, so
-  they can be told apart from real ones.
-  - Streamline's motion vectors must be **negated** for MetalFX. With the sign kept: black holes
-    everywhere and the background shows through the character.
-  - Jitter must be **0**: the colour inputs are upscaled frames. Compared 0 / +1 / −1; 0 was the
-    cleanest.
-  - The FLT_MAX filter did not change the holes (kept; it is cheap).
-- **Measured** (E33, 1280×800, DLSS Performance, warm Mac): ~39 fps shown, ~19.5 rendered. Without
-  frame generation: 20. No GPU errors.
-- **Still wrong:** some generated frames show holes and smearing. One showed the character white
-  and full of holes, while another run with the same settings looked clean. So it is
-  **experimental and off by default**: `-dxm-dlssg` (`D3D12MTL_DLSSG=1`); then turn frame
-  generation on in the game. Suspects to check next:
-  - inputs overwritten by the next frame before the interpolation runs (sl.dlss_g evaluates on its
-    own queue at present time);
-  - depth linearisation (near 0.01, far 75000);
-  - the UI overlay.
-- Tests:
-  - `m4_mfx_interp` (native): the interpolation command writes its output.
-  - `m4_ngx` part 5 (x64): feature 11 evaluated twice as sl.dlss_g does; the interpolated output
-    has the input colour.
-- Frame pacing of the two presents is left to sl.dlss_g; not measured.
-
-## 2026-11-29: DLSS frame generation moved to the present-time MetalFX path; Streamline's motion vectors decoded
-
-- **FSR FG path checked with screenshots** (E33, `-dxm-vendor-amd`): generated frames at the same
-  place while turning were clean. That path interpolates at present (`present.mm`) from FFX
-  "prepare" data.
-- **DLSS-G now uses the same path** (default; `D3D12MTL_DLSSG_MODE=list` keeps the old in-list
-  interpolation).
-  - The NGX evaluate copies the back buffer to both outputs.
-  - It records a frame generation prepare with `D3DMTL_MFX_FG_SKIP_ONE`. The frontend sees that
-    flag at record time (CPU) and drops the next Present, which is Streamline's present of its
-    generated frame.
-  - The real frame's present then shows a MetalFX frame, and the real one half a frame later.
-  - Checked with `D3D12MTL_DLSSG_MARK=1`: no displayed frame carried the mark of Streamline's
-    generated frame.
-- **Streamline's motion vectors** (× `DLSSG.MvecScale`) behave as clip-space deltas: to pixels,
-  ×(−0.5·width, +0.5·height). Turning generated frames, factor (x, y):
-  - (−0.5, +0.5): clean;
-  - (+0.5, −0.5) and (+1, −1): holes everywhere;
-  - (−1, +1): a white, see-through character;
-  - (−1, −1) and (+1, +1): smeared.
-  - Override: `D3D12MTL_DLSSG_MV_SX` / `_SY`.
-- Near/far as the FSR plugin gives them (FLT_MAX / 1, inverted infinite depth); jitter 0 (the
-  colour is upscaled).
-- **Depth and motion are copied at evaluate time** (two sets, in turn). Some generated frames had
-  used the next frame's depth or motion. `D3D12MTL_DLSSG_NO_COPY=1` turns the copy off.
-- **Result:** most generated frames while turning are clean or show light ghosting at flower edges.
-  An occasional frame still loses the character's head to the vines behind it (1 of 6 sampled).
-  31–33 fps shown, 16 rendered on a Mac warm from hours of runs (38/19 earlier in the day).
-  Still opt-in (`-dxm-dlssg`).
-- Next suspect: the motion of the character itself (skinned mesh velocity, `r.SkinCache.Mode=0`)
-  in Streamline's vectors. The DLSS upscaler's output-size vectors are good (sharp real frames) and
-  could feed frame generation instead.
-
-## 2026-11-29: DLSS frame generation with the DLSS upscaler's motion vectors: clean; offered by default
-
-- The remaining bad generated frames (the character replaced by the background) came from
-  Streamline's motion vectors, also with DLSS upscaling on. They lack the character's own motion.
-  The DLSS upscaler's inputs of the same frame are good: its real frames are sharp.
-- Now the NGX core keeps the latest DLSS evaluate's depth and motion (and its MV scale, sizes,
-  output-size flag). Frame generation uses them when there was a DLSS evaluate since the last one.
-  `D3D12MTL_DLSSG_MV=sl` forces Streamline's vectors.
-  - The vectors are output-size pixels. MetalFX's interpolator wants motion at depth's size. With
-    `D3DMTL_MFX_FG_MOTION_RESAMPLE`, the back end resamples them at record time into one of two
-    textures of its own (kernel `resample_motion`, nearest; non-finite → 0).
-  - The scale becomes MV scale × render/output (0.77 at 986×616 → 1280×800). Sign as given
-    (`D3D12MTL_DLSSG_SR_MV_SIGN` to try).
-- **E33** (DLSS upscaling, turning in the greenhouse view): 6 of 6 generated frames clean,
-  including the character, like the FSR FG path. 30–33 fps shown, 15–16 rendered (warm Mac).
-  With TSR there is no DLSS evaluate, so Streamline's vectors are used (most frames clean, some
-  lose the character).
-- So DLSS frame generation is **offered by default** with DLSS → MetalFX. The player turns it on in
-  the game's menu. `-dxm-no-dlssg` (`D3D12MTL_DLSSG=0`) hides it.
 
 ## 2026-11-29: our own lines in the Metal HUD
 
@@ -2886,39 +2305,6 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - DLSS-G with TSR stays blocked ("Needs DLSS"). No other source of motion vectors with the
   characters' motion was found; Streamline's lack it.
 
-## 2026-11-30: frame generation and the GPU (Expedition 33, DLSS Performance + DLSS-G, M1 Pro)
-- User report: GPU not at 100 % with frame generation (HUD 89 %). Measured with the same settings:
-  without FG 19.2 fps and the game queue idle 25 %; with FG 16.0 real fps and idle 27 %. FG does not
-  add idle; it adds GPU work.
-- The MetalFX interpolator alone (`fgbench`, 1728x1117 output, 864x559 depth/motion): 7.5 ms on
-  M1 Pro (RGBA16F; 8.0 ms RGB10A2; 8.3 ms with full-size inputs; 5.1 ms at 864x559 output).
-- Removed the copy of the back buffer into DLSSG.OutputInterpolated: Streamline's present of it is
-  dropped (SKIP_ONE), so it is now written only when the prepare is refused. m4_ngx checks OutputReal.
-- Tried: frame generation on its own Metal queue (`D3D12MTL_FG_QUEUE=1`): the game queue copies colour,
-  depth and motion into a 3-slot ring; interpolation, drawable blits and presents run on the FG queue,
-  which waits for the copy with an event (never the other way round; ring reuse is checked on the CPU).
-  Optionally on a worker thread (`D3D12MTL_FG_ASYNC`, default 1 within queue mode), as the game's
-  present thread waited ~11 ms per real frame for drawables. A/B, 2 runs each (real fps):
-  own queue 17.4 / 17.4 vs game queue 17.7 / 18.0; own queue + worker 16.2 / 17.4 vs 16.3 / 17.9.
-  No gain: the FG queue's GPU time went 7.9 ms -> 14-15 ms when it overlaps the game's work (the GPU
-  is shared, not idle), and removing the drawable wait changed nothing (one game-queue run had no
-  wait either at the same fps). Kept as opt-in, off by default; m1c_window now runs 100 frames with FG.
-- The remaining GPU idle is the game's fence round trips (roadmap: faster fence wake-ups).
-
-## 2026-11-30: fence wake-ups are not the bottleneck
-- `tests/bench/fence_bench.cpp` (x86-64, Wine): ExecuteCommandLists + Signal + wait, idle GPU.
-  Event + WaitForSingleObject 99-136 us per round trip (worst 0.5-0.8 ms), SetEventOnCompletion(null)
-  154 us, GetCompletedValue spin 234-273 us. Native Metal (commit + waitUntilSignaledValue) 354 us on
-  the same Mac, so our path adds little.
-- In game (`D3D12MTL_PROFILE=1`, new "fence wake-ups" line: GPU end time of the last command buffer
-  before each queue signal vs. the time a blocked CPU wait returned): Expedition 33, DLSS Performance,
-  no FG, 19 fps: ~340 blocking waits a second (18 a frame), seen 106-109 us after the GPU reached
-  them (worst 1.4-1.7 ms). That is ~2 ms of a 52 ms frame; even a zero-latency wake-up could give
-  at most ~4 %, below the run-to-run noise (~10 %). Not pursued.
-- The GPU idle (13 ms/frame, 7.4 ms of it "committed late") is the game's own CPU work between its
-  waits and our encoding at ExecuteCommandLists ("CPU in submits" 6.9 ms/frame, on the game's submit
-  thread). The lever left is encoding at Close() on the game's recording threads.
-
 ## 2026-11-30: one-session A/B ("live" settings) and batched indirect dispatch pre-passes (+29 %)
 - Testing: `D3D12MTL_LIVE_FILE=<file>` makes settings switchable while the game runs (`live_value()`;
   `tag=<name>` is shown in the fps log). The scratchpad scripts `e33live.sh` / `liveab.sh` load the save
@@ -2927,9 +2313,8 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   this way: 19.35 vs 17.92 fps (+8 %, the launch A/B had said +2.3 %).
 - GPU idle split (D3D12MTL_PROFILE): of ~13 ms/frame, 2.7 ms while we encoded the work, 4.8 ms of the
   game's CPU before it submitted, ~5.6 ms with work already committed (25 GPU event waits a frame,
-  almost all already reached; skipping those, `D3D12MTL_SKIP_MET_WAITS=1`, changed nothing: the idle
-  just moved; a queued command buffer boundary costs ~40 us on M1, bench in the scratchpad).
-  Adaptive chunks (`D3D12MTL_CHUNK_ADAPT`): +0.6 % at most. m4_queuewait tests cross-queue waits.
+  almost all already reached; a queued command buffer boundary costs ~40 us on M1).
+  m4_queuewait tests cross-queue waits.
 - The find: each indirect dispatch had its own pre-pass between two full in-encoder barriers. UE
   issues ~600 in a row (one submit took 7.7 ms). Now the pre-passes of a run of indirect dispatches
   (up to the next barrier or non-dispatch command) are one batched dispatch with one barrier pair
@@ -2990,14 +2375,6 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   run, 30.8 in another (that whole run was slow: 18 ms of CPU in submits a frame instead of ~7). Not
   turned on: at most ~1 %.
 
-## 2026-11-30: voxel GI removed (the user's decision)
-- The experimental voxel GI in place of UE's SSGI pass (`D3D12MTL_SSGI_VOXEL`, `-dxm-ssgi-voxel`,
-  `src/backend/ssgi_voxel.inc`, `experimental/lighting_override/`) is gone from the code, the Steam
-  tool and the docs. It cost about the same as SSGI, whose share is small at DLSS Performance (not in
-  the top 25 passes), so it could not gain fps. The README's GI picture keeps SSGI and Lumen only.
-- What it taught stays here: kernel writes from our own MSL to the game's UAV textures were lost
-  (we wrote our own textures and blitted them in); the history above keeps the details.
-
 ## 2026-11-30: the "slow state", Protium 0.6.1, tile load/store ceilings
 - Some sessions ran at ~31 fps instead of 36.5, with the same picture (screenshots identical), the GPU
   at its top performance state P6 in both (new IOReport reader `gpufreq` in the scratchpad: GPU Stats /
@@ -3010,19 +2387,8 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   notarization checked; the old app and runtime are kept as Protium-0.4.1.app and
   runtime-d3d12mtl-0.4.1). Its wineserver now runs ahead of a game's threads when all cores are busy.
   E33 on it: 32 windows over ~13 min all 36.0-36.7 fps, no slow state. x64 tests 12/12.
-- Tile ceilings (`D3D12MTL_TILE_TEST`, live, wrong picture, measurement only), fast state: stencil
-  or depth not stored 31.5 (slower!), nothing stored 31.5, **nothing loaded 52.9**, both 40.3 (base
-  36.5). Loading attachments is the expensive part on M1; stores are not.
 - Codecs: our runtime is Protium's (same GStreamer/FFmpeg 4.3 set: H.264, HEVC, VP8/VP9, WMV...).
   AV1 is missing in Protium too (its PARITY.md: the dav1d wrapper did not build).
-- Tile loads, split (fast state): colour loads off 35.3 (no change), depth/stencil loads off 53, the
-  same in depth-only passes only (53). But those are only 6 small passes a frame (4 of 864x560, 2 of
-  512x512): the "gain" is garbage depth culling later draws, not load bandwidth. Not an opportunity.
-- Full-screen passes (`D3D12MTL_FS_NOLOAD`, live, off by default): a pass whose first draw is a
-  full-screen triangle (no input layout, full viewport/scissor, no blend, all channels, no depth or
-  stencil test, no discard by MSC's fragment reflection, cached as "fsinfo 1") does not load its
-  targets. ~9 targets a frame in E33, no fps change (35.80 vs 35.82). m4_fullscreen tests it
-  (overwrite, blend keeps, half viewport keeps).
 - **The slow state is WindowServer compositing the game's window.** Per-process GPU time from
   IORegistry (AGXDeviceUserClient AppUsage accumulatedGPUTime; scratchpad `gpuusers.py`): slow
   windows had WindowServer at ~220 ms of GPU a second and the game at ~770; fast ones WindowServer 0
@@ -3041,24 +2407,13 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   RasterBinBuild varies between launches (0.7-11 ms).
 - Atomics at native: EARLYZ 19.1 (+6 %), atomics removed (measurement) 24.0: the emulation costs
   ~13 ms here. Even free atomics would not reach 30.
-- Raster-ordered views (`D3D12MTL_A64_ROV=1`, pixel shaders only): Metal Shader Converter maps a
-  DXIL ROV to a Metal raster order group (`air.raster_order_group` in its output). The visibility
-  buffer is marked ROV (annotateHandle properties bit 13, !dx.resources field 9) and the 64-bit max
-  becomes load, selects, store: exact (m4_atomic64ps: 0 of 2560 pixels wrong; the three-atomic
-  emulation 5). In E33 at native: 17.4 vs 18.05 fps (the ordering costs more). Off by default.
 - Native trade-offs (one launch each, base 18.05): EARLYZ 19.15 (again; now **default**,
   `D3D12MTL_A64_EARLYZ=0` turns it off; shader cache key " earlyz"), foliage+grass 0.5 19.98,
   Nanite MaxPixelsPerEdge=2 17.88, CSM shadows 19.15. With EARLYZ: native + foliage 0.5 + CSM 22.7;
   DLSS mode 3 (1332x864) 25.6; DLSS Quality, mode 4 (1156x748) 28.3; **Quality + foliage 0.5 + CSM
   33.2**. No GPU errors. New Steam tool flag `-dxm-foliage=<0..1>` (rewritten every launch).
-- Two more ideas for the emulation, measured at native with the tool's cvars (one launch each, EARLYZ
-  on): base 19.10 fps; losers skip atomics 2 and 3 behind a branch (`D3D12MTL_A64_BRANCH=1`, the
-  existing option) 19.02; a 16 KB row pitch instead of 32 KB 19.10. Neither helps: EARLYZ already
-  drops most losers before the first atomic, and each row is contiguous whatever the pitch (no
-  cache lines wasted; only memory, 37 vs 15 MB for a 1728x1120 visibility buffer). A dynamic pitch
-  read from a header in the buffer was therefore not built.
 - `D3D12MTL_A64_PITCH=<8192..65536>` (power of two; shader cache key " pitch N" when not 32768) stays:
-  65536 lets textures up to 8192 texels wide be emulated. Unit tests pass with 16384 and with BRANCH.
+  65536 lets textures up to 8192 texels wide be emulated. Unit tests pass with 16384.
 
 ## 2026-11-30: where the encoders come from (and why there are not many left to merge)
 - New D3D12MTL_PROFILE line "encoders a frame by site". E33 at native (19 fps, the tool's cvars):
@@ -3098,7 +2453,7 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   profile was renamed to the AMD vendor 4098 so the game did not rerun its benchmark): HLX FSR 4
   Performance 22.9 fps (its upscaler ~12.6 ms), MetalFX Quality through DLSS 28.2 fps (render
   1156x748, MetalFX ~1.7 ms). In stills HLX FSR 4 at Performance looks sharper than MetalFX at Quality
-  (ivy, dome bricks, flowers). Pictures: docs/img/cmp_hlx_fsr4_vs_metalfx_{crop,full}.jpg.
+  (ivy, dome bricks, flowers).
 - Why HLX FSR 4 costs ~12.6 ms even at Performance: the network runs at the output size (1728x1117,
   ~1.9 MP), whatever the render size. HelixSR's BC-250 figure for 1080p (~2.1 MP) is 1.1 ms (Lite) /
   2.1 ms (Full), so M1 is ~6-11x slower. Checked on our side (one launch each, dispatch profile):
@@ -3109,17 +2464,6 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
   M1 Pro: ~200 GB/s and FP16 at about the FP32 rate) and the shader compiler's code, which we cannot
   read without disassembling HelixSR's shaders (its license forbids it). Not a translation-layer cost
   we could find.
-
-## 2026-11-30: fast math (after reading Mullion, github.com/dttdrv/mullion)
-- Mullion (DXMT-based D3D10/11/12 -> Metal, its own DXIL -> AIR converter) does not add fast math: it takes
-  DXC's per-instruction flags and *removes* some (nnan/ninf everywhere, everything in stages before the
-  rasterizer except what the position does not depend on), for D3D's NaN rules and identical depths across
-  passes.
-- We already get the same speed: DXC marks every non-`precise` float op `fast`, dxilconv does the same for
-  DXBC (`setUnsafeAlgebra` unless the shader sets "refactoring not allowed"), and MSC carries the flags into
-  Metal. Measured through the layer (a shading-like kernel: normalize, pow, exp2, divides, rsqrt; 1 M
-  threads, 128 iterations): DXC default 4.1 ms, `-Gis` (no fast flags) 12.6 ms. So "MSC has no fast-math
-  option" did not matter; games' shaders are already compiled fast. Nothing to copy.
 
 ## 2026-11-30: late vertex stages (from Mullion), measured: no gain
 - Mullion lets a render pass's vertex stage start while the pass before still shades fragments when
@@ -3163,8 +2507,6 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 ## 2026-11-30: MetalFX picture vs TSR and FSR 3 (the user finds MetalFX blurry and blocky)
 - Scratchpad was wiped; scripts rebuilt (`e33shot.sh`: per live variant, two full screenshots 0.2 s apart;
   `ppmstat`: Laplacian-variance sharpness and frame-to-frame shimmer over the centre 60 %).
-- Per-axis jitter (`D3D12MTL_MFX_JX` / `_JY`, live, measurement): base 1900, X flipped 1969, Y flipped 1970
-  (the character sways, so +-5 % is noise). Nothing wrong with the axes; the overall sign was settled before.
 - E33's quality mode 6 is not the same size for each upscaler: DLSS mode 6 renders 864x559 (50 %), FFX
   mode 6 renders 576x373 (33 %). Standing in the greenhouse, tool cvars:
   | upscaler | input | fps |
@@ -3273,49 +2615,6 @@ GetResourceAllocationInfo. Expedition 33 with aliasing and the transient allocat
 - Made a default on the user's request: the Steam tool writes `r.Nanite.MaxPixelsPerEdge=2` with Nanite on (rewritten
   each launch; `-dxm-nanite-edge=N`, 1 = UE's own).
 
-## 2026-12-02: can the Neural Engine take the upscaler's neural pass? (probe, `tests/bench/ane/`)
-- CleanSR runs on the GPU (Metal compute after MetalFX, 0.6 ms / 0.25 ms on reuse frames), not on AMX. AMX
-  (CPU matrix unit) does not suit per-pixel image work and would add GPU<->CPU round trips.
-- No coremltools here: `mkmodel.py` writes legacy NeuralNetwork .mlmodel protobufs by hand (residual conv nets,
-  fp16 weights, [3,1117,1728] in/out); `anebench.swift` compiles them at run time and times `prediction` per
-  compute-unit setting. Random weights (speed only).
-  | net | CPU | GPU (Core ML) | Neural Engine |
-  |---|---|---|---|
-  | small (1,555 params, CleanSR-sized) | 84 ms | 9.1 ms | 8.6 ms |
-  | big (29,507 params, 4x 32-channel 3x3) | 376 ms | 33.9 ms | 20.5 ms |
-  fp16 inputs/outputs: the same (fixed costs: ANE layout copies, bandwidth).
-- With a heavy GPU load running (ANR bench loop): the ANE times do not change (20.5-21.2 ms) while Core ML's GPU
-  path slows to 44 ms; the GPU load slowed ~10 % (9.5 -> 10.5 ms median, noisy) from shared memory bandwidth.
-- Verdict: moving CleanSR (0.6 ms of GPU) to the ANE loses (9 ms latency + sync, bandwidth). A larger network
-  (~30k params) could run beside the GPU at ~20 ms with one frame of extra latency, but needs trained weights
-  (a dataset of native/upscaled E33 frames and a training setup) to be better than CleanSR; not started.
-
-## 2026-12-02: Nanite HW/SW split and the game's FSR cvars (one launch each, greenhouse standing)
-- `r.Nanite.MinPixelsPerEdgeHW` (with MaxPixelsPerEdge=2): 32 (UE default) 37.1 / 35.6, 64 37.1, 256 36.7 / 35.9,
-  100000 (all compute raster) 35.2. No gain over the default; left alone.
-- E33's FSR plugin cvars (our FFX DLL answers with MetalFX): baseline 36.4 fps; `r.FidelityFX.FSR4.CreateReactiveMask=1`
-  35.4; `DeDither=1` 35.1; both + `AdjustMipBias=1` 35.6. The upscale dispatch still carries no reactive texture
-  (`reactive 0`) with CreateReactiveMask=1, so MetalFX gets nothing new; DeDither shows no clear change in the hair
-  and foliage at this scale. Nothing adopted.
-- VRS was dropped: Metal has no per-pixel shading-rate API (only rasterization rate maps, which shrink the physical
-  render target and need a separate resolve), so D3D12 VRS cannot be mapped faithfully.
-- Parallel encoding with frame generation (open work 5) checked first: with ANR 2x (63.2 shown / 31.6 real) and 3x
-  (88.1 / 29.4) the game's threads wait for the GPU ~980 ms of every second (fence waits, 2.05 ms each), and the
-  game never waits for the frame generation thread (0.0-0.1 ms). GPU-bound with FG too: parallel encoding would
-  not raise fps here. Not built.
-
-## 2026-12-02: experimental ANE refiner (option 4), first round
-- MLX 0.29.3 + numpy in `~/projects/protium-release/testkit/venv` (user approved the download).
-- Data: 41 native 1728x1117 E33 frames from different camera angles (keysend `mouse:` turns, `w` walks).
-- Net: the 29.5k-param "big" layout from the ANE probe. Training 3,000 steps (96x96 patches, batch 16): 4.3 min.
-  Held-out L1 vs bilinear-from-58.8 %: 0.0193 vs 0.0268 (first degradation), 0.0211 vs 0.0280 (sharpened + grain).
-- On a real MetalFX Balanced frame (ANE, 20.5-21.5 ms): both models over-sharpen (oil-paint look on foliage and
-  cloth); at 30-50 % strength still not better than CleanSR. The synthetic inputs are much softer than MetalFX's
-  output, so the net learns to add far too much detail.
-- Next: real (MetalFX output, native) pairs. `tools/sr/mfxpairs.mm` feeds jittered low-res renders of a native frame
-  through `MTLFXTemporalScaler` with zero motion; its output is still too dark and blurry (wrong inputs to fix).
-  Tools in `tools/sr/` (no weights in git).
-
 ## 2026-12-02: tearing, Mission Control freeze, frame latency, pacing.mm
 - Tearing with the game's VSync off (native and 2x/3x at ~30 fps, user report): the present set
   `displaySyncEnabled = (sync_interval > 0)`, so VSync off tore in direct-to-display. Now always display-synced
@@ -3366,12 +2665,11 @@ MetalFX outputs plus native ground truth in `runs/pairsN`; `cleansr_eval <dir> <
 
 So the tanh clamp towards the range midpoint and the tangent AA flattened detail, and the CNN residual never helped.
 New default `dxm_clean_sr_v4`: tile + tent, landing only, `CRISP=1.0`, clamp ±0.5 range, edge AA 0; 0.84 ms vs
-1.68 ms offline. Live switches: `D3D12MTL_MFX_SR`, `D3D12MTL_MFX_CRISP`, `D3D12MTL_MFX_EDGE_AA`, `D3D12MTL_MFX_CNN`
-(default now 0; >0 runs v3 with reuse). Tool: `-dxm-no-sr` (old `-dxm-no-cnn`), `-dxm-sr-crisp=N`; UE
+1.68 ms offline. Live switches: `D3D12MTL_MFX_SR`, `D3D12MTL_MFX_CRISP` (v3 was removed later). Tool: `-dxm-no-sr`, `-dxm-sr-crisp=N`; UE
 `r.Tonemapper.Sharpen` default 0 with DXM-SR (the pass runs before the tonemapper, so the two sharpenings stacked).
 
 E33 greenhouse, one session, live A/B 25 s each, Sharpen 0: off 35.0 / 34.7, v4 34.5 / 34.5, v3 (CNN 0.8, crisp 0.24,
-edge AA 1, new clamp) 33.9. 0 GPU errors. Crops (`docs/img/cmp_sr_v4_*.jpg`): v4 crisper than off without halos;
+edge AA 1, new clamp) 33.9. 0 GPU errors. v4 looked crisper than off without halos;
 the v3 CNN looks crunchy with jagged edges. Caveat: offline pairs are static LDR; watch for shimmer in motion.
 
 ## 2026-12-02: DXM-SR v5, our own trained CNN (default)
@@ -3397,35 +2695,6 @@ E33 live A/B (25 s each, heat drift during the run): off 34.8/32.5, v4 34.1/34.5
 Crops: v5 clearly resolves the railing pattern, rock texture and far boats with no halos.
 Next: cheaper kernel (1.78 ms offline vs 0.81 for v4; threadgroup memory 13 KB), temporal-stability loss, data from
 more scenes and Lies of P.
-
-## 2026-12-02 — DXM-SR v6: motion-aware CNN (study after reading how PSSR 2 / FSR 4 work)
-
-PSSR 2 (PS5 Pro, 2026) is FSR 4's network re-implemented in INT8 (FSR 4 uses FP8); Sony's aim is a "fully fused"
-net that stays on chip. INT8 is no help on M1 (no int8 dot products), so the study stayed with our fp16 net that already
-runs fused in threadgroup memory, and asked what limits it.
-
-- Error budget (41 held-out still frames, v4 output): replacing luma with native's → 45.8 dB (v4 34.3); replacing
-  chroma → +0.5 dB. Luma-only output is right.
-- Capacity, still frames, 3000 steps, same split (seed noise ~0.4 dB): sep8 +3.5/+3.9, sep8x3 +4.0, sep16 +4.2,
-  dilated sep8x3d +3.4, sep8x4d did not train, sep12x3d +3.7, sep16x3d +3.8. Little left from size alone.
-- **Moving camera.** New pair generator `tools/sr/mfxpairs2.mm` (+ `mkmotion.py`): the native frame seen through an
-  analytic camera pan (1–16 native px/frame, mostly horizontal) or zoom (0.5–2 %/frame), with exact motion vectors
-  (prev − cur, render px; the other sign costs MetalFX 4 dB) into `MTLFXTemporalScaler`; crops to the region valid in
-  every frame. On these, MetalFX drops from 31.7 to 27.7 dB and **v5 only adds +1.2 dB** (vs +6.1 still): v5 learned
-  still-frame detail.
-- Training on static + moving pairs (`train5.py`, val = held-out still | held-out moving, gain over v4):
-  sep8 +1.86 | +0.70; **sep8m** (motion magnitude input) +2.76 | +0.82; sep8x3m +2.19 | +0.85. With the last low-res
-  frame as input as well (as FSR 4 / PSSR see the current samples): sep8ml — | +0.95, sep16m +3.18 | +1.00,
-  sep16ml — | +1.32. The last frame and width help in motion, but the 16-channel net costs ~3× the CNN (~−7 % fps).
-- Shipped **v6 = sep8m**, 12k steps on 2×121 moving + 40 static pairs. Shader `dxm_clean_sr_v6`, matches MLX exactly
-  (30.274 dB both). Held-out: still +6.23 dB over MetalFX (v5 +6.06), moving +1.93 (v5 +1.55); 26 moving frames
-  +1.57 (v5 +1.17), v6 better on 24 of 26. Offline 1.93 ms vs v5 1.61 (motion read once per 2×2 px; per pixel it was
-  +0.4 ms in game). E33 live A/B, one session: v5 33.4 / 32.6, v6 33.3 / 33.1, v4 34.2, off 32.5 fps (heat drift);
-  pass profile 1.55 (v6) vs 1.14 ms (v5). 0 GPU errors. Default; `D3D12MTL_MFX_NN_VER=5` / `-dxm-nn-ver=5` for v5.
-- Side note: `m4_atomic64` failed 2 of 3 runs while MLX training loaded the GPU, passed when idle (pre-existing timing
-  sensitivity of the emulated 64-bit max test, not this change).
-- Next steps if more quality is wanted: real game motion data (disocclusions; the synthetic pans have none), a
-  16-channel net once the GPU has headroom, a temporal-stability loss.
 
 ## 2026-12-02 — E33 "does not start": Protium.app had vanished
 
@@ -3453,34 +2722,6 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   `m1c_window` with it (watchdog fires after 1.0 s, 300/300 frames complete, 0 GPU errors). E33 with ANR 2x,
   display captured, simulated Cmd+Tab: 0 GPU errors.
 
-## 2026-12-02: grain on hair while walking (the user's video) → DXM-SR back to v5
-- Symptom: walking in E33 (50 % render scale, MetalFX + DXM-SR v6), many 1-px horizontal dashes on hair and the face.
-- Metric (`streak`, scratch tool): over a 200×160 crop of hair + face, the ratio of the mean |vertical 2nd difference| to the
-  mean |horizontal 2nd difference| of luma, plus mean max(0, |d2y| − |d2x|). One screenshot per live variant while
-  strafing (`e33shot.sh` with `SH_<variant>='KS hold:a|d:13000 &'`, `WIN=10`). Single frames vary with the walk phase,
-  so each variant was taken 2–4 times and compared with the same view.
-
-| variant | streak ratio |
-|---|---|
-| AMD FSR 3.1 (game's own DLL) | 1.18 |
-| DXM-SR off / v4 (no CNN) | 1.24–1.53 / 1.29–1.43 |
-| **v5** | **1.14–1.36** |
-| v6 (was default) | 1.48–1.99 |
-
-- In one session with the same view: CRISP=0 NN=1 (v6) streak energy 20.0 against 8.1 with DXM-SR off. The detail gain alone
-  adds little (7.9). v6's motion input is the cause: its moving training pairs are analytic pans of native frames, where
-  MetalFX is only blurrier, so it learned "moving → sharpen harder"; in the game the moving MetalFX output also carries the
-  dither noise of hair cards, which it sharpened into dashes. **Default `D3D12MTL_MFX_NN_VER` is 5 again**; v6 stays
-  behind `-dxm-nn-ver=6`. Making v6 safe needs moving pairs captured in the game (with the dither noise).
-- Tried and rejected on the way (not kept):
-  - Motion-vector dilation before MetalFX (each pixel takes the motion of the nearest depth in 3×3, as FSR does): ratio
-    the same with and without (v5: 1.22/1.27 on, 1.14/1.36 off).
-  - A destreak step in the landing: damp the detail gain / CNN residual where a moving pixel is a vertical but not a
-    horizontal extremum. −0.28 dB on moving pairs, no visible gain; detecting it without the motion gate cost 1.9–4 dB on
-    still frames (it hits every thin horizontal line).
-  - Jitter Y sign (`D3D12MTL_MFX_JY=-1`): no change; X flipped made it worse (2.11), so the axes are right.
-- `docs/img/cmp_sr_hair_walk.jpg`: v6 vs v5 vs FSR 3.1 while strafing.
-
 ## 2026-12-02 (night): less grain with FSR 4.1.2 as the yardstick; ANR ghosting check
 - Yardstick: FSR 4.1.2 Lite exact (`fsr4-cyboman` build) in E33, ~11 fps, same save and views. Metrics on screenshots
   (scratch `imgcmp`): sharpness (Laplacian variance), grain (mean |luma − 3×3 median|), streak ratio.
@@ -3499,16 +2740,11 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
 | MetalFX alone | 4.25 | |
 | old v5, CRISP 1 | 9.3–10.0 | |
 | v5n (noise), CRISP 1 | 7.05 | 5.47 / 3554 / 1.43 |
-| v5n2 (2nd noise run), CRISP 1 | 6.88 | 5.34 / 3328 / 1.53 |
 | **v5n, CRISP 0.5 (new default)** | **6.03** | 4.56 / 2595 / 1.45 |
-| v5n2, CRISP 0.5 | 5.41 | 4.29 / 2279 / 1.56 |
 
-  Walking (strafe) face crop: v5 5.07, v5n 3.80, FSR 4 3.19. Walking full frame streak: v5n 1.45, v5n2 1.60, FSR 4
-  1.40, so v5n2 was dropped. New defaults: noise-trained weights (`D3D12MTL_MFX_NN_W`, default 1; 0 = old weights) and
-  `D3D12MTL_MFX_CRISP` 0.5. Still sharper than FSR 4 (which is softer than native), with about half the extra grain of
-  old v5. `docs/img/cmp_sr_v5n_fsr4.jpg`: top FSR 4.1.2 / v5n / v5n2, bottom MetalFX alone / v5n CRISP 0.5 / v5n2 CRISP 0.5.
-- Rejected: a checker (Nyquist) remover after the CNN (`D3D12MTL_MFX_CLEAN=k`, kept, default 0): removes the checker
-  but leaves row streaks and costs PSNR; a coherence-gated variant had no effect.
+  Walking (strafe) face crop: v5 5.07, v5n 3.80, FSR 4 3.19. Walking full frame streak: v5n 1.45, FSR 4 1.40.
+  New defaults: the noise-trained weights (now the only v5 weights) and `D3D12MTL_MFX_CRISP` 0.5. Still sharper than FSR 4 (which is softer than native), with about half the extra grain of
+  old v5. `docs/img/cmp_sr_v5n_fsr4.jpg` compares FSR 4.1.2, MetalFX alone and v5n.
 - ANR ghosting (`anr_ab.sh`, ANR 2x, camera turn by `keysend mouse:6000:0:750` and strafing): generated frames match
   the real frames around the character's silhouette and foliage, no trails seen; network scale 0.8 vs 1 looks the same
   (turning: 27.4 vs 23.7 rendered fps). The blotchy jacket highlights while turning are in the real frames too

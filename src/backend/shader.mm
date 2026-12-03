@@ -583,8 +583,6 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false) {
 }
 
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
-// `discards` (fragment shaders): whether the shader may discard pixels (MSC's reflection; cached in
-// the entry's threads[0], which fragment shaders do not use; "fsinfo 1" in their cache key).
 struct MemLib {
   id<MTLLibrary> lib;
   NSString *fn;
@@ -600,30 +598,25 @@ std::unordered_map<std::string, MemLib> &mem_lib_cache() {
 
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
-             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr, bool *discards = nullptr,
+             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
              const uint32_t *logic_ops = nullptr) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
   static const std::string compat_env = getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-";
-  static const std::string dxbc_minprec_env = getenv("D3D12MTL_DXBC_MINPREC") ? getenv("D3D12MTL_DXBC_MINPREC") : "-";
   static const std::string a64_tag =
-      std::string("a64emu 3 br ") + (getenv("D3D12MTL_A64_BRANCH") ? getenv("D3D12MTL_A64_BRANCH") : "0") +
-      (getenv("D3D12MTL_A64_NOOP") ? " noop" : "") +
-      ((getenv("D3D12MTL_A64_EXACT") && getenv("D3D12MTL_A64_EXACT")[0] == '1') ? " exact" : "") +
+      std::string("a64emu 4") +
       ((!getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0') ? " earlyz" : "") +
-      ((getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] == '1') ? " rov" : "") +
       (a64_pitch() != 32768 ? " pitch " + std::to_string(a64_pitch()) : std::string()) + "|";
   std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
                      (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
-  // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits unless D3D12MTL_DXBC_MINPREC=1).
-  if (is_dxbc_sm5(dxil, size)) head += "dxbc 2 minprec " + dxbc_minprec_env + "|";
+  // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits).
+  if (is_dxbc_sm5(dxil, size)) head += "dxbc 2|";
   if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += a64_tag;
   if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
-  if (discards) head += "fsinfo 1|";
   // D3D12 logic ops (pixel shaders of PSOs that use them): rewritten to framebuffer fetch.
   std::string lop_tag;
   if (logic_ops && logic_op_emulation())
@@ -640,7 +633,6 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       *fn = it->second.fn;
       if (threads) for (int i = 0; i < 3; i++) threads[i] = it->second.threads[i];
       if (vertex_inputs) *vertex_inputs = it->second.vin;
-      if (discards) *discards = it->second.threads[0] != 0;
       g_msc_hits++;
       return true;
     }
@@ -658,7 +650,6 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
         *fn = @(e.fn.c_str());
         if (threads) for (int i = 0; i < 3; i++) threads[i] = e.threads[i];
         if (vertex_inputs) *vertex_inputs = e.vin;
-        if (discards) *discards = e.threads[0] != 0;
         {
           std::lock_guard<std::mutex> g(mem_lib_lock());
           MemLib ml{*lib, *fn, e.stage, {e.threads[0], e.threads[1], e.threads[2]}, e.vin};
@@ -778,15 +769,6 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       m.IRShaderReflectionReleaseVertexInfo(&vs);
     }
   }
-  if (discards) {
-    *discards = true; // unknown: assume it does
-    IRVersionedFSInfo fs;
-    memset(&fs, 0, sizeof(fs));
-    if (m.IRShaderReflectionCopyFragmentInfo(refl, IRReflectionVersion_1_0, &fs)) {
-      *discards = fs.info_1_0.discards;
-      m.IRShaderReflectionReleaseFragmentInfo(&fs);
-    }
-  }
   if (threads) {
     IRVersionedCSInfo cs;
     memset(&cs, 0, sizeof(cs));
@@ -804,7 +786,6 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     e.stage = (uint32_t)want;
     e.fn = (*fn).UTF8String;
     if (threads) for (int i = 0; i < 3; i++) e.threads[i] = threads[i];
-    if (discards) e.threads[0] = *discards ? 1 : 0;
     if (vertex_inputs) e.vin = *vertex_inputs;
     std::vector<uint8_t> *out = &e.lib;
     dispatch_data_apply(data, ^bool(dispatch_data_t, size_t, const void *buf, size_t len) {
@@ -828,7 +809,6 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     ml.fn = *fn;
     ml.stage = (uint32_t)want;
     if (threads) for (int i = 0; i < 3; i++) ml.threads[i] = threads[i];
-    if (discards) ml.threads[0] = *discards ? 1 : 0;
     if (vertex_inputs) ml.vin = *vertex_inputs;
     mem_lib_cache().emplace(mem_key, std::move(ml));
   }
@@ -1203,12 +1183,11 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
-  bool ps_discards = true;
   uint32_t logic_ops[D3DMTL_MAX_RTS] = {};
   bool any_lop = false;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) any_lop |= (logic_ops[i] = a->blend[i].logic_op) != 0;
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
-                        nullptr, &ps_discards, any_lop ? logic_ops : nullptr)) {
+                        nullptr, any_lop ? logic_ops : nullptr)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -1375,11 +1354,6 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   P->writes_uav = dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size) ||
                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
   P->samples = rpd.rasterSampleCount;
-  P->no_vertex_input = a->num_elements == 0;
-  P->fs_ok = a->ps && !ps_discards && !a->depth_stencil.depth_enable && !a->depth_stencil.stencil_enable &&
-             !a->alpha_to_coverage && rpd.rasterSampleCount <= 1;
-  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
-    if (!a->blend[i].enable && (a->rt_write_mask[i] & 15) == 15) P->fs_rt_mask |= (uint8_t)(1u << i);
   finish_graphics(d, a, P, vsName, psName);
   return D3DMTL_OK;
 }

@@ -178,7 +178,7 @@ bool profile_on();
 
 struct SubmitSummary {
   uint32_t draws = 0, dispatches = 0, indirect = 0;
-  uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0, merged_barriers = 0;
+  uint32_t encoders = 0, render_encoders = 0, barriers = 0, ei_commands = 0;
   uint32_t deferred_clears = 0; // clears that became a render pass's load action
   std::vector<const Pipeline *> psos;
   void use(const Pipeline *p) {
@@ -241,12 +241,6 @@ bool skipped(const Pipeline *p) {
   }
   return false;
 }
-// D3D12MTL_PASS_MERGE=1 (experiment, off by default): render passes go on across barriers that
-// cannot touch their output. Measured: no gain in Expedition 33 (its splits are real target changes).
-bool pass_merge() {
-  static const bool on = getenv("D3D12MTL_PASS_MERGE") != nullptr;
-  return on;
-}
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
@@ -259,7 +253,6 @@ std::atomic<uint64_t> g_enc_site[12];
 const char *const kEncSiteName[12] = {"write-immediate", "clear by pass", "resolve", "clear RTV", "clear DSV", "render pass",
                                       "hoisted EI pre-pass", "own EI pre-pass", "compute", "MetalFX", "interpolate", "peek"};
 std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0};
-std::atomic<uint64_t> g_fs_candidates{0}, g_fs_noload{0}, g_fs_would{0};
 std::mutex g_dl_lock;
 std::map<std::string, uint64_t> g_dl; // depth-only passes loading depth: by size (profile) // full-screen passes (fs_noload) // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
 constexpr uint32_t kTsCap = 4096; // the most a counter heap may hold on M1
@@ -310,7 +303,7 @@ public:
   // that work while the rest of the submit is still being encoded.
   std::function<id<MTL4CommandBuffer>(id<MTL4CommandBuffer>)> flush;
   id<MTL4CommandBuffer> command_buffer() const { return cb_; }
-  double chunk_us = -1, chunk_t0 = 0, chunk_adapt = -1;
+  double chunk_us = -1, chunk_t0 = 0;
   uint32_t chunk_encoders = 0;
   SubmitSummary own_sum_;
   SubmitSummary *sum_;
@@ -419,10 +412,7 @@ public:
       p += h->size;
       if (chunk_us >= 0 && kind_ == Kind::None && sum_->encoders != chunk_encoders) {
         const double now = CACurrentMediaTime();
-        // D3D12MTL_CHUNK_ADAPT=n (live): flush only while at most n command buffers of this queue
-        // are still unfinished, so a busy GPU gets bigger chunks (fewer command buffer boundaries).
-        if ((now - chunk_t0) * 1e6 >= chunk_us &&
-            (chunk_adapt < 0 || queue_->commits_issued.load() - queue_->commits_done.load() <= (uint64_t)chunk_adapt)) {
+        if ((now - chunk_t0) * 1e6 >= chunk_us) {
           cb_ = flush(cb_);
           if (tsprof_) ts_mark("start");
           chunk_t0 = now;
@@ -501,14 +491,6 @@ private:
       // earlier encoders is already ordered by the queue barrier every encoder starts with.
       // Ending the encoder instead (as before) cost a render pass's tile load/store and a full
       // GPU drain per D3D12 barrier.
-      // Inside a render pass, a barrier that cannot touch the pass's own output (no bound
-      // attachment, no UAV, and no draw of this pass wrote a UAV) only orders work of earlier
-      // encoders, which the barrier the pass began with already waited for: the pass goes on
-      // instead of ending. Only with D3D12MTL_PASS_MERGE=1 (see pass_merge).
-      if (kind_ == Kind::Render && pass_merge() && !(c->flags & D3DMTL_BARRIER_PASS_HAZARD) && !pass_uav_) {
-        sum_->merged_barriers++;
-        break;
-      }
       if (kind_ == Kind::Compute) {
         const MTLStages st = MTLStageDispatch | MTLStageBlit;
         [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
@@ -581,7 +563,7 @@ private:
     case D3DMTL_CMD_SET_RENDER_TARGETS: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
       // The same targets again while their pass is open: nothing changes (see the barrier case)
-      if (kind_ == Kind::Render && !gfx_.rts_dirty && (pass_merge() || continuing_pass_) && same_targets(*c, gfx_.rts)) break;
+      if (kind_ == Kind::Render && !gfx_.rts_dirty && continuing_pass_ && same_targets(*c, gfx_.rts)) break;
       gfx_.rts = *c;
       gfx_.rts_dirty = true;
       break;
@@ -1212,35 +1194,6 @@ private:
       }
       any = true;
     }
-    // Full-screen passes (D3D12MTL_FS_NOLOAD, live; 1: full-screen triangles, 2: also indexed
-    // rectangles): a pass whose first draw overwrites every pixel of a render target does not load
-    // that target from memory (loads cost far more than stores on M1: up to +45 % in Expedition 33
-    // with no loads at all). The draw: 3 vertices from SV_VertexID (no input layout) or, with 2, 3/6
-    // indices; one viewport and a scissor covering the whole target; a pipeline that writes all
-    // channels without blending, with no depth/stencil test, no discard, one sample.
-    if (fs_draw_kind_ && gfx_.pso && gfx_.pso->fs_ok && (fs_draw_kind_ == 1 ? gfx_.pso->no_vertex_input : fs_noload_ >= 2) &&
-        gfx_.vps.count == 1) {
-      g_fs_candidates++;
-      const float *v = gfx_.vps.vp[0];
-      for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++) {
-        if (!(gfx_.pso->fs_rt_mask & (1u << i)) || !pass.colorAttachments[i].texture) continue;
-        if (pass.colorAttachments[i].loadAction != MTLLoadActionLoad) continue;
-        id<MTLTexture> t = pass.colorAttachments[i].texture;
-        const double w = (double)std::max<NSUInteger>(1, t.width >> gfx_.rts.rt[i].level);
-        const double hh = (double)std::max<NSUInteger>(1, t.height >> gfx_.rts.rt[i].level);
-        const bool vp_full = v[0] <= 0 && v[1] <= 0 && v[0] + v[2] >= w && v[1] + v[3] >= hh;
-        const int32_t *r = gfx_.scs.rect[0];
-        const bool sc_full = gfx_.scs.count == 0 || (r[0] <= 0 && r[1] <= 0 && r[2] >= (int32_t)w && r[3] >= (int32_t)hh);
-        if (!vp_full || !sc_full) continue;
-        if (t.textureType == MTLTextureType3D || t.arrayLength > 1) continue; // one slice drawn of several: keep
-        if (fs_noload_) {
-          pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-          g_fs_noload++;
-        } else {
-          g_fs_would++;
-        }
-      }
-    }
     // Profile: depth-only passes that load their depth (D3D12MTL_PROFILE): attachment and viewport sizes
     if (profile_on() && pass.depthAttachment.texture && pass.depthAttachment.loadAction == MTLLoadActionLoad) {
       bool colour = false;
@@ -1255,37 +1208,6 @@ private:
                  (unsigned long)t.arrayLength, v[2], v[3], v[0], v[1], r[2] - r[0], r[3] - r[1]);
         std::lock_guard<std::mutex> g(g_dl_lock);
         g_dl[k]++;
-      }
-    }
-    // D3D12MTL_TILE_TEST (live, measurement only, wrong picture): 1 = stencil not stored, 2 = depth
-    // and stencil not stored, 3 = nothing stored, 4 = nothing loaded (unless cleared), 5 = 3 + 4,
-    // 6 = colour not loaded, 7 = depth/stencil not loaded, 8 = 7 in depth-only passes.
-    // Shows what tile loads and stores cost at most.
-    if (tile_test_) {
-      const MTLStoreAction dc = MTLStoreActionDontCare;
-      if (tile_test_ == 1 || tile_test_ == 2 || tile_test_ == 3 || tile_test_ == 5) pass.stencilAttachment.storeAction = dc;
-      if (tile_test_ == 2 || tile_test_ == 3 || tile_test_ == 5) pass.depthAttachment.storeAction = dc;
-      for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) {
-        if (!pass.colorAttachments[i].texture) continue;
-        if (tile_test_ == 3 || tile_test_ == 5) pass.colorAttachments[i].storeAction = dc;
-        if ((tile_test_ == 4 || tile_test_ == 5) && pass.colorAttachments[i].loadAction == MTLLoadActionLoad)
-          pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-      }
-      if (tile_test_ == 6) // colour loads only
-        for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++)
-          if (pass.colorAttachments[i].texture && pass.colorAttachments[i].loadAction == MTLLoadActionLoad)
-            pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-      if (tile_test_ == 7 || tile_test_ == 8) { // depth (and with 8 only the passes without colour targets)
-        bool colour = false;
-        for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) colour |= pass.colorAttachments[i].texture != nil;
-        if (tile_test_ == 7 || !colour) {
-          if (pass.depthAttachment.loadAction == MTLLoadActionLoad) pass.depthAttachment.loadAction = MTLLoadActionDontCare;
-          if (pass.stencilAttachment.loadAction == MTLLoadActionLoad) pass.stencilAttachment.loadAction = MTLLoadActionDontCare;
-        }
-      }
-      if (tile_test_ == 4 || tile_test_ == 5) {
-        if (pass.depthAttachment.loadAction == MTLLoadActionLoad) pass.depthAttachment.loadAction = MTLLoadActionDontCare;
-        if (pass.stencilAttachment.loadAction == MTLLoadActionLoad) pass.stencilAttachment.loadAction = MTLLoadActionDontCare;
       }
     }
     // Layered views (SV_RenderTargetArrayIndex from the vertex shader): all their slices.
@@ -1425,12 +1347,7 @@ private:
   }
 
   void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
-    // A pass this draw begins may skip loading targets it overwrites whole (see fs_noload)
-    fs_draw_kind_ = c ? (c->vertex_count == 3 && c->instance_count == 1 ? 1 : 0)
-                      : (ci->instance_count == 1 && (ci->index_count == 3 || ci->index_count == 6) ? 2 : 0);
-    const bool ok = prepare_draw();
-    fs_draw_kind_ = 0;
-    if (!ok) return;
+    if (!prepare_draw()) return;
     sum_->draws++;
     sum_->use(gfx_.pso);
     peek_after_draw_ = true;
@@ -1604,9 +1521,6 @@ private:
   const bool ei_hoist_first_ = live_value("D3D12MTL_EI_HOIST_FIRST", 1) != 0;
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
   const bool cross_list_clear_ = live_value("D3D12MTL_CROSS_LIST_CLEAR", 1) != 0;
-  const int tile_test_ = (int)live_value("D3D12MTL_TILE_TEST", 0);
-  const int fs_noload_ = (int)live_value("D3D12MTL_FS_NOLOAD", 0);
-  int fs_draw_kind_ = 0; // set by draw() while it may begin a pass: 1 = 3 vertices, 2 = 3/6 indices
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
     hoisted_c_.clear();
@@ -1702,11 +1616,8 @@ private:
         if (c->max_count && c->args_va) items.push_back({c, root, rsize});
         break;
       }
-      case D3DMTL_CMD_BARRIER:
-        if (!pass_merge() || (reinterpret_cast<const d3dmtl_cmd_barrier *>(h)->flags & D3DMTL_BARRIER_PASS_HAZARD)) stop = true;
-        break;
-      case D3DMTL_CMD_SET_RENDER_TARGETS:
-        if (!pass_merge() || !same_targets(*reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h), gfx_.rts)) stop = true;
+      case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_SET_RENDER_TARGETS:
+        stop = true;
         break;
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_SET_VIEWPORTS:
       case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
@@ -1723,18 +1634,10 @@ private:
       p += h->size;
     }
     if (items.empty()) return;
-    const bool reuse_compute = kind_ == Kind::Compute && live_value("D3D12MTL_EI_REUSE_COMPUTE", 0) != 0;
-    id<MTL4ComputeCommandEncoder> enc = nil;
-    if (reuse_compute) {
-      enc = compute_;
-      const MTLStages st = MTLStageDispatch | MTLStageBlit;
-      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-    } else {
-      end_encoder();
-      enc = [cb_ computeCommandEncoder];
-      g_enc_site[6]++;
-      apply_pending_barrier(enc);
-    }
+    end_encoder();
+    id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    g_enc_site[6]++;
+    apply_pending_barrier(enc);
     // One dispatch for all of them: a dispatch per ExecuteIndirect (UE issues one per mesh draw,
     // ~16,000 a frame in Expedition 33's busy views) cost ~4 us each on the M1 Pro.
     EiParams *arr;
@@ -1751,9 +1654,7 @@ private:
     [enc setArgumentTable:queue_->aux_args];
     const NSUInteger tx = std::min<NSUInteger>(widest, 64);
     [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
-    if (!reuse_compute) [enc endEncoding];
-    // if reuse_compute, begin_render_pass() calls end_encoder() right after us;
-    // the render encoder's apply_pending_barrier orders the pass after this encoder.
+    [enc endEncoding];
   }
 
   void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
@@ -2066,18 +1967,12 @@ private:
     const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
     const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
 
-    // DXM-SR after MetalFX. D3D12MTL_MFX_SR (live, default 1; 0 off). The default is v4, the landing
-    // alone (gated detail + stipple denoise); D3D12MTL_MFX_CNN (live, default 0) > 0 adds v3's CNN residual.
+    // DXM-SR after MetalFX. D3D12MTL_MFX_SR (live, default 1; 0 off). D3D12MTL_MFX_NN (live, default 1; 0 = v4):
+    // the strength of v5's learned luma residual on top of the v4 landing.
     const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
-    float cnn_strength = (float)live_value("D3D12MTL_MFX_CNN", 0.0);
     float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
-    // D3D12MTL_MFX_NN (live, default 1; 0 = v4): the learned luma residual's strength on top of the v4 landing;
-    // D3D12MTL_MFX_NN_VER (live, default 5): 5 = static-trained sep8, 6 = motion-aware sep8m (it turned
-    // MetalFX's dithered-hair noise into horizontal grain while walking; NOTES 2026-12-02)
     float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
-    const int sr_nn_ver = (int)live_value("D3D12MTL_MFX_NN_VER", 5.0);
     if (in_w >= output.width && in_h >= output.height) { // gentle on 1.0x DLAA
-      cnn_strength *= 0.35f;
       sr_crisp *= 0.35f;
       sr_nn *= 0.35f;
     }
@@ -2086,7 +1981,6 @@ private:
     DxmCnnState *cnn = sr_on
                            ? dxm_cnn_for(d, queue_, output.pixelFormat, output.width, output.height, &cnn_sc, &cnn_args)
                            : nullptr;
-    bool did_reuse = false;
 
     sc.colorTexture = color;
     sc.depthTexture = depth;
@@ -2096,9 +1990,8 @@ private:
     if (key.rf != MTLPixelFormatInvalid) sc.reactiveMaskTexture = reactive;
     sc.inputContentWidth = in_w;
     sc.inputContentHeight = in_h;
-    // D3D12MTL_MFX_JX / _JY (live, measurement): per-axis jitter sign or scale
-    sc.jitterOffsetX = c->jitter_x * (float)live_value("D3D12MTL_MFX_JX", 1.0);
-    sc.jitterOffsetY = c->jitter_y * (float)live_value("D3D12MTL_MFX_JY", 1.0);
+    sc.jitterOffsetX = c->jitter_x;
+    sc.jitterOffsetY = c->jitter_y;
     sc.motionVectorScaleX = c->mv_scale_x;
     sc.motionVectorScaleY = c->mv_scale_y;
     sc.preExposure = c->pre_exposure > 0 ? c->pre_exposure : 1.0f;
@@ -2116,31 +2009,11 @@ private:
     if (tsprof_) ts_mark("MetalFX upscale");
     sum_->encoders++;
     if (cnn && cnn_sc) {
-      const bool cadence_on = live_value("D3D12MTL_MFX_CNN_CADENCE", 1.0) > 0.0;
-      const float cur_pre_exp = sc.preExposure;
-      const bool exp_jump = cnn_sc->prev_pre_exp > 0.0f &&
-                            std::fabs(std::log2(std::max(cur_pre_exp, 1e-6f) / std::max(cnn_sc->prev_pre_exp, 1e-6f))) > 0.25f;
-      const bool use_cnn = cnn_strength > 0.0f;
-      const bool use_v6 = !use_cnn && sr_nn > 0.0f && sr_nn_ver >= 6 && cnn->pso_v6 && cnn->weights_v6;
-      const bool use_v5 = !use_cnn && sr_nn > 0.0f && !use_v6 && cnn->pso_v5 && cnn->weights_v5;
-      const bool reuse = use_cnn && cadence_on && cnn->pso_reuse && !sc.reset && !exp_jump &&
-                         cnn_sc->delta_valid && !cnn_sc->prev_reused && (sc.jitterOffsetX < -1e-5f);
-      cnn_sc->prev_pre_exp = cur_pre_exp;
-
+      const bool use_v5 = sr_nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
       DxmCnnParams *pp = nullptr;
       uint64_t p_va = up_.alloc(sizeof(DxmCnnParams), 16, (void **)&pp);
-      const NSUInteger mv_w = std::min<NSUInteger>(key.dmv ? output.width : in_w, motion.width);
-      const NSUInteger mv_h = std::min<NSUInteger>(key.dmv ? output.height : in_h, motion.height);
-      pp->strength = use_v5 || use_v6 ? sr_nn : cnn_strength;
-      pp->mv_to_out_x = key.dmv ? sc.motionVectorScaleX : (sc.motionVectorScaleX * (float)output.width / (float)std::max<NSUInteger>(in_w, 1));
-      pp->mv_to_out_y = key.dmv ? sc.motionVectorScaleY : (sc.motionVectorScaleY * (float)output.height / (float)std::max<NSUInteger>(in_h, 1));
-      pp->mv_w = (uint32_t)mv_w;
-      pp->mv_h = (uint32_t)mv_h;
-      pp->out_to_mv_x = key.dmv ? 1.0f : ((float)mv_w / (float)std::max<NSUInteger>(output.width, 1));
-      pp->out_to_mv_y = key.dmv ? 1.0f : ((float)mv_h / (float)std::max<NSUInteger>(output.height, 1));
+      pp->strength = sr_nn;
       pp->crisp = sr_crisp;
-      pp->edge_aa = (float)live_value("D3D12MTL_MFX_EDGE_AA", 0.0);
-      pp->clean = (float)live_value("D3D12MTL_MFX_CLEAN", 0.0);
       pp->pad[0] = pp->pad[1] = 0;
 
       const bool direct_write = (output.usage & MTLTextureUsageShaderWrite) != 0;
@@ -2149,12 +2022,10 @@ private:
       id<MTL4ComputeCommandEncoder> after = [cb_ computeCommandEncoder];
       [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
       [after waitForFence:fence beforeEncoderStages:MTLStageDispatch];
-      [after setComputePipelineState:use_v6 ? cnn->pso_v6 : use_v5 ? cnn->pso_v5 : !use_cnn ? cnn->pso_v4 : reuse ? cnn->pso_reuse : cnn->pso];
+      [after setComputePipelineState:use_v5 ? cnn->pso_v5 : cnn->pso_v4];
       [cnn_args setTexture:cnn_sc->mfx_out.gpuResourceID atIndex:0];
       [cnn_args setTexture:dst_tex.gpuResourceID atIndex:1];
-      [cnn_args setTexture:cnn_sc->cnn_delta.gpuResourceID atIndex:2];
-      if (reuse || use_v6) [cnn_args setTexture:motion.gpuResourceID atIndex:3];
-      [cnn_args setAddress:use_v6 ? cnn->weights_v6.gpuAddress : use_v5 ? (live_value("D3D12MTL_MFX_NN_W", 1.0) > 0.5 ? cnn->weights_v5n : cnn->weights_v5).gpuAddress : cnn->weights.gpuAddress atIndex:0];
+      if (use_v5) [cnn_args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
       [cnn_args setAddress:p_va atIndex:1];
       [after setArgumentTable:cnn_args];
       [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
@@ -2166,22 +2037,12 @@ private:
                      toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
       }
       [after endEncoding];
-      if (!use_cnn) {
-        cnn_sc->delta_valid = false; // v4 writes no residual
-        cnn_sc->prev_reused = false;
-      } else if (reuse) {
-        cnn_sc->prev_reused = true;
-        did_reuse = true;
-      } else {
-        cnn_sc->delta_valid = true;
-        cnn_sc->prev_reused = false;
-      }
-      if (tsprof_) ts_mark(use_v6 ? "DXM-SR-v6" : use_v5 ? "DXM-SR-v5" : !use_cnn ? "DXM-CleanSR-v4" : reuse ? "DXM-CleanSR-v3-reuse" : "DXM-CleanSR-v3");
+      if (tsprof_) ts_mark(use_v5 ? "DXM-SR-v5" : "DXM-SR-v4");
       sum_->encoders++;
     }
     note_hdr_scene_format(color.pixelFormat == MTLPixelFormatRGBA16Float);
     hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
-                     cnn != nullptr && cnn_sc != nullptr, did_reuse);
+                     cnn != nullptr && cnn_sc != nullptr);
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
@@ -3312,7 +3173,6 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     const double chunk_us = live_value_impl("D3D12MTL_CHUNK_US", 0.0);
     if (chunk_us >= 0) {
       r.chunk_us = chunk_us;
-      r.chunk_adapt = live_value_impl("D3D12MTL_CHUNK_ADAPT", -1);
       r.chunk_t0 = CACurrentMediaTime();
       r.flush = [q](id<MTL4CommandBuffer> done) -> id<MTL4CommandBuffer> {
         [done endCommandBuffer];
@@ -3467,11 +3327,7 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
            (unsigned long long)a->event, (unsigned long long)a->value, (unsigned long long)ev.signaledValue,
            (unsigned long long)q->submits + 1);
   }
-  // D3D12MTL_SKIP_MET_WAITS=1 (live): a wait for a value the event already has (seen from the CPU)
-  // is left out: the signal ran after the signalling queue's earlier work completed.
-  const bool met = ev.signaledValue >= a->value;
-  (met ? g_waits_met : g_waits_pending)++;
-  if (met && live_value_impl("D3D12MTL_SKIP_MET_WAITS", 0) != 0) return D3DMTL_OK;
+  (ev.signaledValue >= a->value ? g_waits_met : g_waits_pending)++;
   [q->mtl waitForEvent:ev value:a->value];
   q->waited_since_commit = true;
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
@@ -3630,13 +3486,8 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
   // Shader-writable textures without lossless compression: a UAV-written texture read back
   // through a descriptor returned stale contents (a constant colour) while a blit of it saw the
-  // written data — UE's TSR output was a flat colour and the frame black (D3D12MTL_GPU_OPT=1: off).
-  static const bool gpu_opt = getenv("D3D12MTL_GPU_OPT") != nullptr;
-  // D3D12MTL_GPU_OPT=2 (experiment): compression off only for UAV textures given render-target
-  // usage just for the clear.
-  static const int gpu_opt_mode = getenv("D3D12MTL_GPU_OPT") ? atoi(getenv("D3D12MTL_GPU_OPT")) : 0;
-  if ((usage & MTLTextureUsageShaderWrite) && !gpu_opt && true) td.allowGPUOptimizedContents = NO;
-  if (gpu_opt_mode == 2) td.allowGPUOptimizedContents = (usage & MTLTextureUsageShaderWrite) && added_rt ? NO : YES;
+  // written data — UE's TSR output was a flat colour and the frame black.
+  if (usage & MTLTextureUsageShaderWrite) td.allowGPUOptimizedContents = NO;
   if (size_only) {
     MTLSizeAndAlign sa = [d->mtl heapTextureSizeAndAlignWithDescriptor:td];
     a->heap_size = sa.size;
@@ -3846,9 +3697,6 @@ std::string pass_profile_report(double frames) {
       g_dl.clear();
     }
   }
-  if (const uint64_t fc = g_fs_candidates.exchange(0))
-    BLOG("full-screen passes: %.1f candidates a frame, %.1f targets not loaded, %.1f would be (D3D12MTL_FS_NOLOAD=0)", fc / std::max(1.0, frames),
-         g_fs_noload.exchange(0) / std::max(1.0, frames), g_fs_would.exchange(0) / std::max(1.0, frames));
   {
     std::string es;
     for (int i = 0; i < 12; i++)
