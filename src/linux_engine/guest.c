@@ -10,7 +10,9 @@
  * shows frames from shared memory (wsd/PROTOCOL.md): each swap chain has a few memfd buffers attached to its window's
  * wsd window through wineobelisk.so's exported connection; a present has the host copy the back buffer into a free
  * one on the GPU (tessera_present_v1), then puts it in the window's overlay plane over the client area
- * (WSD_PRESENT_REGION). wsd gives a buffer back (EV_RELEASE) once a newer frame replaced it. */
+ * (WSD_PRESENT_REGION). wsd gives a buffer back (EV_RELEASE) once a newer frame replaced it. The game's thread only
+ * queues the copy: a present thread waits for the GPU and sends the frame, so the CPU records the next frame while
+ * the GPU draws this one (Elden Ring's title: 60 fps, its cap, against 39 with the wait on the game's thread). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
@@ -35,8 +37,10 @@ struct bridge_reclaim {
     uint64_t maps[64][2];
 };
 struct bridge_present {
+    uint64_t op; /* 0 copy and wait for the GPU, 1 copy (fence back), 2 wait for fence, 3 forget the frame at mem */
     uint64_t queue, texture, mem, size, stride, width, height, ret;
     uint64_t format; /* the frame's layout as a Metal pixel format: the host copies or converts into it */
+    uint64_t fence;
 };
 
 void tessera_d3d12_thunk(struct bridge_call *call);
@@ -133,6 +137,9 @@ struct chain {
     uint64_t presents;
     uint64_t last_serial;    /* the serial of the frame last sent to wsd */
     uint64_t last_present_ns;
+    unsigned queued;         /* presents waiting on the present thread */
+    /* statistics (TESSERA_LE_FPS=1 or TESSERA_LE_PROBE): every 5 s */
+    uint64_t st_t0, st_last, st_n, st_worst, st_call;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -171,7 +178,7 @@ static uint64_t now_ns(void)
 static void pace(struct chain *c, uint32_t sync_interval)
 {
     const uint64_t period = 1000000000ull / (refresh_hz ? refresh_hz : 60);
-    if (!sync_interval || !c->last_serial) return;
+    if (!sync_interval || (!c->last_serial && !c->queued)) return;
     if (p_set_presented_listener) {
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
@@ -179,7 +186,7 @@ static void pace(struct chain *c, uint32_t sync_interval)
         until.tv_sec += (time_t)(ns / 1000000000ull);
         until.tv_nsec = (long)(ns % 1000000000ull);
         pthread_mutex_lock(&lock);
-        while (done_serial < c->last_serial)
+        while (c->queued || done_serial < c->last_serial)
             if (pthread_cond_timedwait(&released, &lock, &until)) break;
         pthread_mutex_unlock(&lock);
     }
@@ -191,6 +198,8 @@ static void pace(struct chain *c, uint32_t sync_interval)
         }
     }
 }
+
+static void drain(struct chain *c);
 
 static int bind_wsd(void)
 {
@@ -236,7 +245,7 @@ static void free_frames(struct chain *c)
             p_send(WSD_BUFFER_DETACH, &b, sizeof(b), -1);
         }
         if (f->mem) {
-            struct bridge_present forget = { 0, 0, (uint64_t)(uintptr_t)f->mem, 0, 0, 0, 0, 0, 0 };
+            struct bridge_present forget = { 3, 0, 0, (uint64_t)(uintptr_t)f->mem, 0, 0, 0, 0, 0, 0, 0 };
             tessera_present_thunk(&forget); /* texture 0: the host drops its wrapper */
             munmap(f->reserve, f->reserve_len);
         }
@@ -304,6 +313,7 @@ static uint32_t chain_resize(struct d3dmtl_swapchain_resize *a)
     const uint32_t w = a->width ? a->width : c->width, h = a->height ? a->height : c->height; /* 0: keep */
     const uint32_t fmt = a->layer_format ? wsd_format(a->layer_format) : c->format;
     if (w == c->width && h == c->height && fmt == c->format) return D3DMTL_OK;
+    drain(c);
     c->format = fmt;
     free_frames(c);
     c->width = w;
@@ -315,6 +325,7 @@ static uint32_t chain_destroy(struct d3dmtl_handle_arg *a)
 {
     struct chain *c = (struct chain *)(uintptr_t)a->handle;
     struct wsd_present_region none;
+    drain(c);
     memset(&none, 0, sizeof(none));
     none.present.window_id = c->window;
     p_send(WSD_PRESENT_REGION, &none, sizeof(none), -1);
@@ -326,6 +337,86 @@ static uint32_t chain_destroy(struct d3dmtl_handle_arg *a)
     return D3DMTL_OK;
 }
 
+/* The present thread: waits for each queued frame's copy on the GPU, then hands the frame to wsd, in order. */
+struct present_job {
+    struct chain *c;
+    struct frame *f;
+    uint64_t queue, fence;
+    int x, y;
+    UINT w, h;
+};
+#define JOBS 8
+static struct present_job jobs[JOBS];
+static unsigned job_head, job_count;
+static pthread_cond_t job_ready = PTHREAD_COND_INITIALIZER;
+
+static void send_frame(struct chain *c, struct frame *f, int x, int y, UINT w, UINT h);
+
+static void *present_thread(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        while (!job_count) pthread_cond_wait(&job_ready, &lock);
+        struct present_job j = jobs[job_head];
+        pthread_mutex_unlock(&lock);
+        struct bridge_present w;
+        memset(&w, 0, sizeof(w));
+        w.op = 2;
+        w.queue = j.queue;
+        w.fence = j.fence;
+        tessera_present_thunk(&w);
+        send_frame(j.c, j.f, j.x, j.y, j.w, j.h);
+        pthread_mutex_lock(&lock);
+        job_head = (job_head + 1) % JOBS;
+        job_count--;
+        j.c->queued--;
+        pthread_cond_broadcast(&released);
+    }
+    return NULL;
+}
+
+static int async_present(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        pthread_t t;
+        on = pthread_create(&t, NULL, present_thread, NULL) == 0;
+        if (on) pthread_detach(t);
+    }
+    return on;
+}
+
+/* until the present thread sent this chain's frames (before its buffers change) */
+static void drain(struct chain *c)
+{
+    pthread_mutex_lock(&lock);
+    while (c->queued) pthread_cond_wait(&released, &lock);
+    pthread_mutex_unlock(&lock);
+}
+
+static void stats(struct chain *c, uint64_t call_ns)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("TESSERA_LE_FPS") || getenv("TESSERA_LE_PROBE");
+    if (!on) return;
+    const uint64_t t = now_ns();
+    if (!c->st_t0) { c->st_t0 = c->st_last = t; return; }
+    if (t - c->st_last > c->st_worst) c->st_worst = t - c->st_last;
+    c->st_last = t;
+    c->st_n++;
+    c->st_call += call_ns;
+    if (t - c->st_t0 >= 5000000000ull) {
+        char b[160];
+        snprintf(b, sizeof(b), "%.1f (avg %.1f ms, worst %.1f ms; %.1f ms a frame in Present)",
+                 c->st_n * 1e9 / (double)(t - c->st_t0), (t - c->st_t0) / 1e6 / (double)c->st_n, c->st_worst / 1e6,
+                 c->st_call / 1e6 / (double)c->st_n);
+        log_line("Linux engine: fps %s", b);
+        c->st_t0 = t;
+        c->st_n = c->st_worst = c->st_call = 0;
+    }
+}
+
 static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
 {
     struct chain *c = (struct chain *)(uintptr_t)a->swapchain;
@@ -333,6 +424,8 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
     struct timespec until;
     int x, y;
     UINT w, h;
+    const uint64_t t_in = now_ns();
+    const int async = async_present();
     pace(c, a->sync_interval);
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_nsec += 100 * 1000000;
@@ -345,24 +438,47 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
         }
         if (f || pthread_cond_timedwait(&released, &lock, &until)) break;
     }
-    if (!f) { f = &c->frames[c->next]; c->next = (c->next + 1) % BUFFERS; } /* wsd kept all three: reuse the oldest */
+    if (!f) { /* wsd kept all three: reuse the oldest (after the present thread let go of it) */
+        while (c->queued >= BUFFERS - 1) pthread_cond_wait(&released, &lock);
+        f = &c->frames[c->next];
+        c->next = (c->next + 1) % BUFFERS;
+    }
     f->busy = 1;
     pthread_mutex_unlock(&lock);
 
     const uint64_t mtl_format = c->format == WSD_FMT_RGBA8 ? 70 : c->format == WSD_FMT_RGB10A2 ? 90 : 80;
-    struct bridge_present p = { a->queue, a->texture, (uint64_t)(uintptr_t)f->mem, c->size, c->stride, c->width,
-                                c->height, 0, mtl_format };
+    struct bridge_present p = { async ? 1 : 0, a->queue, a->texture, (uint64_t)(uintptr_t)f->mem, c->size, c->stride,
+                                c->width, c->height, 0, mtl_format, 0 };
     tessera_present_thunk(&p);
     if (p.ret) return (uint32_t)p.ret;
-
     if (!p_client_rect(c->window, &x, &y, &w, &h)) { x = y = 0; w = c->width; h = c->height; }
+    if (async) {
+        pthread_mutex_lock(&lock);
+        while (job_count == JOBS) pthread_cond_wait(&released, &lock);
+        jobs[(job_head + job_count) % JOBS] = (struct present_job){ c, f, a->queue, p.fence, x, y, w, h };
+        job_count++;
+        c->queued++;
+        pthread_cond_signal(&job_ready);
+        pthread_mutex_unlock(&lock);
+    } else
+        send_frame(c, f, x, y, w, h);
+    stats(c, now_ns() - t_in);
+    return D3DMTL_OK;
+}
+
+/* hands a finished frame to wsd */
+static void send_frame(struct chain *c, struct frame *f, int x, int y, UINT w, UINT h)
+{
+    struct timespec until;
     struct wsd_present_region r;
     memset(&r, 0, sizeof(r));
     r.present.window_id = c->window;
     r.present.buffer_id = f->id;
     r.present.serial = p_next_serial();
+    pthread_mutex_lock(&lock);
     c->last_serial = r.present.serial;
     c->last_present_ns = now_ns();
+    pthread_mutex_unlock(&lock);
     clock_gettime(CLOCK_MONOTONIC, &until);
     r.present.client_time_ns = (uint64_t)until.tv_sec * 1000000000ull + (uint64_t)until.tv_nsec;
     r.x = x; r.y = y; r.width = w; r.height = h;
@@ -400,8 +516,8 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
                  mid[2], sum[0] / 256, sum[1] / 256, sum[2] / 256);
         log_line("Linux engine: frame %s", px);
     }
-    return D3DMTL_OK;
 }
+
 
 /* ------------------------------------------------------------- entries */
 

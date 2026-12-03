@@ -84,6 +84,12 @@ trap finish EXIT
 "$ENGINE/wsd/bin/wsd" --dir "$socks" &
 helpers+=($!)
 for _ in $(seq 1 100); do [ -S "$socks/wsd.sock" ] && break; sleep 0.05; done
+unset MTL_HUD_ENABLED # (the Metal HUD, when asked for, belongs to wsd: it presents the frames)
+# The Mac's gamepads (SDL3) for the Wine bus at /run/obelisk/input.sock (winebus.sys bus_obelisk.c)
+if [ -x "$ENGINE/input/bin/obelisk-input" ]; then
+  "$ENGINE/input/bin/obelisk-input" --dir "$socks" &
+  helpers+=($!)
+fi
 
 export FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$ROOTFS" FEXDARWIN_ROOT_RO=1 FEXDARWIN_SUPERVISOR_PID=$$
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES

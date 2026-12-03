@@ -691,9 +691,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];
-  // D3D12MTL_SCREENSHOT_DIR=<dir>: every 300th present, save the back buffer (what the game drew)
-  // as a quarter-size PPM image, for checking a game's output without screen access.
+  // D3D12MTL_SCREENSHOT_DIR=<dir>: save the back buffer (what the game drew) as a PPM image, for checking a game's
+  // output without screen access. D3D12MTL_SCREENSHOT_EVERY=N: also every Nth present, quarter size (each waits for
+  // the GPU: a ~45 ms hitch).
   static const char *shot_dir = getenv("D3D12MTL_SCREENSHOT_DIR");
+  static const int shot_every = getenv("D3D12MTL_SCREENSHOT_EVERY") ? atoi(getenv("D3D12MTL_SCREENSHOT_EVERY")) : 0;
   id<MTLBuffer> shot = nil;
   uint32_t shot_bpr = 0;
   // Touching <dir>/shot takes one full-size screenshot at the next present (the file is removed).
@@ -702,7 +704,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     std::string trig = std::string(shot_dir) + "/shot";
     if (access(trig.c_str(), F_OK) == 0) { unlink(trig.c_str()); full_shot = true; }
   }
-  if (shot_dir && (full_shot || S->presents % 300 == 299)) {
+  if (shot_dir && (full_shot || (shot_every > 0 && S->presents % shot_every == (uint64_t)shot_every - 1))) {
     shot_bpr = (uint32_t)(src.width * bytes_per_pixel(src.pixelFormat));
     if (shot_bpr) {
       shot = [S->device->mtl newBufferWithLength:(NSUInteger)shot_bpr * src.height options:MTLResourceStorageModeShared];
@@ -962,7 +964,8 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
 
 // The Linux engine (src/linux_engine): no CAMetalLayer in the game's process. Its window server, wsd, shows frames from
 // shared memory the guest attached (wsd BUFFER_ATTACH); this copies the back buffer into one such buffer, after the
-// queue's earlier work, and returns once the GPU is done (wsd wants complete frames at PRESENT). The memory stays
+// queue's earlier work. wsd wants complete frames at PRESENT: with fence null it returns once the GPU is done, else it
+// returns at once with the queue's timeline value to wait for (d3d12mtl_present_wait, on the guest's present thread). The memory stays
 // wrapped (no copy) until d3d12mtl_present_forget. dst_format: MTLPixelFormat of the buffer = the back buffer's.
 namespace {
 struct MemTarget {
@@ -978,7 +981,7 @@ std::unordered_map<void *, MemTarget> *mem_targets = new std::unordered_map<void
 } // namespace
 
 uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t size, uint32_t stride, uint32_t width,
-                           uint32_t height, uint32_t format) {
+                           uint32_t height, uint32_t format, uint64_t *fence) {
   Queue *q = que(queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(texture);
   if (!q || !src || !mem) return D3DMTL_E_INVALIDARG;
@@ -1063,7 +1066,21 @@ uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t
     q->allocators.push_back({alloc, q->submits});
     wait_for = q->submits;
   }
+  if (fence) {
+    *fence = wait_for;
+    return D3DMTL_OK;
+  }
   if (![q->timeline waitUntilSignaledValue:wait_for timeoutMS:2000]) BERR("present_to_memory: GPU took over 2 s");
+  return D3DMTL_OK;
+}
+
+uint32_t present_wait(uint64_t queue, uint64_t value) {
+  Queue *q = que(queue);
+  if (!q) return D3DMTL_E_INVALIDARG;
+  if (![q->timeline waitUntilSignaledValue:value timeoutMS:2000]) {
+    BERR("present_to_memory: GPU took over 2 s");
+    return D3DMTL_E_TIMEOUT;
+  }
   return D3DMTL_OK;
 }
 
@@ -1077,8 +1094,11 @@ void present_forget(void *mem) {
 extern "C" __attribute__((visibility("default"))) uint32_t d3d12mtl_present_to_memory(uint64_t queue, uint64_t texture, void *mem,
                                                                                      uint64_t size, uint32_t stride,
                                                                                      uint32_t width, uint32_t height,
-                                                                                     uint32_t format) {
-  @autoreleasepool { return d3d12mtl::backend::present_to_memory(queue, texture, mem, size, stride, width, height, format); }
+                                                                                     uint32_t format, uint64_t *fence) {
+  @autoreleasepool { return d3d12mtl::backend::present_to_memory(queue, texture, mem, size, stride, width, height, format, fence); }
+}
+extern "C" __attribute__((visibility("default"))) uint32_t d3d12mtl_present_wait(uint64_t queue, uint64_t value) {
+  return d3d12mtl::backend::present_wait(queue, value);
 }
 extern "C" __attribute__((visibility("default"))) void d3d12mtl_present_forget(void *mem) {
   d3d12mtl::backend::present_forget(mem);

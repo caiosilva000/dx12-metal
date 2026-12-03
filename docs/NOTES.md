@@ -2905,3 +2905,24 @@ Steam checks. `run.sh -a APPID` starts the program behind `steam.exe`.
   `wsdctl`, the publisher's privacy-policy dialog (left unanswered). 0 GPU errors, no crash.
 - Steam tool: games with an `EasyAntiCheat` folder go to the Linux engine when it is built (`-dxm-linux` forces it,
   `-dxm-no-linux` keeps the usual path); log in `logs/<appid>-linux.log`.
+
+## 2026-12-03 evening: smoothness pass (E33, Cyberpunk, Elden Ring on the Linux engine)
+- **E33 hitch of ~45 ms every 8.9 s was the test harness:** `D3D12MTL_SCREENSHOT_DIR` saved a quarter-size frame every
+  300th present, waiting for the GPU each time. Periodic shots are now opt-in (`D3D12MTL_SCREENSHOT_EVERY=N`; touching
+  `<dir>/shot` still takes one). Steam-tool launches never set the directory. E33 greenhouse, 3 × 30 s: 33.6-33.8 fps
+  (same as before), worst frame ~36 ms once the shots were gone. Runs disturbed by `sample` on the game show 60-75 ms
+  frames; ignore those.
+- **Cyberpunk (Streetkid start, Low + XeSS→MetalFX): 26 fps with the GPU ~70 % busy.** Its ~9 `redDispatcher` threads
+  submit to one queue; our replay under the queue lock costs ~27 ms of CPU a frame (sampled: dispatch, draw,
+  begin_render_pass, AGX encoder creation, ~60 clear-RTV encoders), so the GPU waits for late commits (~12 ms a frame).
+  The fix is open-work item 5 (encode at Close() / in parallel), not a setting.
+- **Linux engine present is asynchronous:** `d3d12mtl_present_to_memory` returns the queue's timeline value instead of
+  waiting, and a guest present thread waits for it (`tessera_present_v1` op 2) and sends `WSD_PRESENT_REGION` in order.
+  Elden Ring's title: **60 fps (its cap) vs 39** with the wait on the game's thread; m1c passes. `TESSERA_LE_FPS=1` logs
+  fps, worst frame and time in Present every 5 s.
+- **Linux engine gamepads:** run.sh starts voile's `obelisk-input` (SDL3, the Mac's controllers) at
+  `/run/obelisk/input.sock`, which the engine Wine's `winebus.sys` (bus_obelisk.c) reads; its client connects. Not yet
+  tried with a real controller (macOS may ask for Input Monitoring).
+- **Metal HUD on the Linux engine:** `-dxm-hud` sets `MTL_HUD_ENABLED=1` for `wsd` only (it owns the CAMetalLayer); our
+  custom HUD lines are not there (the backend runs in the game's process). The Mac Steam overlay is not injected
+  (run.sh drops `DYLD_INSERT_LIBRARIES`).

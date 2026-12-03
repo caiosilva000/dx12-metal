@@ -60,7 +60,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
   x86-64 Linux Wine on voile-lkd/FEX in `~/projects/linux-engine`, our backend as a FEX thunk plugin
   (`libtessera_bridge.dylib`), swap chains through wsd memfd frames, Steam through Proton's lsteamclient + Valve's
   Linux steamclient.so (64-bit channel of the Mac's Steam build) talking to the Mac's Steam. ELDEN RING reaches its
-  title screen with EAC on (301). The Steam tool sends games with an `EasyAntiCheat` folder there (NOTES, "Linux
+  title screen with EAC on (301); presents are asynchronous (title 60 fps vs 39), gamepads through voile's
+  `obelisk-input`, `-dxm-hud` shows the Metal HUD in wsd. The Steam tool sends games with an `EasyAntiCheat` folder there (NOTES, "Linux
   engine bridge", "Steam on the Linux engine", "ELDEN RING on the Linux engine").
 - `tools/steam-tool/run`: the Steam Play tool. It handles:
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
@@ -246,7 +247,7 @@ Flags (after `%command%` in Steam Launch Options):
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
-2. Cyberpunk: ~140 render passes + ~60 clear-RTV encoders a frame (the bathroom mirror was fixed on 2026-12-03:
+2. Cyberpunk: CPU-bound on our replay (~27 ms of CPU a frame under the queue lock, 26 fps, GPU ~70 %); ~140 render passes + ~60 clear-RTV encoders a frame (the bathroom mirror was fixed on 2026-12-03:
    dual-source blending with no second output, see Key mechanisms).
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.

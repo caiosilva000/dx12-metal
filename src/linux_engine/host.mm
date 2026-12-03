@@ -23,7 +23,8 @@
 #include <vector>
 
 extern "C" uint32_t d3d12mtl_present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t size, uint32_t stride,
-                                              uint32_t width, uint32_t height, uint32_t format);
+                                              uint32_t width, uint32_t height, uint32_t format, uint64_t *fence);
+extern "C" uint32_t d3d12mtl_present_wait(uint64_t queue, uint64_t value);
 extern "C" void d3d12mtl_present_forget(void *mem);
 
 // fexdarwin-run's plugin interface (its fexdarwin_thunks.h, API version 1), declared here as the ABI facts it is.
@@ -203,22 +204,31 @@ void reclaim_thunk(uint64_t guest_args) {
   r->count = n;
 }
 
-// guest.c's present record: copy the back buffer into a wsd frame (guest memory), or forget a frame (texture 0).
+// guest.c's present record. op 0: copy the back buffer into a wsd frame (guest memory) and wait for the GPU;
+// op 1: the same without the wait, fence = the value to wait for; op 2: wait for fence; op 3: forget the frame at mem.
 struct BridgePresent {
-  uint64_t queue, texture, mem, size, stride, width, height, ret;
+  uint64_t op, queue, texture, mem, size, stride, width, height, ret;
   uint64_t format; // the frame's layout, as a Metal pixel format
+  uint64_t fence;
 };
 
 void present_thunk(uint64_t guest_args) {
   BridgePresent *p = host<BridgePresent>(guest_args);
   if (!p) return;
-  if (!p->texture) {
+  switch (p->op) {
+  case 0:
+  case 1:
+    p->ret = d3d12mtl_present_to_memory(p->queue, p->texture, host(p->mem), p->size, (uint32_t)p->stride,
+                                        (uint32_t)p->width, (uint32_t)p->height, (uint32_t)p->format,
+                                        p->op == 1 ? &p->fence : nullptr);
+    break;
+  case 2: p->ret = d3d12mtl_present_wait(p->queue, p->fence); break;
+  case 3:
     d3d12mtl_present_forget(host(p->mem));
     p->ret = 0;
-    return;
+    break;
+  default: p->ret = D3DMTL_E_INVALIDARG;
   }
-  p->ret = d3d12mtl_present_to_memory(p->queue, p->texture, host(p->mem), p->size, (uint32_t)p->stride,
-                                      (uint32_t)p->width, (uint32_t)p->height, (uint32_t)p->format);
 }
 
 fexdarwin_thunk_export g_exports[3];
