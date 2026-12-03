@@ -960,4 +960,126 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
 }
 
 
+// The Linux engine (src/linux_engine): no CAMetalLayer in the game's process. Its window server, wsd, shows frames from
+// shared memory the guest attached (wsd BUFFER_ATTACH); this copies the back buffer into one such buffer, after the
+// queue's earlier work, and returns once the GPU is done (wsd wants complete frames at PRESENT). The memory stays
+// wrapped (no copy) until d3d12mtl_present_forget. dst_format: MTLPixelFormat of the buffer = the back buffer's.
+namespace {
+struct MemTarget {
+  id<MTLBuffer> buf;
+  id<MTLTexture> tex;
+  id<MTLRenderPipelineState> pso; // set when the back buffer's format is not one wsd shows: drawn as BGRA8 instead
+  id<MTL4ArgumentTable> args;
+  uint64_t size;
+  uint32_t stride, width, height, format, target;
+};
+std::mutex mem_targets_lock;
+std::unordered_map<void *, MemTarget> *mem_targets = new std::unordered_map<void *, MemTarget>;
+} // namespace
+
+uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t size, uint32_t stride, uint32_t width,
+                           uint32_t height, uint32_t format) {
+  Queue *q = que(queue);
+  id<MTLTexture> src = borrow<id<MTLTexture>>(texture);
+  if (!q || !src || !mem) return D3DMTL_E_INVALIDARG;
+  Device *d = q->device;
+  MemTarget t;
+  {
+    std::lock_guard<std::mutex> g(mem_targets_lock);
+    auto it = mem_targets->find(mem);
+    if (it != mem_targets->end() && (it->second.stride != stride || it->second.width != width ||
+                                     it->second.height != height || it->second.format != (uint32_t)src.pixelFormat ||
+                                     it->second.target != format))
+      mem_targets->erase(it), it = mem_targets->end();
+    if (it == mem_targets->end()) {
+      MemTarget n{};
+      n.buf = [d->mtl newBufferWithBytesNoCopy:mem length:size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                   deallocator:nil];
+      if (!n.buf) return D3DMTL_E_OUTOFMEMORY;
+      // `format` is the frame's layout (guest.c's wsd format, as a Metal format): a back buffer with the same layout
+      // is copied, others (RGBA8 into BGRA8, FP16) are drawn into it.
+      const MTLPixelFormat sf = src.pixelFormat, tf = (MTLPixelFormat)format;
+      const bool copy = sf == tf || (tf == MTLPixelFormatBGRA8Unorm && sf == MTLPixelFormatBGRA8Unorm_sRGB) ||
+                        (tf == MTLPixelFormatRGBA8Unorm && sf == MTLPixelFormatRGBA8Unorm_sRGB);
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:copy ? sf : tf
+                                                                                   width:width height:height mipmapped:NO];
+      td.storageMode = MTLStorageModeShared;
+      td.usage = copy ? MTLTextureUsageShaderRead : MTLTextureUsageRenderTarget;
+      n.tex = [n.buf newTextureWithDescriptor:td offset:0 bytesPerRow:stride];
+      if (!n.tex) return D3DMTL_E_INVALIDARG;
+      if (!copy) {
+        std::string error;
+        n.pso = present_pso(d, tf, false, error);
+        MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+        atd.maxTextureBindCount = 1;
+        NSError *err = nil;
+        n.args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
+        if (!n.pso || !n.args) {
+          BERR("present_to_memory: no conversion pipeline for format %u: %s", (unsigned)sf, error.c_str());
+          return D3DMTL_E_FAIL;
+        }
+      }
+      n.size = size, n.stride = stride, n.width = width, n.height = height, n.format = (uint32_t)src.pixelFormat;
+      n.target = format;
+      d->add(n.buf);
+      it = mem_targets->emplace(mem, n).first;
+    }
+    t = it->second;
+  }
+  const uint32_t w = std::min<uint32_t>(width, (uint32_t)src.width), h = std::min<uint32_t>(height, (uint32_t)src.height);
+  uint64_t wait_for;
+  {
+    std::lock_guard<QueueMutex> g(q->lock);
+    d->commit_residency();
+    id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    if (id<MTLResidencySet> rs = d->residency) [cb useResidencySet:rs];
+    if (t.pso) {
+      MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+      pass.colorAttachments[0].texture = t.tex;
+      pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+      pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+      id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+      [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+      [enc setRenderPipelineState:t.pso];
+      [t.args setTexture:src.gpuResourceID atIndex:0];
+      [enc setArgumentTable:t.args atStages:MTLRenderStageFragment];
+      [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0, 1}];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [enc endEncoding];
+    } else {
+      id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+      [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+      [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:t.tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [ce endEncoding];
+    }
+    [cb endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [q->mtl commit:cbs count:1 options:commit_options(q)];
+    q->submits++;
+    [q->mtl signalEvent:q->timeline value:q->submits];
+    q->allocators.push_back({alloc, q->submits});
+    wait_for = q->submits;
+  }
+  if (![q->timeline waitUntilSignaledValue:wait_for timeoutMS:2000]) BERR("present_to_memory: GPU took over 2 s");
+  return D3DMTL_OK;
+}
+
+void present_forget(void *mem) {
+  std::lock_guard<std::mutex> g(mem_targets_lock);
+  mem_targets->erase(mem);
+}
+
 } // namespace d3d12mtl::backend
+
+extern "C" __attribute__((visibility("default"))) uint32_t d3d12mtl_present_to_memory(uint64_t queue, uint64_t texture, void *mem,
+                                                                                     uint64_t size, uint32_t stride,
+                                                                                     uint32_t width, uint32_t height,
+                                                                                     uint32_t format) {
+  @autoreleasepool { return d3d12mtl::backend::present_to_memory(queue, texture, mem, size, stride, width, height, format); }
+}
+extern "C" __attribute__((visibility("default"))) void d3d12mtl_present_forget(void *mem) {
+  d3d12mtl::backend::present_forget(mem);
+}

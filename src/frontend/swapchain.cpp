@@ -74,6 +74,8 @@ public:
     a.width = desc_.Width;
     a.height = desc_.Height;
     a.layer_format = layer_format(desc_.Format, color_space_);
+    // The Linux engine's Wine (wineobelisk.drv) names each top-level window's wsd window in this property.
+    a.wsd_window = (uint32_t)(uintptr_t)GetPropW(GetAncestor(hwnd_, GA_ROOT), L"__wine_obelisk_window");
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_CREATE, &a) != D3DMTL_OK) {
       D3D12MTL_ERR("swap chain: %s", a.error);
       return DXGI_ERROR_UNSUPPORTED;

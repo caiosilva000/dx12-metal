@@ -359,6 +359,7 @@ tessera-macos/
 │   ├── dxgi/           # ARM64X dxgi.dll: factory, adapter, BT.2020/SDR output modes, swapchain glue
 │   ├── ffx_metalfx/    # Drop-in amd_fidelityfx_*_dx12.dll -> MetalFX / DXM-SR / ANR FG swapchain bridge
 │   ├── wine/           # Wine PE entry points & __wine_unix_call dispatch tables
+│   ├── linux_engine/   # Linux engine bridge (x86-64 Linux Wine on voile-lkd/FEX): guest d3d12.so + host thunk plugin
 │   └── backend/        # Native macOS arm64 d3d12.so (Metal 4):
 │       ├── backend.mm          # Stream replay, barriers, batched ExecuteIndirect, resources, P-core QoS
 │       ├── metalfx_cnn.inc     # DXM-SR: CleanSR-v4 landing + v5 learned CNN, shadow denoiser
@@ -381,6 +382,7 @@ tessera-macos/
 | **Native Metal 4** | `make test` | 32 runs across 28 programs with `MTL_DEBUG_LAYER=1` (clears, bindless, `ExecuteIndirect`, GS→Mesh, M1 64-bit atomics, unaligned typed views, wave ops, heap aliasing, async PSOs, FP16, late-vertex fences). |
 | **Wine ARM64** | `make -f wine.mk test` | Full D3D12 + windowed swapchain presentation suite as `aarch64` Windows PE binaries under Wine. |
 | **Wine x86-64 + FEX** | `make -f x64.mk test` | Production game path (`x86-64` PE under FEX → `ARM64X` `d3d12.dll`/`dxgi.dll` → `d3d12.so`), including `m4_ffx_fg` swapchain & interpolation tests. |
+| **Linux engine** (experimental) | `tools/linux-engine/run.sh -t 120 -- /home/user/tests/X.exe` | The same x64 tests in x86-64 Linux Wine on voile-lkd/FEX (for games with Linux Easy Anti-Cheat), backend as a FEX thunk plugin, presents through `wsd`. Build: `tools/linux-engine/build-wine.sh`, `build-bridge.sh`. |
 
 ---
 

@@ -387,7 +387,7 @@ struct d3dmtl_swapchain_create {
   uint64_t hwnd;                  /* HWND of the window */
   uint32_t width, height;         /* back buffer size = drawable size */
   uint32_t layer_format;          /* MTLPixelFormat of the CAMetalLayer */
-  uint32_t pad;
+  uint32_t wsd_window;            /* Linux engine: the top-level window's wsd window (0 elsewhere) */
   d3dmtl_handle swapchain;        /* out */
   char error[256];                /* out */
 };
@@ -739,6 +739,20 @@ struct d3dmtl_cmd_clear_uav {
 
 /* The one entry point of the backend. */
 uint32_t d3d12mtl_backend_call(uint32_t code, void *params);
+
+/* Host hooks, for a front end whose memory is not the backend's address space as it is (the Linux engine: the
+ * PE side runs in a guest under FEX, and guest address g is host address base + g). Set once, before the first
+ * call. CPU-visible (shared) buffers then live in memory from alloc_shared, which the PE side can reach, and every
+ * cpu_address handed back is pe_address() of the host pointer. Shared heaps are not used for placed buffers then
+ * (their memory is the backend's): those buffers get memory of their own. */
+struct d3d12mtl_host_hooks {
+  uint32_t version;               /* 1 */
+  uint32_t page_size;             /* alloc_shared's granularity */
+  void *(*alloc_shared)(uint64_t size);           /* zeroed, page-aligned; NULL: out of memory */
+  void (*free_shared)(void *host, uint64_t size);
+  uint64_t (*pe_address)(const void *host);
+};
+void d3d12mtl_set_host_hooks(const struct d3d12mtl_host_hooks *hooks);
 
 #ifdef __cplusplus
 }

@@ -56,6 +56,10 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
   command list (UE5's plugin skips FG without one).
+- `src/linux_engine/` + `tools/linux-engine/`: the **Linux engine bridge** (games with Linux EAC, e.g. Elden Ring):
+  x86-64 Linux Wine on voile-lkd/FEX in `~/projects/linux-engine`, our backend as a FEX thunk plugin
+  (`libtessera_bridge.dylib`), swap chains through wsd memfd frames. All x64 tests pass there; no Steam yet
+  (NOTES, "Linux engine bridge").
 - `tools/steam-tool/run`: the Steam Play tool. It handles:
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
   - UE `Engine.ini` cvars;
@@ -250,6 +254,7 @@ Flags (after `%command%` in Steam Launch Options):
 6. Store DontCare: no safe case without discard hints; with the transient allocator Unreal sends
    DiscardResource, which could become DontCare.
 7. The root cause of the skin-cache garbage weights (buffer copies are proven fine).
+8. Linux engine: present pacing, Steam for the game (a relay to Windows/macOS Steam), then Elden Ring with EAC.
 
 ## Testing in games (how it was done)
 - **Never run E33 as another GPU vendor without backing up `SaveGames/<id>/SharedGameUserSettings.sav`:** it reruns

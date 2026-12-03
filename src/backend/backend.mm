@@ -3383,6 +3383,8 @@ uint32_t heap_create(d3dmtl_heap_create *a) {
 }
 
 constexpr uint64_t kTypedViewTail = 256;
+const d3d12mtl_host_hooks *g_host_hooks = nullptr; // d3d12mtl_set_host_hooks (Linux engine), else null
+
 uint32_t buffer_create(d3dmtl_buffer_create *a) {
   Device *d = dev(a->device);
   MTLResourceOptions opts = MTLResourceHazardTrackingModeUntracked |
@@ -3395,7 +3397,8 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
   // dispatch arguments) had width 6, its shaders added 6 to every index, and all writes to it
   // fell outside: no post-process tile ran and every frame was black.
   const uint64_t padded = a->size + kTypedViewTail;
-  if (a->heap) { // a placed resource: in the heap at its offset (its memory may alias other resources')
+  const bool host_shared = g_host_hooks && a->storage == D3DMTL_STORAGE_SHARED;
+  if (a->heap && !host_shared) { // a placed resource: in the heap at its offset (its memory may alias other resources')
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
     const uint64_t at = a->heap_offset + heap_pad(heap);
     if (heap.storageMode == ((opts & MTLResourceStorageModeShared) ? MTLStorageModeShared : MTLStorageModePrivate))
@@ -3403,13 +3406,29 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
     if (b) a->placed = 1;
     else placed_fallback("buffer", a->size, a->heap_offset, heap.size);
   }
+  if (!b && host_shared) { // memory the PE side can reach (the guest's), wrapped without a copy
+    const d3d12mtl_host_hooks *h = g_host_hooks;
+    const uint64_t page = h->page_size ? h->page_size : 16384;
+    const uint64_t len = (padded + page - 1) / page * page;
+    void *mem = h->alloc_shared(len);
+    if (!mem) return D3DMTL_E_OUTOFMEMORY;
+    b = [d->mtl newBufferWithBytesNoCopy:mem length:len options:opts
+                             deallocator:^(void *p, NSUInteger n) { h->free_shared(p, n); }];
+    if (!b) {
+      BERR("buffer_create: newBufferWithBytesNoCopy(%p, %llu) failed", mem, (unsigned long long)len);
+      h->free_shared(mem, len);
+      return D3DMTL_E_OUTOFMEMORY;
+    }
+    d->add(b);
+  }
   if (!b) {
     b = [d->mtl newBufferWithLength:padded options:opts];
     if (!b) return D3DMTL_E_OUTOFMEMORY;
     d->add(b);
   }
   a->gpu_address = b.gpuAddress;
-  a->cpu_address = a->storage == D3DMTL_STORAGE_SHARED ? (uint64_t)(uintptr_t)b.contents : 0;
+  a->cpu_address = a->storage != D3DMTL_STORAGE_SHARED ? 0
+                   : g_host_hooks ? g_host_hooks->pe_address(b.contents) : (uint64_t)(uintptr_t)b.contents;
   a->buffer = retain(b);
   return D3DMTL_OK;
 }
@@ -3821,6 +3840,10 @@ uint32_t sampler_create(d3dmtl_sampler_create *a) {
 }
 
 } // namespace d3d12mtl::backend
+
+extern "C" void d3d12mtl_set_host_hooks(const d3d12mtl_host_hooks *hooks) {
+  g_host_hooks = hooks && hooks->version == 1 ? hooks : nullptr;
+}
 
 extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
   @autoreleasepool {

@@ -2851,3 +2851,27 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   settings: build `a894b7d` (before Cyberpunk) 33.5 / 33.5 / 33.3 fps, current build 33.7 / 33.6 / 33.5 fps (same within
   noise). The queue lock from the peek fix polled every 200 µs when contended; it is now a `std::timed_mutex` (waiters
   wake at once, the holder is still logged after 3 s).
+
+## Linux engine bridge (2026-12-03)
+Goal: run games whose Easy Anti-Cheat has a Linux module (Elden Ring) with our backend. The engine is voile-lkd
+(GPL-3.0; LKD = Linux system calls in a macOS process, plus FEX's Darwin port `fexdarwin-run` and the window server
+`wsd`), MetalSharp's `source/lkd` branch, which adds FEX thunk plugins (`FEXDARWIN_THUNKS`). Checkout and builds live
+in `~/projects/linux-engine` (not in this repo).
+- `tools/linux-engine/build-wine.sh`: voile's Wine for x86-64 Linux (glibc 2.36) with zig cc + llvm-mingw.
+- `tools/linux-engine/build-bridge.sh`: our PE `d3d12.dll`/`dxgi.dll` against that Wine, `d3d12.so` for x86-64 Linux
+  (`src/linux_engine/guest.c`) and the host plugin `libtessera_bridge.dylib` (`src/linux_engine/host.mm` + the whole
+  backend). Every unix call is one FEX thunk (`0F 3F` + SHA-256 of `tessera_d3d12_call_v1`); the plugin copies the
+  call's struct, translates its guest pointers (guest address + `guest_base`) and calls `d3d12mtl_backend_call` on the
+  calling thread.
+- Shared (upload/readback) buffers must be guest memory: guest.c maps it before each shared `BUFFER_CREATE`, the host
+  wraps the 16 KiB-aligned part with `newBufferWithBytesNoCopy` (`d3d12mtl_set_host_hooks`), freed mappings come back
+  through `tessera_reclaim_v1`. (Mapping from the host with the plugin API's `guest_syscall(mmap)` returned garbage
+  such as `0x9` on the second call.)
+- Swap chains: no Cocoa view in the game's process. guest.c keeps 3 memfd frames per chain attached to the window's
+  wsd window (`__wine_obelisk_window` property, passed in `d3dmtl_swapchain_create.wsd_window`); a present has the host
+  copy the back buffer into a free frame (`d3d12mtl_present_to_memory`, a GPU copy, or a draw when the layout differs:
+  RGBA8 → BGRA8, FP16 → BGRA8) and sends `WSD_PRESENT_REGION`. `TESSERA_LE_PROBE=1` logs each frame's first pixel.
+- `tools/linux-engine/run.sh -t SECS -- /home/user/X.exe` runs a program (always under a time limit and
+  `FEXDARWIN_SUPERVISOR_PID`: runaway guests once panicked the Mac).
+- Result: every x64 test passes on the engine (m1a, m1, m1c windowed with 300 presents and pixel check, m2_*, m3_*).
+  Not yet: present pacing (Present(1) is not display-synced there), HDR, Steam (the game's Steam API), Elden Ring.
