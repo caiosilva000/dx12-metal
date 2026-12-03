@@ -3,6 +3,7 @@
 // triangle into array slices 0 and 1 of a 2-slice target with a colour from root constants.
 //  1. DrawInstanced: slice 0 red, slice 1 green.
 //  2. DrawIndexedInstanced with other colours (blue, white), a 16-bit index buffer.
+//  3./4. The same through ExecuteIndirect (2 commands, the first empty), colours swapped.
 #include "test_common.hpp"
 #include "gs_gs.h"
 #include "gs_ps.h"
@@ -65,12 +66,25 @@ int main() {
   HR(ib->Map(0, nullptr, &m));
   memcpy(m, idx, sizeof(idx));
   ib->Unmap(0, nullptr);
+  // ExecuteIndirect arguments: an empty command, then the draw of cases 1/2.
+  D3D12_INDIRECT_ARGUMENT_DESC ad_draw = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW}, ad_idx = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED};
+  D3D12_COMMAND_SIGNATURE_DESC sd_draw = {16, 1, &ad_draw, 0}, sd_idx = {20, 1, &ad_idx, 0};
+  ID3D12CommandSignature *sig_draw = nullptr, *sig_idx = nullptr;
+  HR(g.dev->CreateCommandSignature(&sd_draw, nullptr, __uuidof(ID3D12CommandSignature), (void **)&sig_draw));
+  HR(g.dev->CreateCommandSignature(&sd_idx, nullptr, __uuidof(ID3D12CommandSignature), (void **)&sig_idx));
+  const uint32_t ei[13] = {0, 1, 4, 0, 3, 1, 4, 0, /* indexed at 32: */ 0, 1, 2, 4, 0};
+  const uint32_t ei_idx[10] = {0, 1, 2, 4, 0, 3, 1, 2, 4, 0};
+  ID3D12Resource *args = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 128, D3D12_RESOURCE_STATE_GENERIC_READ);
+  HR(args->Map(0, nullptr, &m));
+  memcpy(m, ei, 32);
+  memcpy((uint8_t *)m + 64, ei_idx, sizeof(ei_idx));
+  args->Unmap(0, nullptr);
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT lf[2];
   UINT64 total = 0;
   g.dev->GetCopyableFootprints(&ad, 0, 2, 0, lf, nullptr, nullptr, &total);
   ID3D12Resource *readback = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  auto run = [&](bool indexed, const float colors[8], const char *what, const uint8_t want0[4], const uint8_t want1[4]) {
+  auto run = [&](bool indexed, bool indirect, const float colors[8], const char *what, const uint8_t want0[4], const uint8_t want1[4]) {
     g.begin();
     const float black[4] = {0, 0, 0, 0};
     g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
@@ -88,7 +102,10 @@ int main() {
     if (indexed) {
       D3D12_INDEX_BUFFER_VIEW ibv = {ib->GetGPUVirtualAddress(), sizeof(idx), DXGI_FORMAT_R16_UINT};
       g.list->IASetIndexBuffer(&ibv);
-      g.list->DrawIndexedInstanced(3, 1, 2, 4, 0);
+      if (indirect) g.list->ExecuteIndirect(sig_idx, 2, args, 64, nullptr, 0);
+      else g.list->DrawIndexedInstanced(3, 1, 2, 4, 0);
+    } else if (indirect) {
+      g.list->ExecuteIndirect(sig_draw, 2, args, 0, nullptr, 0);
     } else {
       g.list->DrawInstanced(3, 1, 4, 0);
     }
@@ -116,12 +133,17 @@ int main() {
   };
   const float c1[8] = {1, 0, 0, 1, 0, 1, 0, 1};
   const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255};
-  run(false, c1, "DrawInstanced", red, green);
+  run(false, false, c1, "DrawInstanced", red, green);
   const float c2[8] = {0, 0, 1, 1, 1, 1, 1, 1};
   const uint8_t blue[4] = {0, 0, 255, 255}, white[4] = {255, 255, 255, 255};
-  run(true, c2, "DrawIndexedInstanced", blue, white);
+  run(true, false, c2, "DrawIndexedInstanced", blue, white);
+  run(false, true, c2, "ExecuteIndirect draw", blue, white);
+  run(true, true, c1, "ExecuteIndirect indexed draw", red, green);
 
   readback->Release();
+  args->Release();
+  sig_idx->Release();
+  sig_draw->Release();
   ib->Release();
   vb->Release();
   rheap->Release();

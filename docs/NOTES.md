@@ -2968,3 +2968,15 @@ Not covered: tessellation + geometry shader (placeholder), ExecuteIndirect throu
 Test `m4_tess`: tri patches (instanced, indexed, factor 0 culls), 1-control-point patches expanded to quads, 300 patches × 3
 instances. In Elden Ring 0 topology errors after; its grey boxes in the fog are another bug (one SAT material, `h:30b30a58…`).
 The Linux engine now forwards `D3D12MTL_*` into the guest too (our PE front end reads them there).
+
+## 2026-12-03: ExecuteIndirect through emulated geometry shaders / tessellation
+`draw_gs` and `draw_tess` are one `draw_mesh` (`mesh_setup` gives the IRRuntimeDrawInfo and threadgroup sizes). An
+ExecuteIndirect with such a pipeline was skipped; now `execute_indirect_mesh` ends the render pass, runs `ei_mesh` (one
+thread per packed command: the draw info with the draw's instance count as `gsInstanceCount`, and the object threadgroup
+count `(count - overlap + stride - 1) / stride` × instances), then one `drawMeshThreadgroupsWithIndirectBuffer` per command.
+`m4_gs` covers indirect draws and indexed draws (2 commands, the first empty).
+Elden Ring: its floating golden embers (`VS_Main` + GS + `PS_SingleTexture`, ExecuteIndirect) now show, as on Windows.
+Still open there: Stormveil seen from the Chapel of Anticipation. The distant view (`OutputColorPS`, a screen quad) draws the
+castle, then a fog/cloud material (`SATPSMain h:b0269962ff009a31`) covers most of it while the camera stands still; turning
+the camera shows the castle. Peek: no texture copy between those passes. The grey boxes (`h:30b30a58…`) are real geometry.
+Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.

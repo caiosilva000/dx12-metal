@@ -1001,7 +1001,7 @@ namespace {
 
 // Geometry shader emulation (MSC): the vertex shader becomes an object function that fetches
 // vertices through a linked "stage-in" function synthesized from the input layout, the geometry
-// shader a mesh function; draws are drawMeshThreadgroups (backend.mm, draw_gs). Compiled without
+// shader a mesh function; draws are drawMeshThreadgroups (backend.mm, draw_mesh). Compiled without
 // the disk cache: few pipelines, and the stage-in synthesis needs the live reflection.
 // Tessellation (a->hs): the hull shader runs in the object stage after the vertex shader (MSC's
 // irconverter_hull_shader, linked), the tessellator and the domain shader in the mesh stage, whose

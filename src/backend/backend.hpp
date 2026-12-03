@@ -143,7 +143,7 @@ struct Queue {
   id<MTLFence> late_fence; // D3D12MTL_LATE_VERTEX: updated after a render pass's vertex stage
   QueueMutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
-  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, write_immediate;
+  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_mesh, write_immediate;
   id<MTL4ArgumentTable> aux_args;
   // ExecuteIndirect statistics (see encode_ei_prepass): per command, the largest work its arguments
   // asked for and the active count, written by the pre-pass kernel; read when the GPU stalls.
