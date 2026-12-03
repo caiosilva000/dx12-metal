@@ -2933,3 +2933,12 @@ colour going into MetalFX was steady (mean ~0.21) while the MetalFX output (RGBA
 in the bad frames. E33's FFX context asks for auto exposure (flags 0x39, no exposure texture), which we passed on as
 `autoExposureEnabled`. Live A/B (`D3D12MTL_MFX_AE`, 15 shots each, twice): on 5-6 of 15 frames black, off 0 of 15.
 MetalFX auto exposure is now off by default (exposure 1 without a texture); `D3D12MTL_MFX_AE=1` brings it back.
+
+## 2026-12-03: Linux engine, screen in points and gamepads under Steam
+- wsd reported the Retina screen in pixels (3456x2234), so ELDEN RING saved 3456x2234 full screen. run.sh now starts
+  wsd with `--render-percent 100/backing scale` (the game sees 1728x1117, as WINE_MAC_RETINA=0 on the usual path);
+  `-dxm-retina` keeps the pixels. A game that already saved the pixel size keeps it until its own settings change (ER's
+  `GraphicsConfig.xml` was set back to 1728x1117 by hand).
+- Pads were seen when obelisk-input ran by hand but not from Steam: Steam passes `SDL_GAMECONTROLLER_IGNORE_DEVICES`
+  (its own and the physical pads, behind a virtual pad macOS does not have here). run.sh clears Steam's SDL hints for
+  obelisk-input; the DualSense Edge (054c:0df2) is then added and the game's winebus connects.

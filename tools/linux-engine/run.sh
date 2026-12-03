@@ -81,13 +81,23 @@ finish() {
 trap 'finish; trap - EXIT; exit 143' TERM INT HUP
 trap finish EXIT
 
-"$ENGINE/wsd/bin/wsd" --dir "$socks" &
+# Retina screens: the game sees the screen in points (1728x1117, not 3456x2234), as on the Steam tool's usual path;
+# D3D12METAL_RETINA=1 (-dxm-retina) gives it the real pixels.
+wsd_args=()
+if [ "${D3D12METAL_RETINA:-0}" != 1 ]; then
+  scale=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSScreen.mainScreen.backingScaleFactor' 2>/dev/null || echo 1)
+  [ "${scale%.*}" -ge 2 ] 2>/dev/null && wsd_args=(--render-percent $((100 / ${scale%.*})))
+fi
+"$ENGINE/wsd/bin/wsd" --dir "$socks" ${wsd_args[@]+"${wsd_args[@]}"} &
 helpers+=($!)
 for _ in $(seq 1 100); do [ -S "$socks/wsd.sock" ] && break; sleep 0.05; done
 unset MTL_HUD_ENABLED # (the Metal HUD, when asked for, belongs to wsd: it presents the frames)
 # The Mac's gamepads (SDL3) for the Wine bus at /run/obelisk/input.sock (winebus.sys bus_obelisk.c)
 if [ -x "$ENGINE/input/bin/obelisk-input" ]; then
-  "$ENGINE/input/bin/obelisk-input" --dir "$socks" &
+  # Steam hands its games SDL hints that hide the real pads behind its virtual one, which macOS does not have here
+  env | grep '^SDL_' | sed 's/^/run.sh: Steam set /' >&2
+  env -u SDL_GAMECONTROLLER_IGNORE_DEVICES -u SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT -u SDL_GAMECONTROLLERCONFIG \
+    -u SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD "$ENGINE/input/bin/obelisk-input" --dir "$socks" &
   helpers+=($!)
 fi
 
