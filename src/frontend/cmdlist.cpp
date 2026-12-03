@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <set>
 #include <string>
@@ -252,13 +254,31 @@ void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
   trace_uses(cmp_, "dispatch", cur_cs_);
 }
 
-// D3D12MTL_TRACE_TEX=<substring> (with D3D12MTL_TRACE_PS set so descriptors are noted): logs, once
+// D3D12MTL_TRACE_TEX_ARM=<file> (a Windows path under Wine): D3D12MTL_TRACE_TEX only scans while that file exists (checked every 0.5 s;
+// deep scans make the game crawl, so arm them at the scene of interest).
+static bool trace_tex_armed() {
+  static const char *file = getenv_any("D3D12MTL_TRACE_TEX_ARM");
+  if (!file) return true;
+  static std::atomic<int64_t> next{0};
+  static std::atomic<bool> armed{false};
+  int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now >= next.load(std::memory_order_relaxed)) {
+    next = now + 500;
+    FILE *f = fopen(file, "rb"); // under Wine a Windows path, e.g. Z:/Users/.../arm
+    armed = f != nullptr;
+    if (f) fclose(f);
+  }
+  return armed.load(std::memory_order_relaxed);
+}
+
+// D3D12MTL_TRACE_TEX=<substring> (with D3D12MTL_TRACE_PS set so descriptors are noted; D3D12MTL_TRACE_TEX_N =
+// descriptors scanned per table, default 64): logs, once
 // per pipeline and texture, every draw/dispatch whose descriptor tables hold a texture whose
 // description contains the substring (e.g. "1728x1117 res fmt 27"); render targets are logged by
 // D3D12MTL_LOG_TEXTURES.
 void CommandList::trace_uses(RootState &st, const char *what, PipelineState *pso) {
   static const char *want = getenv_any("D3D12MTL_TRACE_TEX");
-  if (!want || !st.sig) return;
+  if (!want || !st.sig || !trace_tex_armed()) return;
   static std::mutex m;
   static std::set<std::string> &seen = *new std::set<std::string>;
   RootSignature *rs = st.sig;
@@ -269,7 +289,8 @@ void CommandList::trace_uses(RootState &st, const char *what, PipelineState *pso
     if (off + 8 > st.bytes.size()) continue;
     memcpy(&v, st.bytes.data() + off, 8);
     const uint8_t *p = nullptr;
-    int n = 64;
+    static const int max_n = getenv_any("D3D12MTL_TRACE_TEX_N") ? atoi(getenv_any("D3D12MTL_TRACE_TEX_N")) : 64;
+    int n = max_n;
     for (; n > 0 && !(p = dbg_cpu(v, (uint64_t)n * 24)); n /= 2) {}
     for (int k = 0; p && k < n; k++) {
       const uint64_t *e = (const uint64_t *)(p + k * 24);
@@ -715,6 +736,27 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   auto *src = static_cast<Resource *>(pSrc->pResource);
   bool dst_is_buf = pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   bool src_is_buf = pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+
+  // D3D12MTL_TRACE_TEX also logs texture copies from or to a matching texture (once per pair of sizes).
+  if (static const char *want = getenv_any("D3D12MTL_TRACE_TEX"); want && trace_enabled() && trace_tex_armed()) {
+    auto info = [](Resource *r, bool buf) {
+      char t[96];
+      const auto &rd = r->desc();
+      if (buf) snprintf(t, sizeof(t), "buffer");
+      else snprintf(t, sizeof(t), "%llux%ux%u dim %u res fmt %u", (unsigned long long)rd.Width, rd.Height, rd.DepthOrArraySize, rd.Dimension, rd.Format);
+      return std::string(t);
+    };
+    std::string si = info(src, src_is_buf), di = info(dst, dst_is_buf);
+    if (si.find(want) != std::string::npos || di.find(want) != std::string::npos) {
+      static std::mutex m;
+      static std::set<std::string> &seen = *new std::set<std::string>;
+      std::string key = "copy " + si + " (sub " + std::to_string(src_is_buf ? 0 : pSrc->SubresourceIndex) + ") -> " + di + " (sub " +
+                        std::to_string(dst_is_buf ? 0 : pDst->SubresourceIndex) + ") at " + std::to_string(dx) + "," + std::to_string(dy) +
+                        (box ? " box " + std::to_string(box->left) + "," + std::to_string(box->top) + "-" + std::to_string(box->right) + "," + std::to_string(box->bottom) : "");
+      std::lock_guard<std::mutex> g(m);
+      if (seen.insert(key).second) D3D12MTL_ERR("uses: %s (src %p dst %p)", key.c_str(), (void *)src, (void *)dst);
+    }
+  }
 
   // D3D12MTL_TRACE_PS also logs uploads into 960-texel-wide BGRA textures (video frames): the first
   // bytes of the source rows, to tell a decoder's real pixel layout.

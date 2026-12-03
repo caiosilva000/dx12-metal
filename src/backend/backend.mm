@@ -201,9 +201,36 @@ bool sync_all();
 std::atomic<uint32_t> g_pass_end_by[64];
 // D3D12MTL_SKIP=<name>|<name>... (debugging): draws and dispatches of pipelines whose names contain
 // one of them are skipped, to find which one keeps the GPU busy until a timeout.
+// D3D12MTL_SKIP_FILE=<file>: the same list read live from a file (re-read every 0.5 s; missing = none).
 bool skipped(const Pipeline *p) {
-  static const char *env = getenv("D3D12MTL_SKIP");
-  if (!env || !p) return false;
+  static const char *env0 = getenv("D3D12MTL_SKIP");
+  static const char *file = getenv("D3D12MTL_SKIP_FILE");
+  if ((!env0 && !file) || !p) return false;
+  std::string live;
+  if (file) {
+    static std::mutex m;
+    static std::string &cur = *new std::string;
+    static double next = 0;
+    std::lock_guard<std::mutex> g(m);
+    double now = CACurrentMediaTime();
+    if (now >= next) {
+      next = now + 0.5;
+      std::string v;
+      if (FILE *f = fopen(file, "r")) {
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        v.assign(buf, n);
+        while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
+      }
+      if (v != cur) BLOG("skip list: \"%s\"", v.c_str());
+      cur = v;
+    }
+    live = cur;
+  }
+  if (env0) live = live.empty() ? std::string(env0) : std::string(env0) + "|" + live;
+  if (live.empty()) return false;
+  const char *env = live.c_str();
   for (const char *q = env; *q;) {
     const char *e = strchr(q, '|');
     std::string tok(q, e ? (size_t)(e - q) : strlen(q));

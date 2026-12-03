@@ -64,7 +64,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 32 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 35 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
   2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
@@ -181,6 +181,13 @@ Flags (after `%command%` in Steam Launch Options):
   pass's vertex stage waits on a fence the pass before updates after its own vertex stage, not on all work (~6 passes a frame in E33,
   no measurable fps change, 0 GPU errors).
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
+- Source1 (dual-source) blend factors Metal cannot honour (several targets, or no second PS output): source 1 reads as 1
+  (Source1 → One, OneMinusSource1 → Zero; Cyberpunk's mirror glass `src + dst * SRC1_COLOR` was black with the old
+  Source0 twins). `D3D12MTL_DUAL_SRC1_MISSING=src0` = old behaviour. Test `m4_dualsrc`.
+- D3D12 logic ops (integer targets): the PS's SV_Target stores are rewritten (DXC, `dxil_emulate_logic_ops`) to read
+  the target via MSC framebuffer fetch (SRV in space `kLogicOpSpace`) and store `op(value, target)`. Test `m4_logicop`.
+- Graphics PSO names end in ` h:<FNV-1a of the PS>` (stable across runs): use it with `D3D12MTL_DUMP_MATCH`,
+  `D3D12MTL_SKIP` / live `D3D12MTL_SKIP_FILE=<file>` (skip a shader to see what it draws) and peek filters.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
 - The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
 - Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
@@ -257,8 +264,8 @@ Flags (after `%command%` in Steam Launch Options):
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
-2. Cyberpunk: the bathroom mirror of the first scene shows no reflection (its view renders fine at ~383×273;
-   the main view never composites it; not aliasing, not barriers; see NOTES 2026-12-03); ~140 render passes + ~60 clear-RTV encoders a frame.
+2. Cyberpunk: ~140 render passes + ~60 clear-RTV encoders a frame (the bathroom mirror was fixed on 2026-12-03:
+   dual-source blending with no second output, see Key mechanisms).
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.

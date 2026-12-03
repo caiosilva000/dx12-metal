@@ -213,7 +213,7 @@ Measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)** at `
 |---|---|---|---|---|
 | **Clair Obscur: Expedition 33** (`1903340`) | Unreal Engine 5.4 | Emulated 64-bit Nanite (+ page-request guard), VSM SMRT, `DXM-SR`, `ANR 2x/3x` FG, Direct Display Capture, P-Core QoS | **`35–38 fps`** base (`DXM-SR`) · **`~57 fps`** (`ANR 2x`) · **`77–99 fps`** (`ANR 3x`); heavy Nanite greenhouse `17.5 fps` (vs `13 fps` fallback) | **Playable** |
 | **Lies of P** (`1627720`) | Unreal Engine 4.27 | `SM5` (`dxilconv`), Geometry-Shader → Mesh shadows & fog, `SubsurfaceProfile` skin LUTs, HDR10 PQ → XDR EDR, `DXM-SR` + FG | **`27–31 fps`** base (`+8%` over native FSR 3) · **`48–58 fps`** with Frame Generation | **Playable** |
-| **Cyberpunk 2077** (`1091500`) | REDengine 4 | `WriteBufferImmediate`, pipeline libraries, missing-input zero VB, MSAA resolve, dual-source blend | **`~30 fps`** in the first bar (Low, FSR 2.1 Performance, 1728×1117); **`~56 fps` shown with ANR 2x** through the game's *AMD FSR 3.1 Frame Generation*; MetalFX upscaling behind its *XeSS* setting (our `libxess.dll`) | **Playable** |
+| **Cyberpunk 2077** (`1091500`) | REDengine 4 | `WriteBufferImmediate`, pipeline libraries, missing-input zero VB, MSAA resolve, dual-source blend without a second output (mirror glass), logic ops (XOR via framebuffer fetch) | **`~30 fps`** in the first bar (Low, FSR 2.1 Performance, 1728×1117); **`~56 fps` shown with ANR 2x** through the game's *AMD FSR 3.1 Frame Generation*; MetalFX upscaling behind its *XeSS* setting (our `libxess.dll`) | **Playable** |
 
 <details>
 <summary><b>📸 Visual Comparisons & GPU Frame-Time Breakdown (click to expand)</b></summary>

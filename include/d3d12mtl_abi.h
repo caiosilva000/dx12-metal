@@ -262,7 +262,7 @@ struct d3dmtl_blend_rt {
   uint32_t enable;
   uint32_t src, dst, op;
   uint32_t src_alpha, dst_alpha, op_alpha;
-  uint32_t pad;
+  uint32_t logic_op;              /* 0x100 | D3D12_LOGIC_OP when enabled (not supported by Metal) */
 };
 
 /* One D3D12_INPUT_ELEMENT_DESC, resolved: absolute offset, Metal vertex format. */

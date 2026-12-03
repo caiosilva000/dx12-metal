@@ -279,6 +279,12 @@ bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte align
 bool dxil_uses_typed_buffers(const void *code, size_t size);
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+// D3D12 logic ops on integer render targets (Metal has none): the pixel shader stores op(value, target),
+// the target read through MSC framebuffer fetch (SRVs in register space kLogicOpSpace). `ops`: per render
+// target 0x100 | D3D12_LOGIC_OP, or 0. D3D12MTL_LOGIC_OPS=0 turns it off (needs libdxcompiler.dylib).
+constexpr uint32_t kLogicOpSpace = 0x4C4F50;
+bool logic_op_emulation();
+bool dxil_emulate_logic_ops(const void *code, size_t size, const uint32_t *ops, std::vector<uint8_t> *out, int *replaced, std::string &err);
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);

@@ -36,6 +36,7 @@ namespace d3d12mtl::backend {
 
 namespace {
 
+
 struct GUIDx { uint32_t a; uint16_t b, c; uint8_t d[8]; };
 typedef int32_t (*CreateFn)(const GUIDx &, const GUIDx &, void **);
 
@@ -543,6 +544,196 @@ int rewrite_typed(std::string &ir, std::string &err) {
   return n;
 }
 
+// D3D12 logic ops (integer render targets; Metal has none): every SV_Target store to a render
+// target with a logic op reads the target through Metal Shader Converter's framebuffer fetch (a
+// Texture2D<uint> SRV in register space kLogicOpSpace, register = render target index) and stores
+// op(value, target) instead. SM 6.0-6.5 only (createHandle); i32 stores only.
+constexpr uint32_t kLogicOpSpace = 0x4C4F50; // same value as backend.hpp (not included here)
+thread_local const uint32_t *g_logic_ops; // per render target: 0x100 | D3D12_LOGIC_OP, or 0
+
+std::string logic_expr(std::vector<std::string> &out, const std::string &p, uint32_t op, const std::string &s,
+                       const std::string &d) {
+  auto emit = [&](const std::string &name, const std::string &rhs) { out.push_back("  " + p + name + " = " + rhs); return p + name; };
+  switch (op) {
+  case 0: return "0";
+  case 1: return "-1";
+  case 2: return s;
+  case 3: return emit("n", "xor i32 " + s + ", -1");
+  case 4: return d;
+  case 5: return emit("n", "xor i32 " + d + ", -1");
+  case 6: return emit("o", "and i32 " + s + ", " + d);
+  case 7: return emit("n", "xor i32 " + emit("o", "and i32 " + s + ", " + d) + ", -1");
+  case 8: return emit("o", "or i32 " + s + ", " + d);
+  case 9: return emit("n", "xor i32 " + emit("o", "or i32 " + s + ", " + d) + ", -1");
+  case 10: return emit("o", "xor i32 " + s + ", " + d);
+  case 11: return emit("n", "xor i32 " + emit("o", "xor i32 " + s + ", " + d) + ", -1");
+  case 12: return emit("o", "and i32 " + s + ", " + emit("i", "xor i32 " + d + ", -1"));
+  case 13: return emit("o", "and i32 " + emit("i", "xor i32 " + s + ", -1") + ", " + d);
+  case 14: return emit("o", "or i32 " + s + ", " + emit("i", "xor i32 " + d + ", -1"));
+  default: return emit("o", "or i32 " + emit("i", "xor i32 " + s + ", -1") + ", " + d);
+  }
+}
+
+int rewrite_logic(std::string &ir, std::string &err) {
+  const uint32_t *ops = g_logic_ops;
+  if (!ops) return 0;
+  std::vector<std::string> lines = split_lines(ir);
+  std::smatch m;
+  // Shader model: createHandle only before 6.6.
+  for (const std::string &l : lines)
+    if (std::regex_search(l, m, std::regex(R"(^!\d+ = !\{!"ps", i32 6, i32 (\d+)\})")) && std::stoi(m[1]) >= 6) {
+      err = "logic ops: SM 6.6+ pixel shaders are not rewritten";
+      return -1;
+    }
+  std::unordered_map<std::string, size_t> node;
+  int max_node = -1;
+  for (size_t i = 0; i < lines.size(); i++)
+    if (lines[i].size() > 1 && lines[i][0] == '!' && isdigit((unsigned char)lines[i][1])) {
+      node[lines[i].substr(0, lines[i].find(' '))] = i;
+      max_node = std::max(max_node, std::stoi(lines[i].substr(1)));
+    }
+  // Output signature: SV_Target elements (only outputs carry that semantic) -> render target.
+  std::map<int, int> sig_rt; // output signature id -> render target index
+  static const std::regex sig_re(R"(^!\d+ = !\{i32 (\d+), !"SV_Target", i8 (\d+), i8 16, (!\d+),)");
+  for (const std::string &l : lines)
+    if (std::regex_search(l, m, sig_re)) {
+      int ct = std::stoi(m[2]);
+      if (ct != 4 && ct != 5) continue; // i32 / u32 only (D3D12 logic ops need UINT formats)
+      auto it = node.find(m[3]);
+      std::smatch im;
+      if (it == node.end() || !std::regex_search(lines[it->second], im, std::regex(R"(\{i32 (\d+))"))) continue;
+      int rt = std::stoi(im[1]);
+      if (rt >= 0 && rt < 8 && (ops[rt] & 0x100) && (ops[rt] & 0xff) != 2) sig_rt[std::stoi(m[1])] = rt;
+    }
+  if (sig_rt.empty()) return 0;
+  // Resource records: one framebuffer-fetch SRV per render target used.
+  std::string res_line_name; // "!N" of the !{SRVs, UAVs, CBVs, samplers} node, or empty
+  for (const std::string &l : lines)
+    if (l.rfind("!dx.resources = !{", 0) == 0 && std::regex_search(l, m, std::regex(R"(\{(!\d+)\})"))) res_line_name = m[1];
+  int srv_count = 0;
+  std::string srv_list; // "!N" of the SRV list, or empty
+  if (!res_line_name.empty()) {
+    auto it = node.find(res_line_name);
+    if (it == node.end()) { err = "logic ops: no resources node"; return -1; }
+    if (std::regex_search(lines[it->second], m, std::regex(R"(= !\{(!\d+|null),)")) && m[1] != "null") {
+      srv_list = m[1];
+      auto jt = node.find(srv_list);
+      if (jt == node.end()) { err = "logic ops: no SRV list"; return -1; }
+      const std::string &sl = lines[jt->second];
+      for (size_t k = sl.find('{'); (k = sl.find('!', k + 1)) != std::string::npos;) srv_count++;
+    }
+  }
+  const std::string tex_type = "%\"class.Texture2D<unsigned int>\"";
+  std::map<int, int> rt_range; // render target -> SRV range id
+  std::vector<std::string> new_nodes;
+  std::string new_recs;
+  int next = max_node + 1;
+  const std::string extra = "!" + std::to_string(next++);
+  new_nodes.push_back(extra + " = !{i32 0, i32 5}");
+  for (auto &[sig, rt] : sig_rt) {
+    if (rt_range.count(rt)) continue;
+    int id = srv_count + (int)rt_range.size();
+    rt_range[rt] = id;
+    std::string rec = "!" + std::to_string(next++);
+    new_nodes.push_back(rec + " = !{i32 " + std::to_string(id) + ", " + tex_type + "* undef, !\"\", i32 " +
+                        std::to_string(kLogicOpSpace) + ", i32 " + std::to_string(rt) + ", i32 1, i32 2, i32 0, " + extra + "}");
+    new_recs += (new_recs.empty() ? "" : ", ") + rec;
+  }
+  std::string entry_res; // what the entry point's resource slot must become (when none existed)
+  // Metadata: append the records to the SRV list, or make the list / the resources node.
+  if (!srv_list.empty()) {
+    std::string &sl = lines[node[srv_list]];
+    sl.insert(sl.rfind('}'), ", " + new_recs);
+  } else {
+    std::string list = "!" + std::to_string(next++);
+    new_nodes.push_back(list + " = !{" + new_recs + "}");
+    if (!res_line_name.empty()) {
+      std::string &rl = lines[node[res_line_name]];
+      size_t b = rl.find("!{null");
+      if (b == std::string::npos) { err = "logic ops: unexpected resources node"; return -1; }
+      rl.replace(b, 6, "!{" + list);
+    } else {
+      std::string res = "!" + std::to_string(next++);
+      new_nodes.push_back(res + " = !{" + list + ", null, null, null}");
+      res_line_name = res;
+      entry_res = res;
+    }
+  }
+  bool have_res_line = false;
+  for (std::string &l : lines) {
+    if (l.rfind("!dx.resources = ", 0) == 0) have_res_line = true;
+    if (!entry_res.empty() && l.rfind("!dx.entryPoints = !{", 0) == 0 && std::regex_search(l, m, std::regex(R"(\{(!\d+)\})"))) {
+      std::string &e = lines[node[m[1]]];
+      std::smatch em;
+      // !{fn, !"name", signatures, resources, properties}
+      if (std::regex_search(e, em, std::regex(R"(^(!\d+ = !\{[^,]+, ![^,]+, (?:!\d+|null), )null)"))) e.replace(0, em.length(0), em[1].str() + entry_res);
+      else { err = "logic ops: unexpected entry point: " + e.substr(0, 120); return -1; }
+    }
+  }
+  std::vector<std::string> out;
+  out.reserve(lines.size() + 64);
+  static const std::regex store_re(R"(^(\s*)call void @dx\.op\.storeOutput\.i32\(i32 5, i32 (\d+), i32 (\S+), i8 (\d+), i32 ([^)]+)\))");
+  int n = 0;
+  for (std::string l : lines) {
+    if (std::regex_search(l, m, store_re)) {
+      auto it = sig_rt.find(std::stoi(m[2]));
+      if (it != sig_rt.end()) {
+        int rt = it->second, col = std::stoi(m[4]);
+        std::string p = "%lop" + std::to_string(n);
+        out.push_back("  " + p + "h = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 " + std::to_string(rt_range[rt]) +
+                      ", i32 " + std::to_string(rt) + ", i1 false)");
+        out.push_back("  " + p + "r = call %dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32 66, %dx.types.Handle " + p +
+                      "h, i32 0, i32 0, i32 0, i32 undef, i32 undef, i32 undef, i32 undef)");
+        out.push_back("  " + p + "d = extractvalue %dx.types.ResRet.i32 " + p + "r, " + std::to_string(col));
+        std::string v = logic_expr(out, p, ops[rt] & 0xff, m[5].str(), p + "d");
+        out.push_back(m[1].str() + "call void @dx.op.storeOutput.i32(i32 5, i32 " + m[2].str() + ", i32 " + m[3].str() + ", i8 " +
+                      m[4].str() + ", i32 " + v + ")");
+        n++;
+        continue;
+      }
+    }
+    out.push_back(l);
+  }
+  if (!n) return 0;
+  std::string text;
+  for (const std::string &l : out) text += l + "\n";
+  if (!have_res_line) {
+    size_t at = text.find("!dx.entryPoints = ");
+    if (at == std::string::npos) { err = "logic ops: no entry points"; return -1; }
+    text.insert(at, "!dx.resources = !{" + res_line_name + "}\n");
+  }
+  for (const std::string &nn : new_nodes) text += nn + "\n";
+  // Types and declarations.
+  auto add_type = [&](const std::string &decl, const std::string &name) {
+    if (text.find(name + " = type") != std::string::npos) return true;
+    size_t at = text.find("\n%");
+    if (at == std::string::npos) at = text.find("\ndefine ");
+    if (at == std::string::npos) return false;
+    text.insert(at + 1, decl + "\n");
+    return true;
+  };
+  if (!add_type("%dx.types.Handle = type { i8* }", "%dx.types.Handle") ||
+      !add_type("%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }", "%dx.types.ResRet.i32") ||
+      !add_type(tex_type + " = type { i32, %\"class.Texture2D<unsigned int>::mips_type\" }", tex_type) ||
+      !add_type("%\"class.Texture2D<unsigned int>::mips_type\" = type { i32 }", "%\"class.Texture2D<unsigned int>::mips_type\"")) {
+    err = "logic ops: no place for types";
+    return -1;
+  }
+  std::string decls;
+  if (text.find("@dx.op.createHandle(i32, i8, i32, i32, i1)") == std::string::npos)
+    decls += "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1) #97\n";
+  if (text.find("@dx.op.textureLoad.i32(i32, %dx.types.Handle") == std::string::npos)
+    decls += "declare %dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) #97\n";
+  if (!decls.empty()) {
+    size_t at = text.find("\nattributes ");
+    if (at == std::string::npos) at = text.find("\n!");
+    if (at == std::string::npos) { err = "logic ops: no place for declarations"; return -1; }
+    text.insert(at + 1, decls + "attributes #97 = { nounwind readonly }\n");
+  }
+  ir.swap(text);
+  return n;
+}
+
 } // namespace
 
 // True when the container's feature flags (SFI0) ask for 64-bit atomics on typed resources,
@@ -574,6 +765,18 @@ bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t
 
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
   return transform(code, size, out, replaced, err, rewrite_typed, "D3D12MTL_DUMP_TBO_IR");
+}
+
+bool dxil_emulate_logic_ops(const void *code, size_t size, const uint32_t *ops, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  g_logic_ops = ops;
+  bool ok = transform(code, size, out, replaced, err, rewrite_logic, "D3D12MTL_DUMP_LOP_IR");
+  g_logic_ops = nullptr;
+  return ok;
+}
+
+bool logic_op_emulation() {
+  static const bool on = !(getenv("D3D12MTL_LOGIC_OPS") && *getenv("D3D12MTL_LOGIC_OPS") == '0') && dxc().library;
+  return on;
 }
 
 // D3D12MTL_TYPED_OFFSET=0 turns the fix off; it also needs libdxcompiler.dylib (without it the

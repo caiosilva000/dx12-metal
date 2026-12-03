@@ -87,6 +87,7 @@ struct Msc {
   MSC_FN(IRShaderReflectionReleaseGeometryInfo)
   MSC_FN(IRShaderReflectionCopyFragmentInfo)
   MSC_FN(IRShaderReflectionReleaseFragmentInfo)
+  MSC_FN(IRCompilerSetFramebufferFetchResourceSpace) // optional (logic-op emulation)
 #undef MSC_FN
   bool ok = false;
   std::string error;
@@ -126,6 +127,8 @@ Msc &msc() {
     MSC_LOAD(IRShaderReflectionReleaseGeometryInfo) MSC_LOAD(IRShaderReflectionCopyFragmentInfo)
     MSC_LOAD(IRShaderReflectionReleaseFragmentInfo)
 #undef MSC_LOAD
+    m.IRCompilerSetFramebufferFetchResourceSpace =
+        reinterpret_cast<decltype(m.IRCompilerSetFramebufferFetchResourceSpace)>(dlsym(lib, "IRCompilerSetFramebufferFetchResourceSpace"));
     if (!all) {
       m.error = "Metal Shader Converter at " + std::string(path) + " lacks symbols:" + m.error;
       BERR("%s", m.error.c_str());
@@ -597,7 +600,8 @@ std::unordered_map<std::string, MemLib> &mem_lib_cache() {
 
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
-             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr, bool *discards = nullptr) {
+             std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr, bool *discards = nullptr,
+             const uint32_t *logic_ops = nullptr) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
@@ -620,6 +624,12 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += a64_tag;
   if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
   if (discards) head += "fsinfo 1|";
+  // D3D12 logic ops (pixel shaders of PSOs that use them): rewritten to framebuffer fetch.
+  std::string lop_tag;
+  if (logic_ops && logic_op_emulation())
+    for (int i = 0; i < D3DMTL_MAX_RTS; i++)
+      if (logic_ops[i]) lop_tag += std::to_string(i) + ":" + std::to_string(logic_ops[i] & 0xff) + " ";
+  if (!lop_tag.empty()) head += "lop 1 " + lop_tag + "|";
   const std::string key = cache_key(head, dxil, size);
   const std::string mem_key = std::to_string((uintptr_t)(__bridge void *)d->mtl) + ":" + key;
   {
@@ -696,6 +706,21 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       if (logged++ < 10) BLOG("typed buffer offsets: %d accesses rewritten in a %zu-byte shader", replaced, size);
       dxil = tbo.data();
       size = tbo.size();
+    }
+  }
+  // Logic ops: op(value, target) in the shader, the target read through framebuffer fetch.
+  std::vector<uint8_t> lop;
+  if (!lop_tag.empty()) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_emulate_logic_ops(dxil, size, logic_ops, &lop, &replaced, why)) {
+      BERR("logic-op emulation: %s", why.c_str());
+    } else if (replaced) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BLOG("logic-op emulation: %d target stores rewritten (%s)", replaced, lop_tag.c_str());
+      dxil = lop.data();
+      size = lop.size();
+      if (m.IRCompilerSetFramebufferFetchResourceSpace) m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
     }
   }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
@@ -930,7 +955,19 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   P->id = ++pso_counter;
   P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
-  if (psName) snprintf(a->error, sizeof(a->error), "%s #%u", psName.UTF8String, P->id); // on success: the PS entry name
+  std::string lop; // "+logic<op>": a logic-op PSO, findable by peek/trace filters
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
+    if (a->blend[i].logic_op) { lop = "+logic" + std::to_string(a->blend[i].logic_op & 0xff); break; }
+  P->name += lop;
+  if (a->ps) { // " h:<FNV-1a of the PS container>": stable across runs (PSO ids are not); D3D12MTL_DUMP_MATCH / peek filters
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t i = 0; i < a->ps_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->ps)[i]) * 1099511628211ull;
+    char hs[24];
+    snprintf(hs, sizeof(hs), " h:%016llx", (unsigned long long)h);
+    P->name += hs;
+  }
+  if (!lop.empty()) BLOG("graphics PSO #%u (%s) uses a logic op", P->id, P->name.c_str());
+  if (psName) snprintf(a->error, sizeof(a->error), "%s%s #%u", psName.UTF8String, lop.c_str(), P->id); // on success: the PS entry name
   if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2) && a->ps) {
     uint64_t h = 1469598103934665603ull;
     for (uint64_t i = 0; i < a->ps_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->ps)[i]) * 1099511628211ull;
@@ -948,6 +985,12 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
       };
       dump("vs", a->vs, a->vs_size);
       dump("ps", a->ps, a->ps_size);
+      for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+        const d3dmtl_blend_rt &b = a->blend[i];
+        BERR("dump: PSO #%u RT %u format %u mask %#x blend %u src %u dst %u op %u / alpha src %u dst %u op %u logic %#x a2c %u samples %u",
+             P->id, i, a->rt_format[i], a->rt_write_mask[i], b.enable, b.src, b.dst, b.op, b.src_alpha, b.dst_alpha, b.op_alpha,
+             b.logic_op, a->alpha_to_coverage, a->sample_count);
+      }
       if (a->gs) dump("gs", a->gs, a->gs_size);
     }
   }
@@ -1063,28 +1106,35 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
 } // namespace
 
 
-// Metal takes dual-source blend factors only with a single colour attachment and aborts the
-// process otherwise (D3D12 leaves the result undefined; Cyberpunk 2077 has such pipelines with
-// several render targets). Then every attachment gets the Source0 twins.
-static MTLBlendFactor single_source(MTLBlendFactor f) {
+// Source1 blend factors Metal cannot honour: several colour attachments (Metal aborts; D3D12 leaves
+// it undefined) or a pixel shader with no second output (Metal refuses the pipeline). Cyberpunk
+// 2077's mirror glass is both (three targets, src + dst * SRC1_COLOR, SV_Target1 declared but never
+// written): D3D12 hardware leaves the reflection behind it visible, so missing source 1 reads as 1
+// (Source1 -> One, OneMinusSource1 -> Zero). The Source0 twins used before multiplied the reflection
+// by the dark glass colour: black mirrors. D3D12MTL_DUAL_SRC1_MISSING=src0 brings the twins back.
+static MTLBlendFactor fallback_source1(MTLBlendFactor f) {
+  static const bool src0 = getenv("D3D12MTL_DUAL_SRC1_MISSING") && !strcmp(getenv("D3D12MTL_DUAL_SRC1_MISSING"), "src0");
   switch (f) {
-  case MTLBlendFactorSource1Color: return MTLBlendFactorSourceColor;
-  case MTLBlendFactorOneMinusSource1Color: return MTLBlendFactorOneMinusSourceColor;
-  case MTLBlendFactorSource1Alpha: return MTLBlendFactorSourceAlpha;
-  case MTLBlendFactorOneMinusSource1Alpha: return MTLBlendFactorOneMinusSourceAlpha;
+  case MTLBlendFactorSource1Color: return src0 ? MTLBlendFactorSourceColor : MTLBlendFactorOne;
+  case MTLBlendFactorOneMinusSource1Color: return src0 ? MTLBlendFactorOneMinusSourceColor : MTLBlendFactorZero;
+  case MTLBlendFactorSource1Alpha: return src0 ? MTLBlendFactorSourceAlpha : MTLBlendFactorOne;
+  case MTLBlendFactorOneMinusSource1Alpha: return src0 ? MTLBlendFactorOneMinusSourceAlpha : MTLBlendFactorZero;
   default: return f;
+  }
+}
+template <class Desc> static void fallback_source1_all(Desc *pd, NSUInteger first) {
+  for (NSUInteger i = first; i < 8; i++) {
+    MTL4RenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
+    ca.sourceRGBBlendFactor = fallback_source1(ca.sourceRGBBlendFactor);
+    ca.destinationRGBBlendFactor = fallback_source1(ca.destinationRGBBlendFactor);
+    ca.sourceAlphaBlendFactor = fallback_source1(ca.sourceAlphaBlendFactor);
+    ca.destinationAlphaBlendFactor = fallback_source1(ca.destinationAlphaBlendFactor);
   }
 }
 template <class Desc> static void dual_source_single_target(Desc *pd) {
   int targets = 0;
   for (NSUInteger i = 0; i < 8; i++) targets += pd.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid;
-  for (NSUInteger i = targets > 1 ? 0 : 1; i < 8; i++) {
-    MTL4RenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[i];
-    ca.sourceRGBBlendFactor = single_source(ca.sourceRGBBlendFactor);
-    ca.destinationRGBBlendFactor = single_source(ca.destinationRGBBlendFactor);
-    ca.sourceAlphaBlendFactor = single_source(ca.sourceAlphaBlendFactor);
-    ca.destinationAlphaBlendFactor = single_source(ca.destinationAlphaBlendFactor);
-  }
+  fallback_source1_all(pd, targets > 1 ? 0 : 1);
 }
 
 // Sample counts the GPU lacks (8 on Apple7) become the largest it has, for render targets and
@@ -1154,8 +1204,11 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     return D3DMTL_E_INVALIDARG;
   }
   bool ps_discards = true;
+  uint32_t logic_ops[D3DMTL_MAX_RTS] = {};
+  bool any_lop = false;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) any_lop |= (logic_ops[i] = a->blend[i].logic_op) != 0;
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
-                        nullptr, &ps_discards)) {
+                        nullptr, &ps_discards, any_lop ? logic_ops : nullptr)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -1303,28 +1356,12 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
   }
   // Dual-source blend factors with a pixel shader that writes no second output: D3D12 accepts
-  // the pipeline (the factor is undefined), Metal refuses it, and UE treats that as fatal (it
-  // happens with virtual shadow maps off). The Source1 factors become their Source0 twins.
+  // the pipeline (UE with virtual shadow maps off, Cyberpunk's mirror glass), Metal refuses it.
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "required for blending")) {
-    auto single = [](MTLBlendFactor f) {
-      switch (f) {
-      case MTLBlendFactorSource1Color: return MTLBlendFactorSourceColor;
-      case MTLBlendFactorOneMinusSource1Color: return MTLBlendFactorOneMinusSourceColor;
-      case MTLBlendFactorSource1Alpha: return MTLBlendFactorSourceAlpha;
-      case MTLBlendFactorOneMinusSource1Alpha: return MTLBlendFactorOneMinusSourceAlpha;
-      default: return f;
-      }
-    };
-    for (NSUInteger i = 0; i < 8; i++) {
-      MTL4RenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
-      ca.sourceRGBBlendFactor = single(ca.sourceRGBBlendFactor);
-      ca.destinationRGBBlendFactor = single(ca.destinationRGBBlendFactor);
-      ca.sourceAlphaBlendFactor = single(ca.sourceAlphaBlendFactor);
-      ca.destinationAlphaBlendFactor = single(ca.destinationAlphaBlendFactor);
-    }
+    fallback_source1_all(rpd, 0);
     nserr = nil;
     pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&nserr]; });
-    if (pso) BLOG("graphics pipeline: dual-source blend factors without a second output, using source 0");
+    if (pso) BLOG("graphics pipeline: dual-source blend factors without a second output (source 1 read as 1)");
   }
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;

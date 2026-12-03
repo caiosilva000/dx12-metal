@@ -75,6 +75,7 @@ int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
     o[0] = (v & 1023) / 1023.0f; o[1] = ((v >> 10) & 1023) / 1023.0f; o[2] = ((v >> 20) & 1023) / 1023.0f; return 3;
   }
   case MTLPixelFormatR8Unorm: o[0] = p[0] / 255.0f; return 1;
+  case MTLPixelFormatR8Uint: o[0] = (float)p[0]; return 1;
   case MTLPixelFormatRG8Unorm: o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; return 2;
   case MTLPixelFormatR32Uint: { uint32_t v; memcpy(&v, p, 4); o[0] = (float)v; return 1; }
   default: return 0;
@@ -107,7 +108,7 @@ uint32_t peek_bpp(MTLPixelFormat f) {
   switch (f) {
   case MTLPixelFormatRGBA32Float: return 16;
   case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: return 8;
-  case MTLPixelFormatR8Unorm: return 1;
+  case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Uint: return 1;
   case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: return 2;
   case MTLPixelFormatRG16Float: case MTLPixelFormatR32Float: case MTLPixelFormatRG11B10Float:
   case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm:

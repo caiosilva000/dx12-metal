@@ -3589,3 +3589,25 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   black there. Not the cause: placed-resource aliasing (`D3D12MTL_HEAP_ALIAS=1`: still black), missing barriers
   (`D3D12MTL_SYNC_ALL=1`: still black, 0 GPU errors). Next: find the main-view draw that samples the mirror view
   (PSO ids change between runs; needs a stable shader hash in peek names) and check its shader translation.
+- **Cyberpunk mirror fixed (2026-12-03): dual-source blending with no second output.** The reflection was there all
+  along; the mirror's glass/dirt layer drawn over it (PS `h:62fdf17aff901ffa`, found by skipping each main-view
+  pixel shader in turn with the new live `D3D12MTL_SKIP_FILE` and measuring the mirror area) blends
+  `src + dst * SRC1_COLOR` (alpha: `ONE / INV_SRC_ALPHA`) with three render targets (RT1 null) and a pixel shader
+  that declares SV_Target1 but never writes it. Metal cannot do dual-source blending with several attachments, nor
+  with a function lacking the second output ("required for blending"); our fallback replaced the Source1 factors by
+  their Source0 twins, so the reflection was multiplied by the dark glass colour. Missing source 1 now reads as 1
+  (Source1 → One, OneMinusSource1 → Zero, `fallback_source1` in `shader.mm`; `D3D12MTL_DUAL_SRC1_MISSING=src0`
+  restores the twins). 88 Cyberpunk pipelines take this path. `m4_dualsrc` tests it (0.75 grey; the twins give 0.375).
+- **D3D12 logic ops emulated (same hunt, not the mirror's cause):** Cyberpunk XORs a flat uint into an R8_UINT mask
+  (`LogicOp XOR`, write mask R) in both the mirror view and the main view; Metal has no logic ops and wrote the value
+  as is. The pixel shader's SV_Target stores (i32/u32 elements, SM 6.0–6.5) are now rewritten through DXC
+  (`dxil_emulate_logic_ops`, `dxil_patch.cpp`): the target is read with a `Texture2D<uint>` SRV in register space
+  `kLogicOpSpace` that MSC turns into framebuffer fetch (`IRCompilerSetFramebufferFetchResourceSpace`), and
+  `op(value, target)` is stored (all 16 D3D12 ops). `m4_logicop`: two overlapping rectangles XOR 4 and 6 → 4, 2, 6
+  (was 4, 6, 6). `D3D12MTL_LOGIC_OPS=0` turns it off; the shader cache key carries the ops.
+- New debug tools from this hunt: graphics PSO names end in ` h:<FNV-1a of the PS>` (stable across runs, unlike
+  `#ids`; usable in `D3D12MTL_DUMP_MATCH`, `D3D12MTL_SKIP`, peek filters); `D3D12MTL_SKIP_FILE=<file>` (the skip list
+  read live); `D3D12MTL_DUMP_DIR` also logs each dumped PSO's blend state; `D3D12MTL_TRACE_TEX_N` (descriptors scanned
+  per table) and `D3D12MTL_TRACE_TEX_ARM=<Windows path>` (scan only while the file exists; deep scans run at 0.2 fps);
+  `D3D12MTL_TRACE_TEX` also logs texture copies; peek reads R8_UINT targets. A deep descriptor scan is useless on
+  Cyberpunk: its bindless tables hold every texture, so presence in a table says nothing about use.

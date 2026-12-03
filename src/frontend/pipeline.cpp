@@ -378,9 +378,12 @@ HRESULT PipelineState::init() {
   a.alpha_to_coverage = d.BlendState.AlphaToCoverageEnable;
   for (UINT i = 0; i < a.num_rts; i++) {
     const auto &b = d.BlendState.RenderTarget[d.BlendState.IndependentBlendEnable ? i : 0];
-    if (b.LogicOpEnable) D3D12MTL_ERR("PSO: logic ops are not supported on Metal; RT %u blends normally", i);
+    if (b.LogicOpEnable)
+      D3D12MTL_LOG("PSO: logic op %u on RT %u (format %u, write mask %#x, blend %d): emulated in the pixel shader (framebuffer fetch)",
+                   (unsigned)b.LogicOp, i, d.RTVFormats[i], b.RenderTargetWriteMask, (int)b.BlendEnable);
     a.blend[i] = {(uint32_t)b.BlendEnable, (uint32_t)b.SrcBlend, (uint32_t)b.DestBlend, (uint32_t)b.BlendOp,
-                  (uint32_t)b.SrcBlendAlpha, (uint32_t)b.DestBlendAlpha, (uint32_t)b.BlendOpAlpha, 0};
+                  (uint32_t)b.SrcBlendAlpha, (uint32_t)b.DestBlendAlpha, (uint32_t)b.BlendOpAlpha,
+                  b.LogicOpEnable ? 0x100u | (uint32_t)b.LogicOp : 0u};
   }
   // Input layout: resolve APPEND_ALIGNED offsets per slot, map formats, lower-case semantics
   // (MSC's reflection names vertex inputs "position0", "texcoord3", ...).
