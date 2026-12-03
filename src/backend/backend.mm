@@ -1891,7 +1891,12 @@ private:
     if (reactive && (reactive.textureType != MTLTextureType2D || reactive.width != color.width ||
                      reactive.height != color.height || !(reactive.usage & MTLTextureUsageShaderRead)))
       reactive = nil;
-    const bool auto_exposure = (c->flags & D3DMTL_MFX_AUTO_EXPOSURE) || !exposure || exposure.pixelFormat != MTLPixelFormatR16Float;
+    const bool exposure_ok = exposure && exposure.pixelFormat == MTLPixelFormatR16Float;
+    if (!exposure_ok) exposure = nil;
+    // MetalFX auto exposure (D3D12MTL_MFX_AE=1, live) blacks out whole frames now and then: E33's paused parry
+    // tutorial, ~1 frame in 3. Off by default: exposure 1 without a texture, as FSR's own auto exposure gives.
+    const bool auto_exposure = live_value("D3D12MTL_MFX_AE", 0.0) > 0.0 &&
+                               ((c->flags & D3DMTL_MFX_AUTO_EXPOSURE) || !exposure_ok);
     // Scalers are kept per configuration (formats, sizes).
     struct Key {
       MTLPixelFormat cf, df, mf, rf, of;

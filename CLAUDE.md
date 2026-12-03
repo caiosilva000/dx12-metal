@@ -84,7 +84,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## Defaults (Steam tool, as of 2026-12-02)
 On by default:
-- **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1` (0 = v4 only), `D3D12MTL_MFX_CRISP=0.5`).
+- **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1` (0 = v4 only), `D3D12MTL_MFX_CRISP=0.5`, `D3D12MTL_MFX_AE=0`: MetalFX auto exposure off, it blacked out frames in E33).
   **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
   `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and `r.Tonemapper.Sharpen=0` (v4 already restores detail; 0.5 without DXM-SR).
 - **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable `2x ↔ 3x`)**: whenever

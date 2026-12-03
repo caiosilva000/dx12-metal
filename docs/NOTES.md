@@ -2926,3 +2926,10 @@ Steam checks. `run.sh -a APPID` starts the program behind `steam.exe`.
 - **Metal HUD on the Linux engine:** `-dxm-hud` sets `MTL_HUD_ENABLED=1` for `wsd` only (it owns the CAMetalLayer); our
   custom HUD lines are not there (the backend runs in the game's process). The Mac Steam overlay is not injected
   (run.sh drops `DYLD_INSERT_LIBRARIES`).
+
+## 2026-12-03: E33 flicker in the parry tutorial = MetalFX auto exposure
+In the paused "Counter" tutorial, about 1 real frame in 3 was black under the UI (FG on or off). Peek: the scene
+colour going into MetalFX was steady (mean ~0.21) while the MetalFX output (RGBA16F 1728x1120) was exactly (0,0,0,1)
+in the bad frames. E33's FFX context asks for auto exposure (flags 0x39, no exposure texture), which we passed on as
+`autoExposureEnabled`. Live A/B (`D3D12MTL_MFX_AE`, 15 shots each, twice): on 5-6 of 15 frames black, off 0 of 15.
+MetalFX auto exposure is now off by default (exposure 1 without a texture); `D3D12MTL_MFX_AE=1` brings it back.
