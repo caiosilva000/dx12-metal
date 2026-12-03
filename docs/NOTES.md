@@ -3611,3 +3611,7 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   per table) and `D3D12MTL_TRACE_TEX_ARM=<Windows path>` (scan only while the file exists; deep scans run at 0.2 fps);
   `D3D12MTL_TRACE_TEX` also logs texture copies; peek reads R8_UINT targets. A deep descriptor scan is useless on
   Cyberpunk: its bindless tables hold every texture, so presence in a table says nothing about use.
+- **E33 not slowed by the Cyberpunk work (2026-12-03):** greenhouse save, standing, 3 × 30 s windows each, same
+  settings: build `a894b7d` (before Cyberpunk) 33.5 / 33.5 / 33.3 fps, current build 33.7 / 33.6 / 33.5 fps (same within
+  noise). The queue lock from the peek fix polled every 200 µs when contended; it is now a `std::timed_mutex` (waiters
+  wake at once, the holder is still logged after 3 s).
