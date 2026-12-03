@@ -2995,4 +2995,9 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   pieces) and survives lighting (`PS_Composite`); `PS_SceneComposite` (g_InScatterTex + g_SceneDepth, analytic height
   fog beyond the volume's range) turns the whole distance into a flat grey. Main depth: R32G8X24 viewed as R32_FLOAT
   (Metal Depth32Float_Stencil8). Next: the castle pixels' depth and that pass's analytic-fog inputs.
+- Peek copies depth SRVs too (the depth plane, as R32Float) and writes one-channel float copies raw
+  (`f<frame>_<seq>_<w>x<h>_<bytes per row>.f32`). The Chapel's depth buffer has the whole castle (towers, walls,
+  crenellations, ~1.2e-4 reversed-Z) plus the floating flat boxes (~2.3e-4, nearer); `PS_SceneComposite`'s output is
+  the same still and while turning (faint castle under fog). So the castle is drawn with depth; what remains is fog
+  strength at ~1 km and the flat boxes (opaque material h:30b30a5827f7d1a6, no alpha test).
 

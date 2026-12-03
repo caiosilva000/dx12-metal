@@ -213,6 +213,13 @@ void peek_present() {
                 }
               fclose(f);
             }
+            // one-channel float data (depth, R32Float) also raw, for exact values: <w> x <h> floats, rows of bpr bytes
+            if (e.fmt == MTLPixelFormatR32Float)
+              if (FILE *f = fopen((std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + "_" +
+                                   std::to_string(e.w) + "x" + std::to_string(e.h) + "_" + std::to_string(e.bpr) + ".f32").c_str(), "wb")) {
+                fwrite(base, 1, (size_t)e.bpr * e.h, f);
+                fclose(f);
+              }
           }
           e.q->device->remove(e.buf);
         }

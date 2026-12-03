@@ -2263,7 +2263,9 @@ private:
       compute();
       gfx_.rts_dirty = true;
     }
-    uint32_t bpp = peek_bpp(t.pixelFormat);
+    // depth: the depth plane only, read as R32Float
+    const bool is_depth = t.pixelFormat == MTLPixelFormatDepth32Float || t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    uint32_t bpp = is_depth ? 4 : peek_bpp(t.pixelFormat);
     if (!bpp || t.sampleCount > 1) return;
     bool vol = t.textureType == MTLTextureType3D; // its middle depth plane
     uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> c->level), fh = std::max<uint32_t>(1, (uint32_t)t.height >> c->level);
@@ -2279,11 +2281,12 @@ private:
     const NSUInteger z = vol ? std::min<NSUInteger>(depth - 1, (NSUInteger)(depth * std::clamp(live_value("D3D12MTL_PEEK_Z", 0.5), 0.0, 1.0))) : 0;
     [compute_ copyFromTexture:t sourceSlice:c->slice sourceLevel:c->level sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, z)
                    sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr
-     destinationBytesPerImage:(NSUInteger)bpr * h];
+     destinationBytesPerImage:(NSUInteger)bpr * h
+                      options:t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
     [compute_ barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     std::string names = std::string(peek_after_draw_ ? "DRAW" : "CS") + " [tex " + std::to_string((uint64_t)c->texture % 100000) + " L" +
                         std::to_string(c->level) + (vol ? " z" + std::to_string(z) + "/" + std::to_string(depth) : std::string()) + "] " + who;
-    peek_push(queue_, queue_->submits + 1, b, t.pixelFormat, w, h, bpr, fw, fh, std::move(names));
+    peek_push(queue_, queue_->submits + 1, b, is_depth ? MTLPixelFormatR32Float : t.pixelFormat, w, h, bpr, fw, fh, std::move(names));
   }
 
   bool peek_after_draw_ = false; // the last draw/dispatch was a draw (peek records follow it)
