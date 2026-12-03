@@ -244,10 +244,11 @@ Flags (after `%command%` in Steam Launch Options):
    FILL_U64 (atomic64 emulation clears) 0.6 ms in 12.
    (Now GPU-bound at ~96 %.) History: GPU idle ~13 ms/frame in E33 (before the +29 %): the game's CPU work between its ~18 fence waits a frame, plus our encoding at
    ExecuteCommandLists (6.9 ms/frame on its submit thread). Fence wake-ups are fast (~0.1 ms, measured, not worth
-   more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
+   more). Chunked commits at encoder boundaries (once +2.3 %) are off since 2026-12-03 (cost Cyberpunk 20 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
-2. Cyberpunk: CPU-bound on our replay (~27 ms of CPU a frame under the queue lock, 26 fps, GPU ~70 %); ~140 render passes + ~60 clear-RTV encoders a frame (the bathroom mirror was fixed on 2026-12-03:
+2. Cyberpunk: was CPU-bound on our replay (33 ms a frame); most of it was chunked commits at every encoder boundary,
+   now off by default (`D3D12MTL_CHUNK_US`, 24 → 30.7 fps, GPU-bound since, 0.5 ms idle a frame); ~140 render passes + ~60 clear-RTV encoders a frame (the bathroom mirror was fixed on 2026-12-03:
    dual-source blending with no second output, see Key mechanisms).
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.

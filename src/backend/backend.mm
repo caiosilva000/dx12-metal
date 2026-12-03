@@ -3173,9 +3173,10 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     // frame, ~0.4 ms idle after each while the next was being encoded). After every chunk_us of
     // encoding, at an encoder boundary, the command buffer so far is committed; queue barriers order
     // the chunks like encoders of one buffer. Their allocators are kept until this submit's timeline
-    // value. Default 0 (every encoder boundary): E33 13.30 vs 13.00 fps off (A/B twice), GPU idle
-    // 14.6 -> 13.6 ms a frame; 100 and 500 us gained less. D3D12MTL_CHUNK_US=-1 turns it off.
-    const double chunk_us = live_value_impl("D3D12MTL_CHUNK_US", 0.0);
+    // value. Off by default since 2026-12-03 (D3D12MTL_CHUNK_US=N, live, turns it on): a commit costs CPU, and at
+    // every encoder boundary (0) Cyberpunk's replay took 33 ms a frame instead of 6.6 (24 vs 30.7 fps); E33 now
+    // gains nothing from it (0: 30.2, 1000: 30.3, off: 30.6 fps). It once gave E33 13.30 vs 13.00 fps.
+    const double chunk_us = live_value_impl("D3D12MTL_CHUNK_US", -1.0);
     if (chunk_us >= 0) {
       r.chunk_us = chunk_us;
       r.chunk_t0 = CACurrentMediaTime();

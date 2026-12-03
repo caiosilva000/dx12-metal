@@ -2942,3 +2942,13 @@ MetalFX auto exposure is now off by default (exposure 1 without a texture); `D3D
 - Pads were seen when obelisk-input ran by hand but not from Steam: Steam passes `SDL_GAMECONTROLLER_IGNORE_DEVICES`
   (its own and the physical pads, behind a virtual pad macOS does not have here). run.sh clears Steam's SDL hints for
   obelisk-input; the DualSense Edge (054c:0df2) is then added and the game's winebus connects.
+
+## 2026-12-03: Cyberpunk +27 %: chunked commits off
+Cyberpunk (Streetkid save, Low + XeSS→MetalFX) ran 22-24 fps with 33 ms of CPU a frame in submits. The ~10 submitting
+threads never waited for the queue lock (0.0 ms per 1000 submits), so parallel submits would not help. Per-op timing in
+the replay accounted for ~18 ms; the rest was the chunked commits (`D3D12MTL_CHUNK_US=0`: a commit at every encoder
+boundary, ~186 a frame, ~22 500 per 5 s). Live A/B: off **30.7 fps** (6.6 ms CPU in submits, GPU idle 0.5 ms a
+frame: GPU-bound now) vs 24.1 / 23.5 with them; 1000 and 3000 us gave the same as off. E33 greenhouse (QM 2, 25 s
+windows, twice): off 30.6, 1000 us 30.3, 0 30.2. Chunks are now off by default (`D3D12MTL_CHUNK_US=N` turns them on).
+A non-indexed draw costs ~52 us on Cyberpunk's replay thread: almost all are the first draw of a pass (pass begin and
+the previous encoder's end). Grouping pending colour clears into multi-attachment passes gave nothing (dropped).
