@@ -26,6 +26,9 @@
 #include <mach/task_policy.h>
 #include <mach/thread_policy.h>
 #include <atomic>
+#include <dlfcn.h>
+#include <signal.h>
+#include <sys/ucontext.h>
 
 using namespace d3d12mtl::backend;
 #include "metalfx_cnn.inc"
@@ -2278,7 +2281,8 @@ private:
     bool render = kind_ == Kind::Render;
     const Pipeline *pp = peek_after_draw_ ? gfx_.pso : cmp_.pso;
     std::string who = pp ? "#" + std::to_string(pp->id) + " " + pp->name : std::string();
-    if (!peek_wanted(who)) return;
+    id<MTLTexture> t = borrow<id<MTLTexture>>(c->texture);
+    if (!peek_wanted(who, std::max<uint32_t>(1, (uint32_t)t.width >> c->level))) return;
     if (render) { // a copy cannot run inside a render pass: end it (the next draw starts another)
       end_encoder();
       pending_after_ |= MTLStageAll;
@@ -2287,7 +2291,6 @@ private:
       compute();
       gfx_.rts_dirty = true;
     }
-    id<MTLTexture> t = borrow<id<MTLTexture>>(c->texture);
     uint32_t bpp = peek_bpp(t.pixelFormat);
     if (!bpp || t.sampleCount > 1) return;
     bool vol = t.textureType == MTLTextureType3D; // its middle depth plane
@@ -2336,8 +2339,67 @@ private:
 
 // ---- calls ----
 
+// D3D12MTL_FAULT_LOG=1 (debugging): logs a SIGSEGV/SIGBUS/SIGTRAP/SIGILL raised inside d3d12.so (offset and return
+// addresses) before Wine's handler runs. Wine turns a fault inside a unix call into an error returned
+// to the PE side, so a fault while holding a queue lock left the lock held and the game stalled
+// with no trace (Cyberpunk 2077 with D3D12MTL_PEEK_DIR).
+struct sigaction g_old_sig[32];
+void fault_log_handler(int sig, siginfo_t *si, void *uc) {
+  static std::atomic<int> logged{0};
+  const uint64_t pc = (uint64_t)((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
+  const uint64_t lr = (uint64_t)((ucontext_t *)uc)->uc_mcontext->__ss.__lr;
+  Dl_info me = {};
+  dladdr((void *)&fault_log_handler, &me);
+  // Ours when the fault or any caller on the frame chain is in d3d12.so.
+  uint64_t ras[32];
+  int nra = 0;
+  ras[nra++] = pc;
+  ras[nra++] = lr;
+  const uint64_t *fp = (const uint64_t *)((ucontext_t *)uc)->uc_mcontext->__ss.__fp;
+  const uint64_t st_hi = (uint64_t)pthread_get_stackaddr_np(pthread_self());
+  const uint64_t st_lo = st_hi - pthread_get_stacksize_np(pthread_self());
+  for (int i = 0; i < 28 && ((uint64_t)fp & 7) == 0 && (uint64_t)fp >= st_lo && (uint64_t)fp + 16 <= st_hi; i++) {
+    ras[nra++] = fp[1];
+    fp = (const uint64_t *)fp[0];
+  }
+  bool ours = false;
+  for (int i = 0; i < nra; i++) {
+    Dl_info r = {};
+    ours |= dladdr((void *)ras[i], &r) && r.dli_fbase == me.dli_fbase;
+  }
+  if (ours && logged++ < 4) {
+    char line[384];
+    for (int i = 0; i < nra; i++) {
+      Dl_info r = {};
+      dladdr((void *)ras[i], &r);
+      const char *mod = r.dli_fname ? strrchr(r.dli_fname, '/') : nullptr;
+      int n = snprintf(line, sizeof(line), i ? "d3d12mtl[backend]:   %s %s+%#llx (%s)\n" : "d3d12mtl[backend]: FAULT signal %d at %s+%#llx (%s), address %p\n",
+                       i ? (i == 1 ? "lr" : "from") : "", mod ? mod + 1 : "?", (unsigned long long)(ras[i] - (uint64_t)r.dli_fbase),
+                       r.dli_sname ? r.dli_sname : "?", si->si_addr);
+      if (!i) n = snprintf(line, sizeof(line), "d3d12mtl[backend]: FAULT signal %d at %s+%#llx (%s), address %p\n", sig,
+                           mod ? mod + 1 : "?", (unsigned long long)(ras[i] - (uint64_t)r.dli_fbase), r.dli_sname ? r.dli_sname : "?", si->si_addr);
+      write(2, line, n);
+    }
+  }
+  struct sigaction &old = g_old_sig[sig & 31];
+  if (old.sa_flags & SA_SIGINFO) old.sa_sigaction(sig, si, uc);
+  else if (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) old.sa_handler(sig);
+}
+void install_fault_log() {
+  static bool done = false;
+  if (done || !getenv("D3D12MTL_FAULT_LOG")) return;
+  done = true;
+  struct sigaction sa = {};
+  sa.sa_sigaction = fault_log_handler;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&sa.sa_mask);
+  for (int sig : {SIGSEGV, SIGBUS, SIGTRAP, SIGILL}) sigaction(sig, &sa, &g_old_sig[sig]);
+  BLOG("fault log installed");
+}
+
 uint32_t device_create(d3dmtl_device_create *a) {
   if (a->abi_version != D3DMTL_ABI_VERSION) return D3DMTL_E_INVALIDARG;
+  install_fault_log();
   if (a->exe_base) g_exe_base = a->exe_base;
   id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
   if (!mtl) return D3DMTL_E_FAIL;
@@ -3198,7 +3260,7 @@ static void sweep_game_threads_to_pcores() {
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
   promote_critical_game_thread("submit");
   Queue *q = que(a->queue);
-  std::lock_guard<std::mutex> g(q->lock);
+  std::lock_guard<QueueMutex> g(q->lock);
   struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
   t_encode_start = timer.t0;
   trace::poll();
@@ -3320,7 +3382,7 @@ void dump_sync(uint64_t event) {
 
 uint32_t queue_signal(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
-  std::lock_guard<std::mutex> g(q->lock);
+  std::lock_guard<QueueMutex> g(q->lock);
   note_sync(q, a->event, a->value, false);
   if (profile_on()) wake_prof::note_signal(a->event, a->value, q);
   trace::add("Q %.6f %p %llx %llu %llu", CACurrentMediaTime(), (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
@@ -3366,7 +3428,7 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
 
 uint32_t queue_wait(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
-  std::lock_guard<std::mutex> g(q->lock);
+  std::lock_guard<QueueMutex> g(q->lock);
   note_sync(q, a->event, a->value, true);
   id<MTLSharedEvent> ev = borrow<id<MTLSharedEvent>>(a->event);
   // A GPU wait for a value nothing has signalled yet: if the signal comes late (from the CPU after
@@ -3933,3 +3995,40 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     }
   }
 }
+
+// QueueMutex: after 3 s of waiting, logs who holds the lock (once per holder).
+void d3d12mtl::backend::QueueMutex::lock() {
+  void *pc = __builtin_return_address(0);
+  if (!m.try_lock()) {
+    const double t0 = CACurrentMediaTime();
+    bool told = false;
+    while (!m.try_lock()) {
+      if (!told && CACurrentMediaTime() - t0 > 3) {
+        told = true;
+        Dl_info me = {}, at = {};
+        dladdr(pc, &me);
+        dladdr(owner_pc.load(), &at);
+        BERR("queue lock %p held for %.1f s by thread %llu from d3d12.so+%#llx (%s); waiter from d3d12.so+%#llx", (void *)this,
+             CACurrentMediaTime() - since.load(), (unsigned long long)owner.load(),
+             (unsigned long long)((uint64_t)owner_pc.load() - (uint64_t)me.dli_fbase), at.dli_sname ? at.dli_sname : "?",
+             (unsigned long long)((uint64_t)pc - (uint64_t)me.dli_fbase));
+      }
+      usleep(200);
+    }
+  }
+  uint64_t t;
+  pthread_threadid_np(nullptr, &t);
+  owner = t;
+  owner_pc = pc;
+  since = CACurrentMediaTime();
+}
+bool d3d12mtl::backend::QueueMutex::try_lock() {
+  if (!m.try_lock()) return false;
+  uint64_t t;
+  pthread_threadid_np(nullptr, &t);
+  owner = t;
+  owner_pc = __builtin_return_address(0);
+  since = CACurrentMediaTime();
+  return true;
+}
+

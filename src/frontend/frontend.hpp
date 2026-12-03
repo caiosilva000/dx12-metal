@@ -82,6 +82,7 @@ void dbg_note_uav(uint64_t id, DbgUav u);
 void dbg_note_srv(uint64_t id, DbgUav u);
 bool dbg_srv(uint64_t id, DbgUav *out);
 bool dbg_uav(uint64_t id, DbgUav *out);
+void dbg_forget_texture(d3dmtl_handle h);
 
 // D3D12MTL_TRACE_PS=<substring of a pixel shader's entry name>: draws with a matching pipeline log
 // their root constant buffers and sampler tables (debugging a game's rendering).

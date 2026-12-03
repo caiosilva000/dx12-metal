@@ -224,6 +224,10 @@ Resource::~Resource() {
                  desc_.Height, desc_.Format, (unsigned long long)resource_id_, views_.size());
   static const bool log_maps = getenv_any("D3D12MTL_LOG_MAPS") != nullptr;
   if (log_maps && cpu_ && is_buffer()) D3D12MTL_ERR("unmap %p", (void *)cpu_);
+  if (!is_buffer() && peek_enabled()) {
+    dbg_forget_texture(handle_);
+    for (auto &v : views_) dbg_forget_texture(v.handle);
+  }
   for (auto &v : views_) {
     d3dmtl_handle_arg r = {v.handle};
     backend_call(D3DMTL_CALL_OBJECT_RELEASE, &r);

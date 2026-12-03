@@ -83,7 +83,8 @@ int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
 
 } // namespace
 
-// D3D12MTL_PEEK_ONLY=<name>: only passes and dispatches whose pipeline names contain it.
+// D3D12MTL_PEEK_ONLY=<name>: only passes and dispatches whose pipeline names contain it ('|' separates
+// alternatives; '@full': at least 1400 wide; '@w=LO-HI': LO..HI wide). The trigger file's contents override it.
 bool peek_wanted(const std::string &names, uint32_t width) {
   static const char *env = getenv("D3D12MTL_PEEK_ONLY");
   const char *only = !peek_filter.empty() ? peek_filter.c_str() : env;
@@ -91,7 +92,11 @@ bool peek_wanted(const std::string &names, uint32_t width) {
   for (const char *p = only; *p;) {
     const char *e = strchr(p, '|');
     std::string tok(p, e ? (size_t)(e - p) : strlen(p));
-    if (tok == "@full" ? width >= 1400 : (!tok.empty() && names.find(tok) != std::string::npos)) return true;
+    unsigned lo = 0, hi = 0;
+    if (sscanf(tok.c_str(), "@w=%u-%u", &lo, &hi) == 2) { // passes lo..hi wide (0: unknown, kept)
+      if (!width || (width >= lo && width <= hi)) return true;
+    } else if (tok == "@full" ? width >= 1400 : (!tok.empty() && names.find(tok) != std::string::npos))
+      return true;
     if (!e) break;
     p = e + 1;
   }

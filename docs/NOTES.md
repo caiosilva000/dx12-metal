@@ -3574,3 +3574,18 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   peek the scene (now safe) to see whether these passes render anything.
 - Automated runs stop working when the Mac locks its screen (`loginwindow` frontmost): the game is never active and
   presents are skipped by the Cmd+Tab guard (no fps lines).
+- **Peek hang, real cause (2026-12-03):** with `D3D12MTL_PEEK_DIR` the game froze, then its watchdog broke into the
+  debugger. `D3D12MTL_FAULT_LOG=1` (new: logs SIGSEGV/SIGBUS/SIGTRAP/SIGILL with d3d12.so on the stack) showed
+  `objc_retain` faulting in `peek_uav`: the frontend's peek tables (`dbg_srvs` / `dbg_uavs`, view id → texture
+  handle) kept handles of destroyed textures, and reused view ids pointed peek at freed objects. Wine turns a fault
+  inside a unix call into an error returned to the PE side, so `queue_submit` returned **holding the queue lock**
+  and the next signal waited forever (no crash, no trace). Fixed: `dbg_forget_texture` at resource destruction.
+  The queue lock is now a `QueueMutex` that logs its holder (thread, call site) after 3 s of waiting
+  ("queue lock ... held for 3.0 s by thread ... from d3d12.so+0x...") — that line is what found it.
+  Peek also takes `@w=LO-HI` in the trigger file / `D3D12MTL_PEEK_ONLY` (passes LO..HI wide).
+- **Cyberpunk mirror (still open):** the mirror's own view renders correctly: a ~383×273 (393×273 in another run)
+  scene view with G-buffer, lighting and post, whose final HDR target shows V (thumbnails in the peek runs). The
+  main view never shows it: the mirror area of the main HDR target is dark, and a later full-screen-ish pass draws
+  black there. Not the cause: placed-resource aliasing (`D3D12MTL_HEAP_ALIAS=1`: still black), missing barriers
+  (`D3D12MTL_SYNC_ALL=1`: still black, 0 GPU errors). Next: find the main-view draw that samples the mirror view
+  (PSO ids change between runs; needs a stable shader hash in peek names) and check its shader translation.

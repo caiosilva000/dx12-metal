@@ -671,7 +671,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       [A->pq_ev waitUntilSignaledValue:need_ev timeoutMS:300];
   }
 
-  std::unique_lock<std::mutex> g(q->lock);
+  std::unique_lock<QueueMutex> g(q->lock);
   const unsigned slot = A->next_slot;
   A->next_slot = (slot + 1) & 3u;
   if (A->slot_done[slot] && q->timeline.signaledValue < A->slot_done[slot])
@@ -1120,7 +1120,7 @@ static bool unused_metalfx_fg_tail(SwapChain *S, Queue *q, id<MTLTexture> src, c
   static const bool own_queue = getenv("D3D12MTL_FG_QUEUE") && atoi(getenv("D3D12MTL_FG_QUEUE")) != 0;
   if (own_queue) return fg_present_queued(S, q, src, f);
 
-  std::lock_guard<std::mutex> g(q->lock);
+  std::lock_guard<QueueMutex> g(q->lock);
   auto copy_to_prev = [&](id<MTL4CommandBuffer> cb) {
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1317,7 +1317,7 @@ static bool fg_present_queued(SwapChain *S, Queue *q, id<MTLTexture> src, const 
   d->commit_residency();
   uint64_t copied;
   {
-    std::lock_guard<std::mutex> g(q->lock);
+    std::lock_guard<QueueMutex> g(q->lock);
     id<MTL4CommandAllocator> alloc = q->acquire_allocator();
     id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
     [cb beginCommandBufferWithAllocator:alloc];

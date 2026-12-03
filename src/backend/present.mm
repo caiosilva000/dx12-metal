@@ -634,7 +634,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     return D3DMTL_OK; // D3D12 presents still succeed when nothing is visible
   }
 
-  std::lock_guard<std::mutex> g(q->lock);
+  std::lock_guard<QueueMutex> g(q->lock);
   q->device->commit_residency();
   const bool own_pq = live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0;
   if (S->pq && S->pq_forced.load()) { // the watchdog released a stuck present queue: start a new one

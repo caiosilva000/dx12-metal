@@ -32,6 +32,17 @@ inline void release(d3dmtl_handle h) { if (h) (void)(__bridge_transfer id)(void 
 // CPU time counters for the fps log (backend.mm, cpu_stats).
 extern std::atomic<uint64_t> g_residency_us, g_residency_commits, g_throttle_us, g_replay_us, g_commit_us;
 struct Queue;
+
+// A queue's lock that remembers its holder (thread and caller), so a stall can say who holds it.
+struct QueueMutex {
+  std::mutex m;
+  std::atomic<uint64_t> owner{0};
+  std::atomic<void *> owner_pc{nullptr};
+  std::atomic<double> since{0};
+  void lock();
+  bool try_lock();
+  void unlock() { owner = 0; owner_pc = nullptr; m.unlock(); }
+};
 struct Device {
   id<MTLDevice> mtl;
   id<MTL4Compiler> compiler;
@@ -129,7 +140,7 @@ struct Queue {
   // serves every draw (verified by tests/m1_triangle: two draws, two root constant values).
   id<MTL4ArgumentTable> args;
   id<MTLFence> late_fence; // D3D12MTL_LATE_VERTEX: updated after a render pass's vertex stage
-  std::mutex lock;
+  QueueMutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
   id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, write_immediate;
   id<MTL4ArgumentTable> aux_args;

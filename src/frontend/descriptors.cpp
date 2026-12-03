@@ -442,6 +442,13 @@ bool dbg_srv(uint64_t id, DbgUav *out) {
   *out = it->second;
   return true;
 }
+// A destroyed texture's views must not be peeked later (its handle is freed; view ids are reused).
+void dbg_forget_texture(d3dmtl_handle h) {
+  std::lock_guard<std::mutex> g(dbg_lock);
+  for (auto *m : {&dbg_srvs, &dbg_uavs})
+    for (auto it = m->begin(); it != m->end();)
+      it = it->second.texture == h ? m->erase(it) : std::next(it);
+}
 void dbg_note_uav(uint64_t id, DbgUav u) {
   std::lock_guard<std::mutex> g(dbg_lock);
   dbg_uavs[id] = u;

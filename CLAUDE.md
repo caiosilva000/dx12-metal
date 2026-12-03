@@ -257,7 +257,8 @@ Flags (after `%command%` in Steam Launch Options):
    more). Commits are chunked at encoder boundaries (+2.3 %). Next: encode at Close() on the game's recording
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
-2. Cyberpunk: the bathroom mirror of the first scene shows no reflection; ~140 render passes + ~60 clear-RTV encoders a frame.
+2. Cyberpunk: the bathroom mirror of the first scene shows no reflection (its view renders fine at ~383×273;
+   the main view never composites it; not aliasing, not barriers; see NOTES 2026-12-03); ~140 render passes + ~60 clear-RTV encoders a frame.
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
