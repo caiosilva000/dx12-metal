@@ -362,6 +362,16 @@ case $verb in
                     mv -f "$ffx.orig" "$ffx"
                 fi
             done
+            # XeSS (libxess.dll) the same way: MetalFX behind the game's XeSS setting. Cyberpunk 2077 offers only
+            # FSR 2.1 (compiled into the game) and XeSS upscaling; Intel's XeSS runs its DP4a path, far too slow on M1.
+            xess="$(dirname "$game_exe")/libxess.dll"
+            xours="$R/runtime-d3d12mtl/lib/wine/xess_metalfx/libxess.dll"
+            if [ "${D3D12METAL_METALFX:-1}" = 1 ] && [ -f "$xess" ] && [ -f "$xours" ]; then
+                LC_ALL=C grep -q -a "xess-metalfx" "$xess" || cp -p "$xess" "$xess.orig"
+                cmp -s "$xours" "$xess" || cp "$xours" "$xess"
+            elif [ -f "$xess.orig" ]; then
+                mv -f "$xess.orig" "$xess"
+            fi
         fi
         # A reported GPU vendor is part of Unreal's hardware profile name (Expedition 33:
         # UserConfigHardwareProfile=UnknownARMCPU6569930 + the vendor ID in decimal). A new name makes

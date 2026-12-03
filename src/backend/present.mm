@@ -444,6 +444,34 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   return D3DMTL_OK;
 }
 
+// D3D12MTL_CAPTURE_DIR: see present (the trigger is checked at every present, frame generation or not).
+static void capture_tick(SwapChain *S) {
+  if (const char *cdir = getenv("D3D12MTL_CAPTURE_DIR")) {
+    static int state = 0; // 0 idle, 1 capturing
+    MTLCaptureManager *cm = [MTLCaptureManager sharedCaptureManager];
+    std::string trig = std::string(cdir) + "/capture";
+    if (state == 1) {
+      [cm stopCapture];
+      state = 0;
+      BLOG("capture stopped at present %llu", (unsigned long long)S->presents);
+    } else if (access(trig.c_str(), F_OK) == 0) {
+      unlink(trig.c_str());
+      MTLCaptureDescriptor *cd = [MTLCaptureDescriptor new];
+      cd.captureObject = S->device->mtl;
+      cd.destination = MTLCaptureDestinationGPUTraceDocument;
+      std::string out = std::string(cdir) + "/frame" + std::to_string(S->presents) + ".gputrace";
+      cd.outputURL = [NSURL fileURLWithPath:@(out.c_str())];
+      NSError *err = nil;
+      if ([cm startCaptureWithDescriptor:cd error:&err]) {
+        state = 1;
+        BLOG("capture started: %s", out.c_str());
+      } else {
+        BERR("capture failed: %s", err.localizedDescription.UTF8String);
+      }
+    }
+  }
+}
+
 uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
   fg_queue_idle(S);
@@ -592,6 +620,8 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   S->layer.displaySyncEnabled = pacing_display_sync(a->sync_interval);
 
   // ANR 2x / 3x frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
+  capture_tick(S); // (before frame generation, which returns early)
+  peek_present();  // (also before the queue lock: it waits for the GPU)
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
   fg_queue_idle(S); // frame generation presents first, in order
@@ -747,34 +777,9 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
                      full_shot ? 1 : 4);
     S->device->remove(shot);
   }
-  peek_present();
   // D3D12MTL_CAPTURE_DIR=<dir> (debugging, needs MTL_CAPTURE_ENABLED=1): touch <dir>/capture
   // while the game runs; the GPU work of the next frame (present to present) is written to
   // <dir>/frame<N>.gputrace, for gpudebug / Xcode.
-  if (const char *cdir = getenv("D3D12MTL_CAPTURE_DIR")) {
-    static int state = 0; // 0 idle, 1 capturing
-    MTLCaptureManager *cm = [MTLCaptureManager sharedCaptureManager];
-    std::string trig = std::string(cdir) + "/capture";
-    if (state == 1) {
-      [cm stopCapture];
-      state = 0;
-      BLOG("capture stopped at present %llu", (unsigned long long)S->presents);
-    } else if (access(trig.c_str(), F_OK) == 0) {
-      unlink(trig.c_str());
-      MTLCaptureDescriptor *cd = [MTLCaptureDescriptor new];
-      cd.captureObject = S->device->mtl;
-      cd.destination = MTLCaptureDestinationGPUTraceDocument;
-      std::string out = std::string(cdir) + "/frame" + std::to_string(S->presents) + ".gputrace";
-      cd.outputURL = [NSURL fileURLWithPath:@(out.c_str())];
-      NSError *err = nil;
-      if ([cm startCaptureWithDescriptor:cd error:&err]) {
-        state = 1;
-        BLOG("capture started: %s", out.c_str());
-      } else {
-        BERR("capture failed: %s", err.localizedDescription.UTF8String);
-      }
-    }
-  }
   {
     // Frame rate every 5 s (always logged with D3D12MTL_LOG): presents per second, worst frame.
     double now = CACurrentMediaTime();

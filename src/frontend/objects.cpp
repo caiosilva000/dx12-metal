@@ -139,8 +139,9 @@ HRESULT Resource::init() {
   placed_ = a.placed != 0;
   resource_id_ = a.resource_id;
   buffer_va_ = a.buffer_va;
-  static const bool log_tex = getenv_any("D3D12MTL_LOG_TEXTURES") != nullptr;
-  if (log_tex && desc_.Width >= 1024)
+  // D3D12MTL_LOG_TEXTURES=1, or =N: textures at least N wide (default 1024)
+  static const uint64_t log_tex = getenv_any("D3D12MTL_LOG_TEXTURES") ? std::max(1024 * (atoi(getenv_any("D3D12MTL_LOG_TEXTURES")) <= 1), atoi(getenv_any("D3D12MTL_LOG_TEXTURES"))) : 0;
+  if (log_tex && desc_.Width >= log_tex && desc_.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
     D3D12MTL_ERR("texture %p created: %llux%u fmt %u, flags %#x, id %#llx, placed %d, handle %#llx", (void *)this,
                  (unsigned long long)desc_.Width, desc_.Height, desc_.Format, desc_.Flags, (unsigned long long)resource_id_,
                  (int)placed_, (unsigned long long)handle_);
@@ -217,8 +218,8 @@ bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t
 Resource::~Resource() {
   if (is_buffer()) dbg_unregister_memory(gpu_va_);
   // D3D12MTL_LOG_TEXTURES=1 (debugging): creation and destruction of full-screen-sized textures.
-  static const bool log_tex = getenv_any("D3D12MTL_LOG_TEXTURES") != nullptr;
-  if (log_tex && !is_buffer() && desc_.Width >= 1024)
+  static const uint64_t log_tex = getenv_any("D3D12MTL_LOG_TEXTURES") ? std::max(1024 * (atoi(getenv_any("D3D12MTL_LOG_TEXTURES")) <= 1), atoi(getenv_any("D3D12MTL_LOG_TEXTURES"))) : 0;
+  if (log_tex && !is_buffer() && desc_.Width >= log_tex)
     D3D12MTL_ERR("texture %p destroyed: %llux%u fmt %u, id %#llx, %zu views", (void *)this, (unsigned long long)desc_.Width,
                  desc_.Height, desc_.Format, (unsigned long long)resource_id_, views_.size());
   static const bool log_maps = getenv_any("D3D12MTL_LOG_MAPS") != nullptr;

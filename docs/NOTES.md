@@ -3553,3 +3553,24 @@ The Steam tool now logs an ERROR line and shows an alert when Protium.app is mis
   apart from a slight double image of the quest text. The Steam tool now finds the game exe for non-Unreal games
   (largest .exe next to the FFX DLLs: `bin/x64/Cyberpunk2077.exe`) for mouselook and the DLL swap; the AMD vendor ID
   stays Unreal-only (Cyberpunk ships `amd_ags_x64.dll` and offers FSR FG on any vendor).
+- **XeSS → MetalFX (`src/xess_metalfx`, 2026-12-03):** Cyberpunk has no FSR 3.1 *upscaling* (FSR 2.1 is compiled into
+  the exe; FSR 3.1 is frame generation only; reports for patch 2.3 say the same), so the FFX DLL never upscales there.
+  It imports 9 functions from `libxess.dll` (CreateContext, Init, Execute, GetInputResolution, GetVersion,
+  IsOptimalDriver, SetVelocityScale, SetContextParameterF, DestroyContext). Our `libxess.dll` records the same
+  d3d12mtl MetalFX command as the FFX DLL (MetalFX + DXM-SR); the Steam tool swaps it in (original kept as `.orig`).
+  Cyberpunk inits with flags 0x1e (inverted depth, exposure texture, responsive mask, NDC velocity) and velocity
+  scale (2, −2); NDC → pixels is ×(w/2, −h/2). XeSS Balanced = 864×559 → 1728×1117 (same input as FSR 2.1
+  Performance). Still frames sharp and clean; while turning fast, characters just uncovered show blocky patches
+  for a frame (MetalFX history rejection). With ANR 2x: 56.9 fps shown (28.4 rendered), as with FSR 2.1.
+  `xessSetContextParameterF` gets odd parameter ids (values 0.4, 380, 0.88): ignored.
+- Debug tools: `D3D12MTL_CAPTURE_DIR` and `D3D12MTL_PEEK_DIR` now run before the frame-generation branch of present
+  (they never triggered with FG on). Peek no longer waits for passes of unsubmitted work while holding the queue
+  lock (that was the hang), and reads back on its own thread (a long present stall made Cyberpunk break into its
+  debugger, `int 3` in its watchdog); `D3D12MTL_PEEK_MINW` sets the thumbnail width threshold (full-size below 640).
+  `D3D12MTL_LOG_TEXTURES=N` logs textures at least N wide. A full Metal capture (3 GB) of the mirror scene also
+  tripped that watchdog.
+- Mirror (open): new textures appear with the bathroom scene: 604×391 R11G11B10 (RT) and a 302×195 set (R8_UINT,
+  R16_FLOAT RTs, R32_FLOAT and R16G16_FLOAT UAVs), ≈0.35/0.7 of the render size — likely the mirror's view. Next:
+  peek the scene (now safe) to see whether these passes render anything.
+- Automated runs stop working when the Mac locks its screen (`loginwindow` frontmost): the game is never active and
+  presents are skipped by the Cmd+Tab guard (no fps lines).

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unistd.h>
+#include <thread>
 #include <vector>
 
 namespace d3d12mtl::backend {
@@ -127,68 +128,92 @@ void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt
 void peek_present() {
   const char *dir = peek_dir();
   if (!dir) return;
-  if (peek_active.exchange(false)) {
+  // A peeked frame is finished once every pass in it was submitted (a pass recorded for a later submit, e.g. on
+  // another queue, must not be waited for here: the present holds its queue's lock, and waiting 10 s per such
+  // pass hung Cyberpunk 2077). Up to 120 presents later; passes still unsubmitted then are dropped.
+  static bool finishing = false;
+  static int tries = 0;
+  if (peek_active.exchange(false)) { finishing = true; tries = 0; }
+  if (finishing) {
+    bool ready = true;
+    {
+      std::lock_guard<std::mutex> g(peek_lock);
+      for (const PeekEntry &e : peek_entries)
+        if (e.done_at > __atomic_load_n(&e.q->submits, __ATOMIC_RELAXED)) { ready = false; break; }
+    }
+    if (!ready && ++tries < 120) return;
+    finishing = false;
     std::vector<PeekEntry> list;
     { std::lock_guard<std::mutex> g(peek_lock); list.swap(peek_entries); peek_bytes = 0; }
-    static int frame = 0;
-    frame++;
-    std::string logpath = std::string(dir) + "/peek" + std::to_string(frame) + ".txt";
-    FILE *log = fopen(logpath.c_str(), "w");
-    for (PeekEntry &e : list) {
-      [e.q->timeline waitUntilSignaledValue:e.done_at timeoutMS:10000];
-      const uint8_t *base = (const uint8_t *)e.buf.contents;
-      if (e.fmt == MTLPixelFormatInvalid) {
-        const uint64_t *u = (const uint64_t *)base;
-        const float *f = (const float *)base;
-        if (log)
-          fprintf(log, "%4u %s: tables %#llx %#llx ids %#llx %#llx | t0 %gx%g centre %g %g %g quarter %g %g %g | u0 %gx%g centre %g %g %g\n",
-                  e.seq, e.names.c_str(), (unsigned long long)u[0], (unsigned long long)u[1], (unsigned long long)u[2],
-                  (unsigned long long)u[3], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19], f[20]);
-        e.q->device->remove(e.buf);
-        continue;
-      }
-      uint32_t bpp = peek_bpp(e.fmt);
-      double sum[4] = {0, 0, 0, 0}; float mx = -INFINITY; uint64_t nan = 0, inf = 0, n = 0; int ch = 0;
-      for (uint32_t y = 0; y < e.h; y++)
-        for (uint32_t x = 0; x < e.w; x++) {
-          float o[4] = {0, 0, 0, 0};
-          ch = peek_texel(e.fmt, base + (size_t)y * e.bpr + (size_t)x * bpp, o);
-          for (int i = 0; i < ch; i++) {
-            if (std::isnan(o[i])) { nan++; continue; }
-            if (std::isinf(o[i])) { inf++; continue; }
-            sum[i] += o[i]; mx = std::max(mx, o[i]);
+    // Read back on a thread of its own: a long stall in the present tripped Cyberpunk 2077's watchdog (int 3).
+    static int frames = 0;
+    const int frame = ++frames;
+    std::thread([list = std::move(list), dir, frame]() mutable {
+      @autoreleasepool {
+        std::string logpath = std::string(dir) + "/peek" + std::to_string(frame) + ".txt";
+        FILE *log = fopen(logpath.c_str(), "w");
+        for (PeekEntry &e : list) {
+          if (e.done_at > __atomic_load_n(&e.q->submits, __ATOMIC_RELAXED) ||
+              ![e.q->timeline waitUntilSignaledValue:e.done_at timeoutMS:2000]) {
+            e.q->device->remove(e.buf);
+            continue;
           }
-          n++;
-        }
-      if (log)
-        fprintf(log, "%4u fmt %3lu %ux%u (crop %ux%u): nan %llu inf %llu mean %.4g %.4g %.4g %.4g max %.4g | %s\n", e.seq,
-                (unsigned long)e.fmt, e.full_w, e.full_h, e.w, e.h, (unsigned long long)nan, (unsigned long long)inf,
-                n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0, n ? sum[3] / n : 0, mx, e.names.c_str());
-      if (e.full_w >= 640 && ch >= 1) {
-        std::string path = std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + ".ppm";
-        if (FILE *f = fopen(path.c_str(), "wb")) {
-          uint32_t tw = e.w / 4, th = e.h / 4;
-          fprintf(f, "P6\n%u %u\n255\n", tw, th);
-          for (uint32_t y = 0; y < th; y++)
-            for (uint32_t x = 0; x < tw; x++) {
+          const uint8_t *base = (const uint8_t *)e.buf.contents;
+          if (e.fmt == MTLPixelFormatInvalid) {
+            const uint64_t *u = (const uint64_t *)base;
+            const float *f = (const float *)base;
+            if (log)
+              fprintf(log, "%4u %s: tables %#llx %#llx ids %#llx %#llx | t0 %gx%g centre %g %g %g quarter %g %g %g | u0 %gx%g centre %g %g %g\n",
+                      e.seq, e.names.c_str(), (unsigned long long)u[0], (unsigned long long)u[1], (unsigned long long)u[2],
+                      (unsigned long long)u[3], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15], f[16], f[17], f[18], f[19], f[20]);
+            e.q->device->remove(e.buf);
+            continue;
+          }
+          uint32_t bpp = peek_bpp(e.fmt);
+          double sum[4] = {0, 0, 0, 0}; float mx = -INFINITY; uint64_t nan = 0, inf = 0, n = 0; int ch = 0;
+          for (uint32_t y = 0; y < e.h; y++)
+            for (uint32_t x = 0; x < e.w; x++) {
               float o[4] = {0, 0, 0, 0};
-              peek_texel(e.fmt, base + (size_t)(y * 4) * e.bpr + (size_t)(x * 4) * bpp, o);
-              uint8_t px[3];
-              for (int i = 0; i < 3; i++) {
-                float v = ch == 1 ? o[0] : o[i];
-                if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
-                v = v < 0 ? 0 : v / (1 + v) * 2; // compress HDR
-                px[i] = (uint8_t)std::min(255.0f, v * 255);
+              ch = peek_texel(e.fmt, base + (size_t)y * e.bpr + (size_t)x * bpp, o);
+              for (int i = 0; i < ch; i++) {
+                if (std::isnan(o[i])) { nan++; continue; }
+                if (std::isinf(o[i])) { inf++; continue; }
+                sum[i] += o[i]; mx = std::max(mx, o[i]);
               }
-              fwrite(px, 1, 3, f);
+              n++;
             }
-          fclose(f);
+          if (log)
+            fprintf(log, "%4u fmt %3lu %ux%u (crop %ux%u): nan %llu inf %llu mean %.4g %.4g %.4g %.4g max %.4g | %s\n", e.seq,
+                    (unsigned long)e.fmt, e.full_w, e.full_h, e.w, e.h, (unsigned long long)nan, (unsigned long long)inf,
+                    n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0, n ? sum[3] / n : 0, mx, e.names.c_str());
+          static const uint32_t min_w = getenv("D3D12MTL_PEEK_MINW") ? (uint32_t)atoi(getenv("D3D12MTL_PEEK_MINW")) : 640;
+          if (e.full_w >= min_w && ch >= 1) {
+            std::string path = std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + ".ppm";
+            if (FILE *f = fopen(path.c_str(), "wb")) {
+              const uint32_t k = e.full_w < 640 ? 1 : 4, tw = e.w / k, th = e.h / k;
+              fprintf(f, "P6\n%u %u\n255\n", tw, th);
+              for (uint32_t y = 0; y < th; y++)
+                for (uint32_t x = 0; x < tw; x++) {
+                  float o[4] = {0, 0, 0, 0};
+                  peek_texel(e.fmt, base + (size_t)(y * k) * e.bpr + (size_t)(x * k) * bpp, o);
+                  uint8_t px[3];
+                  for (int i = 0; i < 3; i++) {
+                    float v = ch == 1 ? o[0] : o[i];
+                    if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
+                    v = v < 0 ? 0 : v / (1 + v) * 2; // compress HDR
+                    px[i] = (uint8_t)std::min(255.0f, v * 255);
+                  }
+                  fwrite(px, 1, 3, f);
+                }
+              fclose(f);
+            }
+          }
+          e.q->device->remove(e.buf);
         }
+        if (log) fclose(log);
+        BLOG("peek: frame %d logged %zu render passes to %s", frame, list.size(), logpath.c_str());
       }
-      e.q->device->remove(e.buf);
-    }
-    if (log) fclose(log);
-    BLOG("peek: frame %d logged %zu render passes to %s", frame, list.size(), logpath.c_str());
+    }).detach();
   }
   std::string trig = std::string(dir) + "/trigger";
   if (access(trig.c_str(), F_OK) == 0) {

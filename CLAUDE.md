@@ -51,6 +51,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
+- `src/xess_metalfx/xess.cpp`: drop-in `libxess.dll` (Intel XeSS) → the same MetalFX command (Cyberpunk).
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
   command list (UE5's plugin skips FG without one).
@@ -257,8 +258,8 @@ Flags (after `%command%` in Steam Launch Options):
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
 2. Cyberpunk: the bathroom mirror of the first scene shows no reflection; ~140 render passes + ~60 clear-RTV encoders a frame.
-   It offers only FSR 2.1 / XeSS upscaling here (no FSR 3 upscale even as AMD or with AMD's DLLs), so no MetalFX upscale;
-   its "AMD FSR 3.1 Frame Generation" (needs a game restart) runs our ANR FG.
+   It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
+   `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
 3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
