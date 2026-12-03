@@ -4,10 +4,14 @@
 //  1. DrawInstanced: slice 0 red, slice 1 green.
 //  2. DrawIndexedInstanced with other colours (blue, white), a 16-bit index buffer.
 //  3./4. The same through ExecuteIndirect (2 commands, the first empty), colours swapped.
+//  5./6. A point list (no vertex buffer) expanded into quads, 4096 points: DrawInstanced and ExecuteIndirect.
 #include "test_common.hpp"
 #include "gs_gs.h"
 #include "gs_ps.h"
 #include "gs_vs.h"
+#include "gspt_gs.h"
+#include "gspt_ps.h"
+#include "gspt_vs.h"
 
 int main() {
   Gpu g;
@@ -139,6 +143,65 @@ int main() {
   run(true, false, c2, "DrawIndexedInstanced", blue, white);
   run(false, true, c2, "ExecuteIndirect draw", blue, white);
   run(true, true, c1, "ExecuteIndirect indexed draw", red, green);
+
+  // Point list through a geometry shader (Elden Ring's embers): every pixel of a 64x64 target is one point's quad.
+  pd.VS = {gspt_vs, gspt_vs_len};
+  pd.GS = {gspt_gs, gspt_gs_len};
+  pd.PS = {gspt_ps, gspt_ps_len};
+  pd.InputLayout = {};
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+  pd.pRootSignature = root;
+  ID3D12PipelineState *ppso = nullptr;
+  HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&ppso));
+  D3D12_RESOURCE_DESC pt = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  ID3D12Resource *ptex = nullptr;
+  HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &pt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&ptex));
+  g.dev->CreateRenderTargetView(ptex, nullptr, rtv);
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT pf;
+  UINT64 ptotal = 0;
+  g.dev->GetCopyableFootprints(&pt, 0, 1, 0, &pf, nullptr, nullptr, &ptotal);
+  ID3D12Resource *prb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, ptotal, D3D12_RESOURCE_STATE_COPY_DEST);
+  const uint32_t pargs[4] = {4096, 1, 0, 0};
+  HR(args->Map(0, nullptr, &m));
+  memcpy((uint8_t *)m + 96, pargs, sizeof(pargs));
+  args->Unmap(0, nullptr);
+  for (int indirect = 0; indirect < 2; indirect++) {
+    g.begin();
+    const float black[4] = {0, 0, 0, 0};
+    g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
+    g.list->SetPipelineState(ppso);
+    g.list->SetGraphicsRootSignature(root);
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    D3D12_VIEWPORT vp = {0, 0, 64, 64, 0, 1};
+    D3D12_RECT sc = {0, 0, 64, 64};
+    g.list->RSSetViewports(1, &vp);
+    g.list->RSSetScissorRects(1, &sc);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+    if (indirect) g.list->ExecuteIndirect(sig_draw, 1, args, 96, nullptr, 0);
+    else g.list->DrawInstanced(4096, 1, 0, 0);
+    D3D12_RESOURCE_BARRIER b = transition(ptex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION ld = {prb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    ld.PlacedFootprint = pf;
+    D3D12_TEXTURE_COPY_LOCATION ls = {ptex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    g.list->CopyTextureRegion(&ld, 0, 0, 0, &ls, nullptr);
+    b = transition(ptex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    g.list->ResourceBarrier(1, &b);
+    g.submit_and_wait();
+    uint8_t *lm = nullptr;
+    HR(prb->Map(0, nullptr, (void **)&lm));
+    int lit = 0;
+    for (int y = 0; y < 64; y++)
+      for (int x = 0; x < 64; x++) lit += lm[pf.Offset + y * pf.Footprint.RowPitch + x * 4] == 255;
+    CHECK(lit == 4096, "%s of 4096 points through a geometry shader: %d of 4096 pixels drawn",
+          indirect ? "ExecuteIndirect" : "DrawInstanced", lit);
+    prb->Unmap(0, nullptr);
+  }
+  prb->Release();
+  ptex->Release();
+  ppso->Release();
 
   readback->Release();
   args->Release();

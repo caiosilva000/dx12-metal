@@ -3001,3 +3001,17 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   the same still and while turning (faint castle under fog). So the castle is drawn with depth; what remains is fog
   strength at ~1 km and the flat boxes (opaque material h:30b30a5827f7d1a6, no alpha test).
 
+
+### Elden Ring: GPU timeouts from the embers' geometry shader (2026-12-04, fixed)
+- Since `6026dac` (indirect draws through emulated GS/tessellation) every run hit `MTL4CommandQueueErrorTimeout` within a
+  minute of gameplay (8 ms of GPU time: a fault, not a long workload). Bisected to that commit, then to the one pipeline it
+  enables: the embers (`VS_VFX_StandardParticle` + `GS_VFX_StandardParticle`, ExecuteIndirect of ~2,700 points, VS reads
+  `StructuredInstance[SV_VertexID]`). 1 point: no fault; 2,700 (CPU-written args too): fault.
+- Cause, reproduced in `m4_gs` (point list, VS 7 × float4 = 112 bytes, GS 12 outputs, `maxvertexcount(8)`): MSC's
+  `IRRuntimeCalculateDrawInfoForGSEmulation` gives 146 primitives per object threadgroup (16352 / 112), with 7 per mesh
+  threadgroup; the partial last mesh threadgroup loses primitives at the object threadgroup's edges (2 of every 146, at
+  random also elsewhere). The primitives per object threadgroup are now a multiple of the mesh threadgroup's (140): all
+  4096 test points drawn, and 0 GPU errors in 2 min of Elden Ring.
+- Also: GS/tessellation pipelines tell MSC their input topology (`IRCompilerSetInputTopology`, required for points per
+  metal_irconverter.h); clear colours of 16-bit float targets are clamped as D3D rounds them (-FLT_MAX clears to -65504, not
+  -inf), in RTV clears and UAV clear patterns. Traced pipelines (`D3D12MTL_TRACE_PS`) log their indirect draws too.

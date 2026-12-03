@@ -583,6 +583,7 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
     std::lock_guard<std::mutex> g(m);
     if (seen.insert(key).second) D3D12MTL_ERR("EI: %s", key);
   }
+  if (!dispatch && traced_pso_) trace_args(gfx_, "indirect draw", traced_pso_);
   trace_uses(dispatch ? cmp_ : gfx_, dispatch ? "indirect dispatch" : "indirect draw", dispatch ? cur_cs_ : cur_pso_);
 }
 
@@ -994,7 +995,7 @@ uint32_t small_float(float v, int mant, bool sign) {
   if (e == 0xff) out = (0x1f << mant) | (m ? 1 : 0);
   else {
     int ne = (int)e - 127 + 15;
-    if (ne >= 0x1f) out = 0x1f << mant;
+    if (ne >= 0x1f) out = (0x1e << mant) | ((1u << mant) - 1); // toward zero: the largest finite value
     else if (ne <= 0) out = 0;
     else out = ((uint32_t)ne << mant) | (m >> (23 - mant));
   }

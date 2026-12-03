@@ -104,6 +104,13 @@ namespace {
 bool has_depth(MTLPixelFormat f);
 bool has_stencil(MTLPixelFormat f);
 
+// D3D converts clear colours to 16-bit float rounding toward zero: -FLT_MAX becomes -65504, not -inf.
+MTLClearColor clear_color(MTLPixelFormat f, const float c[4]) {
+  const bool half = f == MTLPixelFormatR16Float || f == MTLPixelFormatRG16Float || f == MTLPixelFormatRGBA16Float;
+  auto v = [&](int i) { return half && std::isfinite(c[i]) ? std::clamp(c[i], -65504.f, 65504.f) : c[i]; };
+  return MTLClearColorMake(v(0), v(1), v(2), v(3));
+}
+
 // Metal Shader Converter's fixed bind points (metal_irconverter_runtime.h, 4.0.3).
 constexpr NSUInteger kIRDescriptorHeapBindPoint = 0;
 constexpr NSUInteger kIRSamplerHeapBindPoint = 1;
@@ -969,7 +976,7 @@ private:
       pass.colorAttachments[0].slice = slice;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(c->color[0], c->color[1], c->color[2], c->color[3]);
+    pass.colorAttachments[0].clearColor = clear_color(tex.pixelFormat, c->color);
     // Rects (Cyberpunk 2077 clears parts of its targets): a draw per rect clipped by a scissor.
     // Rects that cover the whole level are a plain clear.
     const int32_t *rects = reinterpret_cast<const int32_t *>(c + 1);
@@ -989,7 +996,9 @@ private:
       [enc setViewport:(MTLViewport){0, 0, (double)lw, (double)lh, 0, 1}];
       void *cpu;
       uint64_t va = up_.alloc(16, 16, &cpu);
-      memcpy(cpu, c->color, 16);
+      const MTLClearColor cc = clear_color(tex.pixelFormat, c->color);
+      const float col[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
+      memcpy(cpu, col, 16);
       [queue_->aux_args setAddress:va atIndex:0];
       [enc setArgumentTable:queue_->aux_args atStages:MTLRenderStageFragment];
       for (uint32_t i = 0; i < c->num_rects; i++) {
@@ -1166,7 +1175,7 @@ private:
       if (rt_clear[i]) {
         const float *col = rt_clear[i]->rtv.color;
         pass.colorAttachments[i].loadAction = MTLLoadActionClear;
-        pass.colorAttachments[i].clearColor = MTLClearColorMake(col[0], col[1], col[2], col[3]);
+        pass.colorAttachments[i].clearColor = clear_color(t.pixelFormat, col);
       }
       any = true;
     }
@@ -1457,6 +1466,10 @@ private:
     uint32_t max_verts = ((payload / std::max<uint32_t>(1, p->gs_vertex_size)) / verts) * verts;
     uint32_t prims = std::min(max_verts / verts, 1024u * p->gs_max_prims);
     prims = std::min(prims, 256u / verts);
+    // A whole number of mesh threadgroups per object threadgroup: otherwise primitives at the edges of the partial
+    // one are lost (MSC's IRRuntimeCalculateDrawInfoForGSEmulation does not round; Elden Ring's embers, 146
+    // points of 112 bytes by 7 per mesh threadgroup, lost two per object threadgroup and faulted the GPU).
+    if (prims > p->gs_max_prims) prims -= prims % p->gs_max_prims;
     info->primitiveTopology = (uint8_t)prim;
     info->threadsPerPatch = (uint8_t)verts;
     info->maxInputPrimitivesPerMeshThreadgroup = (uint16_t)p->gs_max_prims;

@@ -89,6 +89,7 @@ struct Msc {
   MSC_FN(IRRootSignatureGetResourceLocations)
   MSC_FN(IRCompilerEnableGeometryAndTessellationEmulation)
   MSC_FN(IRCompilerSetStageInGenerationMode)
+  MSC_FN(IRCompilerSetInputTopology)
   MSC_FN(IRMetalLibSynthesizeStageInFunction)
   MSC_FN(IRShaderReflectionCopyGeometryInfo)
   MSC_FN(IRShaderReflectionReleaseGeometryInfo)
@@ -133,7 +134,7 @@ Msc &msc() {
     MSC_LOAD(IRShaderReflectionCopyVertexInfo) MSC_LOAD(IRShaderReflectionReleaseVertexInfo)
     MSC_LOAD(IRRootSignatureCreateFromDescriptor) MSC_LOAD(IRRootSignatureDestroy)
     MSC_LOAD(IRRootSignatureGetResourceCount) MSC_LOAD(IRRootSignatureGetResourceLocations)
-    MSC_LOAD(IRCompilerEnableGeometryAndTessellationEmulation) MSC_LOAD(IRCompilerSetStageInGenerationMode)
+    MSC_LOAD(IRCompilerEnableGeometryAndTessellationEmulation) MSC_LOAD(IRCompilerSetStageInGenerationMode) MSC_LOAD(IRCompilerSetInputTopology)
     MSC_LOAD(IRMetalLibSynthesizeStageInFunction) MSC_LOAD(IRShaderReflectionCopyGeometryInfo)
     MSC_LOAD(IRShaderReflectionReleaseGeometryInfo) MSC_LOAD(IRShaderReflectionCopyFragmentInfo)
     MSC_LOAD(IRShaderReflectionReleaseFragmentInfo)
@@ -1023,6 +1024,9 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
   CompilerPtr c = new_compiler(d, rs);
   m.IRCompilerEnableGeometryAndTessellationEmulation(c.get(), true);
   m.IRCompilerSetStageInGenerationMode(c.get(), IRStageInCodeGenerationModeUseSeparateStageInFunction);
+  // MSC wants the input primitive for shaders that render points (metal_irconverter.h); topology_class 1..3 =
+  // IRInputTopologyPoint..Triangle.
+  m.IRCompilerSetInputTopology(c.get(), a->hs ? IRInputTopologyPatch : (IRInputTopology)std::min<uint32_t>(a->topology_class, 3));
   auto compile = [&](uint64_t ptr, uint64_t size, IRShaderStage want, const char *what) -> IRObject * {
     const void *code = (const void *)(uintptr_t)ptr;
     std::vector<uint8_t> converted;
