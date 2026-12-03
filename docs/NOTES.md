@@ -2989,4 +2989,10 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   Fog chain: `WriteInjectingDensityCS` (adds into `g_rwInjectingDensity`) → `CS_WriteInScattering` (temporal blend with
   `g_PrevInjectingDensity`, clipped by `g_SceneMaxDepth` from `DownSampleDepth16CS`) → `CS_SolveVolumetricFog`.
 - Ruled out: occlusion queries (Elden Ring resolves none), the depth-stencil state of the clouds and the colour fill.
+- 2026-12-04: peek reads any depth plane of a 3D texture (`D3D12MTL_PEEK_Z=<0..1>`, live). The fog volumes look sane
+  (directional-light shadow volume has shadows: mean 0.5 at 3/4 depth; result volume transmittance ~0.15 at the far end,
+  the same still and while turning). The castle is in the G-buffer (normals show the tall tower and the box-like LOD
+  pieces) and survives lighting (`PS_Composite`); `PS_SceneComposite` (g_InScatterTex + g_SceneDepth, analytic height
+  fog beyond the volume's range) turns the whole distance into a flat grey. Main depth: R32G8X24 viewed as R32_FLOAT
+  (Metal Depth32Float_Stencil8). Next: the castle pixels' depth and that pass's analytic-fog inputs.
 

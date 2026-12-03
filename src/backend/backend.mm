@@ -2274,12 +2274,15 @@ private:
     queue_->device->add(b);
     queue_->device->commit_residency();
     [compute_ barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-    [compute_ copyFromTexture:t sourceSlice:c->slice sourceLevel:c->level sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, vol ? std::max<NSUInteger>(1, t.depth >> c->level) / 2 : 0)
+    // D3D12MTL_PEEK_Z (live, default 0.5): which depth plane of a 3D texture, as a fraction of its depth
+    const NSUInteger depth = std::max<NSUInteger>(1, t.depth >> c->level);
+    const NSUInteger z = vol ? std::min<NSUInteger>(depth - 1, (NSUInteger)(depth * std::clamp(live_value("D3D12MTL_PEEK_Z", 0.5), 0.0, 1.0))) : 0;
+    [compute_ copyFromTexture:t sourceSlice:c->slice sourceLevel:c->level sourceOrigin:MTLOriginMake((fw - w) / 2, (fh - h) / 2, z)
                    sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:bpr
      destinationBytesPerImage:(NSUInteger)bpr * h];
     [compute_ barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
     std::string names = std::string(peek_after_draw_ ? "DRAW" : "CS") + " [tex " + std::to_string((uint64_t)c->texture % 100000) + " L" +
-                        std::to_string(c->level) + "] " + who;
+                        std::to_string(c->level) + (vol ? " z" + std::to_string(z) + "/" + std::to_string(depth) : std::string()) + "] " + who;
     peek_push(queue_, queue_->submits + 1, b, t.pixelFormat, w, h, bpr, fw, fh, std::move(names));
   }
 
