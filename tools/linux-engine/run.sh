@@ -65,8 +65,9 @@ fi
 ulimit -S -n 10240 2>/dev/null
 tz=$(tail -n 1 /etc/localtime 2>/dev/null | LC_ALL=C tr -cd '[:print:]')
 [ -n "$tz" ] && genv+=(--env "TZ=$tz")
-# The guest side's own switches (src/linux_engine/guest.c), from the Steam tool's environment
-for v in $(env | grep -o '^TESSERA_LE_[A-Z_]*'); do genv+=(--env "$v=${!v}"); done
+# The guest side's own switches (src/linux_engine/guest.c) and our PE front end's (D3D12MTL_*, read in the guest's Wine),
+# from the Steam tool's environment
+for v in $(env | grep -oE '^(TESSERA_LE|D3D12MTL)_[A-Z0-9_]*'); do genv+=(--env "$v=${!v}"); done
 sroot=${TMPDIR:-/tmp}
 socks=tessera-le-$$
 cd "$sroot" || exit 1

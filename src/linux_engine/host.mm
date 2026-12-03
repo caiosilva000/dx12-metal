@@ -132,12 +132,16 @@ struct GraphicsPso {
     p.vs = hp(p.vs);
     p.ps = hp(p.ps);
     p.gs = hp(p.gs);
+    p.hs = hp(p.hs);
+    p.ds = hp(p.ds);
     p.elements = hp(p.elements);
   }
   void restore(d3dmtl_graphics_pso_create &out, const d3dmtl_graphics_pso_create &g) {
     out.vs = g.vs;
     out.ps = g.ps;
     out.gs = g.gs;
+    out.hs = g.hs;
+    out.ds = g.ds;
     out.elements = g.elements;
   }
 };

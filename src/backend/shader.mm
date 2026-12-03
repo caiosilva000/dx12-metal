@@ -10,6 +10,13 @@
 #include "../common/stages.hpp"
 
 #include <metal_irconverter/metal_irconverter.h>
+// MSC's tessellator lookup tables (0.7 MB of data, Apache-2.0), read by emulated tessellation at buffer 7.
+#define IR_PRIVATE_IMPLEMENTATION
+#define IR_INLINE
+typedef id<MTLBuffer> buffer_t;
+#include <metal_irconverter_runtime/ir_tessellator_tables.h>
+#undef IR_INLINE
+#undef IR_PRIVATE_IMPLEMENTATION
 
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -85,6 +92,10 @@ struct Msc {
   MSC_FN(IRMetalLibSynthesizeStageInFunction)
   MSC_FN(IRShaderReflectionCopyGeometryInfo)
   MSC_FN(IRShaderReflectionReleaseGeometryInfo)
+  MSC_FN(IRShaderReflectionCopyHullInfo)
+  MSC_FN(IRShaderReflectionReleaseHullInfo)
+  MSC_FN(IRShaderReflectionCopyDomainInfo)
+  MSC_FN(IRShaderReflectionReleaseDomainInfo)
   MSC_FN(IRShaderReflectionCopyFragmentInfo)
   MSC_FN(IRShaderReflectionReleaseFragmentInfo)
   MSC_FN(IRCompilerSetFramebufferFetchResourceSpace) // optional (logic-op emulation)
@@ -126,6 +137,8 @@ Msc &msc() {
     MSC_LOAD(IRMetalLibSynthesizeStageInFunction) MSC_LOAD(IRShaderReflectionCopyGeometryInfo)
     MSC_LOAD(IRShaderReflectionReleaseGeometryInfo) MSC_LOAD(IRShaderReflectionCopyFragmentInfo)
     MSC_LOAD(IRShaderReflectionReleaseFragmentInfo)
+    MSC_LOAD(IRShaderReflectionCopyHullInfo) MSC_LOAD(IRShaderReflectionReleaseHullInfo)
+    MSC_LOAD(IRShaderReflectionCopyDomainInfo) MSC_LOAD(IRShaderReflectionReleaseDomainInfo)
 #undef MSC_LOAD
     m.IRCompilerSetFramebufferFetchResourceSpace =
         reinterpret_cast<decltype(m.IRCompilerSetFramebufferFetchResourceSpace)>(dlsym(lib, "IRCompilerSetFramebufferFetchResourceSpace"));
@@ -972,9 +985,15 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
              b.logic_op, a->alpha_to_coverage, a->sample_count);
       }
       if (a->gs) dump("gs", a->gs, a->gs_size);
+      if (a->hs) dump("hs", a->hs, a->hs_size);
+      if (a->ds) dump("ds", a->ds, a->ds_size);
+      auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
+      for (uint32_t k = 0; k < a->num_elements; k++)
+        BERR("dump: PSO #%u input %s%u: dxgi format %u, slot %u, offset %u%s", P->id, els[k].semantic, els[k].semantic_index,
+             els[k].dxgi_format, els[k].slot, els[k].offset, els[k].per_instance ? ", per instance" : "");
     }
   }
-  BLOG("graphics PSO #%u: vs %s, ps %s%s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)", P->gs ? " (geometry shader emulated)" : "");
+  BLOG("graphics PSO #%u: vs %s, ps %s%s", P->id, vsName.UTF8String, psName ? psName.UTF8String : "(none)", P->gs ? " (geometry shader emulated)" : P->tess ? " (tessellation emulated)" : "");
 }
 
 
@@ -984,10 +1003,15 @@ namespace {
 // vertices through a linked "stage-in" function synthesized from the input layout, the geometry
 // shader a mesh function; draws are drawMeshThreadgroups (backend.mm, draw_gs). Compiled without
 // the disk cache: few pipelines, and the stage-in synthesis needs the live reflection.
+// Tessellation (a->hs): the hull shader runs in the object stage after the vertex shader (MSC's
+// irconverter_hull_shader, linked), the tessellator and the domain shader in the mesh stage, whose
+// function is MSC's passthrough geometry shader for the tessellator's output primitive.
 struct GsCompiled {
-  id<MTLLibrary> vs, gs, stage_in;
+  id<MTLLibrary> vs, gs, stage_in, hs, ds;
   NSString *vs_fn = nil, *gs_fn = nil, *stage_in_fn = nil;
   uint32_t vertex_size = 0, max_prims = 0;
+  uint32_t tess_prim = 0, patches = 0, control_points = 0, threads_per_patch = 0; // hull shader reflection
+  float max_factor = 64;
 };
 
 bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error) {
@@ -1027,31 +1051,64 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
     return lib;
   };
   bool ok = false;
-  IRObject *vso = nullptr, *gso = nullptr;
-  IRShaderReflection *vr = m.IRShaderReflectionCreate(), *gr = m.IRShaderReflectionCreate();
-  IRMetalLibBinary *vbin = m.IRMetalLibBinaryCreate(), *gbin = m.IRMetalLibBinaryCreate(), *sbin = m.IRMetalLibBinaryCreate();
+  IRObject *vso = nullptr, *gso = nullptr, *dso = nullptr; // gso: the geometry or the hull shader
+  IRShaderReflection *vr = m.IRShaderReflectionCreate(), *gr = m.IRShaderReflectionCreate(), *dr = m.IRShaderReflectionCreate();
+  IRMetalLibBinary *vbin = m.IRMetalLibBinaryCreate(), *gbin = m.IRMetalLibBinaryCreate(), *sbin = m.IRMetalLibBinaryCreate(),
+                   *dbin = m.IRMetalLibBinaryCreate();
   do {
     if (!(vso = compile(a->vs, a->vs_size, IRShaderStageVertex, "vertex shader"))) break;
-    if (!(gso = compile(a->gs, a->gs_size, IRShaderStageGeometry, "geometry shader"))) break;
     m.IRObjectGetMetalLibBinary(vso, IRShaderStageVertex, vbin);
     m.IRObjectGetReflection(vso, IRShaderStageVertex, vr);
-    m.IRObjectGetMetalLibBinary(gso, IRShaderStageGeometry, gbin);
-    m.IRObjectGetReflection(gso, IRShaderStageGeometry, gr);
     out->vs_fn = [NSString stringWithFormat:@"%s.dxil_irconverter_object_shader", m.IRShaderReflectionGetEntryPointFunctionName(vr)];
-    out->gs_fn = @(m.IRShaderReflectionGetEntryPointFunctionName(gr));
     IRVersionedVSInfo vi;
     memset(&vi, 0, sizeof(vi));
     if (m.IRShaderReflectionCopyVertexInfo(vr, IRReflectionVersion_1_0, &vi)) {
       out->vertex_size = vi.info_1_0.vertex_output_size_in_bytes;
       m.IRShaderReflectionReleaseVertexInfo(&vi);
     }
-    IRVersionedGSInfo gi;
-    memset(&gi, 0, sizeof(gi));
-    if (m.IRShaderReflectionCopyGeometryInfo(gr, IRReflectionVersion_1_0, &gi)) {
-      out->max_prims = gi.info_1_0.max_input_primitives_per_mesh_threadgroup;
-      m.IRShaderReflectionReleaseGeometryInfo(&gi);
+    if (a->hs) {
+      if (!(gso = compile(a->hs, a->hs_size, IRShaderStageHull, "hull shader"))) break;
+      if (!(dso = compile(a->ds, a->ds_size, IRShaderStageDomain, "domain shader"))) break;
+      m.IRObjectGetMetalLibBinary(gso, IRShaderStageHull, gbin);
+      m.IRObjectGetReflection(gso, IRShaderStageHull, gr);
+      m.IRObjectGetMetalLibBinary(dso, IRShaderStageDomain, dbin);
+      m.IRObjectGetReflection(dso, IRShaderStageDomain, dr);
+      IRVersionedHSInfo hi;
+      memset(&hi, 0, sizeof(hi));
+      if (m.IRShaderReflectionCopyHullInfo(gr, IRReflectionVersion_1_0, &hi)) {
+        out->tess_prim = hi.info_1_0.tessellator_output_primitive;
+        out->patches = hi.info_1_0.max_patches_per_object_threadgroup;
+        out->control_points = hi.info_1_0.input_control_point_count;
+        out->threads_per_patch = hi.info_1_0.max_object_threads_per_patch;
+        out->max_factor = hi.info_1_0.max_tessellation_factor;
+        m.IRShaderReflectionReleaseHullInfo(&hi);
+      }
+      IRVersionedDSInfo di;
+      memset(&di, 0, sizeof(di));
+      if (m.IRShaderReflectionCopyDomainInfo(dr, IRReflectionVersion_1_0, &di)) {
+        out->max_prims = di.info_1_0.max_input_prims_per_mesh_threadgroup;
+        m.IRShaderReflectionReleaseDomainInfo(&di);
+      }
+      if (!out->tess_prim || !out->patches || !out->control_points || !out->threads_per_patch) {
+        error = "tessellation emulation: no hull shader sizes in the reflection";
+        break;
+      }
+      out->gs_fn = out->tess_prim == IRTessellatorOutputPoint  ? @"irconverter_domain_shader_point_passthrough"
+                   : out->tess_prim == IRTessellatorOutputLine ? @"irconverter_domain_shader_line_passthrough"
+                                                               : @"irconverter_domain_shader_triangle_passthrough";
+    } else {
+      if (!(gso = compile(a->gs, a->gs_size, IRShaderStageGeometry, "geometry shader"))) break;
+      m.IRObjectGetMetalLibBinary(gso, IRShaderStageGeometry, gbin);
+      m.IRObjectGetReflection(gso, IRShaderStageGeometry, gr);
+      out->gs_fn = @(m.IRShaderReflectionGetEntryPointFunctionName(gr));
+      IRVersionedGSInfo gi;
+      memset(&gi, 0, sizeof(gi));
+      if (m.IRShaderReflectionCopyGeometryInfo(gr, IRReflectionVersion_1_0, &gi)) {
+        out->max_prims = gi.info_1_0.max_input_primitives_per_mesh_threadgroup;
+        m.IRShaderReflectionReleaseGeometryInfo(&gi);
+      }
     }
-    if (!out->vertex_size || !out->max_prims) { error = "geometry shader emulation: no stage sizes in the reflection"; break; }
+    if (!out->vertex_size || !out->max_prims) { error = "geometry/tessellation emulation: no stage sizes in the reflection"; break; }
     IRVersionedInputLayoutDescriptor layout;
     memset(&layout, 0, sizeof(layout));
     layout.version = IRInputLayoutDescriptorVersion_1;
@@ -1068,18 +1125,22 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
       layout.desc_1_0.numElements = k + 1;
     }
     if (!m.IRMetalLibSynthesizeStageInFunction(c.get(), vr, &layout, sbin)) { error = "stage-in function synthesis failed"; break; }
-    if (!(out->vs = library(vbin)) || !(out->gs = library(gbin)) || !(out->stage_in = library(sbin))) break;
+    if (!(out->vs = library(vbin)) || !(out->stage_in = library(sbin))) break;
+    if (a->hs ? !(out->hs = library(gbin)) || !(out->ds = library(dbin)) : !(out->gs = library(gbin))) break;
     out->stage_in_fn = out->stage_in.functionNames.firstObject;
     ok = out->stage_in_fn != nil;
     if (!ok) error = "stage-in library has no function";
   } while (false);
   if (vso) m.IRObjectDestroy(vso);
   if (gso) m.IRObjectDestroy(gso);
+  if (dso) m.IRObjectDestroy(dso);
   m.IRShaderReflectionDestroy(vr);
   m.IRShaderReflectionDestroy(gr);
+  m.IRShaderReflectionDestroy(dr);
   m.IRMetalLibBinaryDestroy(vbin);
   m.IRMetalLibBinaryDestroy(gbin);
   m.IRMetalLibBinaryDestroy(sbin);
+  m.IRMetalLibBinaryDestroy(dbin);
   return ok;
 }
 
@@ -1168,14 +1229,15 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   auto *rs = reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig);
   std::string error;
   if (a->skipped_stages & (D3DMTL_STAGE_HS | D3DMTL_STAGE_DS))
-    return placeholder_pso(&a->pso, "tessellation is not implemented", "graphics");
+    return placeholder_pso(&a->pso, "tessellation not emulated (off, or with a geometry shader)", "graphics");
 
   id<MTLLibrary> vsLib = nil, psLib = nil;
   NSString *vsName = nil, *psName = nil;
   std::vector<std::pair<std::string, uint32_t>> inputs;
   GsCompiled gsc;
-  if (a->gs) {
-    if (!compile_gs(d, rs, a, &gsc, error)) return placeholder_pso(&a->pso, error, "graphics (geometry shader)");
+  if (a->gs || a->hs) {
+    if (!compile_gs(d, rs, a, &gsc, error))
+      return placeholder_pso(&a->pso, error, a->hs ? "graphics (tessellation)" : "graphics (geometry shader)");
     vsName = gsc.vs_fn;
   } else if (!convert(d, rs, (const void *)(uintptr_t)a->vs, a->vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
                       &inputs)) {
@@ -1195,10 +1257,12 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
 
   NSError *nserr = nil;
   id<MTLRenderPipelineState> pso = nil;
-  if (a->gs) {
+  if (a->gs || a->hs) {
     // Object function = the vertex shader (MSC's ".dxil_irconverter_object_shader" variant, linked
     // with the stage-in function), mesh function = the geometry shader; both specialized as
-    // IRRuntimeNewGeometryEmulationPipeline does.
+    // IRRuntimeNewGeometryEmulationPipeline does. With tessellation, as
+    // IRRuntimeNewGeometryTessellationEmulationPipeline: the hull shader is linked to the object stage,
+    // the tessellator and the domain shader to the mesh stage (MSC's passthrough geometry shader).
     MTL4MeshRenderPipelineDescriptor *mpd = [MTL4MeshRenderPipelineDescriptor new];
     auto fn = [](id<MTLLibrary> lib, NSString *name) {
       MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new];
@@ -1206,25 +1270,38 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       f.name = name;
       return f;
     };
-    MTLFunctionConstantValues *oc = [MTLFunctionConstantValues new];
-    BOOL tess = NO;
-    [oc setConstantValue:&tess type:MTLDataTypeBool withName:@"tessellationEnabled"];
-    MTL4SpecializedFunctionDescriptor *of = [MTL4SpecializedFunctionDescriptor new];
-    of.functionDescriptor = fn(gsc.vs, gsc.vs_fn);
-    of.constantValues = oc;
-    mpd.objectFunctionDescriptor = of;
-    MTLFunctionConstantValues *mc = [MTLFunctionConstantValues new];
-    [mc setConstantValue:&tess type:MTLDataTypeBool withName:@"tessellationEnabled"];
+    auto special = [&](id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv) {
+      MTL4SpecializedFunctionDescriptor *f = [MTL4SpecializedFunctionDescriptor new];
+      f.functionDescriptor = fn(lib, name);
+      f.constantValues = cv;
+      return f;
+    };
+    const bool tess = a->hs != 0;
     int32_t vsize = (int32_t)gsc.vertex_size;
-    [mc setConstantValue:&vsize type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
-    MTL4SpecializedFunctionDescriptor *mf = [MTL4SpecializedFunctionDescriptor new];
-    mf.functionDescriptor = fn(gsc.gs, gsc.gs_fn);
-    mf.constantValues = mc;
-    mpd.meshFunctionDescriptor = mf;
+    MTLFunctionConstantValues *oc = [MTLFunctionConstantValues new];
+    BOOL tess_on = tess;
+    [oc setConstantValue:&tess_on type:MTLDataTypeBool withName:@"tessellationEnabled"];
+    mpd.objectFunctionDescriptor = special(gsc.vs, gsc.vs_fn, oc);
+    MTL4StaticLinkingDescriptor *olink = [MTL4StaticLinkingDescriptor new];
+    if (tess) {
+      MTLFunctionConstantValues *hc = [MTLFunctionConstantValues new];
+      [hc setConstantValue:&vsize type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+      [hc setConstantValue:&gsc.max_factor type:MTLDataTypeFloat withName:@"max_tessellation_factor_fc"];
+      olink.functionDescriptors = @[ fn(gsc.stage_in, gsc.stage_in_fn), special(gsc.hs, @"irconverter_hull_shader", hc) ];
+      MTL4StaticLinkingDescriptor *mlink = [MTL4StaticLinkingDescriptor new];
+      mlink.functionDescriptors = @[ special(gsc.hs, @"irconverter_tessellator", hc),
+                                     fn(gsc.ds, @"irconverter_dxil_domain_shader") ];
+      mpd.meshStaticLinkingDescriptor = mlink;
+      mpd.meshFunctionDescriptor = fn(gsc.ds, gsc.gs_fn);
+    } else {
+      MTLFunctionConstantValues *mc = [MTLFunctionConstantValues new];
+      [mc setConstantValue:&tess_on type:MTLDataTypeBool withName:@"tessellationEnabled"];
+      [mc setConstantValue:&vsize type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+      mpd.meshFunctionDescriptor = special(gsc.gs, gsc.gs_fn, mc);
+      olink.functionDescriptors = @[ fn(gsc.stage_in, gsc.stage_in_fn) ];
+    }
+    mpd.objectStaticLinkingDescriptor = olink;
     if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
-    MTL4StaticLinkingDescriptor *link = [MTL4StaticLinkingDescriptor new];
-    link.functionDescriptors = @[ fn(gsc.stage_in, gsc.stage_in_fn) ];
-    mpd.objectStaticLinkingDescriptor = link;
     for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
       auto *ca = mpd.colorAttachments[i];
       ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
@@ -1246,13 +1323,29 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:nil error:&nserr]; });
     if (!pso) {
       std::string e = nserr ? nserr.localizedDescription.UTF8String : "unknown error";
-      return placeholder_pso(&a->pso, "geometry shader pipeline: " + e, "graphics");
+      return placeholder_pso(&a->pso, (tess ? "tessellation pipeline: " : "geometry shader pipeline: ") + e, "graphics");
+    }
+    if (tess) {
+      static std::mutex lock;
+      std::lock_guard<std::mutex> l(lock);
+      if (!d->tess_tables) {
+        id<MTLBuffer> t = [d->mtl newBufferWithLength:IRRuntimeTessellatorTablesSize()
+                                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        IRRuntimeLoadTessellatorTables(t);
+        d->add(t);
+        d->tess_tables = t;
+      }
     }
     auto *P = new GraphicsPipeline;
     P->pso = pso;
-    P->gs = true;
+    P->gs = !tess;
+    P->tess = tess;
     P->gs_vertex_size = gsc.vertex_size;
     P->gs_max_prims = gsc.max_prims;
+    P->tess_prim = gsc.tess_prim;
+    P->tess_patches = gsc.patches;
+    P->tess_control_points = gsc.control_points;
+    P->tess_threads_per_patch = gsc.threads_per_patch;
     P->writes_uav = true;
     P->samples = mpd.rasterSampleCount;
     finish_graphics(d, a, P, vsName, psName);
@@ -1709,7 +1802,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   // Copies of everything the game may free once the call returns.
   struct Job {
     d3dmtl_graphics_pso_create args;
-    std::vector<uint8_t> vs, ps, gs;
+    std::vector<uint8_t> vs, ps, gs, hs, ds;
     std::vector<d3dmtl_input_element> elems;
   };
   auto job = std::make_shared<Job>();
@@ -1722,13 +1815,15 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   job->args.vs = take(a->vs, a->vs_size, job->vs);
   job->args.ps = take(a->ps, a->ps_size, job->ps);
   job->args.gs = take(a->gs, a->gs_size, job->gs);
+  job->args.hs = take(a->hs, a->hs_size, job->hs);
+  job->args.ds = take(a->ds, a->ds_size, job->ds);
   if (a->elements && a->num_elements) {
     auto *e = (const d3dmtl_input_element *)(uintptr_t)a->elements;
     job->elems.assign(e, e + a->num_elements);
     job->args.elements = (uint64_t)(uintptr_t)job->elems.data();
   }
   const bool uav = (a->vs && dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size)) ||
-                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size)) || a->gs;
+                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size)) || a->gs || a->hs;
   Pipeline *P = start_async([job]() -> Pipeline * {
     if (pso_create_graphics_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);
     d3dmtl_handle h = 0;

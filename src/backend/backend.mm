@@ -1374,6 +1374,7 @@ private:
       index_mode = (uint16_t)(gfx_.ib.index_type + 1);
     }
     if (gfx_.pso->gs) { draw_gs(c, ci, params); return; }
+    if (gfx_.pso->tess) { draw_tess(c, ci, params); return; }
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
     [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c) {
@@ -1406,6 +1407,57 @@ private:
   static_assert(sizeof(IRDrawInfo) == 24);
   struct IRVertexBuffer { uint64_t addr; uint32_t length, stride; };
 
+  // The draw info, the draw arguments and the vertex buffer table of an emulated geometry/tessellation draw.
+  void bind_mesh_draw(const IRDrawInfo &info, uint64_t params) {
+    void *cpu = nullptr;
+    uint64_t at = up_.alloc(sizeof(IRDrawInfo) + 31 * sizeof(IRVertexBuffer), 16, &cpu);
+    memcpy(cpu, &info, sizeof(info));
+    auto *vbs = reinterpret_cast<IRVertexBuffer *>(static_cast<uint8_t *>(cpu) + sizeof(IRDrawInfo));
+    memset(vbs, 0, 31 * sizeof(IRVertexBuffer));
+    for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS && i < 31; i++)
+      vbs[i] = {gfx_.vbs[i].va, gfx_.vbs[i].size, gfx_.vbs[i].stride};
+    [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+    [queue_->args setAddress:at atIndex:kIRArgumentBufferUniformsBindPoint];
+    [queue_->args setAddress:at + sizeof(IRDrawInfo) atIndex:kIRVertexBufferBindPoint];
+  }
+
+  // A draw through emulated tessellation (MSC): IRRuntime4Draw(Indexed)PatchesTessellationEmulation. The object
+  // stage runs the vertex and hull shaders for a group of patches, the mesh stage the tessellator and the domain
+  // shader. All patch-list topologies are IRRuntimePrimitiveTypeTriangle; the control points per patch come from
+  // the hull shader.
+  void draw_tess(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci, uint64_t params) {
+    const Pipeline *p = gfx_.pso;
+    uint32_t count = c ? c->vertex_count : ci->index_count, instances = c ? c->instance_count : ci->instance_count;
+    if (!count || !instances) return;
+    const uint32_t overlap = p->tess_prim == 1 ? 0 : p->tess_prim == 2 ? 1 : 2; // IRTessellatorThreadgroupVertexOverlap
+    IRDrawInfo info = {};
+    info.indexType = c ? 0 : (uint16_t)(gfx_.ib.index_type + 1);
+    info.primitiveTopology = 3;
+    info.threadsPerPatch = (uint8_t)p->tess_threads_per_patch;
+    info.maxInputPrimitivesPerMeshThreadgroup = (uint16_t)p->gs_max_prims;
+    info.objectThreadgroupVertexStride = (uint16_t)(p->tess_patches * p->tess_control_points);
+    info.meshThreadgroupPrimitiveStride = (uint16_t)(p->gs_max_prims - overlap);
+    info.gsInstanceCount = 1;
+    info.patchesPerObjectThreadgroup = (uint16_t)p->tess_patches;
+    info.inputControlPointsPerPatch = (uint16_t)p->tess_control_points;
+    if (ci) {
+      if (!gfx_.ib.va) { BERR("DrawIndexedInstanced without an index buffer"); return; }
+      info.indexBuffer = gfx_.ib.va;
+    }
+    bind_mesh_draw(info, params);
+    // The hull and domain shaders' root arguments, the tessellator tables (over vertex buffer slot 1, which
+    // the next draw binds again), and heaps the shaders declare even when none is set.
+    [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint + 1];
+    [queue_->args setAddress:queue_->device->tess_tables.gpuAddress atIndex:kIRVertexBufferBindPoint + 1];
+    if (!heaps_.resource_heap) [queue_->args setAddress:queue_->zero_vb.gpuAddress atIndex:kIRDescriptorHeapBindPoint];
+    if (!heaps_.sampler_heap) [queue_->args setAddress:queue_->zero_vb.gpuAddress atIndex:kIRSamplerHeapBindPoint];
+    const uint32_t tgs = (count + info.objectThreadgroupVertexStride - 1) / info.objectThreadgroupVertexStride;
+    [render_ setObjectThreadgroupMemoryLength:15360 atIndex:0];
+    [render_ drawMeshThreadgroups:MTLSizeMake(tgs, instances, 1)
+        threadsPerObjectThreadgroup:MTLSizeMake(p->tess_patches * p->tess_threads_per_patch, 1, 1)
+          threadsPerMeshThreadgroup:MTLSizeMake(p->gs_max_prims, 1, 1)];
+  }
+
   void draw_gs(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci, uint64_t params) {
     const Pipeline *p = gfx_.pso;
     // MTLPrimitiveType values equal IRRuntimePrimitiveType for point/line/strip/triangle/strip.
@@ -1431,16 +1483,7 @@ private:
       if (!gfx_.ib.va) { BERR("DrawIndexedInstanced without an index buffer"); return; }
       info.indexBuffer = gfx_.ib.va;
     }
-    void *cpu = nullptr;
-    uint64_t at = up_.alloc(sizeof(IRDrawInfo) + 31 * sizeof(IRVertexBuffer), 16, &cpu);
-    memcpy(cpu, &info, sizeof(info));
-    auto *vbs = reinterpret_cast<IRVertexBuffer *>(static_cast<uint8_t *>(cpu) + sizeof(IRDrawInfo));
-    memset(vbs, 0, 31 * sizeof(IRVertexBuffer));
-    for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS && i < 31; i++)
-      vbs[i] = {gfx_.vbs[i].va, gfx_.vbs[i].size, gfx_.vbs[i].stride};
-    [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
-    [queue_->args setAddress:at atIndex:kIRArgumentBufferUniformsBindPoint];
-    [queue_->args setAddress:at + sizeof(IRDrawInfo) atIndex:kIRVertexBufferBindPoint];
+    bind_mesh_draw(info, params);
     uint32_t tgs = (count - std::min(count, overlap) + prims * verts - 1) / (prims * verts);
     if (!tgs) return;
     [render_ drawMeshThreadgroups:MTLSizeMake(tgs, instances, 1)
@@ -1760,9 +1803,9 @@ private:
     }
 
     if (!prepare_draw()) return;
-    if (gfx_.pso->gs) { // TODO: indirect draws through an emulated geometry shader
+    if (gfx_.pso->gs || gfx_.pso->tess) { // TODO: indirect draws through emulated geometry/tessellation
       static int n;
-      if (n++ < 5) BERR("ExecuteIndirect draw with a geometry shader pipeline (%s): skipped", gfx_.pso->name.c_str());
+      if (n++ < 5) BERR("ExecuteIndirect draw with an emulated geometry/tessellation pipeline (%s): skipped", gfx_.pso->name.c_str());
       return;
     }
     if (gfx_.pso->writes_uav) pass_uav_ = true;

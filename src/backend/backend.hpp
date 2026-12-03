@@ -84,6 +84,7 @@ struct Device {
     return zero_buf;
   }
 
+  id<MTLBuffer> tess_tables; // MSC's tessellator lookup tables, made with the first tessellation pipeline
   void add(id<MTLAllocation> a) {
     std::lock_guard<std::mutex> g(residency_lock);
     [residency addAllocation:a];
@@ -255,6 +256,10 @@ struct Pipeline {
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;
   uint32_t gs_vertex_size = 0, gs_max_prims = 0;
+  // Tessellation emulated the same way (draw_tess): the hull shader's reflection; gs_max_prims is the
+  // domain shader's input primitives per mesh threadgroup.
+  bool tess = false;
+  uint32_t tess_prim = 0, tess_patches = 0, tess_control_points = 0, tess_threads_per_patch = 0;
   std::shared_ptr<AsyncPso> async; // non-null: a proxy (placeholder = true) for a pipeline still compiling
 };
 using GraphicsPipeline = Pipeline;

@@ -369,7 +369,13 @@ void STDMETHODCALLTYPE CommandList::IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOL
   case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: primitive_ = 2; break;
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: primitive_ = 3; break;
   case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: primitive_ = 4; break;
-  default: D3D12MTL_ERR("primitive topology %u not supported", t); break;
+  default:
+    // N-control-point patch lists: MSC's IRRuntimePrimitiveType for all of them is Triangle (the hull shader's
+    // reflection gives the control point count).
+    if (t >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST && t <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST) {
+      primitive_ = 3;
+      break;
+    } D3D12MTL_ERR("primitive topology %u not supported", t); break;
   }
 }
 

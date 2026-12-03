@@ -2952,3 +2952,19 @@ frame: GPU-bound now) vs 24.1 / 23.5 with them; 1000 and 3000 us gave the same a
 windows, twice): off 30.6, 1000 us 30.3, 0 30.2. Chunks are now off by default (`D3D12MTL_CHUNK_US=N` turns them on).
 A non-indexed draw costs ~52 us on Cyberpunk's replay thread: almost all are the first draw of a pass (pass begin and
 the previous encoder's end). Grouping pending colour clears into multi-attachment passes gave nothing (dropped).
+
+## 2026-12-03: tessellation (hull/domain shaders) through MSC's emulation
+Elden Ring draws ~430 k patches a minute (1-, 2- and 3-control-point patch lists, 110 PSOs with HS+DS); all were
+placeholders. Now as MSC's `IRRuntimeNewGeometryTessellationEmulationPipeline` / `IRRuntime4Draw(Indexed)PatchesTessellationEmulation`,
+in our own code (shader.mm `compile_gs` + the mesh-pipeline branch, backend.mm `draw_tess`):
+- object stage: the VS object variant (`tessellationEnabled` = true) with the stage-in function and `irconverter_hull_shader`
+  linked (constants `vertex_shader_output_size_fc`, `max_tessellation_factor_fc`); mesh stage: MSC's passthrough geometry
+  shader for the tessellator's output primitive, with `irconverter_tessellator` and `irconverter_dxil_domain_shader` linked;
+- per draw: draw info from the HS/DS reflection (patches per object threadgroup, control points, threads per patch, DS
+  primitives per mesh threadgroup), 15360 bytes of object threadgroup memory, the hull/domain root arguments at buffer 3,
+  MSC's tessellator tables (0.7 MB, `ir_tessellator_tables.h`, one buffer per device) at buffer 7 (vertex slot 1, rebound by
+  the next ordinary draw); all patch-list topologies are `IRRuntimePrimitiveTypeTriangle`.
+Not covered: tessellation + geometry shader (placeholder), ExecuteIndirect through emulated GS/tessellation (skipped).
+Test `m4_tess`: tri patches (instanced, indexed, factor 0 culls), 1-control-point patches expanded to quads, 300 patches × 3
+instances. In Elden Ring 0 topology errors after; its grey boxes in the fog are another bug (one SAT material, `h:30b30a58…`).
+The Linux engine now forwards `D3D12MTL_*` into the guest too (our PE front end reads them there).

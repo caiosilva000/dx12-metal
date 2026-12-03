@@ -284,9 +284,9 @@ struct d3dmtl_depth_stencil {
   uint32_t front[4], back[4];
 };
 
-/* Graphics stages d3d12mtl does not translate yet (d3dmtl_graphics_pso_create.skipped_stages). With
- * hull/domain shaders the PSO is a placeholder (its draws are skipped). Geometry shaders run
- * through MSC's emulation (a Metal mesh pipeline); D3DMTL_STAGE_GS is set only if that is off. */
+/* Graphics stages d3d12mtl does not translate (d3dmtl_graphics_pso_create.skipped_stages): the PSO is a
+ * placeholder (its draws are skipped). Geometry and hull/domain shaders run through MSC's emulation (a
+ * Metal mesh pipeline); these bits are set only when that is off or not possible (tessellation + GS). */
 #define D3DMTL_STAGE_HS 1u
 #define D3DMTL_STAGE_DS 2u
 #define D3DMTL_STAGE_GS 4u
@@ -297,6 +297,7 @@ struct d3dmtl_graphics_pso_create {
   uint64_t vs, vs_size;           /* DXIL container */
   uint64_t ps, ps_size;           /* DXIL container, 0 = no pixel shader */
   uint64_t gs, gs_size;           /* DXIL container, 0 = no geometry shader */
+  uint64_t hs, hs_size, ds, ds_size; /* DXIL containers, 0 = no tessellation */
   uint32_t num_rts;
   uint32_t rt_format[D3DMTL_MAX_RTS];     /* MTLPixelFormat */
   uint32_t rt_write_mask[D3DMTL_MAX_RTS]; /* D3D12 mask: R=1 G=2 B=4 A=8 */

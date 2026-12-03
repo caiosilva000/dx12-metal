@@ -72,7 +72,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 32 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 33 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
   2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
@@ -194,7 +194,7 @@ Flags (after `%command%` in Steam Launch Options):
   `D3D12MTL_SKIP` / live `D3D12MTL_SKIP_FILE=<file>` (skip a shader to see what it draws) and peek filters.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).
 - The FFX FG swap chain also hands out a real interpolation texture (Lies of P copies into it; null crashed it).
-- Geometry shaders → MSC mesh emulation. DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
+- Geometry shaders and tessellation (hull/domain) → MSC mesh emulation (`draw_gs`, `draw_tess`; not with ExecuteIndirect, not GS + tessellation). DXBC (SM5) → `dxilconv` (DXC, ported in `patches/`).
 - **2026-11-30 perf pass (native + x64 Wine tests + E33 75 s smoke pass, 0 GPU errors):**
   - `shader.mm`: set `threadGroupSizeIsMultipleOfThreadExecutionWidth=YES` when TG size % 32 == 0; in-memory `MTLLibrary` cache (`mem_lib_cache`) in `convert()` avoids redundant disk reads/`newLibraryWithData:` across PSOs sharing shaders.
   - `backend.mm` (EI): `ei_stats` buffer/atomics gated behind `D3D12MTL_EI_STATS=1`; `ei_prepare` copies root args as 32-bit `uint` and skips `i >= n || bad`; unhoisted fallback now uses `fill_ei_params` (fixes OOB `Params` read); skips redundant leading in-encoder barrier on newly opened compute encoders.
