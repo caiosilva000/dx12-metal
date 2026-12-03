@@ -35,7 +35,7 @@ struct Queue;
 
 // A queue's lock that remembers its holder (thread and caller), so a stall can say who holds it.
 struct QueueMutex {
-  std::mutex m;
+  std::timed_mutex m; // waiters block (immediate wake-up); after 3 s the holder is logged
   std::atomic<uint64_t> owner{0};
   std::atomic<void *> owner_pc{nullptr};
   std::atomic<double> since{0};

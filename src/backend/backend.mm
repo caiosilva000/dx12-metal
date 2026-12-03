@@ -4026,22 +4026,15 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
 // QueueMutex: after 3 s of waiting, logs who holds the lock (once per holder).
 void d3d12mtl::backend::QueueMutex::lock() {
   void *pc = __builtin_return_address(0);
-  if (!m.try_lock()) {
-    const double t0 = CACurrentMediaTime();
-    bool told = false;
-    while (!m.try_lock()) {
-      if (!told && CACurrentMediaTime() - t0 > 3) {
-        told = true;
-        Dl_info me = {}, at = {};
-        dladdr(pc, &me);
-        dladdr(owner_pc.load(), &at);
-        BERR("queue lock %p held for %.1f s by thread %llu from d3d12.so+%#llx (%s); waiter from d3d12.so+%#llx", (void *)this,
-             CACurrentMediaTime() - since.load(), (unsigned long long)owner.load(),
-             (unsigned long long)((uint64_t)owner_pc.load() - (uint64_t)me.dli_fbase), at.dli_sname ? at.dli_sname : "?",
-             (unsigned long long)((uint64_t)pc - (uint64_t)me.dli_fbase));
-      }
-      usleep(200);
-    }
+  if (!m.try_lock() && !m.try_lock_for(std::chrono::seconds(3))) {
+    Dl_info me = {}, at = {};
+    dladdr(pc, &me);
+    dladdr(owner_pc.load(), &at);
+    BERR("queue lock %p held for %.1f s by thread %llu from d3d12.so+%#llx (%s); waiter from d3d12.so+%#llx", (void *)this,
+         CACurrentMediaTime() - since.load(), (unsigned long long)owner.load(),
+         (unsigned long long)((uint64_t)owner_pc.load() - (uint64_t)me.dli_fbase), at.dli_sname ? at.dli_sname : "?",
+         (unsigned long long)((uint64_t)pc - (uint64_t)me.dli_fbase));
+    m.lock();
   }
   uint64_t t;
   pthread_threadid_np(nullptr, &t);
