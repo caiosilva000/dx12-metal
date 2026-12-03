@@ -101,7 +101,7 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|WINE_FSYNC_*|FEX_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|WINE_FSYNC_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_FSYNC_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;

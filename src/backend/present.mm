@@ -985,6 +985,7 @@ uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t
   Queue *q = que(queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(texture);
   if (!q || !src || !mem) return D3DMTL_E_INVALIDARG;
+  peek_present(); // D3D12MTL_PEEK_DIR on the Linux engine too (before the queue lock: it waits for the GPU)
   Device *d = q->device;
   MemTarget t;
   {

@@ -381,7 +381,7 @@ static int async_present(void)
     static int on = -1;
     if (on < 0) {
         pthread_t t;
-        on = pthread_create(&t, NULL, present_thread, NULL) == 0;
+        on = !getenv("TESSERA_LE_SYNC_PRESENT") && pthread_create(&t, NULL, present_thread, NULL) == 0;
         if (on) pthread_detach(t);
     }
     return on;
