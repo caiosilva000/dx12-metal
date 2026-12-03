@@ -125,6 +125,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-no-fsync` | Tắt fsync của Wine (chỉ để so sánh; mặc định fsync đang bật) |
 | `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây) |
 | `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_PASS_PROFILE=1`. Biến tên khác sẽ bị từ chối. |
+| `-dxm-linux` / `-dxm-no-linux` | Chạy game bằng engine Linux (game có Easy Anti-Cheat như Elden Ring) / giữ cách chạy thường. Mặc định: game có thư mục `EasyAntiCheat` tự dùng engine Linux nếu đã build |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 
 **msync/fsync:** Wine của Protium có sẵn **fsync** và đang bật mặc định. Nó làm đúng việc của
@@ -190,6 +191,16 @@ Chế độ 6 của game = 576×373 → 1728×1117 khi chọn FSR.
 | TSR | 23.5 | mịn nhất, mềm nhất |
 
 Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (Tessera-macos làm bằng MetalFX), bật **Frame Generation** nếu muốn.
+
+## Engine Linux cho game có Easy Anti-Cheat (thử nghiệm, 03/12/2026)
+- Game có anti-cheat EAC (ví dụ Elden Ring) chạy bằng Wine bản Linux bên trong macOS (voile-lkd + FEX), vẫn dùng lớp
+  D3D12 → Metal của mình. Steam trên Mac vẫn phải mở (game nói chuyện với nó).
+- Build một lần: `tools/linux-engine/build-wine.sh`, `tools/linux-engine/build-bridge.sh`,
+  `tools/linux-engine/build-steam.sh` (chạy lại `build-steam.sh` sau khi Steam tự cập nhật), rồi
+  `tools/install_steam_tool.sh`.
+- Trong Steam: Properties → Compatibility → chọn **Tessera-macos**. Lần đầu game biên dịch shader vài phút (màn hình
+  đen), các lần sau nhanh hơn.
+- Elden Ring: EAC tải thành công, vào tới màn hình tiêu đề và menu đầu. Chưa thử chơi vào game.
 
 ## Giới hạn hiện tại
 

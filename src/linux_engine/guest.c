@@ -110,6 +110,8 @@ static BOOL (*p_send)(UINT type, const void *payload, UINT len, int fd);
 static void (*p_set_release_listener)(void (*)(UINT, UINT, UINT64));
 static UINT64 (*p_next_serial)(void);
 static BOOL (*p_client_rect)(UINT window_id, int *x, int *y, UINT *w, UINT *h);
+static void (*p_set_presented_listener)(void (*)(UINT, UINT64, UINT64));
+static BOOL (*p_get_display)(UINT *w, UINT *h, UINT *hz);
 
 #define BUFFERS 3
 #define MAX_CHAINS 64
@@ -129,21 +131,65 @@ struct chain {
     struct frame frames[BUFFERS];
     unsigned next;
     uint64_t presents;
+    uint64_t last_serial;    /* the serial of the frame last sent to wsd */
+    uint64_t last_present_ns;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t released = PTHREAD_COND_INITIALIZER;
 static struct chain *chains[MAX_CHAINS];
+static uint64_t done_serial;    /* highest serial wsd showed (WSD_EV_PRESENTED) or dropped (WSD_EV_RELEASE) */
+static unsigned refresh_hz = 60;
 
 static void on_release(UINT id, UINT shown, UINT64 serial)
 {
     unsigned c = (id >> 4) & 0xff, i = id & 0xf;
-    (void)shown; (void)serial;
+    (void)shown;
     if (!(id & 0x80000000u)) return;
     pthread_mutex_lock(&lock);
     if (c < MAX_CHAINS && chains[c] && i < BUFFERS) chains[c]->frames[i].busy = 0;
+    if (serial > done_serial) done_serial = serial;
     pthread_cond_broadcast(&released);
     pthread_mutex_unlock(&lock);
+}
+static void on_presented(UINT id, UINT64 serial, UINT64 presented_ns)
+{
+    (void)id; (void)presented_ns;
+    pthread_mutex_lock(&lock);
+    if (serial > done_serial) done_serial = serial;
+    pthread_cond_broadcast(&released);
+    pthread_mutex_unlock(&lock);
+}
+static uint64_t now_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+/* Present(sync_interval >= 1): wait until wsd showed the previous frame (FIFO depth 1), at most two refreshes per
+ * interval; without presentation events, keep presents sync_interval refreshes apart. */
+static void pace(struct chain *c, uint32_t sync_interval)
+{
+    const uint64_t period = 1000000000ull / (refresh_hz ? refresh_hz : 60);
+    if (!sync_interval || !c->last_serial) return;
+    if (p_set_presented_listener) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        uint64_t ns = (uint64_t)until.tv_nsec + 2 * period * sync_interval;
+        until.tv_sec += (time_t)(ns / 1000000000ull);
+        until.tv_nsec = (long)(ns % 1000000000ull);
+        pthread_mutex_lock(&lock);
+        while (done_serial < c->last_serial)
+            if (pthread_cond_timedwait(&released, &lock, &until)) break;
+        pthread_mutex_unlock(&lock);
+    }
+    if (sync_interval > 1 || !p_set_presented_listener) {
+        const uint64_t due = c->last_present_ns + period * sync_interval - period / 8, t = now_ns();
+        if (t < due) {
+            struct timespec d = { (time_t)((due - t) / 1000000000ull), (long)((due - t) % 1000000000ull) };
+            nanosleep(&d, NULL);
+        }
+    }
 }
 
 static int bind_wsd(void)
@@ -157,8 +203,16 @@ static int bind_wsd(void)
     *(void **)&p_set_release_listener = dlsym(h, "obelisk_wsd_set_release_listener");
     *(void **)&p_next_serial = dlsym(h, "obelisk_wsd_next_serial");
     *(void **)&p_client_rect = dlsym(h, "obelisk_wsd_client_rect");
+    *(void **)&p_set_presented_listener = dlsym(h, "obelisk_wsd_set_presented_listener");
+    *(void **)&p_get_display = dlsym(h, "obelisk_wsd_get_display");
     if (!p_send || !p_set_release_listener || !p_next_serial || !p_client_rect) return 0;
     p_set_release_listener(on_release);
+    if (p_set_presented_listener && !getenv("TESSERA_LE_NO_PACING")) p_set_presented_listener(on_presented);
+    else p_set_presented_listener = NULL;
+    if (p_get_display) {
+        UINT w, h2, hz;
+        if (p_get_display(&w, &h2, &hz) && hz) refresh_hz = hz;
+    }
     return bound = 1;
 }
 
@@ -279,6 +333,7 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
     struct timespec until;
     int x, y;
     UINT w, h;
+    pace(c, a->sync_interval);
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_nsec += 100 * 1000000;
     if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
@@ -306,15 +361,43 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
     r.present.window_id = c->window;
     r.present.buffer_id = f->id;
     r.present.serial = p_next_serial();
+    c->last_serial = r.present.serial;
+    c->last_present_ns = now_ns();
     clock_gettime(CLOCK_MONOTONIC, &until);
     r.present.client_time_ns = (uint64_t)until.tv_sec * 1000000000ull + (uint64_t)until.tv_nsec;
     r.x = x; r.y = y; r.width = w; r.height = h;
     p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1);
     if (++c->presents == 1) log_line("Linux engine: first frame presented %s", "through wsd");
-    if (getenv("TESSERA_LE_PROBE")) { /* the first pixel of the frame wsd gets, as bytes in memory order */
-        char px[64];
-        const uint8_t *m = f->mem;
-        snprintf(px, sizeof(px), "%u: %u %u %u %u", c->presents, m[0], m[1], m[2], m[3]);
+    if (getenv("TESSERA_LE_PROBE") && access("/home/user/shot", F_OK) == 0) {
+        /* touch <home>/shot: this frame, a quarter of its size, goes to <home>/frame-<n>.ppm */
+        char name[64];
+        snprintf(name, sizeof(name), "/home/user/frame-%llu.ppm", (unsigned long long)c->presents);
+        unlink("/home/user/shot");
+        FILE *o = fopen(name, "wb");
+        if (o) {
+            const int bgr = c->format == WSD_FMT_BGRA8;
+            fprintf(o, "P6\n%u %u\n255\n", c->width / 4, c->height / 4);
+            for (uint32_t y = 0; y < c->height / 4; y++)
+                for (uint32_t x = 0; x < c->width / 4; x++) {
+                    const uint8_t *q = (const uint8_t *)f->mem + (size_t)(y * 4) * c->stride + (size_t)(x * 4) * 4;
+                    uint8_t rgb[3] = { bgr ? q[2] : q[0], q[1], bgr ? q[0] : q[2] };
+                    fwrite(rgb, 1, 3, o);
+                }
+            fclose(o);
+        }
+    }
+    if (getenv("TESSERA_LE_PROBE") && (c->presents <= 2 || c->presents % 120 == 0)) {
+        /* what wsd got: the centre pixel (memory order) and the mean of a 16x16 grid, every 120th frame */
+        char px[96];
+        const uint8_t *m = f->mem, *mid = m + (size_t)(c->height / 2) * c->stride + (size_t)(c->width / 2) * 4;
+        unsigned sum[3] = {0, 0, 0};
+        for (unsigned gy = 0; gy < 16; gy++)
+            for (unsigned gx = 0; gx < 16; gx++) {
+                const uint8_t *q = m + (size_t)((2 * gy + 1) * c->height / 32) * c->stride + (size_t)((2 * gx + 1) * c->width / 32) * 4;
+                sum[0] += q[0]; sum[1] += q[1]; sum[2] += q[2];
+            }
+        snprintf(px, sizeof(px), "%llu: centre %u %u %u, mean %u %u %u", (unsigned long long)c->presents, mid[0], mid[1],
+                 mid[2], sum[0] / 256, sum[1] / 256, sum[2] / 256);
         log_line("Linux engine: frame %s", px);
     }
     return D3DMTL_OK;

@@ -2874,4 +2874,34 @@ in `~/projects/linux-engine` (not in this repo).
 - `tools/linux-engine/run.sh -t SECS -- /home/user/X.exe` runs a program (always under a time limit and
   `FEXDARWIN_SUPERVISOR_PID`: runaway guests once panicked the Mac).
 - Result: every x64 test passes on the engine (m1a, m1, m1c windowed with 300 presents and pixel check, m2_*, m3_*).
-  Not yet: present pacing (Present(1) is not display-synced there), HDR, Steam (the game's Steam API), Elden Ring.
+- Present pacing: `Present(sync >= 1)` waits until wsd showed the previous frame (`obelisk_wsd_set_presented_listener`,
+  at most two refreshes), so a game runs at most at the display's rate; `TESSERA_LE_NO_PACING=1` turns it off.
+- The plugin finds DXC's `libdxilconv.dylib` / `libdxcompiler.dylib` beside itself (build-bridge.sh copies them):
+  without them Elden Ring's SM 5 shaders became placeholders.
+
+### Steam on the Linux engine (2026-12-03)
+Proton's way (`tools/linux-engine/build-steam.sh`, after Voile's build-linux.sh): Proton 5b89db94's `lsteamclient` and
+`steam.exe` built against the engine's Wine; Valve's Linux `steamclient.so` in the guest (`~/.steam/sdk64` ->
+`/opt/steam`) talks over TCP (127.0.0.1:57343, Steam3Master) to the **Steam client running on this Mac**; voile-lkd's
+`steam-hostpid.so` (preloaded through the root's `/etc/ld.so.preload`, which EAC does not strip) gives it the macOS pid
+Steam checks. `run.sh -a APPID` starts the program behind `steam.exe`.
+- The IPC method hashes change from build to build: Valve's `bins_sdk_ubuntu12` (build 1792618285) against the Mac's
+  publicbeta 1795567705 gave `Unknown IPC call IClientUtils::0x...` in Steam's `console_log.txt`, then a crash in
+  `steamclient_init_registry` (GetInstallPath returned nothing). Of 1,118 methods only 24 hashes were the same. The
+  64-bit Linux client has its own channels, `steam_client_[publicbeta_]steamrt64`, which follow the Mac's builds
+  (stable 1794536281 on both, publicbeta 1796257707 on both): build-steam.sh fetches `bins_sdk_steamrt64` of the
+  Mac's channel (`package/beta`), and run.sh warns when the two builds differ.
+- `tests/linux_engine/steam_probe.exe` (behind steam.exe): `SteamAPI_Init` 1, logged on, Steam ID present; Steam
+  shows "Game process added: AppID 1245620".
+
+### ELDEN RING on the Linux engine (2026-12-03)
+`run.sh -g "<steamapps>/common/ELDEN RING" -a 1245620 -- 'Z:\opt\game\Game\start_protected_game.exe'`:
+- EAC: `Launcher finished with: 301, 'Easy Anti-Cheat successfully loaded in-game'` (EOS bootstrapper 1.9.4, linux64
+  module, "Wine module mapping").
+- The game must start in its own folder (`Data0.bhd` is opened relative to it: "CSEblFileManager ... EBL mount failed"
+  then `DL_PANIC` otherwise); run.sh now starts programs under `/opt/game` in their folder.
+- First start: ~8,000 pipelines compile (all black for minutes); with the shader cache warm, logos, then the title
+  screen ("PRESS ANY BUTTON", `docs/img/eldenring_linux_engine_title.jpg`) and, after a click and Return through
+  `wsdctl`, the publisher's privacy-policy dialog (left unanswered). 0 GPU errors, no crash.
+- Steam tool: games with an `EasyAntiCheat` folder go to the Linux engine when it is built (`-dxm-linux` forces it,
+  `-dxm-no-linux` keeps the usual path); log in `logs/<appid>-linux.log`.

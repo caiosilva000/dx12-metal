@@ -11,6 +11,7 @@ install_one() { # <folder> <display name> <mode>
   local dst="$base/$1"
   mkdir -p "$dst"
   cp "$src/toolmanifest.vdf" "$src/run" "$src/detect_api.py" "$dst/"
+  mkdir -p "$dst/linux-engine" && cp "$src/../linux-engine/run.sh" "$dst/linux-engine/"  # the Linux engine (EAC games)
   chmod +x "$dst/run"
   sed -e "s|\"d3d12-metal\"|\"$1\"|" -e "s|\"display_name\" \".*\"|\"display_name\" \"$2\"|" \
     "$src/compatibilitytool.vdf" > "$dst/compatibilitytool.vdf"

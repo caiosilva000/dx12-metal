@@ -105,6 +105,8 @@ for a in "$@"; do
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_FSYNC_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
+        -dxm-linux) D3D12METAL_ENGINE=linux ;;
+        -dxm-no-linux) D3D12METAL_ENGINE=mac ;;
         -dxm-*) echo "unknown launch flag $a" >&2 ;;
         *) args+=("$a") ;;
     esac
@@ -118,6 +120,34 @@ case $verb in
         mkdir -p "$data" "$R/logs"
         # our own prefix, never the one Steam or another tool made for this game
         export STEAM_COMPAT_DATA_PATH=$data
+        # The Linux engine (tools/linux-engine: x86-64 Linux Wine on voile-lkd/FEX, our D3D12 as a FEX thunk
+        # plugin, Steam through Valve's Linux steamclient.so): games whose Easy Anti-Cheat has a Linux module run
+        # there with the anti-cheat on. Automatic for games with EasyAntiCheat when the engine is built
+        # (~/projects/linux-engine); -dxm-linux forces it, -dxm-no-linux keeps the usual path.
+        le_run=$(dirname "$0")/linux-engine/run.sh
+        le_dir=${LE:-$HOME/projects/linux-engine}
+        engine=${D3D12METAL_ENGINE:-auto}
+        if [ "$engine" = auto ]; then
+            engine=mac
+            gtop=${STEAM_COMPAT_INSTALL_PATH:-$(dirname "${1:-.}")}
+            if [ -x "$le_run" ] && [ -f "$le_dir/build/stage/steam/steamclient.so" ] &&
+               { [ -d "$(dirname "${1:-.}")/EasyAntiCheat" ] || [ -n "$(find "$gtop" -maxdepth 3 -type d -name EasyAntiCheat 2>/dev/null | head -1)" ]; }; then
+                engine=linux
+            fi
+        fi
+        if [ "$engine" = linux ]; then
+            install=${STEAM_COMPAT_INSTALL_PATH:-}
+            if [ -z "$install" ]; then # steamapps/common/<game>/...
+                install=$(printf '%s' "${1:-}" | sed -E 's#(/steamapps/common/[^/]+)/.*#\1#')
+            fi
+            rel=${1#"$install"/}
+            prog="Z:\\opt\\game\\$(printf '%s' "$rel" | sed 's#/#\\#g')"
+            shift
+            { echo "=== $(date '+%F %T') Linux engine: $install -> /opt/game, $prog $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+            [ "$dxm_print" = 1 ] && exit 0
+            exec "$le_run" -t 0 -g "$install" -a "$appid" -e WINEDLLOVERRIDES=mscoree,mshtml= -- "$prog" "$@" \
+                >> "$R/logs/$appid-linux.log" 2>&1
+        fi
         mode=${D3D12METAL_MODE:-auto}
         extra=()
         # Tessera-macos picks the path from the game itself (mode "auto", 2026-12-02): detect_api.py reads

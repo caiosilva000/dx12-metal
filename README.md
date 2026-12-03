@@ -325,6 +325,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-foliage=<0..1>` | Overrides UE5 grass/foliage density scale (default `0.75` on M1). |
 | `-dxm-no-hdr` | Forces SDR sRGB output even on XDR displays. |
 | `-dxm-no-capture` | Keeps fullscreen windows composited by macOS WindowServer instead of Direct-to-Display capture. |
+| `-dxm-linux` / `-dxm-no-linux` | Forces the experimental Linux engine (Easy Anti-Cheat games, e.g. ELDEN RING) / keeps the usual Wine path. By default games with an `EasyAntiCheat` folder use the Linux engine when it is built. |
 | `-dxm-retina` | Exposes native 2× Retina pixel resolutions (e.g. `3456×2234`) to the game. |
 | `-dxm-dx11` | Runs the game on Protium's stable DXMT (`Direct3D 11 → Metal`) path instead. |
 | `-dxm-profile[-ms=N]` | Logs GPU pass utilization every `2 s` (and submits slower than `N ms`). |
@@ -382,7 +383,7 @@ tessera-macos/
 | **Native Metal 4** | `make test` | 32 runs across 28 programs with `MTL_DEBUG_LAYER=1` (clears, bindless, `ExecuteIndirect`, GS→Mesh, M1 64-bit atomics, unaligned typed views, wave ops, heap aliasing, async PSOs, FP16, late-vertex fences). |
 | **Wine ARM64** | `make -f wine.mk test` | Full D3D12 + windowed swapchain presentation suite as `aarch64` Windows PE binaries under Wine. |
 | **Wine x86-64 + FEX** | `make -f x64.mk test` | Production game path (`x86-64` PE under FEX → `ARM64X` `d3d12.dll`/`dxgi.dll` → `d3d12.so`), including `m4_ffx_fg` swapchain & interpolation tests. |
-| **Linux engine** (experimental) | `tools/linux-engine/run.sh -t 120 -- /home/user/tests/X.exe` | The same x64 tests in x86-64 Linux Wine on voile-lkd/FEX (for games with Linux Easy Anti-Cheat), backend as a FEX thunk plugin, presents through `wsd`. Build: `tools/linux-engine/build-wine.sh`, `build-bridge.sh`. |
+| **Linux engine** (experimental) | `tools/linux-engine/run.sh -t 120 -- /home/user/tests/X.exe` | The same x64 tests in x86-64 Linux Wine on voile-lkd/FEX (for games with Linux Easy Anti-Cheat), backend as a FEX thunk plugin, presents through `wsd`, Steam through Proton's lsteamclient and Valve's Linux client talking to the Mac's Steam. ELDEN RING reaches its title screen with EAC on. Build: `tools/linux-engine/build-wine.sh`, `build-bridge.sh`, `build-steam.sh`. |
 
 ---
 

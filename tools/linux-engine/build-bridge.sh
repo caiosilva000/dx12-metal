@@ -33,6 +33,10 @@ clang++ -std=c++20 -O2 -g -fobjc-arc -Wall -Wno-unused-parameter -fvisibility=hi
   "${srcs[@]}" "$ROOT/src/linux_engine/host.mm" -o "$OUT/host/libtessera_bridge.dylib" \
   -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework CoreGraphics -framework IOKit
 codesign -f -s - "$OUT/host/libtessera_bridge.dylib" 2>/dev/null
+# DXC's DXBC converter (SM 5 shaders) and compiler (DXIL rewrites), found beside the plugin as beside d3d12.so
+for lib in libdxilconv.dylib libdxcompiler.dylib; do
+  [ -f "$ROOT/build/dxc/lib/$lib" ] && cp "$ROOT/build/dxc/lib/$lib" "$OUT/host/"
+done
 
 [ -n "${BRIDGE_ONLY:-}" ] && { echo "built: $OUT (bridge only)"; exit 0; }
 # PE: x86-64 d3d12.dll and dxgi.dll for the engine's Wine.

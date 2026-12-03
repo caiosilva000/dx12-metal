@@ -2,14 +2,17 @@
 # Runs a Windows program on Tessera's Linux engine: the engine's x86-64 Linux Wine (build-wine.sh) under voile-lkd's
 # fexdarwin-run, with Tessera's D3D12 (build-bridge.sh: our PE DLLs, the guest d3d12.so and the host plugin).
 #
-#   tools/linux-engine/run.sh [-t SECONDS] [-b GUEST=HOST[:ro]]... [-e NAME=VALUE]... -- PROGRAM [ARGS]...
+#   tools/linux-engine/run.sh [-t SECONDS] [-g GAMEDIR] [-a APPID] [-b GUEST=HOST[:ro]]... [-e NAME=VALUE]... \
+#                             -- PROGRAM [ARGS]...
 #
 # PROGRAM is a guest path (/opt/game/..., /home/user/...) or a Windows path. The prefix is $LE/home/prefix
-# (WINEPREFIX=/home/user/prefix in the guest).
+# (WINEPREFIX=/home/user/prefix in the guest). -g binds GAMEDIR read-only at /opt/game. -a APPID starts PROGRAM
+# behind Proton's steam.exe as Steam game APPID (build-steam.sh): the game's Steam API reaches the Steam client
+# running on this Mac through Valve's Linux steamclient.so (~/.steam/sdk64 -> /opt/steam).
 #
 # Safety (voile-lkd docs/V1.md: runaway guests once exhausted the kernel's VM map entries and panicked the Mac): every
 # guest process follows this script (FEXDARWIN_SUPERVISOR_PID) and ends within 0.5 s once it is gone, and the
-# session is killed after SECONDS (default 120).
+# session is killed after SECONDS (default 120; 0 = no limit, for games started by the Steam tool).
 set -u
 unset DYLD_INSERT_LIBRARIES
 LE=${LE:-$HOME/projects/linux-engine}
@@ -18,11 +21,13 @@ WINE=$LE/build/stage/wine
 ROOTFS=$LE/build/debian-root/root
 TESSERA=$LE/build/tessera
 HOMEDIR=${LE_HOME:-$LE/home}
-secs=120 binds= genv=()
+secs=120 binds= genv=() appid=
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
   case $1 in
   -t) secs=$2 ;;
   -b) binds="$binds;$2" ;;
+  -g) binds="$binds;/opt/game=$2:ro" ;;
+  -a) appid=$2 ;;
   -e) genv+=(--env "$2") ;;
   *) echo "usage: run.sh [-t s] [-b G=H] [-e N=V] -- PROGRAM [ARGS]" >&2; exit 2 ;;
   esac
@@ -32,6 +37,21 @@ shift
 [ -x "$ENGINE/fexdarwin/build/host/fexdarwin-run" ] || { echo "engine not built: $ENGINE" >&2; exit 1; }
 [ -x "$WINE/bin/wineserver" ] || { echo "Wine not built: $WINE" >&2; exit 1; }
 mkdir -p "$HOMEDIR"
+STEAM=$LE/build/stage
+if [ -f "$STEAM/steam/steamclient.so" ]; then
+  binds="$binds;/opt/steam=$STEAM/steam:ro;/opt/obelisk=$STEAM/guest:ro"
+  mkdir -p "$HOMEDIR/.steam"
+  [ -L "$HOMEDIR/.steam/sdk64" ] || ln -sfn /opt/steam "$HOMEDIR/.steam/sdk64"
+fi
+if [ -n "$appid" ]; then
+  pkg="$HOME/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/package"
+  ch=; [ -f "$pkg/beta" ] && ch="$(head -1 "$pkg/beta")_"
+  mv_=$(grep -m1 '"version"' "$pkg/steam_client_${ch}osx.manifest" 2>/dev/null | tr -dc 0-9)
+  [ -n "$mv_" ] && [ "$mv_" != "$(cat "$STEAM/steam/version" 2>/dev/null)" ] &&
+    echo "run.sh: macOS Steam is build $mv_, the guest's steamclient.so $(cat "$STEAM/steam/version" 2>/dev/null): rerun build-steam.sh after Steam updates" >&2
+  genv+=(--env "SteamGameId=$appid" --env "SteamAppId=$appid" --env "SteamOverlayGameId=$appid")
+  set -- 'C:\windows\system32\steam.exe' "$@"
+fi
 
 # Tessera's DLLs in the guest Wine's own folders (Wine looks there first); Wine's own kept as *.wine.
 if [ -f "$TESSERA/x86_64-windows/d3d12.dll" ]; then
@@ -69,14 +89,28 @@ export FEXDARWIN_LKD=1 FEXDARWIN_ROOT="$ROOTFS" FEXDARWIN_ROOT_RO=1 FEXDARWIN_SU
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 [ -f "$TESSERA/host/libtessera_bridge.dylib" ] && export FEXDARWIN_THUNKS="$TESSERA/host/libtessera_bridge.dylib"
 export FEXDARWIN_BIND="/opt/wine=$WINE:ro;/home/user=$HOMEDIR;/run/obelisk=$sroot/$socks$binds"
-"$ENGINE/fexdarwin/build/host/fexdarwin-run" --cwd /home/user --env HOME=/home/user --env WINEPREFIX=/home/user/prefix \
+# Start in the program's folder when it is under /opt/game (games open their data relative to it, as Steam starts them)
+cwd=/home/user
+for a in "$@"; do
+  u=$(printf '%s' "$a" | sed -E 's#^[Zz]:##; s#\\#/#g')
+  case $u in /opt/game/*) cwd=${u%/*}; break ;; esac
+done
+"$ENGINE/fexdarwin/build/host/fexdarwin-run" --cwd "$cwd" --env HOME=/home/user --env WINEPREFIX=/home/user/prefix \
   --env "WINEDEBUG=${WINEDEBUG:-fixme-all}" ${genv[@]+"${genv[@]}"} \
-  /bin/sh -c '/opt/wine/bin/wineserver -p0; /opt/wine/bin/wine "$@"; s=$?; /opt/wine/bin/wineserver -w; exit $s' sh "$@" &
+  /bin/sh -c '/opt/wine/bin/wineserver -p0
+  [ -d "$WINEPREFIX/drive_c" ] || /opt/wine/bin/wine wineboot -i
+  # Valve'"'"'s Windows steamclient libraries, whose exports Wine'"'"'s ntdll redirects to lsteamclient
+  sd="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+  [ -f /opt/steam/win/steamclient64.dll ] && [ ! -f "$sd/steamclient64.dll" ] && mkdir -p "$sd" && cp /opt/steam/win/*.dll "$sd/"
+  /opt/wine/bin/wine "$@"; s=$?; /opt/wine/bin/wineserver -w; exit $s' sh "$@" &
 game=$!
-( sleep "$secs"; echo "run.sh: ${secs}s limit, stopping" >&2; kill -TERM $$ ) &
-timer=$!
+timer=
+if [ "$secs" != 0 ]; then
+  ( sleep "$secs"; echo "run.sh: ${secs}s limit, stopping" >&2; kill -TERM $$ ) &
+  timer=$!
+fi
 wait "$game"
 status=$?
 game=
-kill "$timer" 2>/dev/null
+[ -n "$timer" ] && kill "$timer" 2>/dev/null
 exit "$status"
