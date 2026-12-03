@@ -2980,3 +2980,13 @@ Still open there: Stormveil seen from the Chapel of Anticipation. The distant vi
 castle, then a fog/cloud material (`SATPSMain h:b0269962ff009a31`) covers most of it while the camera stands still; turning
 the camera shows the castle. Peek: no texture copy between those passes. The grey boxes (`h:30b30a58…`) are real geometry.
 Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
+
+### Elden Ring: Stormveil hidden from the Chapel of Anticipation (2026-12-03, open)
+- Shader dumps now log each PSO's depth-stencil state (`dump: PSO #N depth … stencil …`).
+- `OutputColorPS` (h:61b2653d42bb85d0) only writes a constant colour from `cbColor`: depth test GREATER_EQUAL, no depth write; it does not draw the castle.
+- The castle towers are drawn but covered: skipping the `Clouds9` material (h:b0269962ff009a31) or the volumetric fog passes
+  (`WriteInjectingDensityCS`, `CS_SolveVolumetricFog`) shows them. So the volumetric fog over far distance is too dense.
+  Fog chain: `WriteInjectingDensityCS` (adds into `g_rwInjectingDensity`) → `CS_WriteInScattering` (temporal blend with
+  `g_PrevInjectingDensity`, clipped by `g_SceneMaxDepth` from `DownSampleDepth16CS`) → `CS_SolveVolumetricFog`.
+- Ruled out: occlusion queries (Elden Ring resolves none), the depth-stencil state of the clouds and the colour fill.
+

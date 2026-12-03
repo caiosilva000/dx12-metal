@@ -984,6 +984,10 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
              P->id, i, a->rt_format[i], a->rt_write_mask[i], b.enable, b.src, b.dst, b.op, b.src_alpha, b.dst_alpha, b.op_alpha,
              b.logic_op, a->alpha_to_coverage, a->sample_count);
       }
+      const d3dmtl_depth_stencil &z = a->depth_stencil;
+      BERR("dump: PSO #%u depth %u write %u func %u stencil %u read %#x write %#x front %u/%u/%u/%u back %u/%u/%u/%u",
+           P->id, z.depth_enable, z.depth_write, z.depth_func, z.stencil_enable, z.stencil_read_mask, z.stencil_write_mask,
+           z.front[0], z.front[1], z.front[2], z.front[3], z.back[0], z.back[1], z.back[2], z.back[3]);
       if (a->gs) dump("gs", a->gs, a->gs_size);
       if (a->hs) dump("hs", a->hs, a->hs_size);
       if (a->ds) dump("ds", a->ds, a->ds_size);
