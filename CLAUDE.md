@@ -179,10 +179,12 @@ Flags (after `%command%` in Steam Launch Options):
   a double `list_remove`) had dropped the raw device. Patched `winebus.sys` in `runtime-d3d12mtl/lib/wine/aarch64-windows/`
   (Protium's kept as `.protium`). Protium sends every pad through SDL (`PROTON_DISABLE_HIDRAW=1`); the tool exports 0,
   `-dxm-pad-xinput` = 1 (Xbox layout, for XInput-only games).
-- **Rumble strength (`patches/wine-winebus-rumble-protium-0.6.1.patch`, patched `winebus.so` in `runtime-d3d12mtl/lib/wine/aarch64-unix/`,
+- **Rumble strength (`patches/wine-winebus-dualsense-protium-0.6.1.patch`, patched `winebus.so` in `runtime-d3d12mtl/lib/wine/aarch64-unix/`,
   Protium's kept as `.protium`):** motor values go through `in^0.6` (`WINEBUS_RUMBLE_GAMMA`, `-dxm-rumble=N`) on the SDL path
   and in DualSense raw output reports (USB 0x02 / BT 0x31 with its CRC redone), which also get the firmware's improved
   rumble bit (`EnableBits3 |= 0x04`, as SDL sets).
+  The same patch shows a DualSense Edge (054c:0df2) to games as a plain DualSense (0ce6, `WINEBUS_EDGE_AS_DUALSENSE=0` keeps
+  it): Elden Ring's libScePad enumerated the Edge and ignored it (no pad in game).
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
