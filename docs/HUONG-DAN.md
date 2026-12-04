@@ -105,7 +105,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-amd-fg` | Dùng frame gen FSR gốc của AMD thay cho ANR |
 | `-dxm-vendor-amd` | Báo GPU AMD. Mặc định đã bật với game có frame gen FSR (như Expedition 33); tên hồ sơ cài đặt được đổi theo nên cài đặt không bị reset |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật/tắt Nanite (UE5, giả lập atomic 64-bit) |
-| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM nhẹ thay cho virtual shadow maps (UE5) |
+| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM (mặc định) / virtual shadow maps (UE5) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
 | `-dxm-foliage=0.5` | Giảm mật độ cỏ cây của game UE5 (mặc định 1). E33 ở Native: +11 % |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (mặc định 2: +3 % ở E33, hình không đổi; 1 = mặc định của Unreal) |

@@ -3210,3 +3210,16 @@ Engine.ini in the prefix disappears after E33 runs; the tool writes it again bef
   landscape samples such a texture in its Nanite compute material (formats 123 -> 134, 130x130 blocks). The copy now
   goes texture -> upload-memory buffer -> texture (`copy_bc_reinterpret`, test `m3_formats` 14). Without Nanite the
   same spot is as dark in the shade, so whether this was the black ground with Nanite is for the user to judge.
+
+## 2026-12-04 — Expedition 33: cascaded shadows by default
+
+At the lamp-post meadow, our D3D12 path with virtual shadow maps had the foreground ground in the sun's shadow
+(VSM composite mask: 23 % lit with Nanite off, 7 % with Nanite on) and a dark, high-contrast picture (screenshot mean
+60.9), while DXMT (D3D11, CSM) showed sunlit ground under a hazy sky. With `-dxm-fast-shadows` (CSM) the same spot
+matches DXMT: mean 107.6, and 41-42 fps vs ~37. Lumen numbers were equal with and without Nanite (screen-probe
+indirect ~0.03), so the dark picture came from the sun shadow, not GI. CSM is now the Steam tool's default
+(`-dxm-no-fast-shadows` = VSM). Why our VSM over-shadows is still open.
+
+New tools for this hunt, kept: `-dxm-cvar:NAME=value` (any UE cvar into Engine.ini), and regression tests of two UE
+patterns Nanite's shading binning uses: `m4_wavebin` (wave-op bin counting loop) and `m4_recordindex` (space3 root
+constants per ExecuteIndirect record); both pass.

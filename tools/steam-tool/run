@@ -31,7 +31,8 @@ verb=${1:-}; shift || true
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation (off by default on M1/M2)
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
-#   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
+#   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps (default) / virtual shadow maps
+#   -dxm-cvar:NAME=value                 an Unreal console variable for Engine.ini (rewritten every launch)
 #   -dxm-gi=game                         UE5: GI and reflections as the game sets them (its own Lumen; default)
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings / screen-space GI + SSR instead
 #   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
@@ -84,6 +85,7 @@ for a in "$@"; do
         -dxm-lumen) D3D12METAL_LUMEN=1 ;;
         -dxm-no-lumen) D3D12METAL_LUMEN=0 ;;
         -dxm-gi=game) D3D12METAL_LUMEN=game ;;
+        -dxm-cvar:*) D3D12METAL_UE_CVARS="${D3D12METAL_UE_CVARS:-} ${a#-dxm-cvar:}" ;;
         -dxm-hud) D3D12METAL_HUD=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
@@ -304,14 +306,14 @@ case $verb in
                         sed -i "" -E -e '/^[rR]\.(DynamicGlobalIlluminationMethod|SSGI\.Quality|ReflectionMethod|Lumen\.[A-Za-z.]+)=/d' "$ini"; fi
                     [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin $refl grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
                 esac
-                # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
+                # D3D12METAL_FAST_SHADOWS=1 (default since 2026-12-04: our VSM left E33 ground in shadow that DXMT/CSM lights): cascaded shadow maps instead of virtual shadow maps
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
                 # at the game's Low shadow quality the one-sample CSM lookup shows shadow acne
                 # (a checkerboard of light and shade), which r.ShadowQuality=5 removes.
                 # With Virtual Shadow Maps enabled (default), use 2 SMRT rays x 4 samples with reduced
                 # texel dither so upscaled object shadows in Expedition 33 stay smooth instead of grainy.
                 if [ $ue5 = 1 ]; then
-                    if [ "${D3D12METAL_FAST_SHADOWS:-0}" = 1 ]; then kvs="$kvs r.Shadow.Virtual.Enable=0 r.ShadowQuality=5"
+                    if [ "${D3D12METAL_FAST_SHADOWS:-1}" = 1 ]; then kvs="$kvs r.Shadow.Virtual.Enable=0 r.ShadowQuality=5"
                     else kvs="$kvs r.Shadow.Virtual.Enable=1 r.Shadow.Virtual.SMRT.RayCountDirectional=2 r.Shadow.Virtual.SMRT.SamplesPerRayDirectional=4 r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional=0.5"; fi
                 fi
                 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
@@ -329,12 +331,16 @@ case $verb in
                     if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256 r.Nanite.MaxPixelsPerEdge=${D3D12METAL_NANITE_EDGE:-2}"
                     else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
                 fi
+                kvs="$kvs ${D3D12METAL_UE_CVARS:-}"
+                for kv in ${D3D12METAL_UE_CVARS:-}; do # -dxm-cvar: values win over the ones in the file
+                    key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g'); sed -i "" -e "/^$key=/d" "$ini"
+                done
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
                 # option off undoes it); the rest are only added once.
                 if [ $ue5 = 0 ] && grep -qi '^r\.PostProcessing\.PreferCompute=1$' "$ini"; then
                     sed -i "" -e "/^[rR]\.PostProcessing\.PreferCompute=1$/d" "$ini"
                 fi
-                if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
+                if [ "${D3D12METAL_FAST_SHADOWS:-1}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
                     sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"
                 fi
                 for kv in $kvs; do
@@ -494,7 +500,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
-                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
+                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-1} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINEMAC|FSR4)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
