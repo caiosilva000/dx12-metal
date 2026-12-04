@@ -3204,3 +3204,9 @@ and, being screen-space, flipped the exposure as the view changed. Live toggles 
 With emulated Nanite, Lumen's surface cache (card capture of Nanite meshes) comes out black: open work.
 New defaults: `D3D12METAL_LUMEN=game`, Nanite off on M1/M2 (`-dxm-nanite` brings it back).
 Engine.ini in the prefix disappears after E33 runs; the tool writes it again before every launch.
+- BC <-> uncompressed texture copies (2026-12-04): UE's runtime virtual textures are compressed on the GPU into an
+  R32G32B32A32_UINT (or R32G32_UINT) UAV, then copied into the BC3 (BC1) physical texture, one texel per block. A Metal
+  blit needs equal pixel formats; it copied garbage (60 of 64 words wrong in a test; the debug layer asserts). E33's
+  landscape samples such a texture in its Nanite compute material (formats 123 -> 134, 130x130 blocks). The copy now
+  goes texture -> upload-memory buffer -> texture (`copy_bc_reinterpret`, test `m3_formats` 14). Without Nanite the
+  same spot is as dark in the shade, so whether this was the black ground with Nanite is for the user to judge.

@@ -566,6 +566,7 @@ private:
     case D3DMTL_CMD_COPY_TEX_TO_TEX: {
       if (tsprof_ && ts_what_.find("copy tex->tex") == std::string::npos) ts_what_ += " copy tex->tex";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_tex *>(h);
+      if (copy_bc_reinterpret(c)) break;
       [compute() copyFromTexture:borrow<id<MTLTexture>>(c->src) sourceSlice:c->src_slice sourceLevel:c->src_level
                     sourceOrigin:MTLOriginMake(c->src_x, c->src_y, c->src_z)
                       sourceSize:MTLSizeMake(c->width, c->height, c->depth)
@@ -1949,6 +1950,52 @@ private:
         [render_ drawIndexedPrimitives:(MTLPrimitiveType)c->primitive indexType:(MTLIndexType)gfx_.ib.index_type
                            indexBuffer:gfx_.ib.va indexBufferLength:gfx_.ib.size indirectBuffer:act];
     }
+  }
+
+  // Bytes per 4x4 block of a BC format, 0 for any other format.
+  static uint32_t bc_block_bytes(MTLPixelFormat f) {
+    switch (f) {
+    case MTLPixelFormatBC1_RGBA: case MTLPixelFormatBC1_RGBA_sRGB: case MTLPixelFormatBC4_RUnorm: case MTLPixelFormatBC4_RSnorm: return 8;
+    case MTLPixelFormatBC2_RGBA: case MTLPixelFormatBC2_RGBA_sRGB: case MTLPixelFormatBC3_RGBA: case MTLPixelFormatBC3_RGBA_sRGB:
+    case MTLPixelFormatBC5_RGUnorm: case MTLPixelFormatBC5_RGSnorm: case MTLPixelFormatBC6H_RGBFloat: case MTLPixelFormatBC6H_RGBUfloat:
+    case MTLPixelFormatBC7_RGBAUnorm: case MTLPixelFormatBC7_RGBAUnorm_sRGB: return 16;
+    default: return 0;
+    }
+  }
+  // D3D12 copies between a BC texture and an uncompressed one whose texel is one block (R32G32_UINT <-> BC1,
+  // R32G32B32A32_UINT <-> BC3...: Unreal's runtime virtual textures, compressed on the GPU). A Metal blit needs
+  // equal pixel formats (it copied garbage: Expedition 33's Nanite landscape was black), so the copy goes
+  // through upload memory: texture -> buffer -> texture, one block per texel. Returns false for other copies.
+  bool copy_bc_reinterpret(const d3dmtl_cmd_copy_tex_tex *c) {
+    id<MTLTexture> src = borrow<id<MTLTexture>>(c->src), dst = borrow<id<MTLTexture>>(c->dst);
+    const uint32_t sb = bc_block_bytes(src.pixelFormat), db = bc_block_bytes(dst.pixelFormat);
+    if ((sb != 0) == (db != 0)) return false; // both or neither compressed: a plain blit
+    const uint32_t B = sb ? sb : db;
+    // the copy in blocks: a compressed source region is in texels (rounded up to blocks), an uncompressed one in blocks
+    const uint32_t bw = sb ? (c->width + 3) / 4 : c->width, bh = sb ? (c->height + 3) / 4 : c->height;
+    if (!bw || !bh) return true;
+    const uint64_t bpr = (uint64_t)bw * B, size = bpr * bh * std::max<uint32_t>(1, c->depth);
+    void *cpu; id<MTLBuffer> buf; uint64_t off;
+    up_.alloc_in(size, 256, &cpu, &buf, &off);
+    auto *enc = compute();
+    [enc copyFromTexture:src sourceSlice:c->src_slice sourceLevel:c->src_level sourceOrigin:MTLOriginMake(c->src_x, c->src_y, c->src_z)
+              sourceSize:MTLSizeMake(c->width, c->height, c->depth) toBuffer:buf destinationOffset:off
+     destinationBytesPerRow:bpr destinationBytesPerImage:bpr * bh];
+    [enc barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    // the destination region: texels of a compressed destination (clamped to its mip), blocks otherwise
+    uint32_t w = bw, hh = bh;
+    if (db) {
+      const uint32_t mw = std::max<uint32_t>(1, (uint32_t)dst.width >> c->dst_level), mh = std::max<uint32_t>(1, (uint32_t)dst.height >> c->dst_level);
+      w = std::min<uint32_t>(bw * 4, mw - std::min<uint32_t>(mw, c->dst_x));
+      hh = std::min<uint32_t>(bh * 4, mh - std::min<uint32_t>(mh, c->dst_y));
+    }
+    [enc copyFromBuffer:buf sourceOffset:off sourceBytesPerRow:bpr sourceBytesPerImage:bpr * bh
+             sourceSize:MTLSizeMake(w, hh, std::max<uint32_t>(1, c->depth)) toTexture:dst destinationSlice:c->dst_slice
+       destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, c->dst_z)];
+    static std::atomic<int> logged{0};
+    if (logged++ < 3) BLOG("texture copy between formats %lu and %lu (%ux%u blocks) through a buffer", (unsigned long)src.pixelFormat,
+                           (unsigned long)dst.pixelFormat, bw, bh);
+    return true;
   }
 
   id<MTL4ComputeCommandEncoder> compute() {

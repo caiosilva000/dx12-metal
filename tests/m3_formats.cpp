@@ -4,6 +4,8 @@
 //  2. Block compression: an 8x8 BC1 texture (four solid red blocks) uploaded through a
 //     block-aware footprint and sampled into a 16x16 target; every pixel must be red.
 //  5. Layered rendering: SV_RenderTargetArrayIndex from the vertex shader into a 2-slice array.
+//  14. CopyTextureRegion between R32G32B32A32_UINT and BC3 (one texel = one block; UE's runtime virtual
+//      textures) and back: the bytes must come through unchanged.
 //  3. ClearUnorderedAccessView: typed (R32_UINT) and raw buffer views, and a float clear of an
 //     R16G16B16A16_FLOAT texture.
 #include "test_common.hpp"
@@ -979,6 +981,55 @@ int main() {
     for (auto *o : {(IUnknown *)ta, (IUnknown *)tb, (IUnknown *)rheap, (IUnknown *)sheap, (IUnknown *)apso, (IUnknown *)bpso,
                     (IUnknown *)lroot, (IUnknown *)broot})
       o->Release();
+  }
+
+  // ---- 14. R32G32B32A32_UINT <-> BC3 copies (UE runtime virtual texture compression) ----
+  {
+    auto tex = [&](DXGI_FORMAT f, UINT w, UINT h) {
+      D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+      D3D12_RESOURCE_DESC d = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, f, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+      ID3D12Resource *t = nullptr;
+      g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), (void **)&t);
+      return t;
+    };
+    ID3D12Resource *u = tex(DXGI_FORMAT_R32G32B32A32_UINT, 4, 4), *b = tex(DXGI_FORMAT_BC3_UNORM, 16, 16),
+                   *u2 = tex(DXGI_FORMAT_R32G32B32A32_UINT, 4, 4);
+    ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 65536, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 65536, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RESOURCE_DESC ud = u->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    g.dev->GetCopyableFootprints(&ud, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
+    uint32_t *m = nullptr;
+    HR(up->Map(0, nullptr, (void **)&m));
+    for (UINT y = 0; y < 4; y++)
+      for (UINT x = 0; x < 16; x++) m[y * fp.Footprint.RowPitch / 4 + x] = 0x1000u * y + x * 7 + 1;
+    up->Unmap(0, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION lu = {u, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, lb = {b, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                lu2 = {u2, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, lup = {up, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+                                lrb = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    lup.PlacedFootprint = fp;
+    lrb.PlacedFootprint = fp;
+    g.begin();
+    g.list->CopyTextureRegion(&lu, 0, 0, 0, &lup, nullptr);
+    D3D12_RESOURCE_BARRIER b1[2] = {transition(u, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST)};
+    g.list->ResourceBarrier(1, b1);
+    g.list->CopyTextureRegion(&lb, 0, 0, 0, &lu, nullptr); // 4x4 texels -> 4x4 blocks (16x16 texels)
+    D3D12_RESOURCE_BARRIER b2 = transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b2);
+    g.list->CopyTextureRegion(&lu2, 0, 0, 0, &lb, nullptr); // and back
+    D3D12_RESOURCE_BARRIER b3 = transition(u2, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b3);
+    g.list->CopyTextureRegion(&lrb, 0, 0, 0, &lu2, nullptr);
+    g.submit_and_wait();
+    uint32_t *r = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&r));
+    int wrong = 0;
+    for (UINT y = 0; y < 4; y++)
+      for (UINT x = 0; x < 16; x++) wrong += r[y * fp.Footprint.RowPitch / 4 + x] != 0x1000u * y + x * 7 + 1;
+    rb->Unmap(0, nullptr);
+    CHECK(wrong == 0, "R32G32B32A32_UINT -> BC3 -> R32G32B32A32_UINT copies keep the blocks: %d of 64 words wrong", wrong);
+    for (auto *o : {(IUnknown *)u, (IUnknown *)b, (IUnknown *)u2, (IUnknown *)up, (IUnknown *)rb}) o->Release();
   }
 
   for (auto *o : {(IUnknown *)rtv_heap, (IUnknown *)rt, (IUnknown *)upload, (IUnknown *)bc, (IUnknown *)gpso, (IUnknown *)groot,
