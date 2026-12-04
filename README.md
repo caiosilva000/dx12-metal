@@ -325,7 +325,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-foliage=<0..1>` | Overrides UE5 grass/foliage density scale (default `0.75` on M1). |
 | `-dxm-no-hdr` | Forces SDR sRGB output even on XDR displays. |
 | `-dxm-no-capture` | Keeps fullscreen windows composited by macOS WindowServer instead of Direct-to-Display capture. |
-| `-dxm-linux` / `-dxm-no-linux` | Forces the experimental Linux engine (Easy Anti-Cheat games, e.g. ELDEN RING) / keeps the usual Wine path. By default games with an `EasyAntiCheat` folder use the Linux engine when it is built. |
+| `-dxm-linux` / `-dxm-no-linux` | Forces the experimental Linux engine (Easy Anti-Cheat games, e.g. ELDEN RING) / keeps the usual Wine path. By default every game uses the usual Wine path; the Linux engine runs only with `-dxm-linux`. |
 | `-dxm-retina` | Exposes native 2× Retina pixel resolutions (e.g. `3456×2234`) to the game. |
 | `-dxm-dx11` | Runs the game on Protium's stable DXMT (`Direct3D 11 → Metal`) path instead. |
 | `-dxm-profile[-ms=N]` | Logs GPU pass utilization every `2 s` (and submits slower than `N ms`). |

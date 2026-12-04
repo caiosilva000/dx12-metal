@@ -122,11 +122,11 @@ case $verb in
         export STEAM_COMPAT_DATA_PATH=$data
         # The Linux engine (tools/linux-engine: x86-64 Linux Wine on voile-lkd/FEX, our D3D12 as a FEX thunk
         # plugin, Steam through Valve's Linux steamclient.so): games whose Easy Anti-Cheat has a Linux module run
-        # there with the anti-cheat on. Automatic for games with EasyAntiCheat when the engine is built
-        # (~/projects/linux-engine); -dxm-linux forces it, -dxm-no-linux keeps the usual path.
+        # there with the anti-cheat on. Only with -dxm-linux (the user's choice, 2026-12-04: every game runs on the usual Wine
+        # path by default); D3D12METAL_ENGINE=auto picks it for games with EasyAntiCheat when the engine is built.
         le_run=$(dirname "$0")/linux-engine/run.sh
         le_dir=${LE:-$HOME/projects/linux-engine}
-        engine=${D3D12METAL_ENGINE:-auto}
+        engine=${D3D12METAL_ENGINE:-mac}
         if [ "$engine" = auto ]; then
             engine=mac
             gtop=${STEAM_COMPAT_INSTALL_PATH:-$(dirname "${1:-.}")}

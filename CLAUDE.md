@@ -61,7 +61,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   (`libtessera_bridge.dylib`), swap chains through wsd memfd frames, Steam through Proton's lsteamclient + Valve's
   Linux steamclient.so (64-bit channel of the Mac's Steam build) talking to the Mac's Steam. ELDEN RING reaches its
   title screen with EAC on (301); presents are asynchronous (title 60 fps vs 39), gamepads through voile's
-  `obelisk-input`, `-dxm-hud` shows the Metal HUD in wsd. The Steam tool sends games with an `EasyAntiCheat` folder there (NOTES, "Linux
+  `obelisk-input`, `-dxm-hud` shows the Metal HUD in wsd. The Steam tool uses it only with `-dxm-linux` (since 2026-12-04; before, games with an `EasyAntiCheat` folder went there) (NOTES, "Linux
   engine bridge", "Steam on the Linux engine", "ELDEN RING on the Linux engine").
 - `tools/steam-tool/run`: the Steam Play tool. It handles:
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
@@ -130,7 +130,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
 | `-dxm-foliage=<0..1>` | UE5 grass/foliage density (default 1; 0.5: E33 +11 % at native) |
 | `-dxm-no-capture` | full-screen windows do not capture the displays (default on: else WindowServer composites, ~22 % GPU) |
-| `-dxm-linux` / `-dxm-no-linux` | force the Linux engine (EAC games) / keep the usual path (default: games with `EasyAntiCheat` use it when built) |
+| `-dxm-linux` / `-dxm-no-linux` | force the Linux engine (EAC games) / keep the usual path (default: the usual path for every game) |
 | `-dxm-print` | dry run, written to `logs/steam-tool.log` |
 
 ## Key mechanisms (one line each)
