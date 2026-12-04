@@ -3101,3 +3101,16 @@ results are right.
   work an earlier application barrier ordered it after. Doing it right needs each encoder's reads, which bindless
   descriptor heaps hide. Elden Ring starts ~250 encoders a frame: ~50 first of a list, ~147 after an application
   barrier, ~56 with none; at 6-16 µs a barrier (encoder_bench) the ceiling is under 1 ms a frame.
+
+## Proposals checked and not built (2026-12-04, Elden Ring at its save, 37 fps, GPU-bound)
+- **Direct-to-Display:** the Metal HUD says "Composited", but WindowServer used 0.0 ms of GPU a second while the game ran
+  (`testkit/gpuusers.py`, 2 × 5-10 s; the game's process ~1000 ms/s). The 1x scaled drawable is composited by the
+  display hardware, not the GPU; the gap between frame interval and GPU time is GPU idle, not a compositor cost.
+- **SIMD-group max before the emulated 64-bit atomics:** Elden Ring has no Nanite (the HUD's vertex time is its own
+  vertex work), and lanes of a wave write different visibility-buffer pixels, so a wave-wide max would be wrong without
+  a match by address. E33 already skips most of them (EARLYZ).
+- **Memoryless attachments:** D3D12 textures outlive a pass, and 0 of 2499 stored attachments were cleared with no work
+  in between (see Store actions above).
+- **Redundant binding filter / smaller command packets:** CPU-side only (the stream crosses to the Unix side once per
+  ExecuteCommandLists; root arguments are emitted only when dirty). The submit thread spends 5.6 ms a frame while the GPU
+  is 100 % busy, so no fps to gain here; worth it only in a CPU-bound scene.
