@@ -314,6 +314,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-low-latency` | At most 1 presented frame unfinished on the GPU (`D3D12MTL_MAX_FRAME_LATENCY=1`); Unreal already keeps the queue short, so it saves ~2 ms. |
 | `-dxm-allow-tearing` | Follow the game's VSync off (tears in full screen). By default every present is display-synced. |
 | `-dxm-pad-xinput` | PlayStation pads (DualSense, DualShock 4) appear as Xbox (XInput) pads, for games without PlayStation support. By default they reach games as themselves (PlayStation prompts, the pad's own rumble; needs our patched `winebus.sys`). |
+| `-dxm-rumble=N` | Rumble strength curve `out = in^N`: default `0.6` makes low and mid rumble stronger (a DualSense felt weak); `1` = exactly what the game sends. |
 | `-dxm-no-mouselook` | Turns off mouselook: by default the game gets the mouse's own motion (`GCMouse`, every report) while it hides the cursor, instead of Wine warping the Mac pointer (ported from [Recall](https://github.com/AsherJN/recall); needs our patched `winemac.so`). |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`; `1` = full). |
 | `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` (default) or `3x` mode (`Option + G` / `F9` still switches live). |

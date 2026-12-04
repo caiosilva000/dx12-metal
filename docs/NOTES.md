@@ -3154,3 +3154,15 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
   games that know only XInput (they lose a raw PlayStation pad, as on Windows without Steam Input). Elden Ring launched
   through Steam: "creating hidraw device 054c:0df2", the SDL twin dropped.
 - Not yet checked in a game by the player (prompts, rumble), nor over Bluetooth (winebus has a DualSense BT report fixup).
+
+## Stronger controller rumble (2026-12-04)
+- The player found rumble weak in every game (DualSense Edge). XInput motor values reach the pad almost linearly
+  (winexinput → winebus HID haptics report → `SDL_JoystickRumble` → SDL's PS5 driver, `>> 8` into the 0–255 motor
+  bytes), and the DualSense's emulated rumble is soft at low and mid values, which most game effects use.
+- winebus patch (`patches/wine-winebus-rumble-protium-0.6.1.patch`): `rumble_boost()` maps each motor value
+  through `in^gamma` (`WINEBUS_RUMBLE_GAMMA`, default 0.6: 20 % → 38 %, 50 % → 66 %, 100 % unchanged; 1 = off), on the
+  SDL path (`sdl_device_haptics_start`) and in DualSense raw HID output reports (`bus_iohid.c`: USB 0x02 effects at +1,
+  Bluetooth 0x31 at +3 with the CRC-32 over `0xA2` + 74 bytes recomputed), only when a rumble enable bit is set. Those
+  reports also get `EnableBits3 |= 0x04` (the firmware's improved rumble emulation, ≥ 2.24, as SDL sets it).
+- Checked offline (curve, CRC equal to zlib's, patched bytes); the pad was not connected, so the feel is the player's call.
+  Steam tool flag `-dxm-rumble=N`.

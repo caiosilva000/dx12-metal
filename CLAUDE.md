@@ -122,6 +122,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |
 | `-dxm-allow-tearing` | follow the game's VSync off (tears full screen); by default presents are display-synced |
 | `-dxm-pad-xinput` | PlayStation pads as Xbox (XInput) pads, for games without PlayStation support (default: a DualSense reaches games as itself) |
+| `-dxm-rumble=N` | rumble curve `out = in^N` (default `0.6`: stronger low/mid rumble; `1` = as the game sends it) |
 | `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
@@ -178,6 +179,10 @@ Flags (after `%command%` in Steam Launch Options):
   a double `list_remove`) had dropped the raw device. Patched `winebus.sys` in `runtime-d3d12mtl/lib/wine/aarch64-windows/`
   (Protium's kept as `.protium`). Protium sends every pad through SDL (`PROTON_DISABLE_HIDRAW=1`); the tool exports 0,
   `-dxm-pad-xinput` = 1 (Xbox layout, for XInput-only games).
+- **Rumble strength (`patches/wine-winebus-rumble-protium-0.6.1.patch`, patched `winebus.so` in `runtime-d3d12mtl/lib/wine/aarch64-unix/`,
+  Protium's kept as `.protium`):** motor values go through `in^0.6` (`WINEBUS_RUMBLE_GAMMA`, `-dxm-rumble=N`) on the SDL path
+  and in DualSense raw output reports (USB 0x02 / BT 0x31 with its CRC redone), which also get the firmware's improved
+  rumble bit (`EnableBits3 |= 0x04`, as SDL sets).
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).

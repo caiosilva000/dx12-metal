@@ -36,6 +36,7 @@ verb=${1:-}; shift || true
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
 #   -dxm-pad-xinput                      PlayStation pads as Xbox (XInput) pads, for games without PlayStation
 #                                        support (by default a DualSense/DualShock 4 reaches games as itself)
+#   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
 #   -dxm-vendor-amd                      report an AMD GPU (the default for games that ship AMD's
 #                                        frame generation DLL, e.g. Expedition 33, which offers FSR FG
 #                                        on AMD only; the saved hardware profile is renamed to match)
@@ -83,6 +84,7 @@ for a in "$@"; do
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
         -dxm-pad-xinput) D3D12METAL_PAD_XINPUT=1 ;;
+        -dxm-rumble=*) export WINEBUS_RUMBLE_GAMMA=${a#-dxm-rumble=} ;;
         -dxm-api=*) D3D12METAL_API=${a#-dxm-api=}; [ "$D3D12METAL_API" = auto ] || D3D12METAL_MODE=auto ;;
         -dxm-low-latency) export D3D12MTL_MAX_FRAME_LATENCY=${D3D12MTL_MAX_FRAME_LATENCY:-1} ;;
         -dxm-allow-tearing) export D3D12MTL_ALLOW_TEARING=1 ;;
