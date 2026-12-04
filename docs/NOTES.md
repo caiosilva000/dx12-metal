@@ -3159,11 +3159,20 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
 - The player found rumble weak in every game (DualSense Edge). XInput motor values reach the pad almost linearly
   (winexinput → winebus HID haptics report → `SDL_JoystickRumble` → SDL's PS5 driver, `>> 8` into the 0–255 motor
   bytes), and the DualSense's emulated rumble is soft at low and mid values, which most game effects use.
-- winebus patch (`patches/wine-winebus-rumble-protium-0.6.1.patch`): `rumble_boost()` maps each motor value
+- winebus patch (`patches/wine-winebus-dualsense-protium-0.6.1.patch`): `rumble_boost()` maps each motor value
   through `in^gamma` (`WINEBUS_RUMBLE_GAMMA`, default 0.6: 20 % → 38 %, 50 % → 66 %, 100 % unchanged; 1 = off), on the
   SDL path (`sdl_device_haptics_start`) and in DualSense raw HID output reports (`bus_iohid.c`: USB 0x02 effects at +1,
   Bluetooth 0x31 at +3 with the CRC-32 over `0xA2` + 74 bytes recomputed), only when a rumble enable bit is set. Those
   reports also get `EnableBits3 |= 0x04` (the firmware's improved rumble emulation, ≥ 2.24, as SDL sets it).
 - Checked offline (curve, CRC equal to zlib's, patched bytes); the pad was not connected, so the feel is the player's call.
   Steam tool flag `-dxm-rumble=N`.
-- Elden Ring sees the DualSense (Edge too) only with Steam Input turned off for the game (Steam: game Properties → Controller); found by the player, 2026-12-04.
+
+## DualSense Edge as a plain DualSense (2026-12-04)
+- Elden Ring did not use the player's DualSense Edge (Bluetooth, 054c:0df2) as raw HID: the log shows it enumerating the
+  device (HidD_GetAttributes, product string) and dropping it. It carries Sony's libScePad from before the Edge. Steam
+  Input must also be off for the game (the player's finding).
+- winebus (`edge_as_dualsense()` in `unix_private.h`, same patch as the rumble curve): the Edge's description gets pid
+  0x0ce6 (and the IOHID one the name "DualSense Wireless Controller"); reports are the DualSense's (the Edge adds paddle
+  bits). First try renamed only the IOHID device: winebus matches a raw device to its SDL twin by vid/pid, so the SDL
+  twin (still 0df2) stayed and the game saw two pads, LT/RT not working. Both buses rename it now.
+  `WINEBUS_EDGE_AS_DUALSENSE=0` keeps the real id.
