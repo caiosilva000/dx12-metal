@@ -34,8 +34,9 @@ verb=${1:-}; shift || true
 #   -dxm-foliage=<0..1>                  UE5 grass and foliage density (default 1; 0.5: Expedition 33 +11 % at native)
 #   -dxm-no-capture                      full-screen windows do not capture the displays (macOS then composites them)
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
-#   -dxm-pad-xinput                      PlayStation pads as Xbox (XInput) pads, for games without PlayStation
-#                                        support (by default a DualSense/DualShock 4 reaches games as itself)
+#   -dxm-pad-xinput                      PlayStation pads as Xbox (XInput) pads (default for games whose
+#                                        executables do not name the DualSense, e.g. Elden Ring)
+#   -dxm-pad-raw                         PlayStation pads reach the game as themselves (default when it names the DualSense)
 #   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
 #   -dxm-vendor-amd                      report an AMD GPU (the default for games that ship AMD's
 #                                        frame generation DLL, e.g. Expedition 33, which offers FSR FG
@@ -84,6 +85,7 @@ for a in "$@"; do
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
         -dxm-pad-xinput) D3D12METAL_PAD_XINPUT=1 ;;
+        -dxm-pad-raw) D3D12METAL_PAD_XINPUT=0 ;;
         -dxm-rumble=*) export WINEBUS_RUMBLE_GAMMA=${a#-dxm-rumble=} ;;
         -dxm-api=*) D3D12METAL_API=${a#-dxm-api=}; [ "$D3D12METAL_API" = auto ] || D3D12METAL_MODE=auto ;;
         -dxm-low-latency) export D3D12MTL_MAX_FRAME_LATENCY=${D3D12MTL_MAX_FRAME_LATENCY:-1} ;;
@@ -508,7 +510,24 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         fi
         # PlayStation pads reach games as themselves (raw HID: PlayStation prompts, the pad's own rumble in games that
         # know them; needs our winebus.sys fixes). Protium sends every pad through SDL as an Xbox pad by default
-        # (PROTON_DISABLE_HIDRAW=1); -dxm-pad-xinput keeps that, for games that know only XInput.
+        # (PROTON_DISABLE_HIDRAW=1); -dxm-pad-xinput keeps that, for games that know only XInput. Default: raw only
+        # when the game's executables name the DualSense (Cyberpunk, Expedition 33); Elden Ring does not and saw no
+        # pad (it reads XInput and DirectInput); -dxm-pad-raw forces raw.
+        if [ -z "${D3D12METAL_PAD_XINPUT:-}" ]; then
+            D3D12METAL_PAD_XINPUT=1
+            if /usr/bin/python3 -I -c '
+import sys
+pats = (b"DualSense", "DualSense".encode("utf-16-le"))
+for p in sys.argv[1:]:
+    try:
+        d = open(p, "rb").read()
+    except OSError:
+        continue
+    if any(x in d for x in pats):
+        sys.exit(0)
+sys.exit(1)' ${game_exe:+"$game_exe"} "$exe_dir"/*.exe 2>/dev/null; then D3D12METAL_PAD_XINPUT=0; fi
+            echo "pads: $([ "$D3D12METAL_PAD_XINPUT" = 1 ] && echo 'XInput (game names no DualSense)' || echo 'raw HID (game knows the DualSense)')" >> "$R/logs/steam-tool.log" 2>/dev/null
+        fi
         if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ]; then export PROTON_DISABLE_HIDRAW=1
         else export PROTON_DISABLE_HIDRAW=${PROTON_DISABLE_HIDRAW:-0}; fi
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before

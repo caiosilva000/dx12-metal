@@ -1,5 +1,5 @@
 diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
-index b0b8bb7..5094853 100644
+index b0b8bb7..4b15f75 100644
 --- a/dlls/winebus.sys/bus_iohid.c
 +++ b/dlls/winebus.sys/bus_iohid.c
 @@ -113,6 +113,7 @@ struct iohid_device
@@ -69,20 +69,7 @@ index b0b8bb7..5094853 100644
      if (result == kIOReturnSuccess)
      {
          io->Information = packet->reportBufferLen;
-@@ -334,12 +380,20 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
-             desc.is_gamepad = TRUE;
-     }
- 
-+    if (edge_as_dualsense(&desc))
-+    {
-+        static const WCHAR name[] = {'D','u','a','l','S','e','n','s','e',' ','W','i','r','e','l','e','s','s',' ',
-+                                     'C','o','n','t','r','o','l','l','e','r',0};
-+        memcpy(desc.product, name, sizeof(name));
-+    }
-+
-     TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
- 
-     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
+@@ -340,6 +386,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
      list_add_tail(&device_list, &impl->unix_device.entry);
      impl->device = IOHIDDevice;
      impl->buffer = NULL;
@@ -91,7 +78,7 @@ index b0b8bb7..5094853 100644
      bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
  }
 diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
-index e73764b..09d8939 100644
+index e73764b..b80e1f9 100644
 --- a/dlls/winebus.sys/bus_sdl.c
 +++ b/dlls/winebus.sys/bus_sdl.c
 @@ -476,6 +476,11 @@ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duratio
@@ -106,24 +93,15 @@ index e73764b..09d8939 100644
      if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
      {
          pSDL_JoystickRumble(impl->sdl_joystick, rumble_intensity, buzz_intensity, duration_ms);
-@@ -1024,6 +1029,7 @@ static void sdl_add_device(unsigned int index)
-         else snprintf(buffer, ARRAY_SIZE(buffer), "%s %d", product, axis_offset / 6);
-         ntdll_umbstowcs(buffer, strlen(buffer) + 1, desc.product, ARRAY_SIZE(desc.product));
- 
-+        edge_as_dualsense(&desc);
-         TRACE("%s id %d, axis_offset %u, desc %s.\n", controller ? "controller" : "joystick", id, axis_offset, debugstr_device_desc(&desc));
- 
-         if (!(impl = hid_device_create(&sdl_device_vtbl, sizeof(struct sdl_device)))) return;
 diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
-index c4f146a..99d7198 100644
+index c4f146a..759a0e8 100644
 --- a/dlls/winebus.sys/unix_private.h
 +++ b/dlls/winebus.sys/unix_private.h
-@@ -31,6 +31,43 @@
+@@ -31,6 +31,30 @@
  #include "wine/list.h"
  #include "wine/hid.h"
  
 +#include <stdlib.h>
-+#include <string.h>
 +#include <math.h>
 +
 +/* Rumble strength curve: out = in^gamma (WINEBUS_RUMBLE_GAMMA, default 0.6; 1 = unchanged). Pads such as the
@@ -138,18 +116,6 @@ index c4f146a..99d7198 100644
 +        gamma = (g > 0.0 && g <= 1.0) ? g : 1.0;
 +    }
 +    return gamma;
-+}
-+
-+/* A DualSense Edge reaches games as a plain DualSense (WINEBUS_EDGE_AS_DUALSENSE=0 keeps it): the libScePad builds
-+ * games ship from before the Edge (Elden Ring) ignore its product id; its input and output reports are the same.
-+ * Both buses rename it, so the raw device still replaces its SDL twin (matched by vid/pid). */
-+static inline BOOL edge_as_dualsense(struct device_desc *desc)
-+{
-+    const char *env;
-+    if (desc->vid != 0x054c || desc->pid != 0x0df2) return FALSE;
-+    if ((env = getenv("WINEBUS_EDGE_AS_DUALSENSE")) && !strcmp(env, "0")) return FALSE;
-+    desc->pid = 0x0ce6;
-+    return TRUE;
 +}
 +
 +static inline unsigned int rumble_boost(unsigned int value, unsigned int max)
