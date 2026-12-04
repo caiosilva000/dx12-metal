@@ -3173,3 +3173,7 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
   PlayStation support, so the Steam tool picks it only when the game's executables contain "DualSense" (ASCII or
   UTF-16): Cyberpunk 2077 and Expedition 33 yes; Elden Ring and Lies of P no (XInput: `PROTON_DISABLE_HIDRAW=1`).
   `-dxm-pad-raw` / `-dxm-pad-xinput` force it; the choice is logged as "pads:" in steam-tool.log.
+- Steam runs the tool as x86-64 (Rosetta). There `/usr/bin/python3` (an xcrun shim without an x86-64 slice) fails
+  ("unable to load libxcrun"), so every Python step of the tool had silently failed under Steam: this pad check
+  (Cyberpunk got XInput), the AGS DLL version check and `detect_api.py` (auto mode got "unknown"). The tool now runs an
+  arm64 Python by its own path (`$PY`: the Command Line Tools' `usr/bin/python3`, Xcode's, Homebrew's).

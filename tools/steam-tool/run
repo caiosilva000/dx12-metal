@@ -5,6 +5,13 @@
 # D3D12METAL_MODE (from d3d12-metal.conf): "dx12" = our D3D12 (experimental), "dx11" = Protium's
 # own runtime with the game told to use Direct3D 11 (DXMT, D3D11 -> Metal), for games that crash
 # on our D3D12 still.
+# Steam runs this tool as x86-64 (Rosetta), where /usr/bin/python3 (an xcrun shim with no x86-64 slice) fails:
+# use an arm64 Python by its own path.
+PY=python3
+for p in /Library/Developer/CommandLineTools/usr/bin/python3 /Applications/Xcode.app/Contents/Developer/usr/bin/python3 \
+         /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    [ -x "$p" ] && { PY=$p; break; }
+done
 conf="$(dirname "$0")/d3d12-metal.conf"
 [ -f "$conf" ] && . "$conf"
 R=${D3D12METAL_ROOT:-$HOME/projects/protium-release}
@@ -177,7 +184,7 @@ case $verb in
                 cands=()
                 [ -f "${1:-}" ] && cands+=("$1")
                 while IFS= read -r f; do cands+=("$f"); done < <(find "$gdir" -maxdepth 5 -iname "*.exe" -size +1M -print0 2>/dev/null | xargs -0 ls -S 2>/dev/null | head -4)
-                api=$(python3 -I "$(dirname "$0")/detect_api.py" ${cands[@]+"${cands[@]}"} 2>/dev/null || echo unknown)
+                api=$("$PY" -I "$(dirname "$0")/detect_api.py" ${cands[@]+"${cands[@]}"} 2>/dev/null || echo unknown)
             fi
             case $api in dx12) mode=dx12 ;; *) mode=dx11 ;; esac
             detected_api=$api
@@ -417,7 +424,7 @@ case $verb in
             while IFS= read -r ags; do
                 if [ "${D3D12MTL_HDR:-1}" != 0 ] && [ -f "$aours" ]; then
                     if ! LC_ALL=C grep -q -a "ags-metal" "$ags"; then
-                        v=$(/usr/bin/python3 -c 'import sys,struct
+                        v=$("$PY" -c 'import sys,struct
 d=open(sys.argv[1],"rb").read(); j=d.find(b"\xbd\x04\xef\xfe")
 ms=struct.unpack_from("<I",d,j+8)[0] if j>=0 else 0
 print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
@@ -450,7 +457,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 fi
             fi
         fi
-        export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
+        export PROTIUM_PYTHON=${PROTIUM_PYTHON:-$PY}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
         # FEX's live statistics for our HUD's FEX line are opt-in (-dxm-env:FEX_PROFILESTATS=1): with them Elden Ring
@@ -517,7 +524,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
             D3D12METAL_PAD_XINPUT=1
             # The game's executables: the one found above, those in the folder Steam starts, and the three largest
             # (> 20 MB) up to three folders down (Cyberpunk: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe).
-            if /usr/bin/python3 -I -c '
+            if "$PY" -I -c '
 import os, sys
 top = sys.argv[1]
 files = [f for f in sys.argv[2:] if f]
@@ -545,8 +552,8 @@ for p in files:
         continue
     if any(x in d for x in pats):
         sys.exit(0)
-sys.exit(1)' "$exe_dir" "${game_exe:-}" 2>/dev/null; then D3D12METAL_PAD_XINPUT=0; fi
-            echo "pads: $([ "$D3D12METAL_PAD_XINPUT" = 1 ] && echo 'XInput (game names no DualSense)' || echo 'raw HID (game knows the DualSense)')" >> "$R/logs/steam-tool.log" 2>/dev/null
+sys.exit(1)' "$exe_dir" "${game_exe:-}" 2>>"$R/logs/steam-tool.log"; then D3D12METAL_PAD_XINPUT=0; fi
+            echo "pads: $([ "$D3D12METAL_PAD_XINPUT" = 1 ] && echo 'XInput (game names no DualSense)' || echo 'raw HID (game knows the DualSense)') in $exe_dir" >> "$R/logs/steam-tool.log" 2>/dev/null
         fi
         if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ]; then export PROTON_DISABLE_HIDRAW=1
         else export PROTON_DISABLE_HIDRAW=${PROTON_DISABLE_HIDRAW:-0}; fi
