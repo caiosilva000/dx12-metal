@@ -3166,3 +3166,4 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
   reports also get `EnableBits3 |= 0x04` (the firmware's improved rumble emulation, ≥ 2.24, as SDL sets it).
 - Checked offline (curve, CRC equal to zlib's, patched bytes); the pad was not connected, so the feel is the player's call.
   Steam tool flag `-dxm-rumble=N`.
+- Elden Ring sees the DualSense (Edge too) only with Steam Input turned off for the game (Steam: game Properties → Controller); found by the player, 2026-12-04.
