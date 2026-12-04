@@ -206,6 +206,12 @@ struct SubmitSummary {
 
 bool sync_all();
 std::atomic<uint32_t> g_pass_end_by[64];
+// Barriers in render passes (D3D12MTL_PROFILE): the pass went on / ended for a barrier naming one of
+// its targets / ended for one naming none, because its draws write UAVs.
+std::atomic<uint32_t> g_pass_barrier_kept, g_pass_barrier_target, g_pass_barrier_uav;
+// D3D12MTL_PASS_BARRIER_KEEP (live, default 1): a render pass goes on through a barrier that names
+// none of its targets when its draws write no UAV. 0 = the pass ends at every barrier (as before).
+static bool pass_barrier_keep() { return live_value("D3D12MTL_PASS_BARRIER_KEEP", 1) != 0; }
 // D3D12MTL_SKIP=<name>|<name>... (debugging): draws and dispatches of pipelines whose names contain
 // one of them are skipped, to find which one keeps the GPU busy until a timeout.
 // D3D12MTL_SKIP_FILE=<file>: the same list read live from a file (re-read every 0.5 s; missing = none).
@@ -509,9 +515,19 @@ private:
         pending_after_ |= (MTLStages)c->after_stages | st;
         pending_before_ |= (MTLStages)c->before_stages;
         pending_vis_ |= (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
+      } else if (kind_ == Kind::Render && !pass_uav_ && !(c->flags & D3DMTL_BARRIER_PASS) && pass_barrier_keep()) {
+        // A barrier that names none of the pass's targets, in a pass whose draws write no UAV:
+        // the pass's draws wrote nothing it orders, and what earlier encoders wrote was complete
+        // before the pass began (queue barrier). So the pass goes on; the stages still go to the
+        // encoder after the pass.
+        pending_after_ |= (MTLStages)c->after_stages;
+        pending_before_ |= (MTLStages)c->before_stages;
+        pending_vis_ |= (MTL4VisibilityOptions)c->visibility;
+        if (profile_on()) g_pass_barrier_kept++;
       } else {
         // Render passes: Metal cannot wait for fragment work inside a pass (tile-based GPUs), so
         // the pass ends and the next encoder starts with the barrier.
+        if (profile_on() && kind_ == Kind::Render) (c->flags & D3DMTL_BARRIER_PASS ? g_pass_barrier_target : g_pass_barrier_uav)++;
         end_encoder();
         pending_after_ |= (MTLStages)c->after_stages;
         pending_before_ |= (MTLStages)c->before_stages;
@@ -2807,7 +2823,8 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
       uint32_t n = g_pass_end_by[i].exchange(0);
       if (n) why += std::string(" ") + (i < 27 ? names[i] : "op" + std::to_string(i)) + "=" + std::to_string(n);
     }
-    BLOG("profile: render passes ended by%s", why.c_str());
+    BLOG("profile: render passes ended by%s; barriers in passes: went on %u, ended (a target) %u, ended (UAV draws) %u",
+         why.c_str(), g_pass_barrier_kept.exchange(0), g_pass_barrier_target.exchange(0), g_pass_barrier_uav.exchange(0));
     uint32_t e[6];
     for (int i = 0; i < 6; i++) e[i] = g_enc_start[i].exchange(0);
     BLOG("profile: encoders began: first of list %u, after an app barrier %u; with none: render->render %u, render->compute %u, "

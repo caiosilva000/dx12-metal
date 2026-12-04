@@ -54,6 +54,8 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
   if (!pAllocator) return E_INVALIDARG;
   words_.clear();
   last_ = SIZE_MAX;
+  targets_known_ = false;
+  num_bound_targets_ = 0;
   closed_ = false;
   gfx_.sig = nullptr;
   gfx_.bytes.clear();
@@ -403,10 +405,13 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
   // D3D12 reads CPU descriptors at this call, so their contents are copied into the record.
   auto *c = emit<d3dmtl_cmd_set_render_targets>(D3DMTL_CMD_SET_RENDER_TARGETS);
   c->num_rts = std::min<UINT>(n, D3DMTL_MAX_RTS);
+  targets_known_ = true;
+  num_bound_targets_ = 0;
   for (UINT i = 0; i < c->num_rts; i++) {
     SIZE_T ptr = single_range ? rtvs[0].ptr + i * sizeof(RtvDescriptor) : rtvs[i].ptr;
     auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
     c->rt[i] = {d->texture, d->level, d->slice, d->layers, 0};
+    if (d->resource) bound_targets_[num_bound_targets_++] = d->resource;
     static const bool log_rt = getenv_any("D3D12MTL_LOG_TEXTURES") != nullptr;
     if (log_rt && d->resource) {
       static std::mutex m;
@@ -421,6 +426,7 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
     auto *d = reinterpret_cast<const RtvDescriptor *>(dsv->ptr);
     c->dsv = {d->texture, d->level, d->slice, d->layers, 0};
     c->dsv_has_stencil = has_stencil(d->mtl_format);
+    if (d->resource) bound_targets_[num_bound_targets_++] = d->resource;
   }
 }
 
@@ -658,7 +664,14 @@ void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_H
 
 void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER *b) {
   uint64_t after = 0, before = 0;
-  uint32_t vis = 0;
+  uint32_t vis = 0, flags = 0;
+  auto bound = [&](ID3D12Resource *r) {
+    if (!targets_known_ || !r) return true;
+    const d3dmtl_handle h = static_cast<Resource *>(r)->handle();
+    for (uint32_t k = 0; k < num_bound_targets_; k++)
+      if (bound_targets_[k] == h) return true;
+    return false;
+  };
   for (UINT i = 0; i < n; i++) {
     switch (b[i].Type) {
     case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: {
@@ -673,6 +686,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       after |= stages_for(sb);
       before |= stages_for(sa);
       vis |= kVisibilityDevice;
+      if (bound(b[i].Transition.pResource)) flags |= D3DMTL_BARRIER_PASS;
       break;
     }
     case D3D12_RESOURCE_BARRIER_TYPE_UAV:
@@ -684,6 +698,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       after |= kStageAll;
       before |= kStageAll;
       vis |= kVisibilityDevice | kVisibilityResourceAlias;
+      flags |= D3DMTL_BARRIER_PASS;
       break;
     }
   }
@@ -695,6 +710,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       prev->after_stages |= after;
       prev->before_stages |= before;
       prev->visibility |= vis;
+      prev->flags |= flags;
       return;
     }
   }
@@ -702,7 +718,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
   c->after_stages = after;
   c->before_stages = before;
   c->visibility = vis;
-  c->flags = 0;
+  c->flags = flags;
 }
 
 void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT64 dst_off, ID3D12Resource *pSrc,

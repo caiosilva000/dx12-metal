@@ -491,8 +491,12 @@ struct d3dmtl_cmd_barrier {
   uint64_t after_stages;           /* MTLStages: producers to wait for */
   uint64_t before_stages;          /* MTLStages: consumers that wait */
   uint32_t visibility;             /* MTL4VisibilityOptions */
-  uint32_t flags;                  /* reserved, 0 */
+  uint32_t flags;                  /* D3DMTL_BARRIER_* */
 };
+/* The barrier may concern the open render pass: it names a resource bound as a render target or
+   depth target when it was recorded (or the bound targets were not known: start of a list), or it
+   is an aliasing barrier. Without it a barrier cannot affect what the pass's own draws see. */
+#define D3DMTL_BARRIER_PASS 1u
 
 struct d3dmtl_cmd_clear_rtv {
   struct d3dmtl_cmd_header h;

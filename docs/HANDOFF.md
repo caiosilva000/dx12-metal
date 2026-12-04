@@ -33,11 +33,21 @@ Read `CLAUDE.md` first: it has the project, layout, build, defaults and key mech
   prefix (`~/projects/linux-engine/home/prefix/.../EldenRing`).
 - Log: `~/projects/protium-release/logs/1245620.log`. Launch with `open steam://rungameid/1245620`. To make the game
   active: `osascript -e 'tell application id "com.redshot.proton.wine" to activate'`.
-- `keysend.exe` looks only for Unreal or REDengine windows. It does not find Elden Ring's window yet.
+- `keysend.exe` finds Elden Ring's window too. `~/projects/protium-release/testkit/er.sh` drives it headless (load, shot,
+  live A/B, stop); `testkit/gpuusers.py` gives GPU ms/s per process.
 - Mouse stats: add `export WINEMAC_INPUT_STATS=$HOME/projects/protium-release/logs/input` to
   `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`. Restore the conf afterwards.
 
+## Barrier/pass work (2026-12-04)
+- Kept: render passes go on through barriers on other resources (`D3D12MTL_PASS_BARRIER_KEEP`, +0.7 % E33, +0.3 % ER).
+- Not built, with reasons in NOTES: encoder barriers for UAV passes (0-1 a frame), narrower per-encoder queue barriers
+  (unsafe with Metal 4 queue barrier semantics plus bindless heaps; ceiling < 1 ms a frame).
+- Elden Ring's ~150 pass ends a frame are RT → SRV transitions it needs.
+
 ## Open
+- Rumble weak in every game and mouse lost in game (Elden Ring): need the user with the controller. The conf has
+  `WINEMAC_INPUT_STATS` and `WINEDEBUG=+loaddll,+hid` for that session; remove them after.
+  Suspect: SDL uses its MFi/CoreHaptics path when HIDAPI cannot open the pad (Input Monitoring), unverified.
 - `SV_VertexID` seems not to include `StartVertexLocation` for `DrawInstanced(…, start > 0)` (seen while writing
   `m4_queries`: a draw at start 12 drew vertices 0-5). Needs a unit test; D3D12 includes it.
 - Elden Ring performance: ~39-40 fps in game, GPU-bound (100 %). Next: an A/B of `D3D12MTL_OCCLUSION_FAKE=1`, and the

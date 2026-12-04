@@ -182,6 +182,8 @@ Flags (after `%command%` in Steam Launch Options):
 - Back-end mutexes and shared containers are never destroyed (exit races crashed games).
 - Pipelines compile on worker threads (`D3D12MTL_ASYNC_PSO`, default 1): Create*PipelineState waits up to
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
+- Render passes go on through a ResourceBarrier that names none of the bound RTs/DSV (frontend flag `D3DMTL_BARRIER_PASS`,
+  no UAV draws in the pass; `D3D12MTL_PASS_BARRIER_KEEP=0` off, test `m4_passbarrier`): +0.7 % E33, +0.3 % Elden Ring.
 - Late vertex stages (from Mullion, default on, `D3D12MTL_LATE_VERTEX=0` off): after a barrier that only orders pixel work, a render
   pass's vertex stage waits on a fence the pass before updates after its own vertex stage, not on all work (~6 passes a frame in E33,
   no measurable fps change, 0 GPU errors).

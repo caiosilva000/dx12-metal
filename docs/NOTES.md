@@ -3080,3 +3080,24 @@ in an open pass without that buffer ends the pass (the next draw reopens it with
 `D3D12MTL_OCCLUSION_FAKE=1` keeps the old constant (live through `D3D12MTL_LIVE_FILE`: the resolve writes 2^24).
 Elden Ring: ~28 queries and 28 resolves a frame, 0 pass splits; the user reported a small fps gain (no A/B) and no
 fading objects. `m4_queries`: hidden quad 0, visible 512 pixels, binary 1/0, a second submit counts from 0.
+
+## Render passes go on through barriers on other resources (2026-12-04)
+Before, every ResourceBarrier inside an open render pass ended the pass (store, then a new pass with load and a full
+queue barrier). Now the frontend tracks the list's bound RTs and DSV (`OMSetRenderTargets`) and flags a barrier
+`D3DMTL_BARRIER_PASS` when it names one of them, is an aliasing barrier, or comes before the list set any targets. A
+render pass with no UAV draws keeps going through an unflagged barrier: its stages become the pending queue barrier of
+the next encoder (D3D12 forbids reading a bound target through a view without a transition, and the only writes in such
+a pass are to its targets). `D3D12MTL_PASS_BARRIER_KEEP=0` (live) = old behaviour. Test `m4_passbarrier` (both ways, under
+the debug layer): a barrier on a bound target still ends the pass, one on an unrelated texture does not, and the sampled
+results are right.
+- Profile (`D3D12MTL_PROFILE=1`, "barriers in passes"): Elden Ring ~11 barriers a frame go on, ~150 end a pass because they
+  name a target (RT → SRV after drawing: needed), 0 for UAV draws. E33: ~9 go on, ~7 end for a target, ~1 for UAV draws.
+- Live A/B (alternating 25 s windows, standing): E33 34.63 vs 34.40 fps (+0.7 %, 2 of 3 pairs up), Elden Ring 37.43 vs
+  37.32 (+0.3 %). Small, kept.
+- Barriers inside passes with UAV draws (encoder barriers instead of ending the pass) were not built: ~1 a frame in E33,
+  0 in Elden Ring.
+- Narrower queue barriers per encoder (wait only on producers) were not built either. A Metal 4 queue barrier holds only the
+  encoder it is encoded in (MTL4CommandEncoder.h), so an encoder that skips it may overlap any earlier work, including
+  work an earlier application barrier ordered it after. Doing it right needs each encoder's reads, which bindless
+  descriptor heaps hide. Elden Ring starts ~250 encoders a frame: ~50 first of a list, ~147 after an application
+  barrier, ~56 with none; at 6-16 µs a barrier (encoder_bench) the ceiling is under 1 ms a frame.

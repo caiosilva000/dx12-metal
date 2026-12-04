@@ -452,6 +452,10 @@ private:
   bool closed_ = false;
   std::vector<uint64_t> words_; // 8-byte aligned command stream
   size_t last_ = SIZE_MAX;      // word index of the last record (to merge barriers)
+  // Resources bound as render / depth targets (OMSetRenderTargets), for D3DMTL_BARRIER_PASS.
+  d3dmtl_handle bound_targets_[D3DMTL_MAX_RTS + 1] = {};
+  uint32_t num_bound_targets_ = 0;
+  bool targets_known_ = false; // false at the start of a list: a pass of the list before may go on
 
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
