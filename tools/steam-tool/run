@@ -33,6 +33,7 @@ verb=${1:-}; shift || true
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
 #   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
+#   -dxm-gi=game                         UE5: GI and reflections as the game sets them (its own Lumen)
 #   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
 #                                        MTLHeaps (D3D12MTL_HEAP_ALIAS): same fps, more memory (E33)
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
@@ -82,6 +83,7 @@ for a in "$@"; do
         -dxm-no-skincache) D3D12METAL_SKINCACHE=0 ;;
         -dxm-lumen) D3D12METAL_LUMEN=1 ;;
         -dxm-no-lumen) D3D12METAL_LUMEN=0 ;;
+        -dxm-gi=game) D3D12METAL_LUMEN=game ;;
         -dxm-hud) D3D12METAL_HUD=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
@@ -291,7 +293,11 @@ case $verb in
                     # Expedition 33 it sometimes reads a garbage bone-influence count (up to 255 per vertex)
                     # and takes ~210 ms per frame (3.5 fps); skinning in the vertex shader looks the same.
                     skin=0; [ "${D3D12METAL_SKINCACHE:-0}" = 1 ] && skin=1
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin r.ReflectionMethod=2 grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
+                    # D3D12METAL_LUMEN=game (-dxm-gi=game): no GI / reflection keys, the game's own Lumen.
+                    refl="r.ReflectionMethod=2"
+                    if [ "${D3D12METAL_LUMEN:-0}" = game ]; then gi=""; refl=""
+                        sed -i "" -E -e '/^[rR]\.(DynamicGlobalIlluminationMethod|SSGI\.Quality|ReflectionMethod|Lumen\.[A-Za-z.]+)=/d' "$ini"; fi
+                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin $refl grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
                 esac
                 # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
                 # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
