@@ -166,6 +166,7 @@ struct RootSignature {
   IRRootSignature *ir = nullptr;
   id<MTLBuffer> static_table; // static samplers (IRDescriptorTableEntry each)
   std::string text; // its parameters (and static sampler registers): logs and the shader cache key
+  std::string sampler_text; // static samplers in full (D3D12MTL_TRACE_PS logs; not part of the cache key)
   // Where each register lives in the root arguments: range type (D3DMTL_RANGE_*), registers [reg, reg + count) of `space`, the
   // root parameter's top-level offset and the first register's descriptor index in its table
   // (-1: a root descriptor).
@@ -227,6 +228,17 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
       text += " {sampler reg " + std::to_string(ss[i].shader_register) + " space " + std::to_string(ss[i].register_space) +
               " vis " + std::to_string(ss[i].visibility) + "}";
   }
+  std::string sampler_text;
+  {
+    auto *ss = reinterpret_cast<const d3dmtl_static_sampler *>((uintptr_t)a->static_samplers);
+    for (uint32_t i = 0; i < a->num_static_samplers; i++) {
+      char b[160];
+      snprintf(b, sizeof(b), " {s%u filter %#x address %u/%u/%u comparison %u border %u lod %g..%g}", ss[i].shader_register,
+               ss[i].filter, ss[i].address_u, ss[i].address_v, ss[i].address_w, ss[i].comparison, ss[i].border_color,
+               ss[i].min_lod, ss[i].max_lod);
+      sampler_text += b;
+    }
+  }
   IRVersionedRootSignatureDescriptor desc;
   memset(&desc, 0, sizeof(desc));
   desc.version = IRRootSignatureVersion_1_1;
@@ -274,6 +286,7 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   R->device = dev(a->device);
   R->ir = rs;
   R->text = text;
+  R->sampler_text = sampler_text;
   for (uint32_t i = 0; i < a->num_params; i++) {
     const d3dmtl_root_param &p = params[i];
     if (p.type == D3DMTL_ROOT_PARAM_TABLE) {
@@ -1673,6 +1686,8 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
     for (uint64_t i = 0; i < a->cs_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->cs)[i]) * 1099511628211ull;
     if (strtoull(want + 2, nullptr, 16) == h) BERR("trace: PSO #%u root signature: %s", P->id, rs->text.c_str());
   }
+  if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && strncmp(want, "h:", 2) && strstr(a->error, want))
+    BERR("trace: PSO #%u root signature: %s; static samplers:%s", P->id, rs->text.c_str(), rs->sampler_text.c_str());
   if (const char *want = getenv("D3D12MTL_PROBE_PSO"); want && !strncmp(want, "h:", 2)) {
     uint64_t h = 1469598103934665603ull;
     for (uint64_t i = 0; i < a->cs_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->cs)[i]) * 1099511628211ull;

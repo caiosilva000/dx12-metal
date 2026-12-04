@@ -129,13 +129,13 @@ void CommandList::trace_args(RootState &st, const char *what, PipelineState *pso
         D3D12MTL_ERR("trace:   c%d = %g %g %g %g | %u %u %u %u", r, f[0], f[1], f[2], f[3], u[0], u[1], u[2], u[3]);
       }
     } else if (type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-      const uint8_t *p = dbg_cpu(v, 12 * 24);
+      const uint8_t *p = dbg_cpu(v, 16 * 24);
       D3D12MTL_ERR("trace: param %u table %#llx", i, (unsigned long long)v);
-      for (int k = 0; p && k < 12; k++) {
+      for (int k = 0; p && k < 16; k++) {
         const uint64_t *e = (const uint64_t *)(p + k * 24);
         const D3D12_SAMPLER_DESC *sd = dbg_sampler(e[0]);
         if (sd)
-          D3D12MTL_ERR("trace:   [%d] sampler filter %#x address %u/%u/%u border %g %g %g %g lod %g..%g", k, sd->Filter, sd->AddressU,
+          D3D12MTL_ERR("trace:   [%d] sampler filter %#x cmp %u address %u/%u/%u border %g %g %g %g lod %g..%g", k, sd->Filter, sd->ComparisonFunc, sd->AddressU,
                        sd->AddressV, sd->AddressW, sd->BorderColor[0], sd->BorderColor[1], sd->BorderColor[2],
                        sd->BorderColor[3], sd->MinLOD, sd->MaxLOD);
         else if (!dbg_texture(e[1]).empty())

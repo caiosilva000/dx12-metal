@@ -470,7 +470,14 @@ HRESULT PipelineState::init() {
     memcpy(trace_hash_, hs, sizeof(hs));
     traced_ = want && (strstr(a.error, want) || !strcmp(want, hs));
     ps_name_ = a.error;
-    if (traced_) D3D12MTL_ERR("trace: pipeline %p (%s) matches", (void *)this, a.error);
+    if (traced_) {
+      D3D12MTL_ERR("trace: pipeline %p (%s) matches", (void *)this, a.error);
+      for (UINT i = 0; i < d.InputLayout.NumElements; i++) {
+        const D3D12_INPUT_ELEMENT_DESC &e = d.InputLayout.pInputElementDescs[i];
+        D3D12MTL_ERR("trace:   input %s%u format %u slot %u offset %u class %u step %u", e.SemanticName, e.SemanticIndex, e.Format,
+                     e.InputSlot, e.AlignedByteOffset, e.InputSlotClass, e.InstanceDataStepRate);
+      }
+    }
   }
   handle_ = a.pso;
 

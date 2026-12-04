@@ -3002,6 +3002,16 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   strength at ~1 km and the flat boxes (opaque material h:30b30a5827f7d1a6, no alpha test).
 
 
+- 2026-12-04 (later), the fog volumes again, numbers from peek at several depth planes: result volume transmittance
+  0.99 (plane 6/26), 0.75 (13), 0.26 (18), 0.19 (23-24); in-scatter at the far end ~(0.018, 0.037, 0.043), several times the
+  lit scene (~0.008), hence the flat cyan-grey. `g_SceneMaxDepth` (96x56 R16F) is 65504 everywhere (no writer this
+  frame; the -inf seen before came from the old -FLT_MAX clear), so no slice is clipped. Checked and fine: the fog's
+  shadow map (4096x2048 Depth16, castle visible in it), its sampler (heap s12: comparison GREATER, border, LOD 0),
+  cascade constants (splits 32/160/900, 8 samples), the UAV clears of 3D textures, and the floating boxes' input
+  layout (R32G32B32 position, RGBA8 UINT normals, RG16 SINT UVs). Still unknown whether the fog density or its light is
+  wrong. Debug aids added: peek decodes Depth16/R16Unorm; `D3D12MTL_TRACE_PS=<name>` logs a compute pipeline's static
+  samplers and a graphics pipeline's input layout; table traces show 16 entries and sampler comparison functions.
+
 ### Elden Ring: GPU timeouts from the embers' geometry shader (2026-12-04, fixed)
 - Since `6026dac` (indirect draws through emulated GS/tessellation) every run hit `MTL4CommandQueueErrorTimeout` within a
   minute of gameplay (8 ms of GPU time: a fault, not a long workload). Bisected to that commit, then to the one pipeline it
