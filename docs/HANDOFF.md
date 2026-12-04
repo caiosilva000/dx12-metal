@@ -40,10 +40,8 @@ Read `CLAUDE.md` first: it has the project, layout, build, defaults and key mech
 ## Open
 - `SV_VertexID` seems not to include `StartVertexLocation` for `DrawInstanced(…, start > 0)` (seen while writing
   `m4_queries`: a draw at start 12 drew vertices 0-5). Needs a unit test; D3D12 includes it.
-- Elden Ring performance on the usual path: not measured in gameplay yet (menu: 60 fps). Ideas:
-  - Real occlusion queries with Metal 4 visibility results (`MTL4RenderPassDescriptor.visibilityResultBuffer`,
-    `setVisibilityResultMode`). Today hidden objects are drawn too.
-  - Pass profile (`D3D12MTL_PASS_PROFILE=1`).
+- Elden Ring performance: ~39-40 fps in game, GPU-bound (100 %). Next: an A/B of `D3D12MTL_OCCLUSION_FAKE=1`, and the
+  pass profile (`D3D12MTL_PASS_PROFILE=1`) to find heavy passes.
 - Elden Ring: fog denser than on Windows (Clouds9 / PS_SceneComposite); controller prompts, rumble, startup whiteout
   and red flash, cave grain.
 - Mouselook with a mouse that GCMouse reports (raw path): untested. E33 and Cyberpunk not re-tested after `809995f`.
