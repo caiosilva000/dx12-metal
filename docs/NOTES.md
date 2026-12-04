@@ -3159,19 +3159,10 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
 - The player found rumble weak in every game (DualSense Edge). XInput motor values reach the pad almost linearly
   (winexinput → winebus HID haptics report → `SDL_JoystickRumble` → SDL's PS5 driver, `>> 8` into the 0–255 motor
   bytes), and the DualSense's emulated rumble is soft at low and mid values, which most game effects use.
-- winebus patch (`patches/wine-winebus-dualsense-protium-0.6.1.patch`): `rumble_boost()` maps each motor value
+- winebus patch (`patches/wine-winebus-rumble-protium-0.6.1.patch`): `rumble_boost()` maps each motor value
   through `in^gamma` (`WINEBUS_RUMBLE_GAMMA`, default 0.6: 20 % → 38 %, 50 % → 66 %, 100 % unchanged; 1 = off), on the
   SDL path (`sdl_device_haptics_start`) and in DualSense raw HID output reports (`bus_iohid.c`: USB 0x02 effects at +1,
   Bluetooth 0x31 at +3 with the CRC-32 over `0xA2` + 74 bytes recomputed), only when a rumble enable bit is set. Those
   reports also get `EnableBits3 |= 0x04` (the firmware's improved rumble emulation, ≥ 2.24, as SDL sets it).
 - Checked offline (curve, CRC equal to zlib's, patched bytes); the pad was not connected, so the feel is the player's call.
   Steam tool flag `-dxm-rumble=N`.
-
-## DualSense Edge as a plain DualSense (2026-12-04)
-- Elden Ring did not see the player's DualSense Edge (Bluetooth, 054c:0df2) after pads went raw HID: its log shows the
-  game enumerating the hidraw device (HidD_GetAttributes, product string) and then never using it. The game carries
-  Sony's libScePad (string in eldenring.exe), from before the Edge shipped.
-- winebus (`bus_iohid.c`, same patch as the rumble curve): the Edge's device description gets pid 0x0ce6 and the product
-  name "DualSense Wireless Controller"; its reports are the DualSense's (the Edge adds paddle bits only). The Bluetooth
-  report fixup and the rumble boost key on both ids. `WINEBUS_EDGE_AS_DUALSENSE=0` keeps the real id.
-  Fallback for a game that still ignores the pad: `-dxm-pad-xinput`.

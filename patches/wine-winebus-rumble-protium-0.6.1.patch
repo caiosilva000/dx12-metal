@@ -1,5 +1,5 @@
 diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
-index b0b8bb7..cb26098 100644
+index b0b8bb7..4b15f75 100644
 --- a/dlls/winebus.sys/bus_iohid.c
 +++ b/dlls/winebus.sys/bus_iohid.c
 @@ -113,6 +113,7 @@ struct iohid_device
@@ -69,27 +69,7 @@ index b0b8bb7..cb26098 100644
      if (result == kIOReturnSuccess)
      {
          io->Information = packet->reportBufferLen;
-@@ -334,12 +380,27 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
-             desc.is_gamepad = TRUE;
-     }
- 
-+    /* A DualSense Edge reaches games as a plain DualSense (WINEBUS_EDGE_AS_DUALSENSE=0 keeps it): the libScePad builds
-+     * games ship from before the Edge (Elden Ring) ignore its product id. Its input and output reports are the same. */
-+    if (desc.vid == 0x054c && desc.pid == 0x0df2)
-+    {
-+        const char *env = getenv("WINEBUS_EDGE_AS_DUALSENSE");
-+        if (!env || strcmp(env, "0"))
-+        {
-+            static const WCHAR name[] = {'D','u','a','l','S','e','n','s','e',' ','W','i','r','e','l','e','s','s',' ',
-+                                         'C','o','n','t','r','o','l','l','e','r',0};
-+            desc.pid = 0x0ce6;
-+            memcpy(desc.product, name, sizeof(name));
-+        }
-+    }
-+
-     TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
- 
-     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
+@@ -340,6 +386,7 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
      list_add_tail(&device_list, &impl->unix_device.entry);
      impl->device = IOHIDDevice;
      impl->buffer = NULL;
