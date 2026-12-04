@@ -29,11 +29,11 @@ verb=${1:-}; shift || true
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
-#   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
+#   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation (off by default on M1/M2)
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps
-#   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings instead of screen-space GI
-#   -dxm-gi=game                         UE5: GI and reflections as the game sets them (its own Lumen)
+#   -dxm-gi=game                         UE5: GI and reflections as the game sets them (its own Lumen; default)
+#   -dxm-lumen / -dxm-no-lumen           UE5 Lumen in light settings / screen-space GI + SSR instead
 #   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
 #                                        MTLHeaps (D3D12MTL_HEAP_ALIAS): same fps, more memory (E33)
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
@@ -128,6 +128,11 @@ for a in "$@"; do
     esac
 done
 set -- ${args[@]+"${args[@]}"}
+# Defaults (2026-12-04, Expedition 33): the game's own GI (its Lumen) instead of SSGI, which lost the sunlight's
+# warm bounce and flashed at screen-space boundaries; on M1/M2 (emulated 64-bit atomics) Nanite off: with it,
+# Lumen's surface cache came out black (shadowed areas pitch black). Lumen + no Nanite: right picture, ~37 fps.
+case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*) : "${D3D12METAL_NANITE:=0}" ;; esac
+: "${D3D12METAL_LUMEN:=game}"
 appid=${SteamAppId:-${SteamGameId:-0}}
 data=$R/compatdata/$appid
 case $verb in
@@ -284,7 +289,7 @@ case $verb in
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
                     nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
-                    # GI: screen-space GI by default; D3D12METAL_LUMEN=1 (-dxm-lumen) gives Lumen in light
+                    # GI: the game's own by default (D3D12METAL_LUMEN=game); 0 = screen-space GI; D3D12METAL_LUMEN=1 (-dxm-lumen) gives Lumen in light
                     # settings (global distance field only, sparser probes, SSR reflections): softer light
                     # for about 10 % fps in Expedition 33 (full Lumen fell to 8 fps in busy views).
                     gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
@@ -471,7 +476,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # Apple's own MetalFX section is hidden: our lines say which MetalFX mode, upscale and frame generation run.
         [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-0} \
             MTL_HUD_HIDE_METALFX_METRICS=${MTL_HUD_HIDE_METALFX_METRICS:-1}
-        # Nanite (on by default; D3D12METAL_NANITE=0 or -dxm-no-nanite turns it off). On M1 (no 64-bit atomics) it is emulated
+        # Nanite (on by default, off on M1/M2; D3D12METAL_NANITE=0/1, -dxm-no-nanite / -dxm-nanite). On M1 (no 64-bit atomics) it is emulated
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
         [ "${D3D12METAL_NANITE:-1}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
         # Placed resources alias in MTLHeaps (Unreal's transient allocator stays on): experimental.

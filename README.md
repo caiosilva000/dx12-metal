@@ -322,9 +322,10 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-no-nn` / `-dxm-nn=N` | `DXM-SR` v4 only (no learned CNN) / strength of the learned CNN residual (default `1`). |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`). |
 | `-dxm-no-metalfx` | Restores the game's original AMD FSR compute DLL instead of MetalFX + `DXM-SR`. |
-| `-dxm-no-nanite` | Disables UE5 Nanite 64-bit atomic emulation on M1 (uses fallback meshes). |
+| `-dxm-no-nanite` / `-dxm-nanite` | UE5 Nanite off (default on M1/M2: emulated Nanite left Lumen's surface cache black) / on through 64-bit atomic emulation. |
 | `-dxm-fast-shadows` | Uses cascaded shadow maps (`CSM`) instead of UE5 Virtual Shadow Maps (`VSM`). |
-| `-dxm-lumen` | Enables lightweight UE5 Lumen GI instead of SSGI (`~10%` lower FPS, softer indirect bounce). |
+| `-dxm-gi=game` | UE5 GI and reflections as the game sets them (its own Lumen; default). |
+| `-dxm-lumen` / `-dxm-no-lumen` | Lightweight UE5 Lumen GI / screen-space GI + SSR instead of the game's GI. |
 | `-dxm-foliage=<0..1>` | Overrides UE5 grass/foliage density scale (default `0.75` on M1). |
 | `-dxm-no-hdr` | Forces SDR sRGB output even on XDR displays. |
 | `-dxm-no-capture` | Keeps fullscreen windows composited by macOS WindowServer instead of Direct-to-Display capture. |

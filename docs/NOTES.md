@@ -3191,3 +3191,16 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
 - Live A/B in ER (3 rounds x 30 s each): cap 0 (old) 29.6 fps, 32 MB 30.0, 64 MB 30.1, 16 MB 25.2, 8 MB 24.6 (new
   allocators are expensive when every few submits need one). 0 GPU errors.
 - `m4_atomic64` fails now and then on both old and new code (1 in 8-10 runs on an idle GPU, more often while a game runs).
+
+## 2026-12-04 — Expedition 33: the game's own Lumen, Nanite off on M1
+
+The user saw a grey, washed-out picture that flashed bright crossing a boundary in a canyon. DXMT (D3D11)
+showed the game's warm sunlit colours. Under D3D11 the tool writes no Engine.ini, so the game ran its own
+Lumen; under D3D12 we forced SSGI + SSR. SSGI lost the sun's bounce (rocks grey/green, sky light everywhere)
+and, being screen-space, flipped the exposure as the view changed. Live toggles of our own mechanisms
+(pass barriers, late vertex, allocator cap, DXM-SR, EI batching, occlusion queries) changed nothing.
+- `-dxm-gi=game` (no GI / reflection keys): warm sunlight back, but shadowed areas pitch black.
+- `-dxm-gi=game -dxm-no-nanite`: right picture, ~37 fps (DXM-SR, 864x559 -> 1728x1120).
+With emulated Nanite, Lumen's surface cache (card capture of Nanite meshes) comes out black: open work.
+New defaults: `D3D12METAL_LUMEN=game`, Nanite off on M1/M2 (`-dxm-nanite` brings it back).
+Engine.ini in the prefix disappears after E33 runs; the tool writes it again before every launch.

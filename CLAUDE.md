@@ -98,9 +98,9 @@ On by default:
   `CAMetalLayer`'s hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
   Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
-- Nanite, emulated on M1 (`D3D12METAL_NANITE`), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
+- Nanite **off on M1/M2 since 2026-12-04** (with emulated Nanite, Lumen's surface cache came out black; `-dxm-nanite` brings it back, emulated, `D3D12METAL_NANITE`), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
 - virtual shadow maps
-- screen-space GI
+- **the game's own GI and reflections (its Lumen), since 2026-12-04** (`D3D12METAL_LUMEN=game`): SSGI lost the sun's warm bounce and flashed at screen-space boundaries in E33's canyon (grey picture); Lumen + no Nanite: right picture, ~37 fps with DXM-SR at 50 %
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
 - full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix only when `user.reg` differs;
   `D3D12MTL_CAPTURE_GUARD` asks Wine to capture again when it did not after Cmd+Tab, logged as "display capture:")
@@ -109,10 +109,10 @@ Flags (after `%command%` in Steam Launch Options):
 
 | Flag | Effect |
 |---|---|
-| `-dxm-no-nanite` | Nanite off |
+| `-dxm-no-nanite` / `-dxm-nanite` | Nanite off (default on M1/M2) / on (emulated on M1/M2) |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (default 2; 1 = UE's own) |
 | `-dxm-fast-shadows` | cascaded shadows |
-| `-dxm-lumen` | Lumen in light settings |
+| `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default) / Lumen in light settings / SSGI + SSR |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
@@ -279,7 +279,7 @@ Flags (after `%command%` in Steam Launch Options):
    dual-source blending with no second output, see Key mechanisms).
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
-3. Nanite: the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
+3. Nanite: Lumen's surface cache is black with emulated Nanite (Nanite off on M1/M2 since 2026-12-04); the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
 5. Encode Metal in parallel at `Close()` (CPU-bound scenes, FG headroom; E33 is GPU-bound on M1).
