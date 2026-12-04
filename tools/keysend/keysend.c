@@ -1,4 +1,4 @@
-// keysend.exe: presses keys in a running Unreal game under the same Wine prefix (for testing
+// keysend.exe: presses keys in a running game (Unreal, REDengine, Elden Ring) under the same Wine prefix (for testing
 // without a keyboard). Usage: keysend.exe enter down up left right esc space w a s d wait:MS hold:KEY:MS
 //   mouse:DX:DY[:STEPS]  relative mouse move in STEPS steps (camera turn)
 //   click:X:Y            left click at client pixel (X, Y)
@@ -45,6 +45,14 @@ static BOOL CALLBACK list_one(HWND h, LPARAM lp) {
   return TRUE;
 }
 
+static BOOL CALLBACK find_elden_ring(HWND h, LPARAM lp) {
+  char cls[128] = "";
+  GetClassNameA(h, cls, sizeof(cls));
+  if (strncmp(cls, "ELDEN RING", 10) || !IsWindowVisible(h)) return TRUE;
+  *(HWND *)lp = h;
+  return FALSE;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "list")) { // every top-level window (finds hidden modal dialogs)
     printf("foreground %p\n", (void *)GetForegroundWindow());
@@ -53,7 +61,8 @@ int main(int argc, char **argv) {
   }
   HWND w = FindWindowA("UnrealWindow", NULL);
   if (!w) w = FindWindowA("W2ViewportClass", NULL); // Cyberpunk 2077 (REDengine)
-  if (!w) { printf("no game window (UnrealWindow / W2ViewportClass)\n"); return 1; }
+  if (!w) EnumWindows(find_elden_ring, (LPARAM)&w);    // Elden Ring: class "ELDEN RING™"
+  if (!w) { printf("no game window (UnrealWindow / W2ViewportClass / ELDEN RING)\n"); return 1; }
   SetForegroundWindow(w); SetActiveWindow(w); SetFocus(w);
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
