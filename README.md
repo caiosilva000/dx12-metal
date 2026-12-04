@@ -323,7 +323,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`). |
 | `-dxm-no-metalfx` | Restores the game's original AMD FSR compute DLL instead of MetalFX + `DXM-SR`. |
 | `-dxm-no-nanite` / `-dxm-nanite` | UE5 Nanite off (default on M1/M2: emulated Nanite left Lumen's surface cache black) / on through 64-bit atomic emulation. |
-| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Cascaded shadow maps (`CSM`, default) / UE5 Virtual Shadow Maps (`VSM`). |
+| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Cascaded shadow maps (`CSM`) / UE5 Virtual Shadow Maps (`VSM`, default). |
 | `-dxm-gi=game` | UE5 GI and reflections as the game sets them (its own Lumen; default). |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lightweight UE5 Lumen GI / screen-space GI + SSR instead of the game's GI. |
 | `-dxm-foliage=<0..1>` | Overrides UE5 grass/foliage density scale (default `0.75` on M1). |

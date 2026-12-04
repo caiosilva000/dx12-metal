@@ -99,7 +99,7 @@ On by default:
   Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
 - Nanite **off on M1/M2 since 2026-12-04** (with emulated Nanite, Lumen's surface cache came out black; `-dxm-nanite` brings it back, emulated, `D3D12METAL_NANITE`), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
-- cascaded shadow maps since 2026-12-04 (our VSM left E33 ground in shadow where DXMT/CSM has sun; CSM also ~+12 % fps; `-dxm-no-fast-shadows` = VSM)
+- virtual shadow maps (`-dxm-fast-shadows` = cascaded)
 - **the game's own GI and reflections (its Lumen), since 2026-12-04** (`D3D12METAL_LUMEN=game`): SSGI lost the sun's warm bounce and flashed at screen-space boundaries in E33's canyon (grey picture); Lumen + no Nanite: right picture, ~37 fps with DXM-SR at 50 %
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
 - full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix only when `user.reg` differs;
@@ -111,7 +111,7 @@ Flags (after `%command%` in Steam Launch Options):
 |---|---|
 | `-dxm-no-nanite` / `-dxm-nanite` | Nanite off (default on M1/M2) / on (emulated on M1/M2) |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (default 2; 1 = UE's own) |
-| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | cascaded shadows (default) / virtual shadow maps |
+| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | cascaded shadows / virtual shadow maps (default) |
 | `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default) / Lumen in light settings / SSGI + SSR |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |

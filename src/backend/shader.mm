@@ -926,6 +926,16 @@ MTLColorWriteMask write_mask(uint32_t d3d) {
 // dispatches are skipped. Off with D3D12MTL_STRICT_PSO=1.
 std::atomic<uint32_t> pso_counter{0};
 
+// D3D12MTL_DUMP_MATCH: substrings of a pipeline name, '|' between alternatives; unset matches all.
+static bool dump_match(const char *name) {
+  const char *m = getenv("D3D12MTL_DUMP_MATCH");
+  if (!m) return true;
+  for (std::string alt; ; m++) {
+    if (*m == '|' || !*m) { if (!alt.empty() && strstr(name, alt.c_str())) return true; alt.clear(); if (!*m) return false; }
+    else alt += *m;
+  }
+}
+
 bool unsupported_feature(const std::string &err) {
   static const bool strict = getenv("D3D12MTL_STRICT_PSO") != nullptr;
   return !strict && (err.find("i64 atomic") != std::string::npos || err.find("Unsupported") != std::string::npos);
@@ -999,8 +1009,7 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
   // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
   // matching pipelines (for disassembly with dxc -dumpbin).
   if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
-    const char *match = getenv("D3D12MTL_DUMP_MATCH");
-    if (psName && (!match || strstr(P->name.c_str(), match))) { // match on "vs/ps"
+    if (psName && dump_match(P->name.c_str())) { // match on "vs/ps"
       auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
         std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
         if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)ptr, 1, size, f); fclose(f); }
@@ -1716,8 +1725,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
     P->probe = strtoull(want + 2, nullptr, 16) == h;
   }
   if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
-    const char *match = getenv("D3D12MTL_DUMP_MATCH");
-    if (!match || strstr(name.UTF8String, match)) {
+    if (dump_match(name.UTF8String)) {
       std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + name.UTF8String + ".cs.dxil";
       if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)a->cs, 1, a->cs_size, f); fclose(f); }
     }
