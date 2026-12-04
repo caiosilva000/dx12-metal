@@ -122,7 +122,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
-| `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s, CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
+| `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s only with `-dxm-env:FEX_PROFILESTATS=1` (it crashed Elden Ring), CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
 | `-dxm-vendor-amd` | report an AMD GPU (default for games that ship AMD's frame generation DLL) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |

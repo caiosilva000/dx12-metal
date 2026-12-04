@@ -423,9 +423,10 @@ case $verb in
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-python3}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
-        # With it, FEX keeps its live statistics (x86 code translated to ARM, SMC, SIGBUS) for our HUD lines.
+        # FEX's live statistics for our HUD's FEX line are opt-in (-dxm-env:FEX_PROFILESTATS=1): with them Elden Ring
+        # crashed within a minute (FEX TryCompileBlock wrote the main thread's slot at 0x7000000040, no longer mapped).
         # Apple's own MetalFX section is hidden: our lines say which MetalFX mode, upscale and frame generation run.
-        [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-1} \
+        [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-0} \
             MTL_HUD_HIDE_METALFX_METRICS=${MTL_HUD_HIDE_METALFX_METRICS:-1}
         # Nanite (on by default; D3D12METAL_NANITE=0 or -dxm-no-nanite turns it off). On M1 (no 64-bit atomics) it is emulated
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.

@@ -309,7 +309,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | Launch Flag | Description |
 |---|---|
 | *(empty)* | **Recommended defaults:** `DXM-SR` upscaling, `ANR 2x` FG (when in-game FG is on), emulated Nanite, VSM, SSGI, P-core QoS, Direct Display Capture, HDR10 EDR. |
-| `-dxm-hud` | Enables Metal Performance HUD + custom telemetry (`D3D12 -> Metal 4` shader tasks, FEX JIT `ms/s`, **CPU/GPU `%`, `MHz` & `Watts`**, draws/dispatches, **`DXM-SR`** scale, **`ANR 2x/3x`** FPS). |
+| `-dxm-hud` | Enables Metal Performance HUD + custom telemetry (`D3D12 -> Metal 4` shader tasks, FEX JIT `ms/s` (with `-dxm-env:FEX_PROFILESTATS=1`), **CPU/GPU `%`, `MHz` & `Watts`**, draws/dispatches, **`DXM-SR`** scale, **`ANR 2x/3x`** FPS). |
 | `-dxm-nanite-edge=N` | UE5 `r.Nanite.MaxPixelsPerEdge` (default `2` on M1: more clusters go to Nanite's compute rasteriser instead of the emulated HW-raster pixel shader; +3 % in *Expedition 33*, same picture; `1` = UE's own). |
 | `-dxm-low-latency` | At most 1 presented frame unfinished on the GPU (`D3D12MTL_MAX_FRAME_LATENCY=1`); Unreal already keeps the queue short, so it saves ~2 ms. |
 | `-dxm-allow-tearing` | Follow the game's VSync off (tears in full screen). By default every present is display-synced. |

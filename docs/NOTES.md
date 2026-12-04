@@ -3049,3 +3049,15 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   ~27 fps; 0 GPU errors. Real visibility results (Metal counting mode) only if occlusion culling turns out to matter for fps.
 - Ruled out on the way: no pixel or vertex shader writes UAVs, no culling compute pass; fog density is ~50 % higher still
   than while turning (temporal reprojection; its ping-pong textures are cleared each frame).
+
+## Elden Ring on the usual Wine path: FEX statistics crash (2026-12-04, fixed)
+- Steam's `start_protected_game.exe` (Easy Anti-Cheat's launcher) waits forever under macOS Wine. The user's
+  workaround: rename it to `start_protected_game1.exe` and put a copy of `eldenring.exe` in its place (the game
+  then plays offline).
+- The game then crashed within a minute of becoming the active app (not while the screen was locked). The crash is an
+  access violation on the main thread inside FEX (`libarm64ecfex.dll` +0x18D50, `ContextImpl::TryCompileBlock`): it
+  adds JIT cycles to the thread's statistics slot at 0x7000000040 (the first slot after the 64-byte header of FEX's
+  stats region), which was no longer mapped. Wine cannot dispatch it (the fault is on FEX's own stack).
+- `FEX_PROFILESTATS=1` was set by the Steam tool whenever the HUD is on (`D3D12METAL_HUD=1`). Turning it off fixed the
+  crash: 3 of 3 runs with no crash, against 2 of 2 crashes with it on (mouselook made no difference). The HUD's FEX line
+  is now opt-in (`-dxm-env:FEX_PROFILESTATS=1`).
