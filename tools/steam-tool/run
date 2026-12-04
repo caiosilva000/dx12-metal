@@ -515,17 +515,37 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # pad (it reads XInput and DirectInput); -dxm-pad-raw forces raw.
         if [ -z "${D3D12METAL_PAD_XINPUT:-}" ]; then
             D3D12METAL_PAD_XINPUT=1
+            # The game's executables: the one found above, those in the folder Steam starts, and the three largest
+            # (> 20 MB) up to three folders down (Cyberpunk: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe).
             if /usr/bin/python3 -I -c '
-import sys
+import os, sys
+top = sys.argv[1]
+files = [f for f in sys.argv[2:] if f]
+deep = []
+for root, dirs, names in os.walk(top):
+    if root[len(top):].count(os.sep) >= 3:
+        dirs[:] = []
+    for n in names:
+        if n.lower().endswith(".exe"):
+            p = os.path.join(root, n)
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
+            if root == top:
+                files.append(p)
+            elif size > 20 << 20:
+                deep.append((size, p))
+files += [p for _, p in sorted(deep, reverse=True)[:3]]
 pats = (b"DualSense", "DualSense".encode("utf-16-le"))
-for p in sys.argv[1:]:
+for p in files:
     try:
         d = open(p, "rb").read()
     except OSError:
         continue
     if any(x in d for x in pats):
         sys.exit(0)
-sys.exit(1)' ${game_exe:+"$game_exe"} "$exe_dir"/*.exe 2>/dev/null; then D3D12METAL_PAD_XINPUT=0; fi
+sys.exit(1)' "$exe_dir" "${game_exe:-}" 2>/dev/null; then D3D12METAL_PAD_XINPUT=0; fi
             echo "pads: $([ "$D3D12METAL_PAD_XINPUT" = 1 ] && echo 'XInput (game names no DualSense)' || echo 'raw HID (game knows the DualSense)')" >> "$R/logs/steam-tool.log" 2>/dev/null
         fi
         if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ]; then export PROTON_DISABLE_HIDRAW=1
