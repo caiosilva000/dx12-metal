@@ -520,6 +520,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # (PROTON_DISABLE_HIDRAW=1); -dxm-pad-xinput keeps that, for games that know only XInput. Default: raw only
         # when the game's executables name the DualSense (Cyberpunk, Expedition 33); Elden Ring does not and saw no
         # pad (it reads XInput and DirectInput); -dxm-pad-raw forces raw.
+        [ -n "${exe_dir:-}" ] || exe_dir=$(dirname "${1:-.}")
         if [ -z "${D3D12METAL_PAD_XINPUT:-}" ]; then
             D3D12METAL_PAD_XINPUT=1
             # The game's executables: the one found above, those in the folder Steam starts, and the three largest
