@@ -19,7 +19,7 @@ verb=${1:-}; shift || true
 #   -dxm-api=dx12|dx11|vulkan|dx9|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
-#   -dxm-mouselook                       raw mouse mouselook (off by default: Elden Ring's camera ignored it)
+#   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation
@@ -342,10 +342,9 @@ case $verb in
         # Mouselook (patches/wine-winemac-mouselook-protium-0.6.1.patch, ported from Recall, Apache-2.0):
         # while a game hides and confines or re-centres the cursor, the Mac pointer is frozen and the
         # mouse's own motion (GCMouse, every report) reaches the game, without Wine warping the pointer
-        # on the main thread. Off by default since 2026-12-04 (Elden Ring's camera did not turn with a trackpad,
-        # whose motion reached Wine as relative moves); -dxm-mouselook turns it on for the game's executable
-        # (WINEMAC_MOUSELOOK lists exe names). Only the patched winemac.so in our runtime reads it.
-        if [ "${D3D12METAL_MOUSELOOK:-0}" = 1 ] && [ -z "${WINEMAC_MOUSELOOK:-}" ]; then
+        # on the main thread. On by default for the game's executable (WINEMAC_MOUSELOOK lists exe
+        # names); -dxm-no-mouselook turns it off. Only the patched winemac.so in our runtime reads it.
+        if [ "${D3D12METAL_MOUSELOOK:-1}" = 1 ] && [ -z "${WINEMAC_MOUSELOOK:-}" ]; then
             ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi

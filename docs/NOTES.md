@@ -3062,8 +3062,10 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   crash: 3 of 3 runs with no crash, against 2 of 2 crashes with it on (mouselook made no difference). The HUD's FEX line
   is now opt-in (`-dxm-env:FEX_PROFILESTATS=1`).
 
-## Mouselook off by default (2026-12-04)
+## Mouselook: raw input for its moves (2026-12-04, fixed)
 - First real test (Elden Ring, MacBook trackpad): clicks worked, the camera did not turn. `WINEMAC_INPUT_STATS` showed
   mouselook engaged (cursor hidden, the game re-centring with SetCursorPos + ClipCursor every frame, `getpos_calls` 0),
-  no GCMouse device (`raw_mice` 0), and the pointer fallback posting ~125 relative moves a second to Wine. The game ignored
-  them. With mouselook off (Wine warps the pointer) the camera turns. Now opt-in: `-dxm-mouselook`.
+  no GCMouse device (`raw_mice` 0), and the pointer fallback posting ~125 relative moves a second to Wine.
+- Protium's winemac sends pointer messages with `SEND_HWMSG_NO_RAW` and raw input only from an event's `raw_x`/`raw_y`;
+  mouselook's events (`raw_flush` and `postMouselookMotion`) left them 0, so a game reading WM_INPUT got nothing.
+  They now carry the same counts. Elden Ring's camera turns with the trackpad and mouse (the user's test).
