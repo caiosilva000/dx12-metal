@@ -44,6 +44,10 @@ Read `CLAUDE.md` first: it has the project, layout, build, defaults and key mech
   (unsafe with Metal 4 queue barrier semantics plus bindless heaps; ceiling < 1 ms a frame).
 - Elden Ring's ~150 pass ends a frame are RT → SRV transitions it needs.
 
+## Elden Ring HDR (2026-12-04)
+- Works through our `amd_ags_x64.dll` (see NOTES). The user still has to look at it on the XDR screen.
+- Its Display menu has "Device for On-Screen Prompts" (set to Keyboard and Mouse): relevant to the DualSense question.
+
 ## Open
 - Rumble weak in every game and mouse lost in game (Elden Ring): need the user with the controller. The conf has
   `WINEMAC_INPUT_STATS` and `WINEDEBUG=+loaddll,+hid` for that session; remove them after.

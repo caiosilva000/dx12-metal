@@ -402,6 +402,29 @@ case $verb in
                 mv -f "$xess.orig" "$xess"
             fi
         fi
+        # HDR through AMD's AGS (src/ags_metal): games that ask AGS 5.0.x for HDR displays instead of DXGI (Elden Ring)
+        # get ours, which reports the EDR screen as HDR10 and passes agsSetDisplayMode to the swap chain. Other AGS
+        # versions have other structures and are left alone. The game's file is kept as .orig; -dxm-no-hdr puts it back.
+        if [ "$mode" = dx12 ]; then
+            aours="$R/runtime-d3d12mtl/lib/wine/ags_metal/amd_ags_x64.dll"
+            while IFS= read -r ags; do
+                if [ "${D3D12MTL_HDR:-1}" != 0 ] && [ -f "$aours" ]; then
+                    if ! LC_ALL=C grep -q -a "ags-metal" "$ags"; then
+                        v=$(/usr/bin/python3 -c 'import sys,struct
+d=open(sys.argv[1],"rb").read(); j=d.find(b"\xbd\x04\xef\xfe")
+ms=struct.unpack_from("<I",d,j+8)[0] if j>=0 else 0
+print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
+                        [ "$v" = 5.0 ] || continue
+                        cp -p "$ags" "$ags.orig"
+                    fi
+                    cmp -s "$aours" "$ags" || cp "$aours" "$ags"
+                    # Elden Ring asks AGS only on an AMD GPU (with Apple's ID it never calls agsInit).
+                    export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x1002}
+                elif [ -f "$ags.orig" ]; then
+                    mv -f "$ags.orig" "$ags"
+                fi
+            done < <(find "$exe_dir" -maxdepth 3 -name amd_ags_x64.dll 2>/dev/null | head -4)
+        fi
         # A reported GPU vendor is part of Unreal's hardware profile name (Expedition 33:
         # UserConfigHardwareProfile=UnknownARMCPU6569930 + the vendor ID in decimal). A new name makes
         # the game rerun its settings benchmark and replace the player's settings (it chose Epic and

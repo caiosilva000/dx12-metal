@@ -102,6 +102,7 @@ public:
     d->MinLuminance = hdr ? 0.0005f : 0.5f;
     d->MaxLuminance = hdr ? 1600.0f : 500.0f;
     d->MaxFullFrameLuminance = hdr ? 1000.0f : 500.0f;
+    D3D12MTL_LOG("IDXGIOutput6::GetDesc1: colour space %u (EDR headroom x100 %u)", (unsigned)d->ColorSpace, edr_headroom_x100());
     return S_OK;
   }
 

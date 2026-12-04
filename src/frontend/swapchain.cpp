@@ -29,6 +29,9 @@ bool hdr_display() {
   return hdr;
 }
 
+// Colour space asked for by a vendor library (d3d12mtl_set_output_color_space), -1 = none.
+std::atomic<int> g_output_color_space{-1};
+
 bool color_space_ok(DXGI_COLOR_SPACE_TYPE cs, DXGI_FORMAT format) {
   if (cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) return true;
   if (!hdr_display()) return false;
@@ -96,6 +99,12 @@ public:
                           ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0));
     const bool hk_edge = hk_down && !hotkey_down_;
     hotkey_down_ = hk_down;
+    // A colour space set outside DXGI (AMD AGS's agsSetDisplayMode through our amd_ags_x64.dll): applied once the
+    // back buffers have a format that can carry it.
+    if (const int g = g_output_color_space.load(std::memory_order_relaxed); g >= 0 && g != applied_output_cs_) {
+      const auto cs = (DXGI_COLOR_SPACE_TYPE)g;
+      if (cs == color_space_ || (color_space_ok(cs, desc_.Format) && SUCCEEDED(SetColorSpace1(cs)))) applied_output_cs_ = g;
+    }
     d3dmtl_swapchain_present a = {};
     a.swapchain = handle_;
     a.queue = queue_->handle();
@@ -355,6 +364,7 @@ private:
   std::vector<Resource *> buffers_;
   UINT index_ = 0;
   UINT present_count_ = 0;
+  int applied_output_cs_ = -1; // the g_output_color_space value last applied
   UINT max_latency_ = 3;
   HANDLE latency_event_ = nullptr;
   bool fullscreen_ = false, mode_changed_ = false, hotkey_down_ = false;
@@ -385,6 +395,13 @@ extern "C" HRESULT WINAPI d3d12mtl_create_swapchain(IUnknown *queue, IDXGIFactor
   sc->set_parent(factory);
   *out = sc;
   return S_OK;
+}
+
+// For vendor libraries (our amd_ags_x64.dll): the colour space the display is switched to, as a driver-side HDR
+// switch does on Windows; every swap chain takes it at its next Present.
+extern "C" void WINAPI d3d12mtl_set_output_color_space(int cs) {
+  D3D12MTL_LOG("output colour space %d (from a vendor library)", cs);
+  g_output_color_space.store(cs, std::memory_order_relaxed);
 }
 
 extern "C" HRESULT WINAPI d3d12mtl_adapter_info(d3dmtl_device_create *out) {

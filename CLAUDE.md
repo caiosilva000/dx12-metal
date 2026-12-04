@@ -53,6 +53,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
 - `src/xess_metalfx/xess.cpp`: drop-in `libxess.dll` (Intel XeSS) → the same MetalFX command (Cyberpunk).
+- `src/ags_metal/ags.cpp`: drop-in `amd_ags_x64.dll` (AMD AGS 5.0.x) → HDR10 display + `agsSetDisplayMode` → swap chain colour space
+  (Elden Ring offers HDR only through AGS on an AMD GPU; the tool swaps it in and reports vendor AMD).
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
   command list (UE5's plugin skips FG without one).
@@ -123,7 +125,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
 | `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s only with `-dxm-env:FEX_PROFILESTATS=1` (it crashed Elden Ring), CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
-| `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens) |
+| `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens; also puts back a game's own AMD AGS DLL) |
 | `-dxm-vendor-amd` | report an AMD GPU (default for games that ship AMD's frame generation DLL) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |

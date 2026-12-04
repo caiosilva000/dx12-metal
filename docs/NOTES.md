@@ -3114,3 +3114,19 @@ results are right.
 - **Redundant binding filter / smaller command packets:** CPU-side only (the stream crosses to the Unix side once per
   ExecuteCommandLists; root arguments are emitted only when dirty). The submit thread spends 5.6 ms a frame while the GPU
   is 100 % busy, so no fps to gain here; worth it only in a CPU-bound scene.
+
+## HDR through AMD AGS: Elden Ring (2026-12-04)
+Elden Ring's HDR setting was greyed out. It never calls IDXGIOutput6::GetDesc1, CheckColorSpaceSupport or
+DisplayConfigGetDeviceInfo: it imports `agsInit`/`agsSetDisplayMode`/`agsDeInit` from AMD's `amd_ags_x64.dll` (AGS 5.0.5,
+next to the game) and `nvapi_QueryInterface`, and asks AGS only when the DXGI adapter is AMD (with Apple's ID agsInit is
+never called). With no AMD driver, AGS reports no HDR display.
+- `src/ags_metal/ags.cpp` (→ `amd_ags_x64.dll`, AGS 5.0.x structures from AMD's MIT header as in Proton's
+  `amd_ags.h`): one device (the DXGI adapter's IDs), one display with `AGS_DISPLAYFLAG_HDR10` when our DXGI output
+  reports G2084 (EDR screen), primaries and luminance from GetDesc1. `agsSetDisplayMode` PQ / scRGB / SDR calls
+  `d3d12mtl_set_output_color_space` (new d3d12.dll export); each swap chain applies it at its next Present once the
+  back buffer format can carry it (SetColorSpace1 path: PQ → Extended Linear EDR). Log: `<game log>.ags`.
+- Steam tool: replaces an AGS **5.0.x** `amd_ags_x64.dll` in the game folder (FileVersion checked; the game's kept as
+  `.orig`, put back with `-dxm-no-hdr`) and then reports vendor AMD (`0x1002`) unless a vendor was chosen.
+- Elden Ring: HDR selectable; turning it on resizes the swap chain to R10G10B10A2 and calls agsSetDisplayMode(PQ);
+  the layer goes to PQ → EDR. In game 36.9 fps (37 before, AMD ID and HDR), 0 GPU errors. Not yet seen by the user on
+  the XDR screen.

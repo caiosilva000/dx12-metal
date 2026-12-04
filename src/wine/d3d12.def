@@ -13,3 +13,4 @@ EXPORTS
     d3d12mtl_create_swapchain
     d3d12mtl_adapter_info
     d3d12mtl_log_line
+    d3d12mtl_set_output_color_space
