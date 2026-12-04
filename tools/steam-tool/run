@@ -34,6 +34,8 @@ verb=${1:-}; shift || true
 #   -dxm-foliage=<0..1>                  UE5 grass and foliage density (default 1; 0.5: Expedition 33 +11 % at native)
 #   -dxm-no-capture                      full-screen windows do not capture the displays (macOS then composites them)
 #   -dxm-no-hdr                          SDR only (HDR10/scRGB with EDR are offered on HDR screens)
+#   -dxm-pad-xinput                      PlayStation pads as Xbox (XInput) pads, for games without PlayStation
+#                                        support (by default a DualSense/DualShock 4 reaches games as itself)
 #   -dxm-vendor-amd                      report an AMD GPU (the default for games that ship AMD's
 #                                        frame generation DLL, e.g. Expedition 33, which offers FSR FG
 #                                        on AMD only; the saved hardware profile is renamed to match)
@@ -80,6 +82,7 @@ for a in "$@"; do
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
+        -dxm-pad-xinput) D3D12METAL_PAD_XINPUT=1 ;;
         -dxm-api=*) D3D12METAL_API=${a#-dxm-api=}; [ "$D3D12METAL_API" = auto ] || D3D12METAL_MODE=auto ;;
         -dxm-low-latency) export D3D12MTL_MAX_FRAME_LATENCY=${D3D12MTL_MAX_FRAME_LATENCY:-1} ;;
         -dxm-allow-tearing) export D3D12MTL_ALLOW_TEARING=1 ;;
@@ -499,6 +502,22 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
             if [ "$need_reg" = 1 ]; then
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
                     reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
+            fi
+        fi
+        # PlayStation pads (Sony, vendor 054c) reach games as themselves through raw HID (winebus prefers it for
+        # DualSense/DualShock 4): PlayStation button prompts and the pad's own rumble in games that know them.
+        # -dxm-pad-xinput maps them to XInput (an Xbox pad) for games that know only XInput: winebus's per-device
+        # option HKLM\System\CurrentControlSet\Services\WineBus\Devices\054c Hidraw=0.
+        if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" ]; then
+            has=0
+            grep -qi '^\[System\\\\[A-Za-z0-9]*\\\\Services\\\\winebus\\\\Devices\\\\054c\]' "$compat/pfx/system.reg" 2>/dev/null && has=1
+            key='HKLM\System\CurrentControlSet\Services\WineBus\Devices\054c'
+            if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ] && [ "$has" = 0 ]; then
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
+                    reg add "$key" /v Hidraw /t REG_DWORD /d 0 /f >/dev/null 2>&1
+            elif [ "${D3D12METAL_PAD_XINPUT:-0}" != 1 ] && [ "$has" = 1 ]; then
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
+                    reg delete "$key" /f >/dev/null 2>&1
             fi
         fi
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before

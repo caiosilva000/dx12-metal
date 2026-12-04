@@ -121,6 +121,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
 | `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |
 | `-dxm-allow-tearing` | follow the game's VSync off (tears full screen); by default presents are display-synced |
+| `-dxm-pad-xinput` | PlayStation pads as Xbox (XInput) pads, for games without PlayStation support (default: a DualSense reaches games as itself) |
 | `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
@@ -172,6 +173,10 @@ Flags (after `%command%` in Steam Launch Options):
   mouse's report rate; the tool sets `WINEMAC_MOUSELOOK=<game exe>`. `WINEMAC_INPUT_STATS=<prefix>` logs JSON lines.
   Mouselook moves carry `raw_x`/`raw_y`: this Wine sends raw input (WM_INPUT) only from them, and Elden Ring's camera
   reads raw input (tested with the trackpad, 2026-12-04). May need Input Monitoring for GCMouse.
+- **PlayStation pads (winebus fixes, `patches/wine-winebus-pad-relations-protium-0.6.1.patch`):** a DualSense reaches games as
+  raw HID (its own prompts and rumble) instead of an SDL-mapped Xbox pad; two winebus bugs (racing bus relation rebuilds,
+  a double `list_remove`) had dropped the raw device. Patched `winebus.sys` in `runtime-d3d12mtl/lib/wine/aarch64-windows/`
+  (Protium's kept as `.protium`); `-dxm-pad-xinput` maps Sony pads back to XInput for XInput-only games.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).

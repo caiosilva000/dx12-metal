@@ -49,7 +49,8 @@ Read `CLAUDE.md` first: it has the project, layout, build, defaults and key mech
 - Its Display menu has "Device for On-Screen Prompts" (set to Keyboard and Mouse): relevant to the DualSense question.
 
 ## Open
-- Rumble weak in every game and mouse lost in game (Elden Ring): need the user with the controller. The conf has
+- DualSense now reaches games as itself (winebus fixes, see NOTES); the user still has to check prompts and rumble in
+  Cyberpunk / E33, and Bluetooth. Mouse lost in game (Elden Ring): needs the user. The conf has
   `WINEMAC_INPUT_STATS` and `WINEDEBUG=+loaddll,+hid` for that session; remove them after.
   Suspect: SDL uses its MFi/CoreHaptics path when HIDAPI cannot open the pad (Input Monitoring), unverified.
 - `SV_VertexID` seems not to include `StartVertexLocation` for `DrawInstanced(…, start > 0)` (seen while writing

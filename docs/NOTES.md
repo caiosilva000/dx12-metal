@@ -3130,3 +3130,25 @@ never called). With no AMD driver, AGS reports no HDR display.
 - Elden Ring: HDR selectable; turning it on resizes the swap chain to R10G10B10A2 and calls agsSetDisplayMode(PQ);
   the layer goes to PQ → EDR. In game 36.9 fps (37 before, AMD ID and HDR), 0 GPU errors. Not yet seen by the user on
   the XDR screen.
+
+## PlayStation pads reach games as themselves (winebus fixes, 2026-12-04)
+A DualSense (Edge, 054c:0df2) appeared to every game as an Xbox pad (XInput), with weak rumble. winebus is meant to
+prefer the raw HID device for DualSense/DualShock 4 (`is_hidraw_enabled`): SDL brings the pad first (an XInput
+gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. Two winebus bugs undid that
+(`+hid` trace in a bare `wine cmd` in the Elden Ring prefix, pad on USB):
+- **Concurrent bus relation rebuilds:** ntoskrnl's `handle_bus_relations` runs on the calling thread and replaces
+  the child list with the one it queried at its start, unlocked. The SDL thread, still starting its device, finished
+  after the IOHID thread and removed the raw DualSense, keeping the SDL one. Now `invalidate_bus_relations()` holds a
+  critical section around `IoInvalidateDeviceRelations`.
+- **Double unlink:** the replaced SDL device is unlinked from `device_list` when the raw twin arrives and again in
+  IRP_MN_REMOVE_DEVICE; the second `list_remove` re-linked its stale neighbours and dropped the raw device (11,300
+  "could not find device for IOHID bus device" a run: its reports went nowhere). `list_init` after the remove.
+- Result: one raw HID DualSense (no WINEXINPUT child), its reports delivered. Games with PlayStation support read it
+  as on Windows (button prompts, their own rumble). Patch: `patches/wine-winebus-pad-relations-protium-0.6.1.patch`
+  on `~/projects/wine-protium-061`; built in `~/projects/proton-macos-build-061/wine-aarch64`
+  (`make dlls/winebus.sys/aarch64-windows/winebus.sys`, llvm-mingw on PATH), stripped into the runtime's
+  `aarch64-windows/winebus.sys` (Protium's kept as `winebus.sys.protium`).
+- Games that know only XInput lose such a pad, as on Windows without Steam Input: `-dxm-pad-xinput` writes winebus's
+  per-device option `...\Services\WineBus\Devices\054c` `Hidraw=0` into the prefix (SDL → XInput again; tested:
+  "ignoring hidraw device 054c:0df2"), and the tool removes it when the flag is gone.
+- Not yet checked in a game by the player (prompts, rumble), nor over Bluetooth (winebus has a DualSense BT report fixup).

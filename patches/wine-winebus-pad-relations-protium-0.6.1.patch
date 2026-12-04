@@ -1,0 +1,78 @@
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 4bc9671..60c4529 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -462,12 +462,37 @@ static DEVICE_OBJECT *bus_find_device_from_vid_pid(const BOOL is_hidraw, struct
+     return NULL;
+ }
+ 
++/* ntoskrnl rebuilds a bus's child list on the calling thread and then replaces it with the list it
++ * queried at the start, without a lock. The SDL and IOHID bus threads both invalidate the relations
++ * when the same controller arrives on each (SDL first, then raw IOHID, which replaces it): the SDL
++ * thread, still starting its device, finished last and removed the raw DualSense in favour of the
++ * SDL one it had queried (an Xbox pad to games). One rebuild at a time keeps the newest list. */
++static CRITICAL_SECTION bus_relations_cs;
++static CRITICAL_SECTION_DEBUG bus_relations_cs_debug =
++{
++    0, 0, &bus_relations_cs,
++    { &bus_relations_cs_debug.ProcessLocksList, &bus_relations_cs_debug.ProcessLocksList },
++      0, 0, { (DWORD_PTR)(__FILE__ ": bus_relations_cs") }
++};
++static CRITICAL_SECTION bus_relations_cs = { &bus_relations_cs_debug, -1, 0, 0, 0, 0 };
++
++static void invalidate_bus_relations(void)
++{
++    RtlEnterCriticalSection(&bus_relations_cs);
++    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++    RtlLeaveCriticalSection(&bus_relations_cs);
++}
++
+ static void bus_unlink_hid_device(DEVICE_OBJECT *device)
+ {
+     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
+ 
+     RtlEnterCriticalSection(&device_list_cs);
+     list_remove(&ext->entry);
++    /* A device replaced by its raw HID twin is unlinked here, and again when PnP removes it. Without
++     * re-initialising the entry the second list_remove re-links its stale neighbours and drops the
++     * device created after it (the raw DualSense: its reports found no device, games saw no pad). */
++    list_init(&ext->entry);
+     RtlLeaveCriticalSection(&device_list_cs);
+ }
+ 
+@@ -895,7 +920,7 @@ static void mouse_device_create(void)
+ 
+     if (winebus_call(mouse_create, &params)) return;
+     mouse_obj = bus_create_hid_device(&params.desc, params.device);
+-    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++    invalidate_bus_relations();
+ }
+ 
+ static void keyboard_device_create(void)
+@@ -904,7 +929,7 @@ static void keyboard_device_create(void)
+ 
+     if (winebus_call(keyboard_create, &params)) return;
+     keyboard_obj = bus_create_hid_device(&params.desc, params.device);
+-    IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++    invalidate_bus_relations();
+ }
+ 
+ static NTSTATUS get_device_descriptors(UINT64 unix_device, BYTE **report_desc, UINT *report_desc_length,
+@@ -1027,7 +1052,7 @@ static DWORD CALLBACK bus_main_thread(void *args)
+             if (!device) WARN("could not find device for %s bus device %#I64x\n", debugstr_w(bus.name), event->device);
+             else bus_unlink_hid_device(device);
+             RtlLeaveCriticalSection(&device_list_cs);
+-            IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++            invalidate_bus_relations();
+             break;
+         case BUS_EVENT_TYPE_DEVICE_CREATED:
+         {
+@@ -1067,7 +1092,7 @@ static DWORD CALLBACK bus_main_thread(void *args)
+                 TRACE("creating %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
+                       desc.vid, desc.pid, usages.UsagePage, usages.Usage);
+ 
+-            if (device) IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++            if (device) invalidate_bus_relations();
+             else
+             {
+                 struct device_remove_params params = {.device = event->device};
