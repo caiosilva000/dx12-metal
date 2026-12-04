@@ -260,6 +260,7 @@ std::atomic<uint64_t> g_enc_site[12];
 const char *const kEncSiteName[12] = {"write-immediate", "clear by pass", "resolve", "clear RTV", "clear DSV", "render pass",
                                       "hoisted EI pre-pass", "own EI pre-pass", "compute", "MetalFX", "interpolate", "peek"};
 std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0};
+std::atomic<uint64_t> g_queries{0}, g_query_splits{0}, g_query_resolves{0}; // occlusion queries
 std::mutex g_dl_lock;
 std::map<std::string, uint64_t> g_dl; // depth-only passes loading depth: by size (profile) // full-screen passes (fs_noload) // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
 constexpr uint32_t kTsCap = 4096; // the most a counter heap may hold on M1
@@ -348,7 +349,7 @@ public:
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
       case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
-      case D3DMTL_CMD_SET_STENCIL_REF:
+      case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
         break;
       case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED:
         if (!targets) g_render_block_op[62]++;
@@ -571,6 +572,7 @@ private:
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
       // The same targets again while their pass is open: nothing changes (see the barrier case)
       if (kind_ == Kind::Render && !gfx_.rts_dirty && continuing_pass_ && same_targets(*c, gfx_.rts)) break;
+      if (!vis_on_ && !same_targets(*c, gfx_.rts)) vis_want_ = nil;
       gfx_.rts = *c;
       gfx_.rts_dirty = true;
       break;
@@ -681,6 +683,8 @@ private:
       if (kind_ == Kind::Compute) flush_write_immediate();
       break;
     }
+    case D3DMTL_CMD_QUERY: query(reinterpret_cast<const d3dmtl_cmd_query *>(h)); break;
+    case D3DMTL_CMD_RESOLVE_QUERIES: resolve_queries(reinterpret_cast<const d3dmtl_cmd_resolve_queries *>(h)); break;
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
@@ -814,6 +818,58 @@ private:
            (unsigned long)src.pixelFormat, (unsigned long)src.sampleCount, direct ? "the target directly" : "scratch + copy");
   }
 
+  // Occlusion queries: Metal visibility results. A render pass gets the query heap's buffer as its
+  // visibilityResultBuffer (Accumulate: a pass split mid-query keeps counting); a query begun in an
+  // open pass with another (or no) buffer ends the pass, and the next draw opens one with it.
+  // ResolveQueryData copies the counts and zeroes them (resolve_queries kernel).
+  id<MTLBuffer> vis_buf_ = nil;  // buffer of the open render pass
+  id<MTLBuffer> vis_want_ = nil; // buffer for the next render pass
+  bool vis_on_ = false;          // a query is open at vis_off_
+  uint64_t vis_off_ = 0;
+
+  void query(const d3dmtl_cmd_query *c) {
+    id<MTLBuffer> b = borrow<id<MTLBuffer>>(c->buffer);
+    if (!b) return;
+    if (c->begin) {
+      g_queries++;
+      vis_want_ = b;
+      vis_on_ = true;
+      vis_off_ = c->offset;
+      if (kind_ == Kind::Render && !gfx_.rts_dirty) {
+        if (vis_buf_ == b) [render_ setVisibilityResultMode:MTLVisibilityResultModeCounting offset:c->offset];
+        else { gfx_.rts_dirty = true; g_query_splits++; }
+      }
+    } else {
+      if (kind_ == Kind::Render && vis_on_ && vis_buf_ == b && vis_off_ == c->offset)
+        [render_ setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+      vis_on_ = false;
+    }
+  }
+
+  void resolve_queries(const d3dmtl_cmd_resolve_queries *c) {
+    if (!c->count) return;
+    id<MTLBuffer> src = borrow<id<MTLBuffer>>(c->src), dst = borrow<id<MTLBuffer>>(c->dst);
+    if (!src || !dst || c->dst_offset + (uint64_t)c->count * 8 > dst.length) return;
+    g_query_resolves++;
+    struct { uint64_t src, dst; uint32_t n, binary; } p = {src.gpuAddress + c->src_offset, dst.gpuAddress + c->dst_offset,
+                                                           c->count, c->binary ? 1u : 0u};
+    // D3D12MTL_OCCLUSION_FAKE (live; at start the front end then makes no visibility buffers): every
+    // query reads as fully visible, the queries still counted (fast A/B of occlusion culling in a game).
+    if (live_value("D3D12MTL_OCCLUSION_FAKE", 0) != 0) p.binary |= 2;
+    void *cpu;
+    const uint64_t base = up_.alloc(sizeof(p), 16, &cpu);
+    memcpy(cpu, &p, sizeof(p));
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    [enc setComputePipelineState:queue_->resolve_queries];
+    [queue_->aux_args setAddress:base atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    [enc dispatchThreads:MTLSizeMake(c->count, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(c->count, 64), 1, 1)];
+    [enc setArgumentTable:queue_->args];
+    const MTLStages st = MTLStageDispatch | MTLStageBlit;
+    [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    cmp_.pso_dirty = true;
+  }
+
   void clear_uav(const d3dmtl_cmd_clear_uav *c) {
     if (clear_uav_pending_ && c->dst == clear_uav_last_dst_) flush_clear_uav_barrier();
     if (!clear_uav_impl(c)) return; // cleared by a render pass: the next encoder's queue barrier orders it
@@ -902,7 +958,7 @@ private:
     case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
-    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
+    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: // begin_render_pass takes or flushes them
       return true;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
@@ -1268,7 +1324,13 @@ private:
         cur_att_.push_back((__bridge void *)pass.depthAttachment.texture);
       }
     }
+    vis_buf_ = vis_want_;
+    if (vis_buf_) {
+      pass.visibilityResultBuffer = vis_buf_;
+      pass.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    }
     render_ = [cb_ renderCommandEncoderWithDescriptor:pass];
+    if (vis_buf_ && vis_on_) [render_ setVisibilityResultMode:MTLVisibilityResultModeCounting offset:vis_off_];
     g_enc_site[5]++;
     sum_->render_encoders++;
     kind_ = Kind::Render;
@@ -1681,7 +1743,7 @@ private:
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_SET_VIEWPORTS:
       case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
-      case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+      case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_QUERY:
         break; // do not end a render pass
       case D3DMTL_CMD_FILL_U64:
         if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) stop = true;
@@ -2230,6 +2292,7 @@ private:
     if (kind_ == Kind::Render && peek_tex_) peek_copy();
     compute_ = nil;
     render_ = nil;
+    vis_buf_ = nil;
     kind_ = Kind::None;
   }
 
@@ -2592,6 +2655,15 @@ NSString *const kEiPrepareSource = @
 "struct WriteImm { ulong va; uint value, pad; };\n"
 "kernel void write_immediate(device const WriteImm *w [[buffer(0)]], constant uint &n [[buffer(1)]]) {\n"
 "  for (uint i = 0; i < n; i++) *(device uint *)w[i].va = w[i].value;\n"
+"}\n"
+"// ResolveQueryData (occlusion): copy the visibility counts, then zero them (the passes accumulate).\n"
+"struct ResolveQ { ulong src, dst; uint n, binary; };\n"
+"kernel void resolve_queries(device const ResolveQ &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"  if (i >= p.n) return;\n"
+"  device ulong *s = (device ulong *)p.src + i;\n"
+"  ulong v = p.binary & 2 ? 1ul << 24 : *s;\n"
+"  *((device ulong *)p.dst + i) = p.binary & 1 ? (v ? 1ul : 0ul) : v;\n"
+"  *s = 0;\n"
 "}\n";
 
 
@@ -2636,6 +2708,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
   if (!(Q->ei_mesh = ei_prepare_pipeline(d, @"ei_mesh"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
+  if (!(Q->resolve_queries = ei_prepare_pipeline(d, @"resolve_queries"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
@@ -3818,6 +3891,9 @@ void trace_present(Queue *q, double t_wait0, double t_wait1) {
 }
 std::string live_tag() { return live_tag_impl(); }
 std::string pass_profile_report(double frames) {
+  if (const uint64_t qn = g_queries.exchange(0))
+    BLOG("occlusion queries: %.1f a frame, %.1f passes split for them, %.1f resolves", qn / std::max(1.0, frames),
+         g_query_splits.exchange(0) / std::max(1.0, frames), g_query_resolves.exchange(0) / std::max(1.0, frames));
   if (const uint64_t fnn = g_fill_n.exchange(0))
     BLOG("query resolves (FILL_U64): %.1f a frame (%.1f written by the CPU), %.0f KB a frame", fnn / std::max(1.0, frames),
          g_fill_cpu.exchange(0) / std::max(1.0, frames), g_fill_bytes.exchange(0) / 1024.0 / std::max(1.0, frames));

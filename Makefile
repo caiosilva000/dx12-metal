@@ -84,7 +84,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h $(B)/shaders/gspt_vs.h $(B)/shaders/gspt_gs.h $(B)/shaders/gspt_ps.h $(B)/shaders/atomic64_cs66.h $(B)/shaders/waveappend_cs66.h $(B)/shaders/listinc_cs.h $(B)/shaders/append_cs.h $(B)/shaders/bindless_cs66.h \
                   $(B)/shaders/missinginput_vs.h $(B)/shaders/missinginput_ps.h $(B)/shaders/culldist_vs.h $(B)/shaders/culldist_ps.h $(B)/shaders/atomic64ps_vs.h $(B)/shaders/atomic64ps_ps66.h $(B)/shaders/native16_cs16.h \
                   $(B)/shaders/latevertex_cs.h $(B)/shaders/latevertex_vs.h $(B)/shaders/latevertex_ps.h $(B)/shaders/tilecount_cs.h $(B)/shaders/logicop_vs.h $(B)/shaders/logicop_ps.h $(B)/shaders/dualsrc_vs.h $(B)/shaders/dualsrc_ps.h \
-                  $(B)/shaders/tess_vs.h $(B)/shaders/tess_hs.h $(B)/shaders/tess_ds.h $(B)/shaders/tess_hs1.h $(B)/shaders/tess_ds1.h $(B)/shaders/tess_ps.h
+                  $(B)/shaders/tess_vs.h $(B)/shaders/tess_hs.h $(B)/shaders/tess_ds.h $(B)/shaders/tess_hs1.h $(B)/shaders/tess_ds1.h $(B)/shaders/tess_ps.h $(B)/shaders/occlusion_vs.h $(B)/shaders/occlusion_ps.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
 $(B)/m%: tests/m%.cpp $(SHADER_HEADERS) $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
@@ -136,6 +136,7 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m4_queuewait
 	MTL_DEBUG_LAYER=1 $(B)/m4_queries
 	MTL_DEBUG_LAYER=1 D3D12MTL_FILL_CPU=0 $(B)/m4_queries
+	MTL_DEBUG_LAYER=1 D3D12MTL_OCCLUSION_FAKE=1 $(B)/m4_queries
 	MTL_DEBUG_LAYER=1 D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1 D3D12MTL_NO_SHADER_CACHE=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_atomic64ps
 	MTL_DEBUG_LAYER=1 D3D12MTL_NO_SHADER_CACHE=1 $(B)/m4_native16
 	MTL_DEBUG_LAYER=1 D3D12MTL_LATE_VERTEX=0 $(B)/m4_latevertex

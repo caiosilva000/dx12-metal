@@ -536,17 +536,48 @@ void STDMETHODCALLTYPE CommandList::WriteBufferImmediate(UINT n, const D3D12_WRI
   for (UINT i = 0; i < n; i++) w[i] = {params[i].Dest, params[i].Value, 0};
 }
 
+void STDMETHODCALLTYPE CommandList::BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) {
+  auto *q = static_cast<QueryHeap *>(heap);
+  if (!q || !q->visibility() || index >= q->desc().Count) return;
+  if (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) return;
+  auto *c = emit<d3dmtl_cmd_query>(D3DMTL_CMD_QUERY);
+  c->buffer = q->visibility()->handle();
+  c->offset = (uint64_t)index * 8;
+  c->begin = 1;
+}
+
+void STDMETHODCALLTYPE CommandList::EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) {
+  auto *q = static_cast<QueryHeap *>(heap);
+  if (!q || !q->visibility() || index >= q->desc().Count) return;
+  if (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) return;
+  auto *c = emit<d3dmtl_cmd_query>(D3DMTL_CMD_QUERY);
+  c->buffer = q->visibility()->handle();
+  c->offset = (uint64_t)index * 8;
+  c->begin = 0;
+}
+
 void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT n,
                                                      ID3D12Resource *dst, UINT64 offset) {
   if (!heap || !dst || !n) return;
+  auto *qh = static_cast<QueryHeap *>(heap);
+  if (qh->visibility() && (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) &&
+      start < qh->desc().Count) {
+    auto *r = emit<d3dmtl_cmd_resolve_queries>(D3DMTL_CMD_RESOLVE_QUERIES);
+    r->src = qh->visibility()->handle();
+    r->src_offset = (uint64_t)start * 8;
+    r->dst = static_cast<Resource *>(dst)->handle();
+    r->dst_offset = offset;
+    r->count = std::min<UINT>(n, qh->desc().Count - start);
+    r->binary = type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    return;
+  }
   auto *c = emit<d3dmtl_cmd_fill_u64>(D3DMTL_CMD_FILL_U64);
   c->dst = static_cast<Resource *>(dst)->handle();
   c->dst_offset = offset;
   c->count = n;
   switch (type) {
-  // Not measured: every query reads as fully visible. A sample count of 1 made Elden Ring treat queried
-  // objects as hidden and fade them out while the camera stood still (Stormveil, the Stormhill tower).
-  // shortcut: no real occlusion culling for games that use it; upgrade to Metal visibility results if it costs fps.
+  // D3D12MTL_OCCLUSION_FAKE=1 (no visibility buffer): every query reads as fully visible. A sample count
+  // of 1 made Elden Ring treat queried objects as hidden and fade them out (the Stormhill tower).
   case D3D12_QUERY_TYPE_OCCLUSION: c->stride = 8; c->value = 1u << 24; break;
   case D3D12_QUERY_TYPE_BINARY_OCCLUSION: c->stride = 8; c->value = 1; break;
   case D3D12_QUERY_TYPE_TIMESTAMP: c->stride = 8; c->value = now_ns(); c->step = 1000; break;

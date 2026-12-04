@@ -69,6 +69,28 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandSignature(const D3D12_COMMAND_SIG
   return create_object<CommandSignature>(riid, ppv, this, *desc, root);
 }
 
+HRESULT QueryHeap::init() {
+  static const bool fake = getenv_any("D3D12MTL_OCCLUSION_FAKE") != nullptr;
+  if (desc_.Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || fake || !desc_.Count) return S_OK;
+  D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
+  D3D12_RESOURCE_DESC rd = {};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = (UINT64)desc_.Count * 8;
+  rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+  rd.SampleDesc.Count = 1;
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  vis_ = new Resource(device(), hp, D3D12_HEAP_FLAG_NONE, rd);
+  HRESULT hr = vis_->init();
+  if (FAILED(hr)) { vis_->Release(); vis_ = nullptr; return hr; }
+  void *p = nullptr;
+  if (SUCCEEDED(vis_->Map(0, nullptr, &p)) && p) memset(p, 0, rd.Width);
+  return S_OK;
+}
+
+QueryHeap::~QueryHeap() {
+  if (vis_) vis_->Release();
+}
+
 HRESULT STDMETHODCALLTYPE Device::CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **ppv) {
   if (!desc) return E_INVALIDARG;
   return create_object<QueryHeap>(riid, ppv, this, *desc);

@@ -400,8 +400,8 @@ public:
                                          D3D12_RENDER_PASS_FLAGS Flags) override;
   void STDMETHODCALLTYPE EndRenderPass() override {}
   void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *) override {}
-  void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
-  void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *, D3D12_QUERY_TYPE, UINT) override {}
+  void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override;
+  void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override;
   void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
                                                       ID3D12Resource *pResource, const UINT Values[4], UINT NumRects,
                                                       const D3D12_RECT *pRects) override;
@@ -584,18 +584,22 @@ private:
   class RootSignature *root_;
 };
 
-// Query heap. Results are written by ResolveQueryData with safe values until GPU counters
-// arrive: occlusion = 1 (visible, so nothing is culled), timestamps advance, statistics 0.
+// Query heap. Occlusion heaps own a buffer of 64-bit sample counts (Metal visibility results, see
+// BeginQuery); other queries are written by ResolveQueryData with safe values: timestamps advance,
+// statistics 0. D3D12MTL_OCCLUSION_FAKE=1: no buffer, occlusion queries read as fully visible.
 class QueryHeap final
     : public ComObject<DeviceChildBase<Stub_ID3D12QueryHeap<ID3D12QueryHeap>>, ID3D12QueryHeap, ID3D12Pageable,
                        ID3D12DeviceChild, ID3D12Object> {
 public:
   QueryHeap(Device *device, const D3D12_QUERY_HEAP_DESC &desc) : ComObject(device), desc_(desc) {}
-  HRESULT init() { return S_OK; }
+  ~QueryHeap();
+  HRESULT init();
   const D3D12_QUERY_HEAP_DESC &desc() const { return desc_; }
+  Resource *visibility() const { return vis_; }
 
 private:
   D3D12_QUERY_HEAP_DESC desc_;
+  Resource *vis_ = nullptr;
 };
 
 // Pipeline library: pipelines stored by name for this run. Metal keeps compiled pipelines in its

@@ -445,6 +445,8 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_METALFX_FG_PREPARE,   /* struct d3dmtl_cmd_metalfx_fg_prepare */
   D3DMTL_CMD_WRITE_IMMEDIATE,      /* struct d3dmtl_cmd_write_immediate + count d3dmtl_write_immediate */
   D3DMTL_CMD_RESOLVE,              /* struct d3dmtl_cmd_resolve */
+  D3DMTL_CMD_QUERY,                /* struct d3dmtl_cmd_query: BeginQuery/EndQuery (occlusion) */
+  D3DMTL_CMD_RESOLVE_QUERIES,      /* struct d3dmtl_cmd_resolve_queries */
 };
 
 
@@ -723,6 +725,24 @@ struct d3dmtl_cmd_fill_u64 {
   uint64_t dst_offset;
   uint64_t value, step;
   uint32_t count, stride;
+};
+
+/* Occlusion query begin (begin = 1) or end: counts samples into the query heap's visibility buffer at
+ * offset (8 bytes per query) while the render passes run with it as their visibilityResultBuffer. */
+struct d3dmtl_cmd_query {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle buffer;
+  uint64_t offset;
+  uint32_t begin, pad;
+};
+
+/* ResolveQueryData of occlusion queries: count 64-bit values from the visibility buffer to dst (binary:
+ * 0 or 1), then zero them there (the passes accumulate). */
+struct d3dmtl_cmd_resolve_queries {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle src, dst;
+  uint64_t src_offset, dst_offset;
+  uint32_t count, binary;
 };
 
 /* ClearUnorderedAccessView*: fill a buffer range, or one mip level (slices first_slice..+num_slices,

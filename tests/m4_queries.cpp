@@ -1,11 +1,17 @@
-// M4 query resolves (ResolveQueryData): occlusion results are 1 (visible) and timestamps increase,
-//  1. resolved straight into a readback buffer (written by the CPU at replay, D3D12MTL_FILL_CPU),
-//  2. resolved into a GPU buffer and copied to readback (written by the GPU).
+// M4 queries (ResolveQueryData):
+//  - occlusion queries are measured (Metal visibility results): a quad hidden behind an occluder counts 0, a visible
+//    one its pixels (binary: 1); the first query begins in a pass that already drew (the pass is split for it);
+//    a second submit counts again from 0 (the resolve zeroes the accumulated counts);
+//    D3D12MTL_OCCLUSION_FAKE=1: every occlusion query reads 2^24 (binary 1);
+//  - timestamps increase, resolved straight into a readback buffer (D3D12MTL_FILL_CPU) and through a GPU buffer.
 #include "test_common.hpp"
+#include "occlusion_ps.h"
+#include "occlusion_vs.h"
 
 int main() {
   Gpu g;
   HR(g.init());
+  const bool fake = getenv("D3D12MTL_OCCLUSION_FAKE") != nullptr;
   D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, 8, 0};
   ID3D12QueryHeap *occ = nullptr, *ts = nullptr;
   HR(g.dev->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&occ));
@@ -13,31 +19,124 @@ int main() {
   HR(g.dev->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&ts));
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
   ID3D12Resource *gpu = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+
+  D3D12_ROOT_PARAMETER rp = {};
+  rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  rp.Constants.Num32BitValues = 1;
+  rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  ID3D12RootSignature *root = make_root_signature(g.dev, {1, &rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE});
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = root;
+  pd.VS = {occlusion_vs, occlusion_vs_len};
+  pd.PS = {occlusion_ps, occlusion_ps_len};
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pd.SampleMask = UINT_MAX;
+  pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pd.RasterizerState.DepthClipEnable = TRUE;
+  pd.DepthStencilState.DepthEnable = TRUE;
+  pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+  pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+  pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pd.NumRenderTargets = 1;
+  pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+  pd.SampleDesc.Count = 1;
+  ID3D12PipelineState *pso = nullptr;
+  HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso));
+
+  const UINT W = 64, H = 64;
+  D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
+  D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, W, H, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                            D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+  ID3D12Resource *rt = nullptr, *ds = nullptr;
+  HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&rt));
+  td.Format = DXGI_FORMAT_D32_FLOAT;
+  td.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&ds));
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+  ID3D12DescriptorHeap *rtvs = nullptr, *dsvs = nullptr;
+  HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtvs));
+  hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+  HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&dsvs));
+  D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rtvs), dsv = cpu_start(dsvs);
+  g.dev->CreateRenderTargetView(rt, nullptr, rtv);
+  g.dev->CreateDepthStencilView(ds, nullptr, dsv);
+
+  auto setup = [&]() {
+    const float black[4] = {0, 0, 0, 0};
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
+    g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    D3D12_VIEWPORT vpt = {0, 0, (float)W, (float)H, 0, 1};
+    D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
+    g.list->RSSetViewports(1, &vpt);
+    g.list->RSSetScissorRects(1, &sc);
+    g.list->SetPipelineState(pso);
+    g.list->SetGraphicsRootSignature(root);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->SetGraphicsRoot32BitConstant(0, 0, 0);
+    g.list->DrawInstanced(6, 1, 0, 0); // the occluder: the pass opens before any query
+  };
+  auto query = [&](D3D12_QUERY_TYPE t, UINT i, UINT quad) {
+    g.list->BeginQuery(occ, t, i);
+    g.list->SetGraphicsRoot32BitConstant(0, quad, 0);
+    g.list->DrawInstanced(6, 1, 0, 0);
+    g.list->EndQuery(occ, t, i);
+  };
+
   g.begin();
-  for (UINT i = 0; i < 4; i++) { g.list->BeginQuery(occ, D3D12_QUERY_TYPE_OCCLUSION, i); g.list->EndQuery(occ, D3D12_QUERY_TYPE_OCCLUSION, i); }
+  setup();
+  query(D3D12_QUERY_TYPE_OCCLUSION, 0, 1);        // hidden
+  query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);        // visible
+  query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2); // visible
+  query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3, 1); // hidden
   for (UINT i = 0; i < 4; i++) g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, i);
-  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 0, 4, rb, 0);
+  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 0, 2, rb, 0);
+  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2, rb, 16);
   g.list->ResolveQueryData(ts, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, rb, 32);
-  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 0, 4, gpu, 0);
   g.list->ResolveQueryData(ts, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, gpu, 32);
   D3D12_RESOURCE_BARRIER b = transition(gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
   g.list->ResourceBarrier(1, &b);
   g.list->CopyBufferRegion(rb, 64, gpu, 0, 64);
   g.submit_and_wait();
+
+  // Second submit: the same visible query again, resolved through a GPU buffer.
+  g.begin();
+  setup();
+  query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);
+  b = transition(gpu, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  g.list->ResourceBarrier(1, &b);
+  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 1, 1, gpu, 0);
+  b = transition(gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  g.list->ResourceBarrier(1, &b);
+  g.list->CopyBufferRegion(rb, 128, gpu, 0, 8);
+  g.submit_and_wait();
+
   uint64_t *v = nullptr;
   HR(rb->Map(0, nullptr, (void **)&v));
+  const uint64_t full = 1u << 24, pixels = W / 4 * H / 2;
+  if (fake)
+    CHECK(v[0] == full && v[1] == full && v[2] == 1 && v[3] == 1 && v[16] == full,
+          "fake occlusion: all visible (%llu %llu %llu %llu, again %llu)", (unsigned long long)v[0],
+          (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3], (unsigned long long)v[16]);
+  else
+    CHECK(v[0] == 0 && v[1] == pixels && v[2] == 1 && v[3] == 0 && v[16] == pixels,
+          "occlusion: hidden 0, visible %llu, binary 1/0 (got %llu %llu %llu %llu, again %llu)", (unsigned long long)pixels,
+          (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3],
+          (unsigned long long)v[16]);
   for (int part = 0; part < 2; part++) {
-    const uint64_t *o = v + part * 8, *t = o + 4;
-    bool occ_ok = true, ts_ok = true;
-    for (int i = 0; i < 4; i++) occ_ok = occ_ok && o[i] == (1u << 24);
+    const uint64_t *t = v + part * 8 + 4;
+    bool ts_ok = true;
     for (int i = 1; i < 4; i++) ts_ok = ts_ok && t[i] > t[i - 1] && t[0] > 0;
-    CHECK(occ_ok, "%s: occlusion results %llu %llu %llu %llu (1 = visible)", part ? "via a GPU buffer" : "into readback",
-          (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2], (unsigned long long)o[3]);
     CHECK(ts_ok, "%s: timestamps increase (%llu .. %llu)", part ? "via a GPU buffer" : "into readback", (unsigned long long)t[0],
           (unsigned long long)t[3]);
   }
   rb->Unmap(0, nullptr);
   rb->Release(); gpu->Release(); occ->Release(); ts->Release();
+  rtvs->Release(); dsvs->Release(); rt->Release(); ds->Release(); pso->Release(); root->Release();
   g.release();
   return finish("m4_queries");
 }

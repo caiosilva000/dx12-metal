@@ -3069,3 +3069,14 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
 - Protium's winemac sends pointer messages with `SEND_HWMSG_NO_RAW` and raw input only from an event's `raw_x`/`raw_y`;
   mouselook's events (`raw_flush` and `postMouselookMotion`) left them 0, so a game reading WM_INPUT got nothing.
   They now carry the same counts. Elden Ring's camera turns with the trackpad and mouse (the user's test).
+
+## Occlusion queries with Metal visibility results (2026-12-04)
+Before, every occlusion query resolved to 2^24 (all visible: a value of 1 had made Elden Ring fade out visible
+buildings). Now a query heap of type OCCLUSION owns a READBACK buffer (8 bytes a query). BeginQuery/EndQuery become
+`D3DMTL_CMD_QUERY`: the back end attaches the buffer as the render pass's `visibilityResultBuffer` with
+`MTLVisibilityResultTypeAccumulate` and sets `setVisibilityResultMode:Counting offset:index*8` / Disabled; a query begun
+in an open pass without that buffer ends the pass (the next draw reopens it with the buffer). ResolveQueryData becomes
+`D3DMTL_CMD_RESOLVE_QUERIES`: a kernel copies the counts (binary: 0/1) and zeroes them, so the next use starts at 0.
+`D3D12MTL_OCCLUSION_FAKE=1` keeps the old constant (live through `D3D12MTL_LIVE_FILE`: the resolve writes 2^24).
+Elden Ring: ~28 queries and 28 resolves a frame, 0 pass splits; the user reported a small fps gain (no A/B) and no
+fading objects. `m4_queries`: hidden quad 0, visible 512 pixels, binary 1/0, a second submit counts from 0.

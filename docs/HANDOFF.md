@@ -23,6 +23,9 @@ Read `CLAUDE.md` first: it has the project, layout, build, defaults and key mech
   and Elden Ring reads raw input. Mouselook is on by default again. The patched `winemac.so` is installed in
   `runtime-d3d12mtl/lib/wine/aarch64-unix/`. To rebuild it, see the "Mouselook" paragraph in CLAUDE.md.
 
+- Real occlusion queries (Metal visibility results, `D3D12MTL_OCCLUSION_FAKE=1` = old constant). Elden Ring: ~28 a
+  frame, the user saw a small fps gain; no clean A/B yet. Trackpad mouselook works with it (597 moves posted).
+
 ## Elden Ring on the usual Wine path
 - The user swapped the files in `steamapps/common/ELDEN RING/Game`: the EAC launcher is now `start_protected_game1.exe`,
   and `start_protected_game.exe` is a copy of `eldenring.exe` (offline play). A Steam "Verify files" or update undoes this.
@@ -35,6 +38,8 @@ Read `CLAUDE.md` first: it has the project, layout, build, defaults and key mech
   `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`. Restore the conf afterwards.
 
 ## Open
+- `SV_VertexID` seems not to include `StartVertexLocation` for `DrawInstanced(…, start > 0)` (seen while writing
+  `m4_queries`: a draw at start 12 drew vertices 0-5). Needs a unit test; D3D12 includes it.
 - Elden Ring performance on the usual path: not measured in gameplay yet (menu: 60 fps). Ideas:
   - Real occlusion queries with Metal 4 visibility results (`MTL4RenderPassDescriptor.visibilityResultBuffer`,
     `setVisibilityResultMode`). Today hidden objects are drawn too.
