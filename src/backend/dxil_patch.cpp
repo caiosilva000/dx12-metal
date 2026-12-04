@@ -17,6 +17,8 @@
 //
 // The rewrite goes through DXC's own disassembler and assembler (libdxcompiler.dylib next to
 // d3d12.so): container -> LLVM IR text -> edited text -> container.
+#include <algorithm>
+#include <strings.h>
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
@@ -646,6 +648,35 @@ int rewrite_logic(std::string &ir, std::string &err) {
 
 } // namespace
 
+// ---- SV_CullDistance ----
+// Metal Shader Converter drops cull distances ("Unsupported: culldistance"), so primitives meant to be culled are drawn
+// (Elden Ring hides the LOD not in use this way: both LODs drew and fought, buildings flickered and grey LOD boxes
+// floated). Each cull distance output becomes a clip distance (semantic kind 7 -> 6 in the signature metadata). For a
+// primitive whose vertices are all negative the two agree; one with mixed signs is clipped where cull would keep it
+// whole (shortcut: exact for per-object values like a LOD mask; emulate in the GS/mesh path if a game needs mixed).
+int rewrite_cull(std::string &ir, std::string &) {
+  // Semantic names keep the author's case (SV_CULLDISTANCE, SV_CullDistance, ...).
+  std::string low(ir);
+  std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)tolower(c); });
+  int n = 0;
+  for (size_t at = 0; (at = low.find("!\"sv_culldistance\", i8 ", at)) != std::string::npos; at += 18) {
+    size_t kind = low.find(", i8 7,", at + 24);
+    if (kind == std::string::npos || kind > at + 32) continue;
+    ir.replace(kind, 7, ", i8 6,"); // same lengths: `low` stays aligned with `ir`
+    ir.replace(at, 18, "!\"SV_ClipDistance\"");
+    n++;
+  }
+  return n;
+}
+
+bool dxil_uses_cull_distance(const void *code, size_t size) {
+  static const char name[] = "sv_culldistance"; // the signature parts keep semantic names as text, in any case
+  const char *b = (const char *)code;
+  for (size_t i = 0; i + sizeof(name) - 1 <= size; i++)
+    if ((b[i] | 0x20) == 's' && !strncasecmp(b + i, name, sizeof(name) - 1)) return true;
+  return false;
+}
+
 // True when the container's feature flags (SFI0) ask for 64-bit atomics on typed resources,
 // group shared memory or heap resources.
 bool dxil_uses_i64_atomics(const void *code, size_t size) {
@@ -682,6 +713,16 @@ bool dxil_emulate_logic_ops(const void *code, size_t size, const uint32_t *ops, 
   bool ok = transform(code, size, out, replaced, err, rewrite_logic, "D3D12MTL_DUMP_LOP_IR");
   g_logic_ops = nullptr;
   return ok;
+}
+
+// D3D12MTL_CULL_TO_CLIP=0 turns it off; it needs libdxcompiler.dylib.
+bool cull_distance_fix() {
+  static const bool on = !(getenv("D3D12MTL_CULL_TO_CLIP") && *getenv("D3D12MTL_CULL_TO_CLIP") == '0') && dxc().library;
+  return on;
+}
+
+bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  return transform(code, size, out, replaced, err, rewrite_cull, "D3D12MTL_DUMP_CULL_IR");
 }
 
 bool logic_op_emulation() {

@@ -72,7 +72,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 33 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 34 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
   2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
@@ -190,6 +190,8 @@ Flags (after `%command%` in Steam Launch Options):
   Source0 twins). `D3D12MTL_DUAL_SRC1_MISSING=src0` = old behaviour. Test `m4_dualsrc`.
 - D3D12 logic ops (integer targets): the PS's SV_Target stores are rewritten (DXC, `dxil_emulate_logic_ops`) to read
   the target via MSC framebuffer fetch (SRV in space `kLogicOpSpace`) and store `op(value, target)`. Test `m4_logicop`.
+- `SV_CullDistance` (dropped by MSC) is rewritten to `SV_ClipDistance` in the DXIL (`dxil_patch.cpp`, `D3D12MTL_CULL_TO_CLIP=0` off;
+  test `m4_culldist`): exact when all vertices of a primitive agree (Elden Ring's LOD masks).
 - Graphics PSO names end in ` h:<FNV-1a of the PS>` (stable across runs): use it with `D3D12MTL_DUMP_MATCH`,
   `D3D12MTL_SKIP` / live `D3D12MTL_SKIP_FILE=<file>` (skip a shader to see what it draws) and peek filters.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).

@@ -644,6 +644,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   if (is_dxbc_sm5(dxil, size)) head += "dxbc 2|";
   if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) head += a64_tag;
   if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 4|";
+  const bool cull_dist = cull_distance_fix() && dxil_uses_cull_distance(dxil, size);
+  if (cull_dist) head += "cull2clip 1|";
   // D3D12 logic ops (pixel shaders of PSOs that use them): rewritten to framebuffer fetch.
   std::string lop_tag;
   if (logic_ops && logic_op_emulation())
@@ -724,6 +726,19 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       if (logged++ < 10) BLOG("typed buffer offsets: %d accesses rewritten in a %zu-byte shader", replaced, size);
       dxil = tbo.data();
       size = tbo.size();
+    }
+  }
+  // SV_CullDistance (MSC drops it) as SV_ClipDistance, see dxil_patch.cpp.
+  std::vector<uint8_t> c2c;
+  if (cull_dist) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_cull_to_clip(dxil, size, &c2c, &replaced, why)) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BERR("cull distance as clip distance: %s", why.c_str());
+    } else if (replaced) {
+      dxil = c2c.data();
+      size = c2c.size();
     }
   }
   // Logic ops: op(value, target) in the shader, the target read through framebuffer fetch.
@@ -1047,6 +1062,13 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
       if (!dxbc_to_dxil(code, size, &converted, error)) return nullptr;
       code = converted.data();
       size = converted.size();
+    }
+    std::vector<uint8_t> c2c; // SV_CullDistance as SV_ClipDistance (dxil_patch.cpp)
+    int replaced = 0;
+    std::string why;
+    if (cull_distance_fix() && dxil_uses_cull_distance(code, size)) {
+      if (!dxil_cull_to_clip(code, size, &c2c, &replaced, why)) BERR("cull distance as clip distance: %s", why.c_str());
+      else if (replaced) { code = c2c.data(); size = c2c.size(); }
     }
     IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)code, size, IRBytecodeOwnershipNone);
     if (!in) { error = std::string(what) + ": not a DXIL container"; return nullptr; }

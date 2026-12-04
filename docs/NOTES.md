@@ -3025,3 +3025,15 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
 - Also: GS/tessellation pipelines tell MSC their input topology (`IRCompilerSetInputTopology`, required for points per
   metal_irconverter.h); clear colours of 16-bit float targets are clamped as D3D rounds them (-FLT_MAX clears to -65504, not
   -inf), in RTV clears and UAV clear patterns. Traced pipelines (`D3D12MTL_TRACE_PS`) log their indirect draws too.
+
+### SV_CullDistance as clip distance (2026-12-04)
+- Elden Ring logged `[metal-shaderconverter] Warning: Unsupported: culldistance` for 48 shaders: MSC drops cull
+  distances, so primitives the game culls that way are drawn anyway. A building near the Stormhill bridge flickered
+  frame to frame (its lower body there and gone, the floor with holes), as if two LODs fought.
+- `dxil_patch.cpp` (`rewrite_cull`) turns each `SV_CullDistance` output into `SV_ClipDistance` (signature semantic kind
+  7 -> 6, names matched in any case) before MSC, in `convert()` and in the GS/tessellation path. Equal for primitives whose
+  vertices are all negative (per-object LOD masks); a primitive with mixed signs is clipped where cull would keep it.
+  `D3D12MTL_CULL_TO_CLIP=0` turns it off. Test `m4_culldist` (half the screen with -1 everywhere: black, before green).
+- In game: 0 warnings, 0 GPU errors. The Chapel view is unchanged (its grey boxes and fog are something else); the
+  flickering building not yet checked in game.
+
