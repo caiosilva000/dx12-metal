@@ -3061,3 +3061,9 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
 - `FEX_PROFILESTATS=1` was set by the Steam tool whenever the HUD is on (`D3D12METAL_HUD=1`). Turning it off fixed the
   crash: 3 of 3 runs with no crash, against 2 of 2 crashes with it on (mouselook made no difference). The HUD's FEX line
   is now opt-in (`-dxm-env:FEX_PROFILESTATS=1`).
+
+## Mouselook off by default (2026-12-04)
+- First real test (Elden Ring, MacBook trackpad): clicks worked, the camera did not turn. `WINEMAC_INPUT_STATS` showed
+  mouselook engaged (cursor hidden, the game re-centring with SetCursorPos + ClipCursor every frame, `getpos_calls` 0),
+  no GCMouse device (`raw_mice` 0), and the pointer fallback posting ~125 relative moves a second to Wine. The game ignored
+  them. With mouselook off (Wine warps the pointer) the camera turns. Now opt-in: `-dxm-mouselook`.

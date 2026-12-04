@@ -119,7 +119,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
 | `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |
 | `-dxm-allow-tearing` | follow the game's VSync off (tears full screen); by default presents are display-synced |
-| `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
+| `-dxm-mouselook` | mouselook with raw `GCMouse` input for the game exe (off by default since 2026-12-04: Elden Ring's camera ignored it) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
 | `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s only with `-dxm-env:FEX_PROFILESTATS=1` (it crashed Elden Ring), CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
@@ -168,7 +168,7 @@ Flags (after `%command%` in Steam Launch Options):
   `winemac.so` is installed in `runtime-d3d12mtl/lib/wine/aarch64-unix/` (Protium's kept as `winemac.so.protium`). While a
   game hides and confines/re-centres the cursor, the Mac pointer is frozen and `GCMouse` deltas go to the game at the
   mouse's report rate; the tool sets `WINEMAC_MOUSELOOK=<game exe>`. `WINEMAC_INPUT_STATS=<prefix>` logs JSON lines.
-  Not yet tested with a real mouse (automated runs never make the game the active app); may need Input Monitoring.
+  Off by default since 2026-12-04 (`-dxm-mouselook`): with a trackpad (no GCMouse) Elden Ring's camera did not turn.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
