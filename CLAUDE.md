@@ -1,6 +1,6 @@
 # CLAUDE.md: project brief for coding agents. Just read one time when I ask if I don't don't need ro read every time you run
 
-Read this first. It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab notebook, newest at the
+Read this first (then `docs/HANDOFF.md`, the latest state). It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab notebook, newest at the
 bottom). Open NOTES only for the history of a specific subsystem.
 
 ## What this is
