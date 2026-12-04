@@ -29,7 +29,7 @@ int main() {
   for (int part = 0; part < 2; part++) {
     const uint64_t *o = v + part * 8, *t = o + 4;
     bool occ_ok = true, ts_ok = true;
-    for (int i = 0; i < 4; i++) occ_ok = occ_ok && o[i] == 1;
+    for (int i = 0; i < 4; i++) occ_ok = occ_ok && o[i] == (1u << 24);
     for (int i = 1; i < 4; i++) ts_ok = ts_ok && t[i] > t[i - 1] && t[0] > 0;
     CHECK(occ_ok, "%s: occlusion results %llu %llu %llu %llu (1 = visible)", part ? "via a GPU buffer" : "into readback",
           (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2], (unsigned long long)o[3]);

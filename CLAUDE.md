@@ -192,6 +192,8 @@ Flags (after `%command%` in Steam Launch Options):
   the target via MSC framebuffer fetch (SRV in space `kLogicOpSpace`) and store `op(value, target)`. Test `m4_logicop`.
 - `SV_CullDistance` (dropped by MSC) is rewritten to `SV_ClipDistance` in the DXIL (`dxil_patch.cpp`, `D3D12MTL_CULL_TO_CLIP=0` off;
   test `m4_culldist`): exact when all vertices of a primitive agree (Elden Ring's LOD masks).
+- Occlusion queries are not measured: they resolve to 2^24 samples (binary: 1). A count of 1 made Elden Ring fade queried
+  objects out while the camera stood still.
 - Graphics PSO names end in ` h:<FNV-1a of the PS>` (stable across runs): use it with `D3D12MTL_DUMP_MATCH`,
   `D3D12MTL_SKIP` / live `D3D12MTL_SKIP_FILE=<file>` (skip a shader to see what it draws) and peek filters.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).

@@ -544,7 +544,10 @@ void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D1
   c->dst_offset = offset;
   c->count = n;
   switch (type) {
-  case D3D12_QUERY_TYPE_OCCLUSION:
+  // Not measured: every query reads as fully visible. A sample count of 1 made Elden Ring treat queried
+  // objects as hidden and fade them out while the camera stood still (Stormveil, the Stormhill tower).
+  // shortcut: no real occlusion culling for games that use it; upgrade to Metal visibility results if it costs fps.
+  case D3D12_QUERY_TYPE_OCCLUSION: c->stride = 8; c->value = 1u << 24; break;
   case D3D12_QUERY_TYPE_BINARY_OCCLUSION: c->stride = 8; c->value = 1; break;
   case D3D12_QUERY_TYPE_TIMESTAMP: c->stride = 8; c->value = now_ns(); c->step = 1000; break;
   case D3D12_QUERY_TYPE_PIPELINE_STATISTICS: c->stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS); break;

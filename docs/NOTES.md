@@ -2988,7 +2988,7 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   (`WriteInjectingDensityCS`, `CS_SolveVolumetricFog`) shows them. So the volumetric fog over far distance is too dense.
   Fog chain: `WriteInjectingDensityCS` (adds into `g_rwInjectingDensity`) → `CS_WriteInScattering` (temporal blend with
   `g_PrevInjectingDensity`, clipped by `g_SceneMaxDepth` from `DownSampleDepth16CS`) → `CS_SolveVolumetricFog`.
-- Ruled out: occlusion queries (Elden Ring resolves none), the depth-stencil state of the clouds and the colour fill.
+- Ruled out (wrongly, see below: occlusion queries were the cause): the depth-stencil state of the clouds and the colour fill.
 - 2026-12-04: peek reads any depth plane of a 3D texture (`D3D12MTL_PEEK_Z=<0..1>`, live). The fog volumes look sane
   (directional-light shadow volume has shadows: mean 0.5 at 3/4 depth; result volume transmittance ~0.15 at the far end,
   the same still and while turning). The castle is in the G-buffer (normals show the tall tower and the box-like LOD
@@ -3036,9 +3036,16 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   `D3D12MTL_CULL_TO_CLIP=0` turns it off. Test `m4_culldist` (half the screen with -1 everywhere: black, before green).
 - In game: 0 warnings, 0 GPU errors. The Chapel view is unchanged (its grey boxes and fog are something else); the
   flickering building not yet checked in game.
-- Checked whether objects go missing because the game culls them on the GPU while the camera stands still: it does not.
-  Elden Ring has no culling compute pass (its compute shaders are fog, lights, particles `CS_Main`/`CS_Emit`, tone map, env
-  maps and `DownSampleDepth16CS`), resolves no occlusion queries, and reads back only a 1x1 RG32F min/max depth and an
-  8x8 cube; visibility is decided on the CPU. At the Stormhill lift the stone tower is missing in still and panning
-  frames alike. Its far stand-ins are the flat boxes (`h:30b30a58…`: BC7/BC1 textures, R32G32B32 positions, all sane).
 
+
+### Elden Ring: objects fade out while the camera stands still (2026-12-04, fixed)
+- The Stormhill tower by the lift, the distant buildings and Stormveil seen from the Chapel vanished into the fog/cloud
+  colour while the camera stood still and came back while it turned (the user's video: the tower half faded in).
+- Cause: Elden Ring culls with D3D12 occlusion queries (two `OCCLUSION` heaps, ~300 `BeginQuery` and resolves of single
+  queries every few frames). We do not measure them; `ResolveQueryData` wrote a sample count of 1 for each, which the game
+  reads as "almost hidden": it fades the object out. Objects turning into view are drawn until their first result.
+- Fix: occlusion queries resolve to 2^24 samples (binary ones stay 1): all queried objects visible. `m4_queries` checks it.
+- At the lift save: tower, castle, gate and town visible in still and swinging frames and after 20 s standing still;
+  ~27 fps; 0 GPU errors. Real visibility results (Metal counting mode) only if occlusion culling turns out to matter for fps.
+- Ruled out on the way: no pixel or vertex shader writes UAVs, no culling compute pass; fog density is ~50 % higher still
+  than while turning (temporal reprojection; its ping-pong textures are cleared each frame).
