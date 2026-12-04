@@ -504,22 +504,11 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                     reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
             fi
         fi
-        # PlayStation pads (Sony, vendor 054c) reach games as themselves through raw HID (winebus prefers it for
-        # DualSense/DualShock 4): PlayStation button prompts and the pad's own rumble in games that know them.
-        # -dxm-pad-xinput maps them to XInput (an Xbox pad) for games that know only XInput: winebus's per-device
-        # option HKLM\System\CurrentControlSet\Services\WineBus\Devices\054c Hidraw=0.
-        if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" ]; then
-            has=0
-            grep -qi '^\[System\\\\[A-Za-z0-9]*\\\\Services\\\\winebus\\\\Devices\\\\054c\]' "$compat/pfx/system.reg" 2>/dev/null && has=1
-            key='HKLM\System\CurrentControlSet\Services\WineBus\Devices\054c'
-            if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ] && [ "$has" = 0 ]; then
-                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
-                    reg add "$key" /v Hidraw /t REG_DWORD /d 0 /f >/dev/null 2>&1
-            elif [ "${D3D12METAL_PAD_XINPUT:-0}" != 1 ] && [ "$has" = 1 ]; then
-                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
-                    reg delete "$key" /f >/dev/null 2>&1
-            fi
-        fi
+        # PlayStation pads reach games as themselves (raw HID: PlayStation prompts, the pad's own rumble in games that
+        # know them; needs our winebus.sys fixes). Protium sends every pad through SDL as an Xbox pad by default
+        # (PROTON_DISABLE_HIDRAW=1); -dxm-pad-xinput keeps that, for games that know only XInput.
+        if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ]; then export PROTON_DISABLE_HIDRAW=1
+        else export PROTON_DISABLE_HIDRAW=${PROTON_DISABLE_HIDRAW:-0}; fi
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
         # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
         [ "${D3D12METAL_CAPTURE:-1}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}

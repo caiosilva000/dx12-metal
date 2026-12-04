@@ -3148,7 +3148,9 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
   on `~/projects/wine-protium-061`; built in `~/projects/proton-macos-build-061/wine-aarch64`
   (`make dlls/winebus.sys/aarch64-windows/winebus.sys`, llvm-mingw on PATH), stripped into the runtime's
   `aarch64-windows/winebus.sys` (Protium's kept as `winebus.sys.protium`).
-- Games that know only XInput lose such a pad, as on Windows without Steam Input: `-dxm-pad-xinput` writes winebus's
-  per-device option `...\Services\WineBus\Devices\054c` `Hidraw=0` into the prefix (SDL → XInput again; tested:
-  "ignoring hidraw device 054c:0df2"), and the tool removes it when the flag is gone.
+- In games it still was an Xbox pad (the player's Cyberpunk: Xbox prompts): Protium's steamplay-run.sh exports
+  `PROTON_DISABLE_HIDRAW=1` by default (every pad through SDL as an Xbox pad; its `controller=playstation` option = 0),
+  so winebus ignored the raw device. The Steam tool now exports `PROTON_DISABLE_HIDRAW=0`; `-dxm-pad-xinput` sets 1 for
+  games that know only XInput (they lose a raw PlayStation pad, as on Windows without Steam Input). Elden Ring launched
+  through Steam: "creating hidraw device 054c:0df2", the SDL twin dropped.
 - Not yet checked in a game by the player (prompts, rumble), nor over Bluetooth (winebus has a DualSense BT report fixup).

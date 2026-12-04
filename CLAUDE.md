@@ -176,7 +176,8 @@ Flags (after `%command%` in Steam Launch Options):
 - **PlayStation pads (winebus fixes, `patches/wine-winebus-pad-relations-protium-0.6.1.patch`):** a DualSense reaches games as
   raw HID (its own prompts and rumble) instead of an SDL-mapped Xbox pad; two winebus bugs (racing bus relation rebuilds,
   a double `list_remove`) had dropped the raw device. Patched `winebus.sys` in `runtime-d3d12mtl/lib/wine/aarch64-windows/`
-  (Protium's kept as `.protium`); `-dxm-pad-xinput` maps Sony pads back to XInput for XInput-only games.
+  (Protium's kept as `.protium`). Protium sends every pad through SDL (`PROTON_DISABLE_HIDRAW=1`); the tool exports 0,
+  `-dxm-pad-xinput` = 1 (Xbox layout, for XInput-only games).
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
