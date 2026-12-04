@@ -117,6 +117,19 @@ inline Device *dev(d3dmtl_handle h) { return reinterpret_cast<Device *>((uintptr
 
 constexpr uint64_t kUploadChunk = 1 << 20;
 
+uint64_t allocator_cap(); // bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live)
+extern std::atomic<uint64_t> g_allocators_dropped;
+// A finished allocator ready for reuse: reset, or a new one in its place when it has grown past the cap.
+inline id<MTL4CommandAllocator> recycle_allocator(id<MTLDevice> dev, id<MTL4CommandAllocator> a) {
+  const uint64_t cap = allocator_cap();
+  if (cap && a.allocatedSize > cap) {
+    g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+    return [dev newCommandAllocator];
+  }
+  [a reset];
+  return a;
+}
+
 struct Queue {
   Device *device;
   id<MTL4CommandQueue> mtl;
@@ -155,15 +168,24 @@ struct Queue {
   EiSlot ei_info[kEiSlots] = {};
   uint32_t ei_next = 0;
 
+  // A command allocator keeps the memory it has ever encoded into: reset marks it for reuse but never gives it back,
+  // and over minutes of play it kept growing (Elden Ring: 57 allocators, 4.4 GB after load, +0.5 GB a minute).
+  // One that has grown past D3D12MTL_ALLOC_CAP_MB (default 32) is dropped once finished, freeing its memory.
   id<MTL4CommandAllocator> acquire_allocator() {
     uint64_t completed = timeline.signaledValue;
-    for (size_t i = 0; i < allocators.size(); i++) {
+    const uint64_t cap = allocator_cap();
+    for (size_t i = 0; i < allocators.size();) {
       if (allocators[i].done_at <= completed) {
         id<MTL4CommandAllocator> a = allocators[i].alloc;
         allocators.erase(allocators.begin() + i);
+        if (cap && a.allocatedSize > cap) {
+          g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+          continue; // released here
+        }
         [a reset];
         return a;
       }
+      i++;
     }
     return [device->mtl newCommandAllocator];
   }
@@ -329,6 +351,7 @@ uint64_t gpu_chunks(); // early commits of submits being encoded, since the last
 double live_value(const char *name, double def);
 void trace_present(Queue *q, double t_cpu0, double t_cpu1);
 std::string live_tag();
+uint64_t views_made();
 uint64_t gpu_gap_encode_us();
 std::string pass_profile_report(double frames);
 void gpu_wait_counts(uint64_t *met, uint64_t *pending);

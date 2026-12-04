@@ -667,7 +667,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (own_pq) {
     const uint64_t done = S->pq_ev.signaledValue;
     for (auto &a : S->pq_allocs)
-      if (a.second <= done) { [a.first reset]; a.second = UINT64_MAX; alloc = a.first; break; }
+      if (a.second <= done) { a.first = recycle_allocator(q->device->mtl, a.first); a.second = UINT64_MAX; alloc = a.first; break; }
     if (!alloc) { alloc = [q->device->mtl newCommandAllocator]; S->pq_allocs.push_back({alloc, UINT64_MAX}); }
   } else {
     alloc = q->acquire_allocator();
@@ -795,6 +795,30 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
       BLOG("fps: %.1f%s (avg %.1f ms, worst %.1f ms, sync %u); CPU in submits %.1f ms/frame (%llu submits), zeroing new textures %llu x %.1f ms",
            S->fps_n / (now - S->fps_t0), live_tag().c_str(), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, a->sync_interval, su / 1000.0 / S->fps_n,
            (unsigned long long)sn, (unsigned long long)zf, zf ? zw / 1000.0 / zf : 0.0);
+      {
+        // Memory held by the back end (look for growth over time).
+        Device *md = S->device;
+        size_t graves = 0, chunks = 0, chunk_mb = 0, allocs = 0, alloc_mb = 0;
+        {
+          std::lock_guard<std::mutex> g(md->grave_lock);
+          graves = md->graves.size();
+          for (Queue *q : md->queues) {
+            chunks += q->chunks.size();
+            for (auto &c : q->chunks) chunk_mb += c.buf.length;
+            allocs += q->allocators.size();
+            for (auto &al : q->allocators) alloc_mb += al.alloc.allocatedSize;
+          }
+        }
+        size_t res_n, res_mb;
+        {
+          std::lock_guard<std::mutex> g(md->residency_lock);
+          res_n = md->residency.allocationCount;
+          res_mb = md->residency.allocatedSize;
+        }
+        BLOG("memory: device %.0f MB, resident %zu allocations %.0f MB, graves %zu, upload chunks %zu (%.0f MB), allocators %zu (%.0f MB, %llu dropped), views made %llu",
+             md->mtl.currentAllocatedSize / 1048576.0, res_n, res_mb / 1048576.0, graves, chunks, chunk_mb / 1048576.0, allocs, alloc_mb / 1048576.0, (unsigned long long)g_allocators_dropped.load(),
+             (unsigned long long)views_made());
+      }
       {
         uint64_t gu, gc, gn;
         gpu_gap_stats(&gu, &gc, &gn);

@@ -3177,3 +3177,17 @@ gamepad), then the IOHID bus brings the raw device and the SDL one is unlinked. 
   ("unable to load libxcrun"), so every Python step of the tool had silently failed under Steam: this pad check
   (Cyberpunk got XInput), the AGS DLL version check and `detect_api.py` (auto mode got "unknown"). The tool now runs an
   arm64 Python by its own path (`$PY`: the Command Line Tools' `usr/bin/python3`, Xcode's, Homebrew's).
+
+## Command allocator memory: the "RAM never comes back" leak (2026-12-04)
+- The player saw RAM climb after new areas or setting changes and never drop (Elden Ring 15-16 GB). `footprint` of ER:
+  12-13 GB, of which "IOAccelerator (graphics)" 4.4 → 5.9 GB in a few minutes standing still, in ~48k 96 KB + ~17k 32 KB
+  regions, while `MTLDevice.currentAllocatedSize` stayed at 2.1 GB. `heap` showed ~68k `IOGPUMetalPooledResource`
+  (= the region count). The new `memory:` log line found them: the queues' 57 pooled `MTL4CommandAllocator`s held
+  4.4 GB and grew ~0.5 GB/min at a constant count. `reset` marks an allocator's heaps for reuse but they kept growing
+  and are never released (MTL4CommandAllocator.h has no trim).
+- Fix: an allocator whose `allocatedSize` is past `D3D12MTL_ALLOC_CAP_MB` (live, default 32) is released instead of
+  reset when it is reused (queue pool, present queue, ANR presenter, texture zeroing). ER after the fix: footprint
+  8.5-8.6 GB, flat; IOAccelerator 0.9 GB; allocators ~0.8 GB; ~30 dropped a second.
+- Live A/B in ER (3 rounds x 30 s each): cap 0 (old) 29.6 fps, 32 MB 30.0, 64 MB 30.1, 16 MB 25.2, 8 MB 24.6 (new
+  allocators are expensive when every few submits need one). 0 GPU errors.
+- `m4_atomic64` fails now and then on both old and new code (1 in 8-10 runs on an idle GPU, more often while a game runs).

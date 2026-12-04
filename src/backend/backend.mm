@@ -3120,7 +3120,7 @@ void zero_new_textures(Device *d, Queue *q) {
     // Ensure the previous zero batch finished before resetting zero_alloc (usually already done).
     if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
   }
-  [d->zero_alloc reset];
+  d->zero_alloc = recycle_allocator(d->mtl, d->zero_alloc);
   id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:d->zero_alloc];
   for (id<MTLTexture> t : list) {
@@ -3174,6 +3174,7 @@ void zero_new_textures(Device *d, Queue *q) {
 // session (no relaunch, the same scene and heat). The file holds NAME=value lines; it is read again
 // when it changes (checked at most twice a second). live_value() prefers the file, then the
 // environment, then the default. "tag=<name>" names the current setting in the fps log.
+static std::atomic<uint64_t> g_views_made{0};
 namespace {
 std::mutex &g_live_lock = *new std::mutex;
 std::map<std::string, std::string> &g_live = *new std::map<std::string, std::string>;
@@ -3868,6 +3869,7 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
   a->resource_id = t.gpuResourceID._impl;
   a->element_offset = elem_off;
   a->view = retain(t);
+  g_views_made.fetch_add(1, std::memory_order_relaxed);
   return D3DMTL_OK;
 }
 
@@ -3892,12 +3894,16 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   }
   a->resource_id = v.gpuResourceID._impl;
   a->view = retain(v);
+  g_views_made.fetch_add(1, std::memory_order_relaxed);
   return D3DMTL_OK;
 }
 
 } // namespace
 
 namespace d3d12mtl::backend {
+std::atomic<uint64_t> g_allocators_dropped{0};
+uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 32) * 1048576.0); }
+uint64_t views_made() { return g_views_made.load(); }
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
 
 uint64_t gpu_chunks() { return g_chunks.exchange(0); }

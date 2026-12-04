@@ -838,7 +838,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       auto pq_alloc = [&]() -> id<MTL4CommandAllocator> {
         const uint64_t done = A->pq_ev.signaledValue;
         for (auto &a : A->pq_allocs)
-          if (a.second <= done) { [a.first reset]; a.second = UINT64_MAX; return a.first; }
+          if (a.second <= done) { a.first = recycle_allocator(d->mtl, a.first); a.second = UINT64_MAX; return a.first; }
         id<MTL4CommandAllocator> a = [d->mtl newCommandAllocator];
         A->pq_allocs.push_back({a, UINT64_MAX});
         return a;
