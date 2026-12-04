@@ -3036,4 +3036,9 @@ Skip lists (`D3D12MTL_SKIP_FILE`) separate names with `|`, not newlines.
   `D3D12MTL_CULL_TO_CLIP=0` turns it off. Test `m4_culldist` (half the screen with -1 everywhere: black, before green).
 - In game: 0 warnings, 0 GPU errors. The Chapel view is unchanged (its grey boxes and fog are something else); the
   flickering building not yet checked in game.
+- Checked whether objects go missing because the game culls them on the GPU while the camera stands still: it does not.
+  Elden Ring has no culling compute pass (its compute shaders are fog, lights, particles `CS_Main`/`CS_Emit`, tone map, env
+  maps and `DownSampleDepth16CS`), resolves no occlusion queries, and reads back only a 1x1 RG32F min/max depth and an
+  8x8 cube; visibility is decided on the CPU. At the Stormhill lift the stone tower is missing in still and panning
+  frames alike. Its far stand-ins are the flat boxes (`h:30b30a58…`: BC7/BC1 textures, R32G32B32 positions, all sane).
 
