@@ -15,6 +15,7 @@
 #      split app cache of Steam since 2026, appcache/appinfo/appinfo_XX.vdf);
 #   4. blocks Steam client updates (steam.cfg), which would drop the switch and could break the hook;
 #   5. stops Protium's own update checks.
+# tools/uninstall.sh undoes it.
 # Options: --runtime <dir|.tar.*>  --root <dir>  --allow-steam-updates  --dry-run
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -94,6 +95,7 @@ else
         { grep -v '^@sSteamCmdForcePlatformType ' "$f" 2>/dev/null || true; echo '@sSteamCmdForcePlatformType linux'; } > "$f.tmp"
         mv "$f.tmp" "$f"
     done
+    [ "$dry" = 1 ] || touch "$R/.tessera-switch"   # tools/uninstall.sh takes the switch out only when we wrote it
     # Protium's Mac-native tool, for a game with a Mac build: Properties -> Compatibility -> "macOS (native)"
     run cp -R "$R/steamplay/steamplay-tools/macos-native" "$S/compatibilitytools.d/"
     # installed Windows-only games with no tool of ours yet, and the default for all others -> tessera-macos
@@ -126,7 +128,7 @@ if [ "$allow_updates" = 1 ]; then
 else
     say "blocking Steam client updates ($cfg; --allow-steam-updates undoes it)"
     for kv in BootStrapperInhibitAll=enable BootStrapperForceSelfUpdate=disable BootStrapperInhibitUpdateOnLaunch=enable; do
-        grep -qx "$kv" "$cfg" 2>/dev/null || { [ "$dry" = 1 ] && echo "would add $kv" || echo "$kv" >> "$cfg"; }
+        grep -qx "$kv" "$cfg" 2>/dev/null || { [ "$dry" = 1 ] && echo "would add $kv" || { echo "$kv" >> "$cfg"; echo "$kv" >> "$R/.tessera-steamcfg"; }; }
     done
 fi
 say "done. Start Steam; a game's Properties -> Compatibility offers \"Tessera-macos\" (the default for Windows games)."

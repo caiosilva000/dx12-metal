@@ -5,9 +5,9 @@
 | The game uses | Tessera-macos runs it with |
 |---|---|
 | Direct3D 12 | our D3D12 → Metal 4 layer (MetalFX + DXM-SR upscaling, ANR frame generation) |
-| Direct3D 10 / 11 | DXMT (D3D11 → Metal), from Protium's runtime |
-| Vulkan | KosmicKrisp (Vulkan → Metal), from Protium's runtime |
-| Direct3D 8 / 9, OpenGL | Wine's wined3d, from Protium's runtime |
+| Direct3D 10 / 11 | DXMT (D3D11 → Metal), in the bundled runtime |
+| Vulkan | KosmicKrisp (Vulkan → Metal), in the bundled runtime |
+| Direct3D 8 / 9, OpenGL | Wine's wined3d, in the bundled runtime |
 
 The tool reads the game's executables (imports and the DLLs they load at run time, `tools/steam-tool/detect_api.py`);
 `-dxm-api=dx12|dx11|vulkan|dx9` forces a path, and a D3D12 start that fails within 30 s falls back to D3D11 next time.
@@ -24,7 +24,7 @@ Optimized on **MacBook Pro M1 Pro (16-core Apple7 GPU, 16 GB unified memory, mac
 🇻🇳 Hướng dẫn tiếng Việt: [docs/HUONG-DAN.md](docs/HUONG-DAN.md) · 📓 Lab notebook: [docs/NOTES.md](docs/NOTES.md) · 🏛️ Initial design: [ARCHITECTURE.md](ARCHITECTURE.md)
 
 > [!IMPORTANT]
-> **Built on [Protium](https://github.com/0xLeathery/protium)** (Ethan Hurst's native macOS port of Valve's Proton). Tessera-macos runs inside a copy of Protium's notarized Wine 11 + FEX runtime and replaces the graphics stack (`vkd3d-proton → Vulkan → MoltenVK`) with a direct **Direct3D 12 → Metal 4** implementation. Experimental research project; not affiliated with Apple, Microsoft, AMD, Valve, or Epic Games.
+> **A standalone runtime:** one installer (`Install Tessera.command`) sets up Wine 11 (ARM64EC + FEX, hardware TSO, fsync), the Steam Play tool and its launcher, with no other app needed at play time, and `Uninstall Tessera.command` takes it all out again. The Wine runtime and the launcher come from [Protium](https://github.com/0xLeathery/protium) (Ethan Hurst's macOS port of Valve's Proton); Tessera replaces its graphics stack (`vkd3d-proton → Vulkan → MoltenVK`) with a direct **Direct3D 12 → Metal 4** implementation. Experimental research project; not affiliated with Apple, Microsoft, AMD, Valve, or Epic Games.
 
 ---
 
@@ -50,7 +50,7 @@ flowchart TB
   subgraph Host["1. Launcher & Wine Host (macOS)"]
     direction LR
     Steam["Steam for macOS"] --> Tool["Steam Play Tool (tools/steam-tool/run)"]
-    Tool --> Launch["steamplay-launch (from Protium)"]
+    Tool --> Launch["steamplay-launch (bundled launcher)"]
     Launch --> Wine["Wine 11 Runtime (ARM64EC + fsync + winemac.drv)"]
   end
 
@@ -261,14 +261,45 @@ Generated frames, left to right: full size **77.6 shown / 25.9 real fps** · **0
 
 ## 5. Quick Start & Build
 
-### Prerequisites
+### Install (players): one click
+1. Install **Steam for Mac**, sign in once.
+2. Put the runtime archive (`tessera-runtime-*.tar.xz`, made with `tools/package.sh`) next to
+   **`Install Tessera.command`**, and double-click it (or run `tools/install.sh --runtime <archive>` in Terminal).
+3. Start Steam. Windows games default to **Tessera-macos**; a game's **Properties → Compatibility** lets you pick it
+   (or `Tessera-macos: D3D12 only` / `D3D11 / DXMT only`) per game.
+
+The installer puts everything into its root (`~/Library/Application Support/Tessera`; `~/projects/protium-release` on
+the development Mac, where the existing game prefixes live):
+
+| In the root | What it is |
+|---|---|
+| `runtime-d3d12mtl` | Wine 11 (ARM64EC + FEX) with our D3D12/DXGI, MetalFX/XeSS/AGS DLLs and the winemac/winebus patches |
+| `runtime-stock` | the same Wine with the stock `d3d12.dll`/`dxgi.dll` (an APFS clone, no extra space): DXMT, Vulkan, wined3d games |
+| `steamplay` | the Steam Play launcher (prefix setup, Valve's Windows client DLLs, `steam.exe`); `third_party/protium-steamplay`, GPL-3, a separate program |
+| `python` | an arm64 Python for the launcher |
+| `compatdata/<appid>` | each game's Wine prefix (saves, settings) |
+
+It also installs the compatibility tools into Steam, turns Steam Play on (left as it is when a Steam hook already runs
+Mac compatibility tools; otherwise Steam's platform switch `@sSteamCmdForcePlatformType linux`, with installed Windows
+games and the default mapped to `tessera-macos`), and blocks Steam client updates in `steam.cfg` (an update would drop
+the switch; `tools/install.sh --allow-steam-updates` lets Steam update again).
+
+### Uninstall
+Double-click **`Uninstall Tessera.command`** (or `tools/uninstall.sh`). It quits Steam, sets the games mapped to our
+tools back to Steam's own choice, removes the tools, the platform switch (only if the installer wrote it: Steam then
+shows Mac games only and removes the Windows installs it made through the switch) and the `steam.cfg` lines it added,
+and deletes `runtime-stock`, `steamplay` and `python`. Game prefixes and saves stay; `--all` deletes the whole root too,
+after asking.
+
+### Build from source (developers)
+Prerequisites:
 - **Hardware / OS:** Apple Silicon Mac (`M1` or newer), **macOS 26+** (developed on `macOS 27.3`), Xcode Command Line Tools, CMake, Ninja, Python 3.
 - **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/):** installed at `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter`.
-- **[Protium](https://github.com/0xLeathery/protium):** unpacked at `~/projects/protium-release/Protium.app` (notarized Wine + FEX runtime).
 - **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)** (`20261020` `ucrt` `macos-universal`) & an `ARM64EC` Wine import-lib tree (`winecrt0`, `ntdll`).
-- *(Optional)* External `ANR FG-V.B20` weights at `~/projects/protium-release/anr_runtime_v20` for neural `2x/3x` Frame Generation (auto-detected when present).
-
-### Build & Install into Steam
+- A base runtime: an existing `runtime-d3d12mtl` (or an archive from `tools/package.sh`); for the very first one,
+  Protium 0.6.1's signed Wine runtime (`PROTIUM_APP=<Protium.app>` for `make -f x64.mk install`). Its Wine loader carries
+  Apple's `cross-architecture-support` entitlement (FEX's hardware TSO), which only a Developer ID build can have.
+- *(Optional)* External `ANR FG-V.B20` weights at `<root>/anr_runtime_v20` for neural `2x/3x` Frame Generation (auto-detected when present).
 
 ```bash
 # 1. Fetch pinned DirectX-Headers and DirectXShaderCompiler sources
@@ -285,23 +316,13 @@ ninja -C build/dxc dxc dxcompiler dxilconv
 # 3. Build & verify native macOS Metal 4 library (41 validation runs)
 make -j8 && make test
 
-# 4. Build ARM64X d3d12.dll/dxgi.dll + FFX bridge + d3d12.so into Protium runtime copy & test under Wine/FEX
+# 4. Build ARM64X d3d12.dll/dxgi.dll + FFX bridge + d3d12.so into the runtime & test under Wine/FEX
 make -f x64.mk install && make -f x64.mk test
 
-# 5. One-click install for Steam (or double-click "Install Tessera.command" in Finder)
+# 5. Install into Steam; pack the runtime for other Macs
 tools/install.sh
+tools/package.sh
 ```
-
-`tools/install.sh` makes the install standalone: after it, games need no `Protium.app`. It puts into the root
-(`~/projects/protium-release`, or `~/Library/Application Support/Tessera` on a new Mac) the runtime, a stock copy of it
-for D3D11/Vulkan/OpenGL games (`runtime-stock`), Protium's Steam Play launcher (`third_party/protium-steamplay`,
-GPL-3, run as a separate program) and an arm64 Python. It installs the compatibility tools, turns Steam Play on
-(kept as it is when a Steam hook already runs Mac compatibility tools; otherwise Steam's platform switch
-`@sSteamCmdForcePlatformType linux`, with installed Windows games and the default mapped to `tessera-macos`), and blocks
-Steam client updates in `steam.cfg` (`--allow-steam-updates` undoes it). On another Mac:
-`tools/package.sh` packs the runtime, and `tools/install.sh --runtime tessera-runtime-*.tar.xz` installs it.
-
-Restart **Steam**, right-click a game → **Properties → Compatibility** → tick *Force the use of a specific Steam Play compatibility tool* → select **`D3D12 -> Metal 4 (Tessera-macos, experimental)`**.
 
 ---
 
@@ -340,7 +361,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-no-capture` | Keeps fullscreen windows composited by macOS WindowServer instead of Direct-to-Display capture. |
 | `-dxm-linux` / `-dxm-no-linux` | Forces the experimental Linux engine (Easy Anti-Cheat games, e.g. ELDEN RING) / keeps the usual Wine path. By default every game uses the usual Wine path; the Linux engine runs only with `-dxm-linux`. |
 | `-dxm-retina` | Exposes native 2× Retina pixel resolutions (e.g. `3456×2234`) to the game. |
-| `-dxm-dx11` | Runs the game on Protium's stable DXMT (`Direct3D 11 → Metal`) path instead. |
+| `-dxm-dx11` | Runs the game on the stock runtime's DXMT (`Direct3D 11 → Metal`) path instead. |
 | `-dxm-profile[-ms=N]` | Logs GPU pass utilization every `2 s` (and submits slower than `N ms`). |
 | `-dxm-env:KEY=VALUE` | Passes any `D3D12MTL_*`, `D3D12METAL_*`, `FSR4_*`, `MTL_*`, `WINE_FSYNC_*`, or `FEX_*` variable. |
 

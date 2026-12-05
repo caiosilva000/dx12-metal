@@ -29,6 +29,9 @@ tools/install.sh                    # cài 1 lần bấm: runtime, công cụ St
 Hoặc bấm đúp **`Install Tessera.command`** trong Finder. Sau bước này game không cần `Protium.app` nữa.
 Muốn cho Steam cập nhật lại: `tools/install.sh --allow-steam-updates`.
 
+**Gỡ cài đặt:** bấm đúp **`Uninstall Tessera.command`** (hoặc `tools/uninstall.sh`). Steam được trả lại như cũ,
+save game vẫn giữ. Thêm `--all` để xoá luôn cả thư mục runtime và save (có hỏi trước).
+
 Sau đó trong **Steam**:
 
 1. **Thoát Steam hẳn** rồi mở lại để Steam nhận công cụ mới.
