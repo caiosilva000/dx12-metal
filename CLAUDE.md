@@ -108,7 +108,7 @@ On by default:
   `CAMetalLayer`'s hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
   Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
-- Nanite **off on M1/M2 since 2026-12-04**; when on there (`-dxm-nanite`), all clusters go to Nanite's compute rasteriser (`r.Nanite.MinPixelsPerEdgeHW=100000`, 2026-12-05: its HW raster path draws a backdrop mountain's huge pancaked triangles into the VSM, the canyon fell in shadow; our HW VS is bit-exact against a DXIL interpreter, the compute raster drops those triangles) (with emulated Nanite, Lumen's surface cache came out black; `-dxm-nanite` brings it back, emulated, `D3D12METAL_NANITE`), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
+- Nanite **on everywhere again since 2026-12-05** (emulated on M1/M2, `-dxm-no-nanite` off); on M1/M2 all clusters go to Nanite's compute rasteriser (`r.Nanite.MinPixelsPerEdgeHW=100000`, 2026-12-05: its HW raster path draws a backdrop mountain's huge pancaked triangles into the VSM, the canyon fell in shadow; our HW VS is bit-exact against a DXIL interpreter, the compute raster drops those triangles) (the black Lumen surface cache that turned it off on 2026-12-04 is gone with the compute raster: canyon lit, same fps as Nanite off), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
 - virtual shadow maps (`-dxm-fast-shadows` = cascaded)
 - **the game's own GI and reflections (its Lumen), since 2026-12-04** (`D3D12METAL_LUMEN=game`): SSGI lost the sun's warm bounce and flashed at screen-space boundaries in E33's canyon (grey picture); Lumen + no Nanite: right picture, ~37 fps with DXM-SR at 50 %
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
@@ -119,7 +119,7 @@ Flags (after `%command%` in Steam Launch Options):
 
 | Flag | Effect |
 |---|---|
-| `-dxm-no-nanite` / `-dxm-nanite` | Nanite off (default on M1/M2) / on (emulated on M1/M2) |
+| `-dxm-no-nanite` / `-dxm-nanite` | Nanite off / on (default; emulated on M1/M2) |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (default 2; 1 = UE's own) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | cascaded shadows / virtual shadow maps (default) |
 | `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default) / Lumen in light settings / SSGI + SSR |
@@ -291,7 +291,7 @@ Flags (after `%command%` in Steam Launch Options):
    dual-source blending with no second output, see Key mechanisms).
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
-3. Nanite: the HW raster path shadows E33's canyon with a real backdrop mountain the compute raster drops (translation verified exact; compute raster only on M1/M2; NOTES 2026-12-05); Lumen's surface cache was black with emulated Nanite (Nanite off on M1/M2 since 2026-12-04); the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
+3. Nanite: the HW raster path shadows E33's canyon with a real backdrop mountain the compute raster drops (translation verified exact; compute raster only on M1/M2; NOTES 2026-12-05); the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
 5. Encode Metal in parallel at `Close()` (CPU-bound scenes, FG headroom; E33 is GPU-bound on M1).

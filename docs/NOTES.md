@@ -3292,3 +3292,8 @@ constants per ExecuteIndirect record); both pass.
 - Its macOS fsync is already ulock-based (`__ulock_wait2` / `os_sync_wait_on_address`, shared memory, multi-object waits
   through per-thread wake channels, no wineserver round trip): marzent's msync (Mach semaphores + ulock, for Wine 9 / CX23,
   ~5,000 lines over ntdll and ~45 server files, multi-object waits registered with wineserver) was not ported.
+
+## 2026-12-05: Nanite on again by default on M1/M2
+- With every cluster in Nanite's compute rasteriser, E33's canyon is lit (VSM mask 0.39-0.41) and Lumen's shadowed
+  areas are not black. Same save, same settings (native 1728x1117): 7.4 fps with Nanite, 7.4 without.
+- The Steam tool no longer turns Nanite off on M1/M2; `-dxm-no-nanite` does.

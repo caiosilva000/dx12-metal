@@ -34,7 +34,7 @@ verb=${1:-}; shift || true
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
-#   -dxm-nanite / -dxm-no-nanite         UE5 Nanite through 64-bit atomic emulation (off by default on M1/M2)
+#   -dxm-nanite / -dxm-no-nanite         UE5 Nanite on (default; 64-bit atomics emulated on M1/M2) / off
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps / virtual shadow maps (default)
 #   -dxm-cvar:NAME=value                 an Unreal console variable for Engine.ini (rewritten every launch)
@@ -136,10 +136,11 @@ for a in "$@"; do
 done
 set -- ${args[@]+"${args[@]}"}
 # Defaults (2026-12-04, Expedition 33): the game's own GI (its Lumen) instead of SSGI, which lost the sunlight's
-# warm bounce and flashed at screen-space boundaries; on M1/M2 (emulated 64-bit atomics) Nanite off: with it,
-# Lumen's surface cache came out black (shadowed areas pitch black). Lumen + no Nanite: right picture, ~37 fps.
+# warm bounce and flashed at screen-space boundaries; on M1/M2 (emulated 64-bit atomics) Nanite was off: with it,
+# Lumen's surface cache came out black (shadowed areas pitch black). On again since 2026-12-05: with every cluster in
+# Nanite's compute rasteriser (below) the picture is right and fps equals Nanite off.
 apple_old=0
-case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*) apple_old=1; : "${D3D12METAL_NANITE:=0}" ;; esac
+case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*) apple_old=1 ;; esac
 : "${D3D12METAL_LUMEN:=game}"
 appid=${SteamAppId:-${SteamGameId:-0}}
 data=$R/compatdata/$appid
@@ -335,9 +336,9 @@ case $verb in
                     # Expedition 33, greenhouse: 35.2 -> 36.3 fps (mean of 3 launches each), same picture
                     # (2026-12-02). -dxm-nanite-edge=N picks another value (1 = UE's own).
                     if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256 r.Nanite.MaxPixelsPerEdge=${D3D12METAL_NANITE_EDGE:-2}"
-                        # Nanite's hardware raster path (HWRasterizeVS/PS, big triangles) draws wrong depth on M1/M2: in
-                        # E33's canyon a flat false surface above the ground shadowed it (VSM mask 0.048 vs 0.274 with the
-                        # compute rasteriser alone). Every cluster goes to the compute rasteriser instead.
+                        # Nanite's hardware raster path (HWRasterizeVS/PS) draws a far backdrop mountain's huge triangles
+                        # into the VSM that the compute rasteriser drops: in E33's canyon it shadowed the ground (VSM mask
+                        # 0.018 vs 0.39). Every cluster goes to the compute rasteriser instead (NOTES 2026-12-05).
                         # -dxm-cvar:r.Nanite.MinPixelsPerEdgeHW=32 brings UE's default back.
                         [ "${D3D12MTL_ATOMIC64_EMU:-0}" = 1 ] || [ "$apple_old" = 1 ] && kvs="$kvs r.Nanite.MinPixelsPerEdgeHW=100000"
                     else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
@@ -494,7 +495,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # Apple's own MetalFX section is hidden: our lines say which MetalFX mode, upscale and frame generation run.
         [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-0} \
             MTL_HUD_HIDE_METALFX_METRICS=${MTL_HUD_HIDE_METALFX_METRICS:-1}
-        # Nanite (on by default, off on M1/M2; D3D12METAL_NANITE=0/1, -dxm-no-nanite / -dxm-nanite). On M1 (no 64-bit atomics) it is emulated
+        # Nanite (on by default; D3D12METAL_NANITE=0/1, -dxm-no-nanite / -dxm-nanite). On M1 (no 64-bit atomics) it is emulated
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
         [ "${D3D12METAL_NANITE:-1}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
         # Placed resources alias in MTLHeaps (Unreal's transient allocator stays on): experimental.
