@@ -183,6 +183,7 @@ Flags (after `%command%` in Steam Launch Options):
   `winemac.so` is installed in `runtime-d3d12mtl/lib/wine/aarch64-unix/` (Protium's kept as `winemac.so.protium`). While a
   game hides and confines/re-centres the cursor, the Mac pointer is frozen and `GCMouse` deltas go to the game at the
   mouse's report rate; the tool sets `WINEMAC_MOUSELOOK=<game exe>`. `WINEMAC_INPUT_STATS=<prefix>` logs JSON lines.
+  Mouselook is re-checked every 0.5 s besides the cursor/clip/focus notifications (Elden Ring missed it at times).
   Mouselook moves carry `raw_x`/`raw_y`: this Wine sends raw input (WM_INPUT) only from them, and Elden Ring's camera
   reads raw input (tested with the trackpad, 2026-12-04). May need Input Monitoring for GCMouse.
 - **PlayStation pads (winebus fixes, `patches/wine-winebus-pad-relations-protium-0.6.1.patch`):** a DualSense reaches games as

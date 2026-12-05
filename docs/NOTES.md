@@ -3317,3 +3317,9 @@ constants per ExecuteIndirect record); both pass.
   (~26 %) hides the drift.
 - `patches/wine-winebus-pad-quiet-protium-0.6.1.patch`: sticks within 20/128 of the centre are centred, and a report
   with no real change repeats the last one passed on. User test: the mouse takes over in the menus, the pad works.
+
+## 2026-12-05: mouselook re-checked twice a second (winemac)
+Elden Ring's camera sometimes ignored the trackpad; with `WINEMAC_INPUT_STATS` on it always worked (the run that
+worked: one mouselook enter, ~3300 trackpad moves passed as raw input). Mouselook was only settled on cursor, clip and
+focus notifications, so a state change none of them reports (timing-dependent, hence the log changing it) left it
+off. A 0.5 s main-thread timer now calls `updateMouselook` too (no-op while the state holds).
