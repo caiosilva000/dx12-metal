@@ -3303,3 +3303,9 @@ constants per ExecuteIndirect record); both pass.
   16 GB Macs: texture pool 1500 MB, virtual texture pools halved, Nanite streaming pool 256 MB. Now: texture pool
   2500 MB, virtual texture pools and Nanite's pool at the game's own sizes (VSM pages stay 2048); the old keys are
   removed from Engine.ini.
+
+## 2026-12-05: Nanite's hardware raster path back (UE's default split)
+- With every cluster in the compute rasteriser, far floors in E33 (Lumiere, the prologue) were missing until walked
+  up to: the compute rasteriser drops huge triangles (as it dropped the backdrop mountain). With UE's default
+  `r.Nanite.MinPixelsPerEdgeHW` the floors are there (user test). The Steam tool no longer sets it; the canyon is
+  shadowed by the real mountain again, and shadowed areas come out too dark (Lumen with emulated Nanite).
