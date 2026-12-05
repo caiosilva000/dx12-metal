@@ -71,8 +71,12 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - swapping the FFX DLLs (originals kept as `.orig`).
 - **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for DXMT/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play through NotProton's Steam hook (its app downloaded into /Applications when missing, the user clicks Install; no CrossOver needed: licence only gates its CrossOver tool; `--no-notproton` or no hook in 10 min →), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`). `tools/uninstall.sh` (`Uninstall Tessera.command`) undoes it (markers `<root>/.tessera-switch`, `.tessera-steamcfg`); saves kept unless `--all`.
 - `tools/make_runtime_metalsharp.sh [out]`: optional runtime on MetalSharp-Wine v12.0 (AGPL-3.0; our DLLs, patched winemac.so
-  exporting `macdrv_functions`, Proton's steam.exe, steamclient64 → lsteamclient links, marker `.metalsharp`); needs
-  `GRAPHICS_BACKEND=wine` (tool + run_game set it). Protium's stays default: through Steam (2026-12-05) E33, Elden Ring and Cyberpunk all start on both runtimes (E33 ~40, ER 60, CP ~115 fps at menus) except E33 on MetalSharp: its SteamStub-wrapped `Expedition33_Steam.exe` shows "Application load error 3:0000065432" (the DRM stub cannot reach Steam through the steamclient64 → lsteamclient links; Proton's ntdll redirect is missing). E33 started directly with `tools/run_game.sh` hangs in ~half the runs on both runtimes and older builds (GameThread/RenderThread wait on each other); the Steam path does not, so it is the script's setup, not the layer.
+  exporting `macdrv_functions`, Proton's steam.exe, marker `.metalsharp`). The tool and run_game set `GRAPHICS_BACKEND=wine`
+  (else Mullion's D3D12) and `WINEFORGE_STEAM_BRIDGE=1` (their ntdll's Proton-style steamclient64 → lsteamclient export
+  forwarding, already in the ARM64EC half of their ntdll; without it SteamStub launchers fail: E33 "Application load error 3").
+  2026-12-05 through Steam: E33 (ANR 2x 65 shown / 33 rendered), Elden Ring 60, Cyberpunk ~116 at menus on it. Protium's stays
+  default (winebus pad/rumble and mouselook patches not ported). `tools/run_game.sh` (direct Shipping exe) hangs E33 in ~half
+  the runs on both runtimes; the Steam path (its launcher) does not.
 - `tools/update_upstream.sh [--check] [--no-push] [source…]`: new releases of MetalSharp-Wine, Protium's launcher, DirectX-Headers,
   DXC (DXMT reported only) → pins moved, rebuilt, both test suites, commit + push only if all pass.
 - `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,

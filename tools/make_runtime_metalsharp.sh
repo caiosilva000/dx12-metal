@@ -6,9 +6,10 @@
 #      so install.sh's runtime-stock works as with Protium's runtime);
 #   3. winemac.so rebuilt from their source with patches/wine-winemac-macdrv-functions-metalsharp-12.0.patch
 #      (exports macdrv_functions in CrossOver's layout, which present.mm uses; theirs is kept as .metalsharp);
-#   4. Proton's steam.exe (from Protium's runtime: MetalSharp ships none) and steamclient64 -> lsteamclient
-#      links (their ntdll does not redirect steamclient64 as Proton's does; the Steam tool adds
-#      WINEDLLOVERRIDES=steamclient64=b when it sees <out>/.metalsharp).
+#   4. Proton's steam.exe (from Protium's runtime: MetalSharp ships none). Steam's client: their ntdll forwards the
+#      exports of Valve's steamclient64.dll to lsteamclient as Proton's does (their WineForge Steam bridge) when
+#      WINEFORGE_STEAM_BRIDGE=1, which the Steam tool sets when it sees <out>/.metalsharp; SteamStub-wrapped games
+#      (Expedition 33's launcher: "Application load error 3") need Valve's own DLL image, so no steamclient64 links.
 # Games then need GRAPHICS_BACKEND=wine (the Steam tool sets it): else their ntdll loads Mullion's D3D12.
 # 64-bit games only: i386 programs need the signed MetalSharp.app (Apple's cross-architecture entitlement).
 # Usage: tools/make_runtime_metalsharp.sh [out]   (default ~/projects/protium-release/runtime-metalsharp)
@@ -69,6 +70,4 @@ nm -gU "$u/winemac.so" | grep -q _macdrv_functions || { echo "winemac.so lacks m
 for a in aarch64-windows i386-windows; do
     [ -f "$protium_rt/lib/wine/$a/steam.exe" ] && cp "$protium_rt/lib/wine/$a/steam.exe" "$out/lib/wine/$a/"
 done
-ln -sf lsteamclient.dll "$out/lib/wine/aarch64-windows/steamclient64.dll"
-ln -sf lsteamclient.so "$u/steamclient64.so"
 echo "done: $out (point runtime-d3d12mtl at it to use it)"

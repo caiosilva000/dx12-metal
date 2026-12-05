@@ -330,8 +330,9 @@ tools/package.sh
 **Optional: MetalSharp's Wine as the base runtime.** `tools/make_runtime_metalsharp.sh [out]` builds a runtime on
 [MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine)'s arm64 release (Wine 11.22 + FEX, AGPL-3.0; checksum-checked
 download) with our DLLs, a `winemac.so` rebuilt with `patches/wine-winemac-macdrv-functions-metalsharp-12.0.patch`, Proton's
-`steam.exe` and `steamclient64` → `lsteamclient` links. The Steam tool sets `GRAPHICS_BACKEND=wine` so their Wine loads our
-D3D12 instead of Mullion's. 64-bit games only (no hardware TSO, i386 needs their signed app); Protium's runtime stays the default.
+`steam.exe`. The Steam tool sets `GRAPHICS_BACKEND=wine` so their Wine loads our D3D12 instead of Mullion's, and
+`WINEFORGE_STEAM_BRIDGE=1`, which turns on their ntdll's Proton-style forwarding of Valve's `steamclient64.dll` to `lsteamclient`
+(SteamStub-wrapped launchers such as Expedition 33's need it). Through Steam, Expedition 33, Elden Ring and Cyberpunk start on it. 64-bit games only (no hardware TSO, i386 needs their signed app); Protium's runtime stays the default.
 
 ### Updating the upstream parts
 `tools/update_upstream.sh --check` lists new releases of what Tessera takes from others (MetalSharp-Wine, Protium's launcher,
