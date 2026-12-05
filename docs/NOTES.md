@@ -3318,8 +3318,8 @@ constants per ExecuteIndirect record); both pass.
 - `patches/wine-winebus-pad-quiet-protium-0.6.1.patch`: sticks within 20/128 of the centre are centred, and a report
   with no real change repeats the last one passed on. User test: the mouse takes over in the menus, the pad works.
 
-## 2026-12-05: mouselook re-checked twice a second (winemac)
-Elden Ring's camera sometimes ignored the trackpad; with `WINEMAC_INPUT_STATS` on it always worked (the run that
-worked: one mouselook enter, ~3300 trackpad moves passed as raw input). Mouselook was only settled on cursor, clip and
-focus notifications, so a state change none of them reports (timing-dependent, hence the log changing it) left it
-off. A 0.5 s main-thread timer now calls `updateMouselook` too (no-op while the state holds).
+## 2026-12-05: mouselook raw-input timing used the stats clock (winemac)
+Elden Ring's camera ignored the trackpad unless `WINEMAC_INPUT_STATS` was set. `raw_motion`, `raw_flush` and the
+pointer-fallback check took their time from `macdrv_stat_clock()`, which returns 0 when stats are off: "GCMouse moved
+0 ns ago" was always true, so trackpad pointer events (GCMouse reports no trackpad) were all dropped as covered by raw
+input, and raw events carried time 0. They now use `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`.

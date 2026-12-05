@@ -50,7 +50,7 @@ index 85d252a..87973ed 100644
  
      - (void) noteKey:(uint16_t)keyCode pressed:(BOOL)pressed;
 diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
-index 72244c9..ae9dba6 100644
+index 72244c9..9c30e36 100644
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
 @@ -22,6 +22,166 @@
@@ -123,7 +123,7 @@ index 72244c9..ae9dba6 100644
 +static void raw_flush(void)
 +{
 +    int x = raw_pending_x, y = raw_pending_y;  /* truncation keeps the remainder */
-+    unsigned long long now = macdrv_stat_clock();
++    unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 +
 +    raw_flush_armed = FALSE;
 +    if (!x && !y) return;
@@ -155,7 +155,7 @@ index 72244c9..ae9dba6 100644
 + * between accumulates and is never dropped. */
 +static void raw_motion(float dx, float dy, unsigned int source)
 +{
-+    unsigned long long now = macdrv_stat_clock();
++    unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 +
 +    __atomic_store_n(&raw_last_motion, now, __ATOMIC_RELAXED);
 +    raw_stats.moves++;
@@ -220,7 +220,7 @@ index 72244c9..ae9dba6 100644
  
  #if defined(__APPLE__) && defined(__aarch64__)
  /* In a process that carries Steam's overlay library, these two calls go to what the library
-@@ -187,6 +347,23 @@ - (id) init
+@@ -187,6 +347,14 @@ - (id) init
  
              windowsBeingDragged = [[NSMutableSet alloc] init];
  
@@ -231,20 +231,11 @@ index 72244c9..ae9dba6 100644
 +                    mouselookInterval = atoi(interval) / 1e6;
 +            }
 +            [self startInputStats];
-+            {
-+                // Mouselook settles on cursor/clip/focus notifications; a change none of them
-+                // reports left it off in Elden Ring until the next one (camera dead on the
-+                // trackpad). Re-check twice a second; nothing happens while the state holds.
-+                NSTimer* timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer* t){
-+                    if (mouselook_allowed) [self updateMouselook];
-+                }];
-+                [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-+            }
 +
              if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
                  !keyWindows || !originalDisplayModes || !latentDisplayModes)
              {
-@@ -984,6 +1161,7 @@ - (void) hideCursor
+@@ -984,6 +1152,7 @@ - (void) hideCursor
          {
              clientWantsCursorHidden = TRUE;
              [self updateCursor:TRUE];
@@ -252,7 +243,7 @@ index 72244c9..ae9dba6 100644
          }
      }
  
-@@ -992,7 +1170,10 @@ - (void) unhideCursor
+@@ -992,7 +1161,10 @@ - (void) unhideCursor
          if (clientWantsCursorHidden)
          {
              clientWantsCursorHidden = FALSE;
@@ -263,7 +254,7 @@ index 72244c9..ae9dba6 100644
          }
      }
  
-@@ -1051,6 +1232,14 @@ - (void) setCursorWithFrames:(NSArray*)frames
+@@ -1051,6 +1223,14 @@ - (void) setCursorWithFrames:(NSArray*)frames
          [cursorTimer invalidate];
          self.cursorTimer = nil;
  
@@ -278,7 +269,7 @@ index 72244c9..ae9dba6 100644
          if ([frames count])
          {
              if ([frames count] > 1)
-@@ -1291,6 +1480,8 @@ - (BOOL) setCursorPosition:(CGPoint)pos
+@@ -1291,6 +1471,8 @@ - (BOOL) setCursorPosition:(CGPoint)pos
              // the local events suppression interval to 0 for the warp.  That's
              // deprecated, but I'm not aware of any other way.  For good
              // measure, we do both.
@@ -287,7 +278,7 @@ index 72244c9..ae9dba6 100644
              CGSetLocalEventsSuppressionInterval(0);
              ret = (CGWarpMouseCursorPosition(pos) == kCGErrorSuccess);
              CGSetLocalEventsSuppressionInterval(0.25);
-@@ -1300,6 +1491,11 @@ - (BOOL) setCursorPosition:(CGPoint)pos
+@@ -1300,6 +1482,11 @@ - (BOOL) setCursorPosition:(CGPoint)pos
  
                  CGAssociateMouseAndMouseCursorPosition(true);
              }
@@ -299,7 +290,7 @@ index 72244c9..ae9dba6 100644
          }
  
          if (ret)
-@@ -1375,9 +1571,12 @@ - (BOOL) startClippingCursor:(CGRect)rect
+@@ -1375,9 +1562,12 @@ - (BOOL) startClippingCursor:(CGRect)rect
          set_mouse_coalescing_for_clipping(TRUE);
  
  #endif
@@ -313,7 +304,7 @@ index 72244c9..ae9dba6 100644
  
          return TRUE;
      }
-@@ -1397,6 +1596,7 @@ - (BOOL) stopClippingCursor
+@@ -1397,6 +1587,7 @@ - (BOOL) stopClippingCursor
          lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
  
          [self updateWindowsForCursorClipping];
@@ -321,7 +312,7 @@ index 72244c9..ae9dba6 100644
  
          return TRUE;
      }
-@@ -1406,6 +1606,465 @@ - (BOOL) clippingCursor
+@@ -1406,6 +1597,465 @@ - (BOOL) clippingCursor
          return clipCursorHandler.clippingCursor;
      }
  
@@ -527,7 +518,7 @@ index 72244c9..ae9dba6 100644
 +        // GCMouse is silent, for example for a mouse it does not report.
 +        if (__atomic_load_n(&raw_on, __ATOMIC_ACQUIRE))
 +        {
-+            if (macdrv_stat_clock() - __atomic_load_n(&raw_last_motion, __ATOMIC_RELAXED) < raw_silence)
++            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - __atomic_load_n(&raw_last_motion, __ATOMIC_RELAXED) < raw_silence)
 +            {
 +                mouselookWarpDelta = CGPointZero;
 +                cocoa_stats.pointer_ignored++;
@@ -787,7 +778,7 @@ index 72244c9..ae9dba6 100644
      - (BOOL) isKeyPressed:(uint16_t)keyCode
      {
          int bits = sizeof(pressedKeyCodes[0]) * 8;
-@@ -1435,6 +2094,9 @@ - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged
+@@ -1435,6 +2085,9 @@ - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged
  
      - (void) windowWillOrderOut:(WineWindow*)window
      {
@@ -797,7 +788,7 @@ index 72244c9..ae9dba6 100644
          if ([windowsBeingDragged containsObject:window])
          {
              [self window:window isBeingDragged:NO];
-@@ -1477,6 +2139,8 @@ - (void) handleWindowDrag:(WineWindow*)window begin:(BOOL)begin
+@@ -1477,6 +2130,8 @@ - (void) handleWindowDrag:(WineWindow*)window begin:(BOOL)begin
              event->window_drag_begin.no_activate = [NSEvent wine_commandKeyDown];
          [window.queue postEvent:event];
          macdrv_release_event(event);
@@ -806,7 +797,7 @@ index 72244c9..ae9dba6 100644
      }
  
  #if defined(__APPLE__) && defined(__aarch64__)
-@@ -1514,6 +2178,12 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+@@ -1514,6 +2169,12 @@ - (void) handleMouseMove:(NSEvent*)anEvent
          WineWindow* targetWindow;
          BOOL drag = [anEvent type] != NSEventTypeMouseMoved;
  
@@ -819,7 +810,7 @@ index 72244c9..ae9dba6 100644
          if ([windowsBeingDragged count])
              targetWindow = nil;
          else if (mouseCaptureWindow)
-@@ -1630,7 +2300,10 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+@@ -1630,7 +2291,10 @@ - (void) handleMouseMove:(NSEvent*)anEvent
                  }
  #else
                  if ([anEvent timestamp] <= lastSetCursorPositionTime)
@@ -830,7 +821,7 @@ index 72244c9..ae9dba6 100644
  #endif
  
                  lastSetCursorPositionTime = 0;
-@@ -1733,6 +2406,10 @@ - (void) handleMouseMove:(NSEvent*)anEvent
+@@ -1733,6 +2397,10 @@ - (void) handleMouseMove:(NSEvent*)anEvent
                  event->mouse_moved.drag = drag;
  
                  [targetWindow.queue postEvent:event];
@@ -841,7 +832,7 @@ index 72244c9..ae9dba6 100644
              }
  
              macdrv_release_event(event);
-@@ -1856,6 +2533,8 @@ - (void) handleMouseButton:(NSEvent*)theEvent
+@@ -1856,6 +2524,8 @@ - (void) handleMouseButton:(NSEvent*)theEvent
                  event->mouse_button.x = floor(pt.x);
                  event->mouse_button.y = floor(pt.y);
                  event->mouse_button.time_ms = [self ticksForEventTime:[theEvent timestamp]];
@@ -850,7 +841,7 @@ index 72244c9..ae9dba6 100644
  
                  [window.queue postEvent:event];
  
-@@ -1940,6 +2619,7 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+@@ -1940,6 +2610,7 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
                  event->mouse_scroll.x = floor(pt.x);
                  event->mouse_scroll.y = floor(pt.y);
                  event->mouse_scroll.time_ms = [self ticksForEventTime:[theEvent timestamp]];
@@ -858,7 +849,7 @@ index 72244c9..ae9dba6 100644
  
                  if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
                  {
-@@ -2067,8 +2747,17 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
+@@ -2067,8 +2738,17 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
          else if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
                   type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged)
          {
@@ -876,7 +867,7 @@ index 72244c9..ae9dba6 100644
          }
          else if (type == NSEventTypeLeftMouseDown || type == NSEventTypeLeftMouseUp ||
                   type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp ||
-@@ -2082,6 +2771,8 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
+@@ -2082,6 +2762,8 @@ - (BOOL) handleEvent:(NSEvent*)anEvent
              [self handleScrollWheel:anEvent];
              ret = mouseCaptureWindow != nil;
          }
@@ -885,7 +876,7 @@ index 72244c9..ae9dba6 100644
          else if (type == NSEventTypeKeyDown)
          {
              // -[NSApplication sendEvent:] seems to consume presses of the Help
-@@ -2172,6 +2863,21 @@ - (void) setupObservations
+@@ -2172,6 +2854,21 @@ - (void) setupObservations
                  [self handleWindowDrag:(WineWindow *)window begin:YES];
          }];
  
@@ -907,7 +898,7 @@ index 72244c9..ae9dba6 100644
          [nc addObserverForName:NSWindowDidEndDraggingNotification
                          object:nil
                           queue:[NSOperationQueue mainQueue]
-@@ -2473,6 +3179,8 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+@@ -2473,6 +3170,8 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
          // movement deltas are invalidated.  Make sure the next mouse move event
          // starts over from an absolute baseline.
          forceNextMouseMoveAbsolute = TRUE;
@@ -916,7 +907,7 @@ index 72244c9..ae9dba6 100644
      }
  
      - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
-@@ -2492,6 +3200,7 @@ - (void)applicationDidResignActive:(NSNotification *)notification
+@@ -2492,6 +3191,7 @@ - (void)applicationDidResignActive:(NSNotification *)notification
          macdrv_event* event;
          WineEventQueue* queue;
  
@@ -924,7 +915,7 @@ index 72244c9..ae9dba6 100644
          [self invalidateGotFocusEvents];
  
          event = macdrv_create_event(APP_DEACTIVATED, nil);
-@@ -2819,12 +3528,56 @@ int macdrv_set_cursor_position(CGPoint pos)
+@@ -2819,12 +3519,56 @@ int macdrv_set_cursor_position(CGPoint pos)
      __block int ret;
  
      OnMainThread(^{
@@ -982,7 +973,7 @@ index 72244c9..ae9dba6 100644
  /***********************************************************************
   *              macdrv_clip_cursor
   *
-@@ -2863,6 +3616,7 @@ int macdrv_clip_cursor(CGRect r)
+@@ -2863,6 +3607,7 @@ int macdrv_clip_cursor(CGRect r)
              }
          }
  
