@@ -110,7 +110,7 @@ On by default:
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
 - Nanite **on everywhere again since 2026-12-05** (emulated on M1/M2, `-dxm-no-nanite` off); on M1/M2 all clusters go to Nanite's compute rasteriser (`r.Nanite.MinPixelsPerEdgeHW=100000`, 2026-12-05: its HW raster path draws a backdrop mountain's huge pancaked triangles into the VSM, the canyon fell in shadow; our HW VS is bit-exact against a DXIL interpreter, the compute raster drops those triangles) (the black Lumen surface cache that turned it off on 2026-12-04 is gone with the compute raster: canyon lit, same fps as Nanite off), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
 - virtual shadow maps (`-dxm-fast-shadows` = cascaded)
-- **the game's own GI and reflections (its Lumen), since 2026-12-04** (`D3D12METAL_LUMEN=game`): SSGI lost the sun's warm bounce and flashed at screen-space boundaries in E33's canyon (grey picture); Lumen + no Nanite: right picture, ~37 fps with DXM-SR at 50 %
+- **the game's own GI and reflections (its Lumen), since 2026-12-04** (`D3D12METAL_LUMEN=game`): SSGI lost the sun's warm bounce and flashed at screen-space boundaries in E33's canyon (grey picture); Lumen + no Nanite: right picture, ~37 fps with DXM-SR at 50 %; **on M1/M2 with emulated Nanite SSGI + SSR again since 2026-12-05** (Lumen with it: shadowed areas and characters pitch black, 37 fps; SSGI 43 fps, lit; `-dxm-gi=game` brings Lumen back)
 - UE5 GPU skin cache **off** (`r.SkinCache.Mode=0`)
 - full-screen windows capture the displays (Wine `CaptureDisplaysForFullscreen`, written into the prefix only when `user.reg` differs;
   `D3D12MTL_CAPTURE_GUARD` asks Wine to capture again when it did not after Cmd+Tab, logged as "display capture:")
@@ -122,7 +122,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-nanite` / `-dxm-nanite` | Nanite off / on (default; emulated on M1/M2) |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (default 2; 1 = UE's own) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | cascaded shadows / virtual shadow maps (default) |
-| `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default) / Lumen in light settings / SSGI + SSR |
+| `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default; SSGI on M1/M2 with Nanite) / Lumen in light settings / SSGI + SSR |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
