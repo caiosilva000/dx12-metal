@@ -32,6 +32,10 @@ verb=${1:-}; shift || true
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
+#   -dxm-fg                              ANR frame generation for games without FSR frame generation: motion estimated
+#                                        from the frames (D3D12MTL_FG_FORCE=1; Option+G / F9 switch 2x <-> 3x)
+#   -dxm-upscale                         games without an upscaler: set the game to a lower resolution than the window;
+#                                        MetalFX's spatial scaler brings it to the window's size (D3D12MTL_UPSCALE=1)
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite on (default; 64-bit atomics emulated on M1/M2) / off
@@ -98,6 +102,9 @@ for a in "$@"; do
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=2 ;;
         -dxm-anr-fg=3|-dxm-anr-fg=3x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=3 ;;
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
+        -dxm-fg) D3D12METAL_METALFX_FG=1; export D3D12MTL_FG_FORCE=1 ;;
+        -dxm-upscale) export D3D12MTL_UPSCALE=1 ;;
+        -dxm-no-upscale) export D3D12MTL_UPSCALE=0 ;;
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
         -dxm-pad-xinput) D3D12METAL_PAD_XINPUT=1 ;;
@@ -146,6 +153,8 @@ case $verb in
     getcompatpath) printf '%s\n' "$data"; exit 0 ;;
     waitforexitandrun|run)
         mkdir -p "$data" "$R/logs"
+        # the ANR mode last picked with Option+G / F9 (2x or 3x) comes back at the next launch (-dxm-anr-fg=… wins)
+        export D3D12MTL_FG_STATE=$data/anr-fg-mode
         # our own prefix, never the one Steam or another tool made for this game
         export STEAM_COMPAT_DATA_PATH=$data
         # The Linux engine (tools/linux-engine: x86-64 Linux Wine on voile-lkd/FEX, our D3D12 as a FEX thunk

@@ -356,7 +356,9 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-rumble=N` | Rumble strength curve `out = in^N`: default `0.6` makes low and mid rumble stronger (a DualSense felt weak); `1` = exactly what the game sends. |
 | `-dxm-no-mouselook` | Turns off mouselook: by default the game gets the mouse's own motion (`GCMouse`, every report) while it hides the cursor, instead of Wine warping the Mac pointer (ported from [Recall](https://github.com/AsherJN/recall); needs our patched `winemac.so`). |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`; `1` = full). |
-| `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` (default) or `3x` mode (`Option + G` / `F9` still switches live). |
+| `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` or `3x` mode (`Option + G` / `F9` still switches live). Without it, a game starts in the mode last picked with the hotkey (saved per game; `2x` the first time). |
+| `-dxm-fg` | ANR Frame Generation for games without FSR frame generation (Elden Ring): motion is estimated from the frames themselves (block matching at 1/4 size), no depth. Softer generated frames than with the game's own motion, moving HUD text can smear. Elden Ring: 32 → 56.8 shown (2x) / 79.6 (3x). Not with `-dxm-upscale`. |
+| `-dxm-upscale` | For games without an upscaler: set the game to a lower resolution than the screen; MetalFX's spatial scaler brings it to the window's size (no display mode change). Elden Ring at 1168x755: 36.8 fps vs ~32 at 1728x1117. The mouse may not line up with menus in games that do not scale it. |
 | `-dxm-amd-fg` | Uses AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR. |
 | `-dxm-no-nn` / `-dxm-nn=N` | `DXM-SR` v4 only (no learned CNN) / strength of the learned CNN residual (default `1`). |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`). |

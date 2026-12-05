@@ -12,6 +12,7 @@
 namespace d3d12mtl::backend {
 
 struct AnrState;
+struct FlowState;
 
 struct SwapChain {
   std::deque<uint64_t> latency_marks; // D3D12MTL_MAX_FRAME_LATENCY: queue timeline value after each present
@@ -53,6 +54,13 @@ struct SwapChain {
   std::vector<id> pq_graveyard;            // stuck queues and their allocators, kept alive
   std::atomic<bool> fg_shutting_down{false};
   AnrState *anr = nullptr;
+  FlowState *flow = nullptr; // D3D12MTL_FG_FORCE: motion estimated from the frames (framegen.mm)
+  // D3D12MTL_UPSCALE (live, the Steam tool's -dxm-upscale): a back buffer smaller than the window is upscaled to the
+  // window's size with MetalFX's spatial scaler instead of the compositor's bilinear stretch (present.mm).
+  bool up_active = false; // the drawable has the window's size (frame generation sets it back to the back buffer's)
+  id up_sc;               // id<MTL4FXSpatialScaler>
+  id<MTLTexture> up_tex;
+  id<MTLFence> up_fence;
 };
 
 // present.mm helpers used by framegen.mm

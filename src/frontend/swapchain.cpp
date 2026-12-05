@@ -268,6 +268,14 @@ private:
     DEVMODEW cur = {};
     cur.dmSize = sizeof(cur);
     EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur);
+    // D3D12MTL_UPSCALE (-dxm-upscale): no display mode change; the window covers the desktop mode and the back end
+    // upscales the smaller back buffer to it with MetalFX.
+    static const bool upscale = getenv("D3D12MTL_UPSCALE") && atoi(getenv("D3D12MTL_UPSCALE")) > 0;
+    if (upscale && (cur.dmPelsWidth != w || cur.dmPelsHeight != h)) {
+      D3D12MTL_ERR("fullscreen: %ux%u upscaled to the desktop mode %lux%lu (D3D12MTL_UPSCALE)", w, h, cur.dmPelsWidth, cur.dmPelsHeight);
+      w = cur.dmPelsWidth;
+      h = cur.dmPelsHeight;
+    }
     if (cur.dmPelsWidth != w || cur.dmPelsHeight != h) {
       DEVMODEW dm = {};
       dm.dmSize = sizeof(dm);

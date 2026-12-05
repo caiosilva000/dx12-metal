@@ -81,13 +81,16 @@ int main() {
   wc.lpszClassName = L"d3d12mtl_m1c";
   wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
   RegisterClassW(&wc);
-  RECT r = {0, 0, (LONG)W, (LONG)H};
+  // M1C_WINDOW_SCALE=N: a window N times the back buffer (D3D12MTL_UPSCALE: MetalFX spatial upscale to the window)
+  const LONG ws = getenv("M1C_WINDOW_SCALE") ? atoi(getenv("M1C_WINDOW_SCALE")) : 1;
+  RECT r = {0, 0, (LONG)W * ws, (LONG)H * ws};
   AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
   HWND hwnd = CreateWindowW(wc.lpszClassName, L"d3d12mtl - D3D12 on Metal 4", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                             100, 100, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
   CHECK(hwnd != nullptr, "window created");
   if (!hwnd) return 1;
   pump();
+  { RECT c; GetClientRect(hwnd, &c); printf("info: client area %ldx%ld\n", c.right - c.left, c.bottom - c.top); }
 
   IDXGIFactory4 *factory = nullptr;
   HR(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), (void **)&factory));

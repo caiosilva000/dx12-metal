@@ -1,5 +1,5 @@
 // keysend.exe: presses keys in a running game (Unreal, REDengine, Elden Ring) under the same Wine prefix (for testing
-// without a keyboard). Usage: keysend.exe enter down up left right esc space w a s d wait:MS hold:KEY:MS
+// without a keyboard). Usage: keysend.exe enter down up left right esc space f1..f12 w a s d wait:MS hold:KEY:MS
 //   mouse:DX:DY[:STEPS]  relative mouse move in STEPS steps (camera turn)
 //   click:X:Y            left click at client pixel (X, Y)
 //   keysend.exe list     prints every top-level window (hidden dialogs, disabled owners)
@@ -17,6 +17,7 @@ static WORD vk_of(const char *k) {
   if (!strcmp(k, "left")) return VK_LEFT;
   if (!strcmp(k, "right")) return VK_RIGHT;
   if (!strcmp(k, "tab")) return VK_TAB;
+  if ((k[0] == 'f' || k[0] == 'F') && atoi(k + 1) >= 1 && atoi(k + 1) <= 12) return (WORD)(VK_F1 + atoi(k + 1) - 1);
   if (strlen(k) == 1) return (WORD)toupper(k[0]);
   return 0;
 }

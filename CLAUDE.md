@@ -127,7 +127,9 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | DXM-SR off / detail gain (default `0.5`) |
-| `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` (default) or `3x` (`Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
+| `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` or `3x` (default: the mode last picked with the hotkey, per game in `<prefix dir>/anr-fg-mode`, `D3D12MTL_FG_STATE`; `Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
+| `-dxm-fg` | ANR FG for games without FSR FG (`D3D12MTL_FG_FORCE=1`): motion block-matched from the frames (`flow_frame`, framegen.mm), constant depth; Elden Ring 32 → 56.8 shown 2x / 79.6 3x. Not with `-dxm-upscale` |
+| `-dxm-upscale` | games without an upscaler: the game set to a lower resolution, MetalFX spatial to the window size (`D3D12MTL_UPSCALE=1`, live; fullscreen keeps the desktop mode); Elden Ring 1168x755 36.8 fps vs ~32 native |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
 | `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |
 | `-dxm-allow-tearing` | follow the game's VSync off (tears full screen); by default presents are display-synced |

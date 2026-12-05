@@ -55,14 +55,17 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
 | Hiện fps, tải GPU và thông số Tessera-macos trên màn hình | `%command% -dxm-hud` |
 | Dùng FSR gốc của game thay MetalFX (mặc định: chọn FSR trong game là upscale bằng MetalFX) | `%command% -dxm-no-metalfx` |
-| Frame gen bằng MetalFX thay cho frame gen FSR của AMD (mặc định là của AMD) | `%command% -dxm-metalfx-fg` |
+| Frame gen FSR gốc của AMD thay cho ANR (mặc định là ANR) | `%command% -dxm-amd-fg` |
+| **Game không có frame gen** (như Elden Ring): bật frame gen ANR | `%command% -dxm-fg` |
+| **Game không có upscale**: chọn độ phân giải thấp hơn trong game, MetalFX phóng lên cho nét | `%command% -dxm-upscale` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
 | Tắt HDR (mặc định game được đề nghị HDR trên màn hình XDR) | `%command% -dxm-no-hdr` |
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 
 **Frame generation:** bật **FSR / AMD Frame Generation** trong menu đồ hoạ của game.
-Tessera-macos sẽ thực hiện nó bằng MetalFX.
+Tessera-macos sẽ thực hiện nó bằng ANR. Bấm **Option + G** hoặc **F9** để đổi 2x ↔ 3x; lần mở game sau
+sẽ vào lại đúng chế độ đã chọn (mỗi game nhớ riêng).
 
 Có thể kết hợp nhiều flag, ví dụ `%command% -dxm-fast-shadows -dxm-hud -dxm-lumen`. Muốn quay về
 mặc định thì xoá trống ô Launch Options.
@@ -116,6 +119,8 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-foliage=0.5` | Giảm mật độ cỏ cây của game UE5 (mặc định 1). E33 ở Native: +11 % |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (mặc định 2: +3 % ở E33, hình không đổi; 1 = mặc định của Unreal) |
 | `-dxm-anr-scale=N` | Kích thước mạng ANR so với màn hình (mặc định 0.8: +5–7 % fps thật khi bật frame gen, khung tạo thêm hơi mềm; 1 = đầy đủ, nét nhất) |
+| `-dxm-fg` | Bật frame gen ANR cho game không có frame gen (như Elden Ring): chuyển động được ước lượng từ chính khung hình. Khung tạo thêm mềm hơn, chữ HUD đang chạy có thể nhòe. Elden Ring: 32 → 56,8 fps (2x) / 79,6 (3x). Không dùng chung với `-dxm-upscale` |
+| `-dxm-upscale` | Cho game không có upscale: chọn độ phân giải thấp hơn màn hình trong game, MetalFX (spatial) phóng lên bằng cửa sổ, không đổi chế độ màn hình. Elden Ring 1168x755: 36,8 fps (1728x1117: ~32). Chuột có thể lệch menu ở game không tự co giãn chuột |
 | `-dxm-low-latency` | Chỉ cho tối đa 1 khung chờ trên GPU (giảm trễ khoảng 2 ms; Unreal vốn đã giữ hàng đợi ngắn) |
 | `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |
 | `-dxm-no-mouselook` | Tắt chế độ chuột kiểu Recall (mặc định: game nhận chuyển động chuột trực tiếp khi ẩn con trỏ; lần đầu macOS có thể hỏi quyền Input Monitoring) |

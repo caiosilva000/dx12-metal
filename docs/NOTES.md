@@ -3399,3 +3399,24 @@ every library of the run: Elden Ring 77 MB of metallibs after loading a save. It
 fps; the game process 8240 → 8199 MB. The fps log's `memory:` line shows it ("shader libraries").
 Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator change), ~4.4 GB of it compressed by macOS;
 ~5 GB is the game's own (x86) memory under Wine/FEX, ~2.65 GB graphics.
+
+## 2026-12-06: ANR mode remembered; -dxm-upscale and -dxm-fg for games without an upscaler or frame generation
+- The ANR mode picked with Option+G / F9 (2x or 3x) is written to `D3D12MTL_FG_STATE` (the Steam tool:
+  `compatdata/<appid>/anr-fg-mode`) and read at the next launch, unless `D3D12MTL_ANR_FG` is set (`-dxm-anr-fg=…` wins).
+  Elden Ring: F9 to 3x, restart: "ANR 3x, as picked last time", 79.6 fps shown.
+- `-dxm-upscale` (`D3D12MTL_UPSCALE=1`, live): when the back buffer is smaller than the window (the game set to a lower
+  resolution), the present runs MetalFX's spatial scaler (`MTL4FXSpatialScaler`, perceptual; HDR for RGBA16F) into a
+  window-size texture and shows that; the drawable takes the window's size (`layer.bounds`, × the display's backing scale
+  with `WINE_MAC_RETINA=1`). Fullscreen does not change the display mode then (the swap chain keeps the desktop mode):
+  Elden Ring at 1168x755 with a real mode change hit a Wine assertion (`monitor_get_dpi`, sysparams.c) and froze.
+  Elden Ring 1168x755 → 1728x1117: 36.8 fps vs ~32 native (it is not very resolution-bound). Frame generation presents
+  at the back buffer's size (the two do not combine). Screenshots now save what is shown (the upscale when on).
+  Test: `m1c_window` with `M1C_WINDOW_SCALE=2 D3D12MTL_UPSCALE=1` (640x480 → 1280x960, probe pixel right).
+- `-dxm-fg` (`D3D12MTL_FG_FORCE=1`, live): when the game sends no FSR frame generation frame, `flow_frame`
+  (framegen.mm) estimates motion from the presented frames: luma at 1/4, 1/8, 1/16 size, block matching (3x3 SAD,
+  small length penalty) radius 4 at 1/16 then 2 and 2, against the previous frame's pyramid, on the game queue before
+  ANR; motion in 1/4-size pixels toward the previous frame (FSR's direction, mv scale 1), depth a constant 0.5.
+  Elden Ring (no FG of its own): 32 → 56.8 shown / 28.4 rendered (2x), 79.6 / 26.5 (3x), 0 GPU errors. A generated
+  frame while strafing sits 24 px from the next real one in the right direction (interpolated, not extrapolated);
+  softer than real frames, the compass text smears.
+- `keysend` knows `f1`…`f12`.

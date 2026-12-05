@@ -107,7 +107,9 @@ void fg_invalidate_history(SwapChain *S) {
   if (S->anr) S->anr->have_history.store(false, std::memory_order_release);
 }
 
+static void flow_destroy(SwapChain *S);
 void fg_destroy(SwapChain *S) {
+  flow_destroy(S);
   if (S && S->anr) {
     S->anr->release_gpu(S->device);
     delete S->anr;
@@ -349,8 +351,28 @@ const char *fg_mode_name(int m) {
 }
 } // namespace
 
+// D3D12MTL_FG_STATE=<file> (the Steam tool: one per game): the last mode picked with the hotkey, so a restart starts in
+// it. Only when D3D12MTL_ANR_FG is not set (a launch flag wins).
+static const char *fg_state_file() {
+  static const char *f = getenv("D3D12MTL_ANR_FG") ? nullptr : getenv("D3D12MTL_FG_STATE");
+  return f && *f ? f : nullptr;
+}
+
 int fg_effective_mode() {
   if (resolve_anr_runtime_dir(1920, 1080).empty()) return -1;
+  static std::once_flag loaded;
+  std::call_once(loaded, [] {
+    if (const char *f = fg_state_file())
+      if (FILE *fp = fopen(f, "r")) {
+        int m = 0;
+        if (fscanf(fp, "%d", &m) == 1 && (m == 2 || m == 3)) {
+          int unset = kHotkeyUnset;
+          g_hotkey_mode.compare_exchange_strong(unset, m);
+          BLOG("frame generation: ANR %dx, as picked last time (%s)", m, f);
+        }
+        fclose(fp);
+      }
+  });
   const int hk = g_hotkey_mode.load(std::memory_order_acquire);
   if (hk == 2 || hk == 3) return hk;
   const int v = (int)std::lround(live_value("D3D12MTL_ANR_FG", 2.0));
@@ -372,6 +394,8 @@ void fg_cycle_hotkey_mode(const char *source) {
   g_hotkey_mode.store(next, std::memory_order_release);
   g_osd_mode.store(next, std::memory_order_release);
   g_osd_until.store(now + 2.6, std::memory_order_release);
+  if (const char *f = fg_state_file())
+    if (FILE *fp = fopen(f, "w")) { fprintf(fp, "%d\n", next); fclose(fp); }
   BERR("Frame generation hotkey (%s): %s -> %s (press Option+G or F9 to switch ANR 2x <-> ANR 3x)",
        source ? source : "key", fg_mode_name(cur), fg_mode_name(next));
 }
@@ -1016,12 +1040,224 @@ static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
 }
 
 
+// ---- D3D12MTL_FG_FORCE (the Steam tool's -dxm-fg): frame generation for games that give us no depth or motion ----
+// Motion is estimated from the presented frames: luma at 1/4, 1/8 and 1/16 of the size, block matching coarse to fine
+// (radius 4 at 1/16, then 2 and 2), against the previous frame's pyramid. Motion is in 1/4-size pixels, from the
+// current pixel to where it was in the previous frame (as FSR's); depth is a constant. The UI is not known: still UI
+// stays (its motion is 0), moving UI may smear.
+namespace {
+NSString *const kFlowSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct FlowP { uint radius, has_init, enc; float lambda; };
+inline float luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+kernel void flow_luma(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],
+                      constant FlowP &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
+  const uint2 hi = uint2(src.get_width() - 1, src.get_height() - 1);
+  float s = 0;
+  for (uint y = 0; y < 4; y++)
+    for (uint x = 0; x < 4; x++) {
+      float3 c = src.read(min(g * 4u + uint2(x, y), hi)).rgb;
+      c = select(c, float3(0), !isfinite(c));
+      if (p.enc == 0u) c = c / (1.f + c); // scRGB: tone-map before matching
+      s += luma(clamp(c, 0.f, 1.f));
+    }
+  dst.write(float4(s / 16.f), g);
+}
+kernel void flow_down(texture2d<float, access::read> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]],
+                      uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
+  const uint2 hi = uint2(src.get_width() - 1, src.get_height() - 1);
+  float s = src.read(min(g * 2u, hi)).x + src.read(min(g * 2u + uint2(1, 0), hi)).x +
+            src.read(min(g * 2u + uint2(0, 1), hi)).x + src.read(min(g * 2u + uint2(1, 1), hi)).x;
+  dst.write(float4(s * .25f), g);
+}
+kernel void flow_search(texture2d<float, access::read> cur [[texture(0)]], texture2d<float, access::read> prev [[texture(1)]],
+                        texture2d<float, access::read> init [[texture(2)]], texture2d<float, access::write> out [[texture(3)]],
+                        constant FlowP &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+  const int2 sz = int2(cur.get_width(), cur.get_height());
+  if (int(g.x) >= sz.x || int(g.y) >= sz.y) return;
+  int2 base = int2(0);
+  if (p.has_init != 0u) {
+    const uint2 ih = uint2(init.get_width() - 1, init.get_height() - 1);
+    base = int2(round(init.read(min(g / 2u, ih)).xy * 2.f));
+  }
+  float c[9];
+  for (int k = 0; k < 9; k++) c[k] = cur.read(uint2(clamp(int2(g) + int2(k % 3 - 1, k / 3 - 1), int2(0), sz - 1))).x;
+  const int r = int(p.radius);
+  float best = INFINITY;
+  int2 bd = base;
+  for (int dy = -r; dy <= r; dy++)
+    for (int dx = -r; dx <= r; dx++) {
+      const int2 d = base + int2(dx, dy);
+      float cost = p.lambda * float(abs(d.x) + abs(d.y));
+      for (int k = 0; k < 9; k++)
+        cost += abs(c[k] - prev.read(uint2(clamp(int2(g) + d + int2(k % 3 - 1, k / 3 - 1), int2(0), sz - 1))).x);
+      if (cost < best) { best = cost; bd = d; }
+    }
+  out.write(float4(float2(bd), 0, 0), g);
+}
+kernel void flow_fill(texture2d<float, access::write> dst [[texture(0)]], uint2 g [[thread_position_in_grid]]) {
+  if (g.x < dst.get_width() && g.y < dst.get_height()) dst.write(float4(0.5f), g);
+}
+)";
+} // namespace
+
+struct FlowState {
+  uint32_t w = 0, h = 0, enc = 0; // source size, encoding (0 scRGB)
+  id<MTLComputePipelineState> luma, down, search, fill;
+  id<MTLTexture> pyr[2][3];       // luma pyramids (1/4, 1/8, 1/16), current and previous alternate
+  id<MTLTexture> mv[3], depth;    // motion per level (RG16F, in that level's pixels), constant depth at 1/4
+  id<MTL4ArgumentTable> args[8];
+  id<MTLBuffer> params;
+  int cur = 0;
+  bool have_prev = false;
+};
+
+static void flow_destroy(SwapChain *S) {
+  if (!S || !S->flow) return;
+  FlowState *F = S->flow;
+  for (auto &l : F->pyr) for (id<MTLTexture> t : l) if (t) S->device->remove(t);
+  for (id<MTLTexture> t : F->mv) if (t) S->device->remove(t);
+  if (F->depth) S->device->remove(F->depth);
+  if (F->params) S->device->remove(F->params);
+  delete F;
+  S->flow = nullptr;
+}
+
+// Encodes this frame's motion estimation on the game queue (in order before frame generation) and fills *f.
+static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
+  Device *d = S->device;
+  const uint32_t enc = src.pixelFormat == MTLPixelFormatRGBA16Float ? 0u : 1u;
+  FlowState *F = S->flow;
+  if (!F || F->w != src.width || F->h != src.height || F->enc != enc) {
+    flow_destroy(S);
+    F = S->flow = new FlowState;
+    F->w = (uint32_t)src.width;
+    F->h = (uint32_t)src.height;
+    F->enc = enc;
+    NSError *err = nil;
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kFlowSource;
+    id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    auto pso = [&](NSString *name) -> id<MTLComputePipelineState> {
+      if (!lib) return nil;
+      MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+      fd.library = lib;
+      fd.name = name;
+      MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+      cpd.computeFunctionDescriptor = fd;
+      return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+    };
+    F->luma = pso(@"flow_luma");
+    F->down = pso(@"flow_down");
+    F->search = pso(@"flow_search");
+    F->fill = pso(@"flow_fill");
+    auto tex = [&](MTLPixelFormat fmt, uint32_t w, uint32_t h) -> id<MTLTexture> {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:std::max(1u, w)
+                                                                                   height:std::max(1u, h) mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+      if (t) d->add(t);
+      return t;
+    };
+    bool ok = F->luma && F->down && F->search && F->fill;
+    for (int l = 0; l < 3; l++) {
+      const uint32_t w = (F->w + (4u << l) - 1) / (4u << l), h = (F->h + (4u << l) - 1) / (4u << l);
+      for (int i = 0; i < 2; i++) ok &= (F->pyr[i][l] = tex(MTLPixelFormatR16Float, w, h)) != nil;
+      ok &= (F->mv[l] = tex(MTLPixelFormatRG16Float, w, h)) != nil;
+    }
+    ok &= (F->depth = tex(MTLPixelFormatR32Float, (uint32_t)F->mv[0].width, (uint32_t)F->mv[0].height)) != nil;
+    F->params = [d->mtl newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+    if (F->params) d->add(F->params);
+    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+    atd.maxBufferBindCount = 1;
+    atd.maxTextureBindCount = 4;
+    for (auto &a : F->args) ok &= (a = [d->mtl newArgumentTableWithDescriptor:atd error:&err]) != nil;
+    BLOG("frame generation without the game's motion (D3D12MTL_FG_FORCE): motion estimated at %lux%lu: %s",
+         (unsigned long)(F->mv[0] ? F->mv[0].width : 0), (unsigned long)(F->mv[0] ? F->mv[0].height : 0), ok && F->params ? "ok" : "FAILED");
+    if (!ok || !F->params) { flow_destroy(S); return false; }
+    d->commit_residency();
+  }
+  // params: 4 slots of {radius, has_init, enc, lambda}: luma, level 2, level 1, level 0
+  struct FlowP { uint32_t radius, has_init, enc; float lambda; };
+  FlowP *pp = (FlowP *)F->params.contents;
+  pp[0] = {0, 0, enc, 0};
+  pp[1] = {4, 0, enc, 0.004f};
+  pp[2] = {2, 1, enc, 0.004f};
+  pp[3] = {2, 1, enc, 0.004f};
+  const int c = F->cur, pv = c ^ 1;
+  auto groups = [](id<MTLTexture> t) { return MTLSizeMake((t.width + 15) / 16, (t.height + 15) / 16, 1); };
+  const MTLSize tg = MTLSizeMake(16, 16, 1);
+  std::lock_guard<QueueMutex> g(q->lock);
+  id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+  id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
+  [cb beginCommandBufferWithAllocator:alloc];
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  // after the game's rendering into src (earlier work of this queue)
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+  auto step = [&](int ai, id<MTLComputePipelineState> pso, std::initializer_list<id<MTLTexture>> ts, int pslot, id<MTLTexture> grid) {
+    id<MTL4ArgumentTable> a = F->args[ai];
+    unsigned i = 0;
+    for (id<MTLTexture> t : ts) [a setTexture:t.gpuResourceID atIndex:i++];
+    if (pslot >= 0) [a setAddress:F->params.gpuAddress + 16 * pslot atIndex:0];
+    [ce setComputePipelineState:pso];
+    [ce setArgumentTable:a];
+    [ce dispatchThreadgroups:groups(grid) threadsPerThreadgroup:tg];
+    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+  };
+  if (!F->have_prev) step(0, F->fill, {F->depth}, -1, F->depth);
+  step(1, F->luma, {src, F->pyr[c][0]}, 0, F->pyr[c][0]);
+  step(2, F->down, {F->pyr[c][0], F->pyr[c][1]}, -1, F->pyr[c][1]);
+  step(3, F->down, {F->pyr[c][1], F->pyr[c][2]}, -1, F->pyr[c][2]);
+  if (F->have_prev) {
+    step(4, F->search, {F->pyr[c][2], F->pyr[pv][2], F->pyr[c][2], F->mv[2]}, 1, F->mv[2]); // (no init at the coarsest)
+    step(5, F->search, {F->pyr[c][1], F->pyr[pv][1], F->mv[2], F->mv[1]}, 2, F->mv[1]);
+    step(6, F->search, {F->pyr[c][0], F->pyr[pv][0], F->mv[1], F->mv[0]}, 3, F->mv[0]);
+  }
+  [ce endEncoding];
+  [cb endCommandBuffer];
+  id<MTL4CommandBuffer> cbs[] = {cb};
+  [q->mtl commit:cbs count:1 options:commit_options(q)];
+  q->submits++;
+  [q->mtl signalEvent:q->timeline value:q->submits];
+  q->allocators.push_back({alloc, q->submits});
+
+  const bool first = !F->have_prev;
+  F->have_prev = true;
+  F->cur = pv;
+  if (first) return false; // nothing to match against yet
+  memset(&f->p, 0, sizeof(f->p));
+  f->depth = F->depth;
+  f->motion = F->mv[0];
+  f->hudless = nil;
+  f->p.render_w = (uint32_t)F->mv[0].width;
+  f->p.render_h = (uint32_t)F->mv[0].height;
+  f->p.mv_scale_x = f->p.mv_scale_y = 1.f;
+  f->p.near_plane = 0.1f;
+  f->p.far_plane = 1000.f;
+  f->p.flags = D3DMTL_MFX_FG_ENABLED;
+  return true;
+}
+
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   FgFrame fgf;
   const bool taken = fg_take(&fgf);
   const bool allow = present_fg_allowed() || (S->probe != nil);
-  const bool fg_on = allow && taken && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
+  bool forced = false;
+  if (!taken && allow && src && live_value("D3D12MTL_FG_FORCE", 0) > 0 && fg_effective_mode() > 0) {
+    // no frame from the game's FSR frame generation: estimate the motion ourselves
+    forced = flow_frame(S, q, src, &fgf);
+  }
+  const bool fg_on = allow && (taken || forced) && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
   if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
+  if (fg_on && S->up_active) { // frame generation draws at the back buffer's size (no D3D12MTL_UPSCALE)
+    S->layer.drawableSize = CGSizeMake(src.width, src.height);
+    if (S->layer.bounds.size.width > 0) S->layer.contentsScale = src.width / S->layer.bounds.size.width;
+    S->up_active = false;
+  }
   if (fg_on && fg_present(S, q, src, fgf)) return true;
   if (!fg_on) {
     if (S->anr) S->anr->have_history = false;

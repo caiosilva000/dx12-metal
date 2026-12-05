@@ -598,6 +598,80 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 
 
 
+// D3D12MTL_UPSCALE (live, default 0; the Steam tool's -dxm-upscale): for games without an upscaler. Play at a lower
+// resolution than the window (the game's own setting); the back buffer then goes to the window's size through MetalFX's
+// spatial scaler. upscale_prepare: true when on (the drawable gets the window's size); upscale_encode: the scaled texture.
+static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
+  CGSize b = S->layer.bounds.size;
+  const char *retina = getenv("WINE_MAC_RETINA");
+  double k = 1.0; // Wine's Retina mode: the game sees pixels, the layer's bounds are points
+  if (retina && atoi(retina) > 0)
+    if (CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID())) {
+      if (CGDisplayModeGetWidth(m)) k = (double)CGDisplayModeGetPixelWidth(m) / CGDisplayModeGetWidth(m);
+      CGDisplayModeRelease(m);
+    }
+  const NSUInteger ow = (NSUInteger)lround(b.width * k), oh = (NSUInteger)lround(b.height * k);
+  const bool want = live_value("D3D12MTL_UPSCALE", 0) > 0 && ow > src.width && oh > src.height && ow <= 16384 && oh <= 16384;
+  if (!want) {
+    if (S->up_active) {
+      S->layer.drawableSize = CGSizeMake(src.width, src.height);
+      if (b.width > 0) S->layer.contentsScale = src.width / b.width;
+      S->up_active = false;
+    }
+    return false;
+  }
+  id<MTL4FXSpatialScaler> sc = S->up_sc;
+  if (!sc || sc.inputWidth != src.width || sc.inputHeight != src.height || sc.outputWidth != ow || sc.outputHeight != oh ||
+      sc.colorTextureFormat != src.pixelFormat) {
+    Device *d = S->device;
+    MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
+    sd.colorTextureFormat = sd.outputTextureFormat = src.pixelFormat;
+    sd.inputWidth = src.width;
+    sd.inputHeight = src.height;
+    sd.outputWidth = ow;
+    sd.outputHeight = oh;
+    sd.colorProcessingMode = src.pixelFormat == MTLPixelFormatRGBA16Float ? MTLFXSpatialScalerColorProcessingModeHDR
+                                                                         : MTLFXSpatialScalerColorProcessingModePerceptual;
+    sc = [sd newSpatialScalerWithDevice:d->mtl compiler:d->compiler];
+    if (S->up_tex) d->remove(S->up_tex);
+    S->up_tex = nil;
+    S->up_sc = sc;
+    if (sc) {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:ow height:oh mipmapped:NO];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
+      S->up_tex = [d->mtl newTextureWithDescriptor:td];
+      if (S->up_tex) { d->add(S->up_tex); d->commit_residency(); }
+      if (!S->up_fence) S->up_fence = [d->mtl newFence];
+    }
+    BLOG("upscale: MetalFX spatial %lux%lu -> %lux%lu (format %lu): %s", (unsigned long)src.width, (unsigned long)src.height,
+         (unsigned long)ow, (unsigned long)oh, (unsigned long)src.pixelFormat, sc && S->up_tex ? "ok" : "FAILED");
+  }
+  if (!sc || !S->up_tex) return false;
+  if (!S->up_active || S->layer.drawableSize.width != ow || S->layer.drawableSize.height != oh) {
+    S->layer.drawableSize = CGSizeMake(ow, oh);
+    if (b.width > 0) S->layer.contentsScale = ow / b.width;
+    S->up_active = true;
+  }
+  return true;
+}
+
+static id<MTLTexture> upscale_encode(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
+  id<MTL4FXSpatialScaler> sc = S->up_sc;
+  // the game's rendering into src first (earlier work of this queue), then the scaler (it waits for the fence)
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+  [ce updateFence:S->up_fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+  [ce endEncoding];
+  sc.colorTexture = src;
+  sc.outputTexture = S->up_tex;
+  sc.inputContentWidth = src.width;
+  sc.inputContentHeight = src.height;
+  sc.fence = S->up_fence;
+  [sc encodeToCommandBuffer:cb];
+  return S->up_tex;
+}
+
 static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *generated) {
   ensure_app_lifecycle_observers();
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
@@ -625,6 +699,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
   fg_queue_idle(S); // frame generation presents first, in order
+  const bool upscale = upscale_prepare(S, src); // (sets the drawable's size: before nextDrawable)
   const double t_draw = CACurrentMediaTime();
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
   if (const double waited = CACurrentMediaTime() - t_draw; waited > 0.2)
@@ -677,6 +752,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   // Drawables are not in the device residency set; CAMetalLayer keeps its own (macOS 26+),
   // which Metal 4 requires for rendering into them. The back buffer is in the device's set.
   if (id<MTLResidencySet> rs = S->layer.residencySet) [cb useResidencySet:rs];
+  id<MTLTexture> shown = src;
+  if (upscale) {
+    if (id<MTLResidencySet> rs = q->device->residency) [cb useResidencySet:rs];
+    shown = upscale_encode(S, cb, src);
+  }
   MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
   pass.colorAttachments[0].texture = drawable.texture;
   pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -684,14 +764,15 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   // Wait for the application's rendering into the back buffer (earlier submits on this queue).
   [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+  if (upscale) [enc waitForFence:S->up_fence beforeEncoderStages:MTLStageFragment];
   [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
-  [S->args setTexture:src.gpuResourceID atIndex:0];
+  [S->args setTexture:shown.gpuResourceID atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];
-  // D3D12MTL_SCREENSHOT_DIR=<dir>: save the back buffer (what the game drew) as a PPM image, for checking a game's
+  // D3D12MTL_SCREENSHOT_DIR=<dir>: save what is shown (the back buffer, or its upscale) as a PPM image, for checking a game's
   // output without screen access. D3D12MTL_SCREENSHOT_EVERY=N: also every Nth present, quarter size (each waits for
   // the GPU: a ~45 ms hitch).
   static const char *shot_dir = getenv("D3D12MTL_SCREENSHOT_DIR");
@@ -705,17 +786,17 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     if (access(trig.c_str(), F_OK) == 0) { unlink(trig.c_str()); full_shot = true; }
   }
   if (shot_dir && (full_shot || (shot_every > 0 && S->presents % shot_every == (uint64_t)shot_every - 1))) {
-    shot_bpr = (uint32_t)(src.width * bytes_per_pixel(src.pixelFormat));
+    shot_bpr = (uint32_t)(shown.width * bytes_per_pixel(shown.pixelFormat));
     if (shot_bpr) {
-      shot = [S->device->mtl newBufferWithLength:(NSUInteger)shot_bpr * src.height options:MTLResourceStorageModeShared];
+      shot = [S->device->mtl newBufferWithLength:(NSUInteger)shot_bpr * shown.height options:MTLResourceStorageModeShared];
       S->device->add(shot);
       S->device->commit_residency();
       if (id<MTLResidencySet> rs = S->device->residency) [cb useResidencySet:rs];
       id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
       [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-      [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(src.width, src.height, 1) toBuffer:shot destinationOffset:0
-      destinationBytesPerRow:shot_bpr destinationBytesPerImage:(NSUInteger)shot_bpr * src.height];
+      [ce copyFromTexture:shown sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(shown.width, shown.height, 1) toBuffer:shot destinationOffset:0
+      destinationBytesPerRow:shot_bpr destinationBytesPerImage:(NSUInteger)shot_bpr * shown.height];
       [ce endEncoding];
     }
   }
@@ -775,7 +856,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (shot) {
     if (own_pq) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:5000];
     else [q->timeline waitUntilSignaledValue:q->submits timeoutMS:5000];
-    write_screenshot(shot_dir, S->presents + 1, shot, src.pixelFormat, (uint32_t)src.width, (uint32_t)src.height, shot_bpr,
+    write_screenshot(shot_dir, S->presents + 1, shot, shown.pixelFormat, (uint32_t)shown.width, (uint32_t)shown.height, shot_bpr,
                      full_shot ? 1 : 4);
     S->device->remove(shot);
   }
