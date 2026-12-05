@@ -3391,3 +3391,11 @@ shader reads; `D3D12MTL_LATE_FORCE=2` (no mid-pass barrier) gets 16 of 16 passes
   barrier a late pass still owed (no draw read resources in its vertex stage) is owed by the next one. Elden Ring:
   ~145 late passes a frame (~40 wait mid-pass); A/B 32.92 vs 32.51 fps, 0 GPU errors. Test `m4_latetex LATETEX_MID=1`
   (a pass between: without carrying the owed barrier 16 of 16 passes come out wrong).
+
+## 2026-12-06: in-memory shader library cache capped (Elden Ring −45 MB)
+The in-memory MTLLibrary cache (`mem_lib_cache`, saves re-reading the disk cache for PSOs that share a shader) kept
+every library of the run: Elden Ring 77 MB of metallibs after loading a save. It now drops the oldest above
+`D3D12MTL_LIB_CACHE_MB` (live, default 32; 0 = no cap): 32 MB, 4821 dropped, the same 16022 cache lookups, the same
+fps; the game process 8240 → 8199 MB. The fps log's `memory:` line shows it ("shader libraries").
+Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator change), ~4.4 GB of it compressed by macOS;
+~5 GB is the game's own (x86) memory under Wine/FEX, ~2.65 GB graphics.

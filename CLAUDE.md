@@ -215,6 +215,8 @@ Flags (after `%command%` in Steam Launch Options):
   stream size take the largest finished allocator, the others the smallest (`D3D12MTL_ALLOC_FIT`; Elden Ring 858 → 363 MB, +1.2 %). The fps log has a
   `memory:` line (device, residency, graves, upload chunks, allocators and their MB).
 - Back-end mutexes and shared containers are never destroyed (exit races crashed games).
+- The in-memory shader library cache keeps at most `D3D12MTL_LIB_CACHE_MB` (live, default 32) of metallibs, oldest out
+  (Elden Ring 77 → 32 MB, same cache hits).
 - Pipelines compile on worker threads (`D3D12MTL_ASYNC_PSO`, default 1): Create*PipelineState waits up to
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
 - Fewer clear passes (`D3D12MTL_CLEAR_BATCH`, live, default 1): flushed colour clears of one size share a pass, whole-rect

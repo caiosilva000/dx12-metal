@@ -118,6 +118,8 @@ inline Device *dev(d3dmtl_handle h) { return reinterpret_cast<Device *>((uintptr
 constexpr uint64_t kUploadChunk = 1 << 20;
 
 bool allocator_fit(); // D3D12MTL_ALLOC_FIT, live
+uint64_t lib_cache_cap(); // D3D12MTL_LIB_CACHE_MB (live), bytes, 0 = no cap
+extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted; // shader.mm
 uint64_t allocator_cap(); // bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live)
 extern std::atomic<uint64_t> g_allocators_dropped;
 // A finished allocator ready for reuse: reset, or a new one in its place when it has grown past the cap.

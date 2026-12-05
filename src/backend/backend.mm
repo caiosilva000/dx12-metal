@@ -4207,6 +4207,8 @@ namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_allocators_dropped{0};
 uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 32) * 1048576.0); }
 bool allocator_fit() { return live_value_impl("D3D12MTL_ALLOC_FIT", 1) != 0; }
+std::atomic<uint64_t> g_mem_lib_bytes{0}, g_mem_lib_evicted{0};
+uint64_t lib_cache_cap() { return (uint64_t)(live_value_impl("D3D12MTL_LIB_CACHE_MB", 32) * 1048576.0); }
 uint64_t views_made() { return g_views_made.load(); }
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
 

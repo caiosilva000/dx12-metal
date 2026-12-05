@@ -628,6 +628,23 @@ std::unordered_map<std::string, MemLib> &mem_lib_cache() {
   static auto *c = new std::unordered_map<std::string, MemLib>;
   return *c;
 }
+// The cache held every library of the run (Elden Ring: ~8000, ~150 MB of metallibs). Above D3D12MTL_LIB_CACHE_MB
+// (live, default 32; 0 = no cap) the oldest go (pipelines keep their own code; a later miss reads the disk cache).
+// shortcut: first in, first out, hits do not refresh an entry; an LRU only if misses show up in the log.
+std::deque<std::pair<std::string, size_t>> &mem_lib_order() { static auto *q = new std::deque<std::pair<std::string, size_t>>; return *q; }
+void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) { // under mem_lib_lock
+  if (!mem_lib_cache().emplace(key, std::move(ml)).second) return;
+  mem_lib_order().emplace_back(key, bytes);
+  g_mem_lib_bytes += bytes;
+  const uint64_t cap = (uint64_t)(lib_cache_cap());
+  while (cap && g_mem_lib_bytes > cap && mem_lib_order().size() > 1) {
+    auto &f = mem_lib_order().front();
+    mem_lib_cache().erase(f.first);
+    g_mem_lib_bytes -= f.second;
+    g_mem_lib_evicted++;
+    mem_lib_order().pop_front();
+  }
+}
 
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
@@ -690,7 +707,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
         {
           std::lock_guard<std::mutex> g(mem_lib_lock());
           MemLib ml{*lib, *fn, e.stage, {e.threads[0], e.threads[1], e.threads[2]}, e.vin};
-          mem_lib_cache().emplace(mem_key, std::move(ml));
+          mem_lib_put(mem_key, std::move(ml), e.lib.size());
         }
         g_msc_hits++;
         return true;
@@ -896,7 +913,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     ml.stage = (uint32_t)want;
     if (threads) for (int i = 0; i < 3; i++) ml.threads[i] = threads[i];
     if (vertex_inputs) ml.vin = *vertex_inputs;
-    mem_lib_cache().emplace(mem_key, std::move(ml));
+    mem_lib_put(mem_key, std::move(ml), dispatch_data_get_size(data));
   }
   return true;
 }

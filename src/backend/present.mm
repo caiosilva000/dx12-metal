@@ -815,9 +815,9 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
           res_n = md->residency.allocationCount;
           res_mb = md->residency.allocatedSize;
         }
-        BLOG("memory: device %.0f MB, resident %zu allocations %.0f MB, graves %zu, upload chunks %zu (%.0f MB), allocators %zu (%.0f MB, %llu dropped), views made %llu",
+        BLOG("memory: device %.0f MB, resident %zu allocations %.0f MB, graves %zu, upload chunks %zu (%.0f MB), allocators %zu (%.0f MB, %llu dropped), views made %llu, shader libraries %.0f MB (%llu evicted)",
              md->mtl.currentAllocatedSize / 1048576.0, res_n, res_mb / 1048576.0, graves, chunks, chunk_mb / 1048576.0, allocs, alloc_mb / 1048576.0, (unsigned long long)g_allocators_dropped.load(),
-             (unsigned long long)views_made());
+             (unsigned long long)views_made(), g_mem_lib_bytes.load() / 1048576.0, (unsigned long long)g_mem_lib_evicted.load());
       }
       {
         uint64_t gu, gc, gn;
