@@ -342,10 +342,11 @@ case $verb in
                         [ "${D3D12MTL_ATOMIC64_EMU:-0}" = 1 ] || [ "$apple_old" = 1 ] && kvs="$kvs r.Nanite.MinPixelsPerEdgeHW=100000"
                     else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
                 fi
-                kvs="$kvs ${D3D12METAL_UE_CVARS:-}"
-                for kv in ${D3D12METAL_UE_CVARS:-}; do # -dxm-cvar: values win over the ones in the file
+                for kv in ${D3D12METAL_UE_CVARS:-}; do # -dxm-cvar: values win over the ones in the file and ours
                     key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g'); sed -i "" -e "/^$key=/d" "$ini"
+                    kvs=$(printf '%s\n' $kvs | grep -v "^$key=" | tr '\n' ' ')
                 done
+                kvs="$kvs ${D3D12METAL_UE_CVARS:-}"
                 # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
                 # option off undoes it); the rest are only added once.
                 if [ $ue5 = 0 ] && grep -qi '^r\.PostProcessing\.PreferCompute=1$' "$ini"; then
