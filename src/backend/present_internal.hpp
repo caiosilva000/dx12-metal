@@ -59,7 +59,7 @@ struct SwapChain {
   // window's size with MetalFX's spatial scaler instead of the compositor's bilinear stretch (present.mm).
   bool up_active = false; // the drawable has the window's size (frame generation sets it back to the back buffer's)
   id up_sc;               // id<MTL4FXSpatialScaler>
-  id<MTLTexture> up_tex;
+  id<MTLTexture> up_tex, up_sr; // MetalFX's output, DXM-SR's output (both at the window's size)
   id<MTLFence> up_fence;
 };
 

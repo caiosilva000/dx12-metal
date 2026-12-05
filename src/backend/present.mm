@@ -634,17 +634,22 @@ static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
                                                                          : MTLFXSpatialScalerColorProcessingModePerceptual;
     sc = [sd newSpatialScalerWithDevice:d->mtl compiler:d->compiler];
     if (S->up_tex) d->remove(S->up_tex);
-    S->up_tex = nil;
+    if (S->up_sr) d->remove(S->up_sr);
+    S->up_tex = S->up_sr = nil;
     S->up_sc = sc;
     if (sc) {
       MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:ow height:oh mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
       td.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
       S->up_tex = [d->mtl newTextureWithDescriptor:td];
-      if (S->up_tex) { d->add(S->up_tex); d->commit_residency(); }
+      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      S->up_sr = [d->mtl newTextureWithDescriptor:td];
+      if (S->up_tex) d->add(S->up_tex);
+      if (S->up_sr) d->add(S->up_sr);
+      d->commit_residency();
       if (!S->up_fence) S->up_fence = [d->mtl newFence];
     }
-    BLOG("upscale: MetalFX spatial %lux%lu -> %lux%lu (format %lu): %s", (unsigned long)src.width, (unsigned long)src.height,
+    BLOG("upscale: MetalFX spatial + DXM-SR %lux%lu -> %lux%lu (format %lu): %s", (unsigned long)src.width, (unsigned long)src.height,
          (unsigned long)ow, (unsigned long)oh, (unsigned long)src.pixelFormat, sc && S->up_tex ? "ok" : "FAILED");
   }
   if (!sc || !S->up_tex) return false;
@@ -656,7 +661,7 @@ static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
   return true;
 }
 
-static id<MTLTexture> upscale_encode(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
+static id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
   id<MTL4FXSpatialScaler> sc = S->up_sc;
   // the game's rendering into src first (earlier work of this queue), then the scaler (it waits for the fence)
   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -669,7 +674,10 @@ static id<MTLTexture> upscale_encode(SwapChain *S, id<MTL4CommandBuffer> cb, id<
   sc.inputContentHeight = src.height;
   sc.fence = S->up_fence;
   [sc encodeToCommandBuffer:cb];
-  return S->up_tex;
+  // then our DXM-SR (detail and noise clean-up after MetalFX, as after the temporal upscale; D3D12MTL_MFX_SR=0 off)
+  const bool sr = S->up_sr && dxm_sr_encode(S->device, q, cb, S->up_tex, S->up_sr);
+  hud_note_upscale((uint32_t)src.width, (uint32_t)src.height, (uint32_t)S->up_tex.width, (uint32_t)S->up_tex.height, sr);
+  return sr ? S->up_sr : S->up_tex;
 }
 
 static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *generated) {
@@ -755,7 +763,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   id<MTLTexture> shown = src;
   if (upscale) {
     if (id<MTLResidencySet> rs = q->device->residency) [cb useResidencySet:rs];
-    shown = upscale_encode(S, cb, src);
+    shown = upscale_encode(S, q, cb, src);
   }
   MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
   pass.colorAttachments[0].texture = drawable.texture;

@@ -104,7 +104,7 @@ test: install $(TESTS)
 	@echo "== m1c_window in a window twice the back buffer (D3D12MTL_UPSCALE=1: MetalFX spatial upscale)"
 	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINE_MAC_RETINA=0 M1C_WINDOW_SCALE=2 D3D12MTL_UPSCALE=1 D3D12MTL_LOG=1 D3D12MTL_PRESENT_PROBE=1 MTL_DEBUG_LAYER=1 \
 	  $(RUNTIME)/bin/wine $(B)/tests/m1c_window.exe > $(B)/m1c_up.log 2>&1; r=$$?; grep -E "passed|FAIL|upscale:|probe" $(B)/m1c_up.log; \
-	  [ $$r = 0 ] && grep -q "upscale: MetalFX spatial 640x480 -> 1280x960 .*: ok" $(B)/m1c_up.log || exit 1
+	  [ $$r = 0 ] && grep -q "upscale: MetalFX spatial + DXM-SR 640x480 -> 1280x960 .*: ok" $(B)/m1c_up.log || exit 1
 
 clean:
 	rm -rf $(B)

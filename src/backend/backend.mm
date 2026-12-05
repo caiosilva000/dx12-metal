@@ -4208,6 +4208,46 @@ std::atomic<uint64_t> g_allocators_dropped{0};
 uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 32) * 1048576.0); }
 bool allocator_fit() { return live_value_impl("D3D12MTL_ALLOC_FIT", 1) != 0; }
 std::atomic<uint64_t> g_mem_lib_bytes{0}, g_mem_lib_evicted{0};
+bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out) {
+  if (live_value_impl("D3D12MTL_MFX_SR", 1.0) <= 0.0) return false;
+  DxmCnnState::Scratch *sc = nullptr;
+  id<MTL4ArgumentTable> args = nil;
+  DxmCnnState *cnn = dxm_cnn_for(d, q, out.pixelFormat, out.width, out.height, &sc, &args);
+  if (!cnn || !args) return false;
+  const float nn = (float)live_value_impl("D3D12MTL_MFX_NN", 1.0);
+  const bool v5 = nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
+  // parameters: a ring of slots in one shared buffer (presents in flight stay far below its size)
+  static std::mutex &lock = *new std::mutex;
+  static id<MTLBuffer> buf;
+  static uint32_t slot = 0;
+  uint64_t va;
+  {
+    std::lock_guard<std::mutex> g(lock);
+    if (!buf) {
+      buf = [d->mtl newBufferWithLength:64 * sizeof(DxmCnnParams) options:MTLResourceStorageModeShared];
+      if (!buf) return false;
+      d->add(buf);
+      d->commit_residency();
+    }
+    DxmCnnParams *pp = (DxmCnnParams *)buf.contents + slot;
+    pp->strength = nn;
+    pp->crisp = (float)live_value_impl("D3D12MTL_MFX_CRISP", 0.5);
+    pp->pad[0] = pp->pad[1] = 0;
+    va = buf.gpuAddress + slot * sizeof(DxmCnnParams);
+    slot = (slot + 1) % 64;
+  }
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+  [ce setComputePipelineState:v5 ? cnn->pso_v5 : cnn->pso_v4];
+  [args setTexture:in.gpuResourceID atIndex:0];
+  [args setTexture:out.gpuResourceID atIndex:1];
+  if (v5) [args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
+  [args setAddress:va atIndex:1];
+  [ce setArgumentTable:args];
+  [ce dispatchThreadgroups:MTLSizeMake((out.width + 15) / 16, (out.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [ce endEncoding];
+  return true;
+}
 uint64_t lib_cache_cap() { return (uint64_t)(live_value_impl("D3D12MTL_LIB_CACHE_MB", 32) * 1048576.0); }
 uint64_t views_made() { return g_views_made.load(); }
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};

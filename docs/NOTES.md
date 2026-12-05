@@ -3411,6 +3411,9 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   Elden Ring at 1168x755 with a real mode change hit a Wine assertion (`monitor_get_dpi`, sysparams.c) and froze.
   Elden Ring 1168x755 → 1728x1117: 36.8 fps vs ~32 native (it is not very resolution-bound). Frame generation presents
   at the back buffer's size (the two do not combine). Screenshots now save what is shown (the upscale when on).
+  Then `DXM-SR` (v5, `dxm_sr_encode` in backend.mm, the same live switches as after the temporal upscale) from the
+  spatial output into a second texture; the HUD's DXM-SR line shows it. Live A/B in Elden Ring (1168x755 → 1728x1117):
+  32.91 fps with it vs 32.88 without (no measurable cost), visibly crisper grass.
   Test: `m1c_window` with `M1C_WINDOW_SCALE=2 D3D12MTL_UPSCALE=1` (640x480 → 1280x960, probe pixel right).
 - `-dxm-fg` (`D3D12MTL_FG_FORCE=1`, live): when the game sends no FSR frame generation frame, `flow_frame`
   (framegen.mm) estimates motion from the presented frames: luma at 1/4, 1/8, 1/16 size, block matching (3x3 SAD,
