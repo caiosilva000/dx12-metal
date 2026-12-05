@@ -133,7 +133,8 @@ set -- ${args[@]+"${args[@]}"}
 # Defaults (2026-12-04, Expedition 33): the game's own GI (its Lumen) instead of SSGI, which lost the sunlight's
 # warm bounce and flashed at screen-space boundaries; on M1/M2 (emulated 64-bit atomics) Nanite off: with it,
 # Lumen's surface cache came out black (shadowed areas pitch black). Lumen + no Nanite: right picture, ~37 fps.
-case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*) : "${D3D12METAL_NANITE:=0}" ;; esac
+apple_old=0
+case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*) apple_old=1; : "${D3D12METAL_NANITE:=0}" ;; esac
 : "${D3D12METAL_LUMEN:=game}"
 appid=${SteamAppId:-${SteamGameId:-0}}
 data=$R/compatdata/$appid
@@ -329,6 +330,11 @@ case $verb in
                     # Expedition 33, greenhouse: 35.2 -> 36.3 fps (mean of 3 launches each), same picture
                     # (2026-12-02). -dxm-nanite-edge=N picks another value (1 = UE's own).
                     if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=256 r.Nanite.MaxPixelsPerEdge=${D3D12METAL_NANITE_EDGE:-2}"
+                        # Nanite's hardware raster path (HWRasterizeVS/PS, big triangles) draws wrong depth on M1/M2: in
+                        # E33's canyon a flat false surface above the ground shadowed it (VSM mask 0.048 vs 0.274 with the
+                        # compute rasteriser alone). Every cluster goes to the compute rasteriser instead.
+                        # -dxm-cvar:r.Nanite.MinPixelsPerEdgeHW=32 brings UE's default back.
+                        [ "${D3D12MTL_ATOMIC64_EMU:-0}" = 1 ] || [ "$apple_old" = 1 ] && kvs="$kvs r.Nanite.MinPixelsPerEdgeHW=100000"
                     else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
                 fi
                 kvs="$kvs ${D3D12METAL_UE_CVARS:-}"

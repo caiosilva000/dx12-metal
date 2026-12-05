@@ -669,6 +669,96 @@ int rewrite_cull(std::string &ir, std::string &) {
   return n;
 }
 
+// ---- Early returns in pixel shaders of PSOs that write no attachment ----
+// On Apple GPUs a lane that returned no longer feeds its quad's derivatives: implicit-LOD samples after a
+// divergent return pick coarse mips (in Nanite's VSM rasteriser UE's masked foliage then alpha-tests against
+// a 1x1 mip, every leaf card turns opaque and the whole scene falls in shadow). When the PSO writes no render
+// target, depth or stencil, a returning lane has no effect left but its UAV writes, so each conditional branch
+// to the `ret` block becomes discard(cond) and falls through: the lane stays a helper (Metal discards demote),
+// derivatives are right, and its later UAV writes are dropped. Only for shaders that take implicit derivatives
+// and have no loops but constant-count ones (a helper running a loop on data it was meant to skip could spin).
+int rewrite_ps_returns(std::string &ir, std::string &) {
+  size_t def = ir.find("\ndefine void @");
+  if (def == std::string::npos) return 0;
+  size_t end = ir.find("\n}\n", def);
+  if (end == std::string::npos) return 0;
+  std::string body = ir.substr(def, end - def);
+  static const char *const deriv[] = {"@dx.op.sample.", "@dx.op.sampleBias.", "@dx.op.sampleCmp.", "@dx.op.sampleCmpBias.",
+                                      "@dx.op.calculateLOD.", "@dx.op.unary.f32(i32 83,", "@dx.op.unary.f32(i32 84,",
+                                      "@dx.op.unary.f32(i32 85,", "@dx.op.unary.f32(i32 86,", "@dx.op.unary.f16(i32 8"};
+  bool any = false;
+  for (const char *p : deriv) any |= body.find(p) != std::string::npos;
+  if (!any) return 0;
+  std::vector<std::string> lines = split_lines(body);
+  // block numbers: "; <label>:N" (older DXC) or "N:" lines
+  auto label_of = [](const std::string &l) -> long {
+    if (!l.compare(0, 10, "; <label>:")) return strtol(l.c_str() + 10, nullptr, 10);
+    if (!l.empty() && isdigit((unsigned char)l[0])) {
+      char *e = nullptr;
+      long n = strtol(l.c_str(), &e, 10);
+      if (*e == ':') return n;
+    }
+    return -1;
+  };
+  // Loops are fine when the back edge counts to a constant: "%c = icmp eq i32 %i1, K" with "%i1 = add ... %i, 1".
+  std::map<std::string, std::string> defs; // "%N" -> its instruction
+  for (const std::string &l : lines)
+    if (l.size() > 4 && l[2] == '%') {
+      size_t eq = l.find(" = ");
+      if (eq != std::string::npos) defs[l.substr(2, eq - 2)] = l.substr(eq + 3);
+    }
+  auto counted = [&](const std::string &br) {
+    char c[64] = {}, v[64] = {};
+    long k;
+    if (sscanf(br.c_str(), "  br i1 %63[^,]", c) != 1 || !defs.count(c)) return false;
+    if (sscanf(defs[c].c_str(), "icmp eq i32 %63[^,], %ld", v, &k) != 2 || !defs.count(v)) return false;
+    const std::string &inc = defs[v];
+    return !inc.compare(0, 4, "add ") && inc.size() > 3 && !inc.compare(inc.size() - 3, 3, ", 1");
+  };
+  std::set<long> rets;
+  long cur = 0;
+  for (const std::string &l : lines) {
+    long n = label_of(l);
+    if (n >= 0) cur = n;
+    if (l == "  ret void") rets.insert(cur);
+    if (l.compare(0, 5, "  br ")) continue;
+    std::string br = l.substr(0, l.find(", !")); // without metadata
+    for (size_t at = 0; (at = br.find("label %", at)) != std::string::npos; at += 7)
+      if (strtol(br.c_str() + at + 7, nullptr, 10) <= cur && !counted(br)) return 0; // a loop of unknown length
+  }
+  int n = 0;
+  std::string out;
+  for (const std::string &l : lines) {
+    long a = -1, b = -1;
+    char cond[64] = {};
+    if (!l.compare(0, 8, "  br i1 ") && sscanf(l.c_str(), "  br i1 %63[^,], label %%%ld, label %%%ld", cond, &a, &b) == 3 &&
+        rets.count(a) != rets.count(b)) {
+      if (rets.count(b)) {
+        out += "  %rtd." + std::to_string(n) + " = xor i1 " + cond + ", true\n";
+        out += "  call void @dx.op.discard(i32 82, i1 %rtd." + std::to_string(n) + ")\n";
+        out += "  br label %" + std::to_string(a) + "\n";
+      } else {
+        out += std::string("  call void @dx.op.discard(i32 82, i1 ") + cond + ")\n";
+        out += "  br label %" + std::to_string(b) + "\n";
+      }
+      n++;
+      continue;
+    }
+    out += l + "\n";
+  }
+  if (!n) return 0;
+  out.pop_back();
+  std::string text = ir.substr(0, def) + out + ir.substr(end);
+  if (text.find("declare void @dx.op.discard(") == std::string::npos) {
+    size_t at = text.find("\nattributes ");
+    if (at == std::string::npos) at = text.find("\n!");
+    if (at == std::string::npos) return 0;
+    text.insert(at + 1, "declare void @dx.op.discard(i32, i1) #95\n\nattributes #95 = { nounwind }\n");
+  }
+  ir.swap(text);
+  return n;
+}
+
 bool dxil_uses_cull_distance(const void *code, size_t size) {
   static const char name[] = "sv_culldistance"; // the signature parts keep semantic names as text, in any case
   const char *b = (const char *)code;
@@ -723,6 +813,16 @@ bool cull_distance_fix() {
 
 bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
   return transform(code, size, out, replaced, err, rewrite_cull, "D3D12MTL_DUMP_CULL_IR");
+}
+
+// D3D12MTL_PS_RETURN_DISCARD=0 turns it off; it needs libdxcompiler.dylib.
+bool ps_return_fix() {
+  static const bool on = !(getenv("D3D12MTL_PS_RETURN_DISCARD") && *getenv("D3D12MTL_PS_RETURN_DISCARD") == '0') && dxc().library;
+  return on;
+}
+
+bool dxil_ps_returns_to_discards(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  return transform(code, size, out, replaced, err, rewrite_ps_returns, "D3D12MTL_DUMP_RET_IR");
 }
 
 bool logic_op_emulation() {

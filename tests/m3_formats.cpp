@@ -996,7 +996,9 @@ int main() {
                    *u2 = tex(DXGI_FORMAT_R32G32B32A32_UINT, 4, 4);
     ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 65536, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 65536, D3D12_RESOURCE_STATE_COPY_DEST);
-    D3D12_RESOURCE_DESC ud = u->GetDesc();
+    D3D12_RESOURCE_DESC ud = {}; // u's desc, written out (mingw's GetDesc returns it through a pointer)
+    ud.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; ud.Width = 4; ud.Height = 4; ud.DepthOrArraySize = 1; ud.MipLevels = 1;
+    ud.Format = DXGI_FORMAT_R32G32B32A32_UINT; ud.SampleDesc.Count = 1;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
     g.dev->GetCopyableFootprints(&ud, 0, 1, 0, &fp, nullptr, nullptr, nullptr);
     uint32_t *m = nullptr;

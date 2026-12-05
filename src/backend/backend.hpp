@@ -299,6 +299,8 @@ bool dxil_disassemble(const void *code, size_t size, std::string *out);
 bool cull_distance_fix();
 bool dxil_uses_cull_distance(const void *code, size_t size); // dxil_patch.cpp: SV_CullDistance -> SV_ClipDistance
 bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool ps_return_fix(); // dxil_patch.cpp: early returns -> discards in pixel shaders of PSOs that write no attachment
+bool dxil_ps_returns_to_discards(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte aligned (on unless D3D12MTL_TYPED_OFFSET=0)
 bool dxil_uses_typed_buffers(const void *code, size_t size);
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);

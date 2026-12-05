@@ -248,7 +248,10 @@ bool skipped(const Pipeline *p) {
     const char *e = strchr(q, '|');
     std::string tok(q, e ? (size_t)(e - q) : strlen(q));
     // "=NAME": the whole entry name; otherwise any name containing the token.
-    if (!tok.empty() && (tok[0] == '=' ? p->name == tok.substr(1) : p->name.find(tok) != std::string::npos)) return true;
+    // "#ID": one pipeline by its id (as the log's "PSO #ID" lines name it).
+    if (!tok.empty() && (tok[0] == '=' ? p->name == tok.substr(1)
+                         : tok[0] == '#' ? tok.substr(1) == std::to_string(p->id)
+                                         : p->name.find(tok) != std::string::npos)) return true;
     if (!e) break;
     q = e + 1;
   }

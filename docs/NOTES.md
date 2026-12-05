@@ -3216,3 +3216,24 @@ Engine.ini in the prefix disappears after E33 runs; the tool writes it again bef
 `-dxm-cvar:NAME=value` (any UE cvar into Engine.ini), `D3D12MTL_DUMP_MATCH` takes `|`-separated names, and regression tests of two UE
 patterns Nanite's shading binning uses: `m4_wavebin` (wave-op bin counting loop) and `m4_recordindex` (space3 root
 constants per ExecuteIndirect record); both pass.
+
+## 2026-12-05 — Expedition 33: dark VSM with Nanite = Nanite's hardware raster path; compute raster only on M1/M2
+- Symptom (canyon save, Nanite on): ground, grass and characters in shadow; VSM composite mask mean 0.048 vs 0.27
+  with Nanite's compute rasteriser alone (`r.Nanite.MinPixelsPerEdgeHW=100000`).
+- Page-table-aware compare of the physical page pool (bad vs good run): the bad pages hold a flat, smooth surface
+  at a constant world height above the ground (depth offset halves per clipmap level), drawn by
+  `HWRasterizeVS/PS` clusters, almost all of one GPU-scene instance (dropping its HW clusters alone: mask 0.265).
+- Ruled out, each with a DXIL probe in game: face culling / winding, WPO (that instance's raster bin has none),
+  the reversed-winding corner swap, the `[3 x i32]` dynamic corner index, instance rotation/translation decode
+  (GPU values read back equal the CPU's). The wrong vertex math in the HW path is still not found.
+- Also audited: the 64-bit UMax emulation pairs depth (high word, +4) with ids (low word, +0) correctly; every
+  encoder starts with a queue barrier on all earlier work; ExecuteIndirect stride/count handling: none involved.
+- Kept:
+  - Steam tool: with Nanite on M1/M2, `r.Nanite.MinPixelsPerEdgeHW=100000` (every cluster to the compute
+    rasteriser). Mask 0.275, the canyon lit again; 28.4 fps (Nanite, Lumen, VSM, DXM-SR, 1728x1117).
+    `-dxm-cvar:r.Nanite.MinPixelsPerEdgeHW=32` brings UE's default back.
+  - Pixel shaders of PSOs that write no attachment: early returns become discards (`D3D12MTL_PS_RETURN_DISCARD=0`
+    off), so implicit-LOD samples after a divergent return keep their quad's derivatives.
+  - `tests/m4_vsmraster`: UE's VSM HW raster in miniature (512x512 window, huge triangles, ExecuteIndirect with a
+    StartInstance, clip distance, alpha test, UMax into a page pool slice). Passes; it does not reproduce the bug.
+  - Skip lists accept `#ID` (one PSO by its id).

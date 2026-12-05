@@ -626,7 +626,7 @@ std::unordered_map<std::string, MemLib> &mem_lib_cache() {
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
-             const uint32_t *logic_ops = nullptr) {
+             const uint32_t *logic_ops = nullptr, bool writes_no_attachment = false) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
@@ -652,6 +652,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     for (int i = 0; i < D3DMTL_MAX_RTS; i++)
       if (logic_ops[i]) lop_tag += std::to_string(i) + ":" + std::to_string(logic_ops[i] & 0xff) + " ";
   if (!lop_tag.empty()) head += "lop 1 " + lop_tag + "|";
+  const bool ret_disc = writes_no_attachment && want == IRShaderStageFragment && ps_return_fix();
+  if (ret_disc) head += "retdisc 1|";
   const std::string key = cache_key(head, dxil, size);
   const std::string mem_key = std::to_string((uintptr_t)(__bridge void *)d->mtl) + ":" + key;
   {
@@ -739,6 +741,21 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     } else if (replaced) {
       dxil = c2c.data();
       size = c2c.size();
+    }
+  }
+  // Early returns as discards (attachment-less PSOs: implicit derivatives after a return), see dxil_patch.cpp.
+  std::vector<uint8_t> rd;
+  if (ret_disc) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_ps_returns_to_discards(dxil, size, &rd, &replaced, why)) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BERR("pixel shader returns as discards: %s", why.c_str());
+    } else if (replaced) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BLOG("pixel shader returns as discards: %d branches rewritten in a %zu-byte shader", replaced, size);
+      dxil = rd.data();
+      size = rd.size();
     }
   }
   // Logic ops: op(value, target) in the shader, the target read through framebuffer fetch.
@@ -1299,9 +1316,15 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   uint32_t logic_ops[D3DMTL_MAX_RTS] = {};
   bool any_lop = false;
-  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) any_lop |= (logic_ops[i] = a->blend[i].logic_op) != 0;
+  bool writes_rt = false;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+    any_lop |= (logic_ops[i] = a->blend[i].logic_op) != 0;
+    writes_rt |= a->rt_write_mask[i] != 0;
+  }
+  const d3dmtl_depth_stencil &ds = a->depth_stencil;
+  const bool writes_none = !writes_rt && !(ds.depth_enable && ds.depth_write) && !(ds.stencil_enable && ds.stencil_write_mask);
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
-                        nullptr, any_lop ? logic_ops : nullptr)) {
+                        nullptr, any_lop ? logic_ops : nullptr, writes_none)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
