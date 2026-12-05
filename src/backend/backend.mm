@@ -2291,7 +2291,6 @@ private:
       if (tsprof_) ts_mark(use_v5 ? "DXM-SR-v5" : "DXM-SR-v4");
       sum_->encoders++;
     }
-    note_hdr_scene_format(color.pixelFormat == MTLPixelFormatRGBA16Float);
     hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
                      cnn != nullptr && cnn_sc != nullptr);
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
@@ -3167,8 +3166,6 @@ bool has_stencil(MTLPixelFormat f) {
 // had already drawn into the texture. UE draws its colour-grading LUT once, so the LUT stayed
 // black and so did every frame.
 std::atomic<uint64_t> g_zero_flushes{0}, g_zero_wait_us{0}, g_submit_us{0}, g_submits{0};
-std::atomic<bool> g_hdr_scene_rgba16f{false};
-std::atomic<double> g_hdr_scene_ts{0.0};
 
 void zero_new_textures(Device *d, Queue *q) {
   std::lock_guard<std::mutex> g(d->zero_lock);
@@ -4068,16 +4065,6 @@ void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, ui
 
 void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
-}
-
-void note_hdr_scene_format(bool is_rgba16f) {
-  g_hdr_scene_rgba16f.store(is_rgba16f, std::memory_order_release);
-  g_hdr_scene_ts.store(CACurrentMediaTime(), std::memory_order_release);
-}
-
-bool hdr_scene_active() {
-  return g_hdr_scene_rgba16f.load(std::memory_order_acquire) &&
-         (CACurrentMediaTime() - g_hdr_scene_ts.load(std::memory_order_acquire)) < 1.5;
 }
 
 MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q, nullptr, true); }

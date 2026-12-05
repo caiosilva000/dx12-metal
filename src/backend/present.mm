@@ -271,8 +271,9 @@ bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src) {
   if (!S || !src) return false;
   const bool is_rgb10 = src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm;
   if (!is_rgb10) return false;
-  if (S->color_space == 12) return true;
-  return S->edr_capable && S->color_space == 0 && hdr_scene_active();
+  // Only the game's own SetColorSpace1(HDR10) counts: an RGBA16F scene colour also happens in SDR (E33 native AA),
+  // and decoding SDR as PQ burnt the picture out.
+  return S->color_space == 12;
 }
 
 static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
@@ -300,8 +301,7 @@ static void sync_swapchain_hdr10_mode(SwapChain *S, id<MTLTexture> src) {
     S->layer.pixelFormat = MTLPixelFormatRGBA16Float;
     apply_layer_colorspace(S->layer, 12u);
     S->hdr10_active = true;
-    BLOG("swap chain: switched 10-bit output to HDR10 PQ -> Extended Linear EDR (cs=%u, scene_hdr=%d)",
-         S->color_space, (int)hdr_scene_active());
+    BLOG("swap chain: switched 10-bit output to HDR10 PQ -> Extended Linear EDR (cs=%u)", S->color_space);
   } else {
     const MTLPixelFormat fmt = S->color_space == 1 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGR10A2Unorm;
     id<MTLRenderPipelineState> pso = present_pso(S->device, fmt, false, error);
