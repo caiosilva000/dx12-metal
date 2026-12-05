@@ -201,7 +201,6 @@ Flags (after `%command%` in Steam Launch Options):
 - Memory budget (QueryVideoMemoryInfo): Metal's recommended working set, no RAM cap (the user's choice;
   `D3D12MTL_RAM_PERCENT=n` brings one back). A budget below CurrentUsage makes Unreal's residency manager
   wait for the GPU at every submit (E33 25 → 36 fps).
-- SDR presents re-encode the picture so the screen shows `pow(v, 2.2)` as on a PC monitor (`present_g22_fs`; macOS's sRGB curve lifted the shadows: hazy, foggy games); `-dxm-env:D3D12MTL_SDR_GAMMA=srgb` = as written.
 - HDR: DXGI output reports HDR10 when the screen has EDR headroom; `SetColorSpace1` sets the
   CAMetalLayer colour space + EDR. Sound is already CoreAudio (`winecoreaudio.drv`).
 - Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).

@@ -64,14 +64,6 @@ NSString *const kPresentSource = @
 "fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
 "  return src.read(uint2(in.pos.xy));\n"
 "}\n"
-// SDR games are made on PC screens that decode with a 2.2 power curve; macOS shows an sRGB layer with the sRGB
-// piecewise curve, whose toe lifts the shadows (a hazy, foggy look). Re-encode so the screen shows pow(v, 2.2).
-"fragment float4 present_g22_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
-"  float4 s = src.read(uint2(in.pos.xy));\n"
-"  float3 l = pow(saturate(s.rgb), 2.2f);\n"
-"  s.rgb = select(1.055f * pow(l, 1.0f / 2.4f) - 0.055f, 12.92f * l, l <= 0.0031308f);\n"
-"  return s;\n"
-"}\n"
 "fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
 "  float4 s = src.read(uint2(in.pos.xy));\n"
 "  float3 pq = clamp(s.rgb, 0.0f, 1.0f);\n"
@@ -225,10 +217,7 @@ id<MTLRenderPipelineState> present_pso(Device *d, MTLPixelFormat fmt, bool pq_ed
   MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new];
   vf.library = lib; vf.name = @"present_vs";
   MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
-  // D3D12MTL_SDR_GAMMA=srgb: show SDR as written (sRGB curve); default 2.2 (unorm layers only, not scRGB/HDR).
-  static const bool g22 = [] { const char *e = getenv("D3D12MTL_SDR_GAMMA"); return !e || strcmp(e, "srgb") != 0; }();
-  ff.library = lib;
-  ff.name = pq_edr ? @"present_pq_edr_fs" : g22 && fmt != MTLPixelFormatRGBA16Float ? @"present_g22_fs" : @"present_fs";
+  ff.library = lib; ff.name = pq_edr ? @"present_pq_edr_fs" : @"present_fs";
   MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
   rpd.vertexFunctionDescriptor = vf;
   rpd.fragmentFunctionDescriptor = ff;
