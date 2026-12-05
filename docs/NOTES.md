@@ -3297,3 +3297,9 @@ constants per ExecuteIndirect record); both pass.
 - With every cluster in Nanite's compute rasteriser, E33's canyon is lit (VSM mask 0.39-0.41) and Lumen's shadowed
   areas are not black. Same save, same settings (native 1728x1117): 7.4 fps with Nanite, 7.4 without.
 - The Steam tool no longer turns Nanite off on M1/M2; `-dxm-no-nanite` does.
+
+## 2026-12-05: bigger streaming pools on 16 GB Macs
+- The user saw far textures blurry in Expedition 33 until walked up to. The Steam tool had cut the pools for
+  16 GB Macs: texture pool 1500 MB, virtual texture pools halved, Nanite streaming pool 256 MB. Now: texture pool
+  2500 MB, virtual texture pools and Nanite's pool at the game's own sizes (VSM pages stay 2048); the old keys are
+  removed from Engine.ini.
