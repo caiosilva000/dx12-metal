@@ -141,6 +141,7 @@ struct Queue {
   // Command buffers committed and finished (feedback) on this queue: how much work the GPU has queued.
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
   std::atomic<bool> waited_since_commit{false};
+  std::vector<d3dmtl_write_immediate> wi_carry; // markers of earlier submits not written yet (under lock)
   // D3D12MTL_PASS_PROFILE (live): GPU timestamps after every encoder, with what the encoder ran.
   id<MTL4CounterHeap> ts_heap;
   std::vector<std::string> ts_labels;

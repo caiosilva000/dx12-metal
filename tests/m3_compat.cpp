@@ -278,6 +278,29 @@ int main() {
       CHECK(m[5] == 0xa1u && m[6] == 0xb2u && m[7] == 0xb3u && m[32] == 0x100 && m[47] == 0x10f,
             "WriteBufferImmediate around a copy: %x %x %x, copy %x %x", m[5], m[6], m[7], m[32], m[47]);
       marks->Unmap(0, nullptr);
+      // Crash-report markers (MARKER_IN/OUT) in a list with nothing else wait for a later compute encoder,
+      // here in the next submit (a copy): both writes land, in order (the same address: the later wins).
+      HR(alloc->Reset());
+      HR(list->Reset(alloc, nullptr));
+      const D3D12_WRITEBUFFERIMMEDIATE_MODE in[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN};
+      D3D12_WRITEBUFFERIMMEDIATE_PARAMETER c1[2] = {{va + 32, 0xc1u}, {va + 36, 0xc2u}};
+      l2->WriteBufferImmediate(2, c1, in);
+      HR(list->Close());
+      queue->ExecuteCommandLists(1, lists);
+      HR(alloc->Reset()); // the GPU may still use it: only after the fence below in real code; here nothing was encoded
+      HR(list->Reset(alloc, nullptr));
+      const D3D12_WRITEBUFFERIMMEDIATE_MODE out[1] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+      D3D12_WRITEBUFFERIMMEDIATE_PARAMETER c2[1] = {{va + 36, 0xc3u}};
+      l2->WriteBufferImmediate(1, c2, out);
+      list->CopyBufferRegion(marks, 192, src, 0, 16);
+      HR(list->Close());
+      queue->ExecuteCommandLists(1, lists);
+      HR(queue->Signal(fence, 4));
+      HR(fence->SetEventOnCompletion(4, nullptr));
+      HR(marks->Map(0, nullptr, (void **)&m));
+      CHECK(m[8] == 0xc1u && m[9] == 0xc3u && m[48] == 0x100,
+            "markers carried to the next submit: %x %x (want c1 c3), copy %x", m[8], m[9], m[48]);
+      marks->Unmap(0, nullptr);
       src->Release();
     }
     l2->Release();

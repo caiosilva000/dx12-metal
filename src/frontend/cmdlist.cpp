@@ -539,7 +539,7 @@ void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_P
 // Markers (Cyberpunk 2077 writes them for its crash reports). The modes (before/after other work)
 // do not matter: the write runs in its own encoder, ordered after all earlier work.
 void STDMETHODCALLTYPE CommandList::WriteBufferImmediate(UINT n, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *params,
-                                                         const D3D12_WRITEBUFFERIMMEDIATE_MODE *) {
+                                                         const D3D12_WRITEBUFFERIMMEDIATE_MODE *modes) {
   if (!n || !params) return;
   static const bool log_ei = getenv_any("D3D12MTL_LOG_EI") != nullptr;
   static std::atomic<int> wi_logged{0};
@@ -549,7 +549,7 @@ void STDMETHODCALLTYPE CommandList::WriteBufferImmediate(UINT n, const D3D12_WRI
   auto *c = emit<d3dmtl_cmd_write_immediate>(D3DMTL_CMD_WRITE_IMMEDIATE, sizeof(d3dmtl_write_immediate) * n);
   c->count = n;
   auto *w = reinterpret_cast<d3dmtl_write_immediate *>(c + 1);
-  for (UINT i = 0; i < n; i++) w[i] = {params[i].Dest, params[i].Value, 0};
+  for (UINT i = 0; i < n; i++) w[i] = {params[i].Dest, params[i].Value, modes ? (uint32_t)modes[i] : 0u};
 }
 
 void STDMETHODCALLTYPE CommandList::BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) {

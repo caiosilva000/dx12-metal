@@ -3348,3 +3348,13 @@ input, and raw events carried time 0. They now use `clock_gettime_nsec_np(CLOCK_
   Tests: `m4_clears` 8-9 (with depth bound; target as the second attachment).
 - Seen in 3 of 7 Cyberpunk starts today, also before these changes: a `MTL4CommandQueueErrorTimeout` on submit 1 (0
   draws), a GPU wait for an event signalled late from the CPU at startup; the game goes on normally.
+
+## 2026-12-06: WriteBufferImmediate markers carried across submits (Cyberpunk +2.2 %)
+- The pass profile (now also printed per real frame with ANR frame generation, `framegen.mm`) showed ~21 compute
+  encoders a frame (1.4 ms of GPU) that only wrote Cyberpunk's crash-breadcrumb markers at the end of a submit.
+- Markers (`D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN/OUT`, now passed to the back end in `d3dmtl_write_immediate.mode`)
+  left pending at a submit's end are kept on the queue (`Queue::wi_carry`) and written by the next submit's first
+  compute encoder (or at its end). Default-mode writes still flush as before, and so does everything once one is
+  pending. Markers only order themselves; D3D12 guarantees nothing more across submits for them. Live
+  `D3D12MTL_MARKER_CARRY` (default 1; 0 = before). A/B in one session: 33.17 vs 32.46 fps rendered, 0 new GPU errors.
+  Test: `m3_compat` (markers of a lone submit written with the next one).

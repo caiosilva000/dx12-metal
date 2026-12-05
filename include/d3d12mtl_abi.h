@@ -718,7 +718,7 @@ struct d3dmtl_cmd_peek {
 /* WriteBufferImmediate: 32-bit values written to GPU virtual addresses, in order. */
 struct d3dmtl_write_immediate {
   uint64_t va;
-  uint32_t value, pad;
+  uint32_t value, mode;            /* D3D12_WRITEBUFFERIMMEDIATE_MODE: 0 default, 1 marker in, 2 marker out */
 };
 struct d3dmtl_cmd_write_immediate {
   struct d3dmtl_cmd_header h;

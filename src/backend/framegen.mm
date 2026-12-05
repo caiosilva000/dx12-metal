@@ -1007,6 +1007,10 @@ static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
   BLOG("gpu idle (game queue): %.1f ms over %.1f s in %llu gaps (%.1f ms per real frame); %.1f ms of it waiting for work the CPU "
        "committed late",
        gu / 1000.0, t - S->fps_t0, (unsigned long long)gn, gu / 1000.0 / real_frames, gc / 1000.0);
+  { // the per-pass and per-site reports (D3D12MTL_PASS_PROFILE / D3D12MTL_PROFILE) per real frame, as without FG
+    std::string pp = pass_profile_report(real_frames);
+    if (!pp.empty()) BLOG("%s", pp.c_str());
+  }
   S->fps_t0 = t;
   S->fps_n = 0;
 }

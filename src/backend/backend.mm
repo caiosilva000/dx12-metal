@@ -288,6 +288,7 @@ public:
   Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
       : sum_(sum ? sum : &own_sum_), queue_(q), cb_(cb), up_(up) {
     if (tsprof_) ts_mark("start");
+    wi_pending_.swap(q->wi_carry); // markers of earlier submits come first
   }
   // Pass profile: a timestamp after each encoder (cb level), labelled with what ran in it; the
   // indices go to the next commit on this thread (pass_profile_take).
@@ -452,8 +453,13 @@ public:
     const bool keep = keep_compute && list_merge() &&
                       (kind_ == Kind::Compute || (kind_ == Kind::Render && render_list_merge() && !pass_uav_ && (gfx_.rts.num_rts || gfx_.rts.dsv.texture)));
     if (profile_on() && kind_ == Kind::Render && keep_compute) (keep ? g_render_kept : g_render_not_kept_uav)++;
-    // Markers still pending: written now unless a render pass goes on into the next list.
-    if (!wi_pending_.empty() && (!keep || kind_ != Kind::Render)) {
+    // Markers still pending: written now unless a render pass goes on into the next list. Crash-report markers
+    // only (MARKER_IN/OUT; Cyberpunk 2077: ~21 lists a frame end with some) wait for the next compute encoder,
+    // in this submit or a later one on the queue (wi_carry), instead of an encoder that waits for all earlier
+    // work to write them (1.4 ms of GPU a frame). D3D12MTL_MARKER_CARRY=0 (live): written at every list end.
+    bool markers_only = wi_pending_.size() < 4096 && live_value("D3D12MTL_MARKER_CARRY", 1) != 0;
+    for (size_t i = 0; i < wi_pending_.size() && markers_only; i++) markers_only = wi_pending_[i].mode != 0;
+    if (!wi_pending_.empty() && !markers_only && (!keep || kind_ != Kind::Render)) {
       if (kind_ == Kind::Render) end_encoder();
       compute();
       flush_write_immediate();
@@ -2168,6 +2174,9 @@ private:
   // Pending WriteBufferImmediate values, written by one thread of write_immediate in the open
   // compute encoder (ordered after its queue barrier; markers need no more).
   std::vector<d3dmtl_write_immediate> wi_pending_;
+public:
+  std::vector<d3dmtl_write_immediate> take_markers() { std::vector<d3dmtl_write_immediate> v; v.swap(wi_pending_); return v; }
+private:
   void flush_write_immediate() {
     if (wi_pending_.empty() || kind_ != Kind::Compute) return;
     const uint32_t n = (uint32_t)wi_pending_.size();
@@ -3650,6 +3659,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     for (uint32_t i = 0; i < a->count; i++)
       r.stream(reinterpret_cast<const uint8_t *>((uintptr_t)streams[i].data), streams[i].size, i + 1 < a->count);
     cb = r.command_buffer(); // the last chunk
+    q->wi_carry = r.take_markers(); // crash-report markers left for the next submit's first compute encoder
     g_replay_us += (uint64_t)((CACurrentMediaTime() - tr) * 1e6);
   } // Uploader returns its chunks tagged with this submit's timeline value
   double tc = CACurrentMediaTime();
