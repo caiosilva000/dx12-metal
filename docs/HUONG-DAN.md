@@ -23,7 +23,7 @@ git clone https://github.com/suservu123/tessera-macos.git ~/tessera-macos && cd 
 tools/fetch_deps.sh                 # tải mã nguồn DirectX-Headers và DXC
 # build DXC một lần (khoảng 4 phút): xem bước 2 mục "Building" trong README
 make -f x64.mk install              # build Tessera-macos, cài vào bản sao runtime của Protium
-tools/install.sh                    # cài 1 lần bấm: runtime, công cụ Steam, bật Steam Play, chặn Steam tự cập nhật
+tools/install.sh                    # cài 1 lần bấm: runtime, công cụ Steam, bật Steam Play (qua NotProton: bấm Install trong cửa sổ của nó, không cần CrossOver), chặn Steam tự cập nhật
 ```
 
 Hoặc bấm đúp **`Install Tessera.command`** trong Finder. Sau bước này game không cần `Protium.app` nữa.

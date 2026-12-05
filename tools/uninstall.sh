@@ -90,4 +90,5 @@ if [ "$all" = 1 ]; then
 else
     echo "Kept: $R/runtime-d3d12mtl and $R/compatdata (game saves). --all deletes them."
 fi
+[ -d /Applications/NotProton.app ] && echo "NotProton stays: its own window takes its Steam hook out (and its app can then go to the Trash)."
 say "done. Start Steam again."

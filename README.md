@@ -279,9 +279,12 @@ the development Mac, where the existing game prefixes live):
 | `python` | an arm64 Python for the launcher |
 | `compatdata/<appid>` | each game's Wine prefix (saves, settings) |
 
-It also installs the compatibility tools into Steam, turns Steam Play on (left as it is when a Steam hook already runs
-Mac compatibility tools; otherwise Steam's platform switch `@sSteamCmdForcePlatformType linux`, with installed Windows
-games and the default mapped to `tessera-macos`), and blocks Steam client updates in `steam.cfg` (an update would drop
+It also installs the compatibility tools into Steam, turns Steam Play on through
+[NotProton](https://github.com/NotProtonNot/NotProton)'s Steam hook (GPL-3; downloaded into `/Applications` when missing,
+you click its Install button once: no CrossOver needed, it only gates NotProton's own CrossOver tool on a CrossOver
+licence), and pick `Tessera-macos` per game or as the default in Steam's Compatibility settings. With
+`--no-notproton` (or no hook after 10 minutes) it falls back to Steam's platform switch `@sSteamCmdForcePlatformType linux`,
+with installed Windows games and the default mapped to `tessera-macos`, and blocks Steam client updates in `steam.cfg` (an update would drop
 the switch; `tools/install.sh --allow-steam-updates` lets Steam update again).
 
 ### Uninstall
@@ -457,6 +460,7 @@ Tessera-macos stands on the shoulders of extraordinary open-source and platform 
 - **[Apple Metal 4, MetalFX & Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)** — *Apple Inc.*: Explicit Metal 4 command queues/argument tables/residency sets, `MTL4FXTemporalScaler`, DXIL → Metal IR conversion with GS→Mesh emulation, and Apple's [TBDR](https://developer.apple.com/documentation/metal/tailor-your-apps-for-apple-gpus-and-tile-based-deferred-rendering) & EDR engineering guides.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** & **[DirectX-Headers](https://github.com/microsoft/DirectX-Headers)** — *Microsoft*: DXIL disassembly/assembly for Apple7 shader patching, `dxilconv` (`SM5 DXBC → DXIL`), and D3D12/DXGI C++ headers.
 - **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** & **FSR 4 Research** — *AMD GPUOpen*: Public FidelityFX Upscaler & Frame Generation ABI implemented in `src/ffx_metalfx`, and temporal jitter cadence principles (`jitter.x` 2-frame residual scheduling).
+- **[NotProton](https://github.com/NotProtonNot/NotProton)** — *`NotProtonNot`*: Steam Play in Mac Steam through a Steam hook (GPL-3); `tools/install.sh` installs its app and runs Tessera as one of its compatibility tools.
 - **[MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine)** — *the MetalSharp project*: Wine 11.22 + FEX for macOS arm64 (AGPL-3.0); `tools/make_runtime_metalsharp.sh` builds an optional Tessera runtime from their v12.0 release, unmodified except a rebuilt `winemac.so` (`patches/wine-winemac-macdrv-functions-metalsharp-12.0.patch`, layout from Protium's winemac).
 - **[Recall](https://github.com/AsherJN/recall)** — *`AsherJN`*: Overwatch on Apple Silicon; its Wine mouselook patch (Apache-2.0, frozen pointer + raw `GCMouse` input) is ported in `patches/wine-winemac-mouselook-protium-0.6.1.patch`.
 - **[fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)** — *`UzenUPoZiTiV4ik`*: Pioneering macOS Metal upscaling & ANR neural frame-generation runtime research that informed our external ANR V2 graph integration.

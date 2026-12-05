@@ -9,24 +9,26 @@
 #        steamplay         Protium's Steam Play launcher (third_party/protium-steamplay, GPL-3)
 #        python            an arm64 Python for the launcher (from the package or Protium.app; else Apple's)
 #   2. installs the Steam compatibility tools (tools/install_steam_tool.sh);
-#   3. turns Steam Play on: kept as it is when a Steam hook already runs Mac compatibility tools (NotProton);
-#      otherwise Steam's platform switch (@sSteamCmdForcePlatformType linux, as Protium does), installed
+#   3. turns Steam Play on through NotProton's Steam hook (github.com/NotProtonNot/NotProton, GPL-3; downloaded into
+#      /Applications when missing, you click its Install button: no CrossOver needed, its CrossOver tool is optional);
+#      with --no-notproton, or when its hook is not installed within 10 minutes, Steam's platform switch (@sSteamCmdForcePlatformType linux, as Protium does), installed
 #      Windows-only games and the default for others -> tessera-macos (Protium's own "setup" cannot read the
 #      split app cache of Steam since 2026, appcache/appinfo/appinfo_XX.vdf);
 #   4. blocks Steam client updates (steam.cfg), which would drop the switch and could break the hook;
 #   5. stops Protium's own update checks.
 # tools/uninstall.sh undoes it.
-# Options: --runtime <dir|.tar.*>  --root <dir>  --allow-steam-updates  --dry-run
+# Options: --runtime <dir|.tar.*>  --root <dir>  --allow-steam-updates  --no-notproton  --dry-run
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 # TESSERA_STEAM_ROOT (a copy of a Steam folder) and TESSERA_NO_HOOK=1 are for trying the switch path safely
 S=${TESSERA_STEAM_ROOT:-$HOME/Library/Application Support/Steam}
-R=${D3D12METAL_ROOT:-}; runtime_src=""; allow_updates=0; dry=0
+R=${D3D12METAL_ROOT:-}; runtime_src=""; allow_updates=0; dry=0; notproton=1
 while [ $# -gt 0 ]; do
     case $1 in
         --runtime) runtime_src=$2; shift ;;
         --root) R=$2; shift ;;
         --allow-steam-updates) allow_updates=1 ;;
+        --no-notproton) notproton=0 ;;
         --dry-run) dry=1 ;;
         *) echo "unknown option $1"; exit 2 ;;
     esac
@@ -76,8 +78,26 @@ if ! "$PY" -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; the
 fi
 
 # 2 + 3. tools and Steam Play
+hook() { /usr/libexec/PlistBuddy -c "Print :LSEnvironment:DYLD_INSERT_LIBRARIES" /Applications/Steam.app/Contents/Info.plist 2>/dev/null | grep -q .; }
+if [ "$notproton" = 1 ] && [ -z "${TESSERA_NO_HOOK:-}" ] && [ "$dry" = 0 ] && ! hook; then
+    say "Steam Play through NotProton (github.com/NotProtonNot/NotProton)"
+    if [ ! -d /Applications/NotProton.app ]; then
+        tmp=$(mktemp -d)
+        curl -fsL -o "$tmp/NotProton.zip" https://github.com/NotProtonNot/NotProton/releases/latest/download/NotProton.zip &&
+            ditto -x -k "$tmp/NotProton.zip" /Applications/ || echo "NotProton download failed"
+        # not notarized (spctl rejects it): curl sets no quarantine flag, so macOS opens it without a Gatekeeper prompt
+        rm -rf "${tmp:?}"
+    fi
+    if [ -d /Applications/NotProton.app ]; then
+        open -a /Applications/NotProton.app
+        osascript -e 'display alert "Tessera-macos" message "In NotProton, click Install (into Steam). Without CrossOver that is all it needs; if it asks about an unactivated CrossOver, choose Continue Anyway. This installer goes on by itself once it is done."' >/dev/null 2>&1 &
+        echo "waiting for NotProton's Steam hook (up to 10 minutes)..."
+        for _ in $(seq 120); do hook && break; sleep 5; done
+        hook || echo "no NotProton hook: using Steam's platform switch instead"
+    fi
+fi
 steamplay() { STEAM_ROOT="$S" STEAMPLAY_TOOLS_DIR="$S/compatibilitytools.d" "$PY" "$R/steamplay/steamplay" "$@"; }
-if [ -z "${TESSERA_NO_HOOK:-}" ] && /usr/libexec/PlistBuddy -c "Print :LSEnvironment:DYLD_INSERT_LIBRARIES" /Applications/Steam.app/Contents/Info.plist 2>/dev/null | grep -q .; then
+if [ -z "${TESSERA_NO_HOOK:-}" ] && hook; then
     say "Steam already runs Mac compatibility tools (a Steam hook): Steam Play is left as it is"
     run env D3D12METAL_ROOT="$R" TESSERA_TO_OSLIST=macos "$repo/tools/install_steam_tool.sh"
 else
@@ -131,4 +151,5 @@ else
         grep -qx "$kv" "$cfg" 2>/dev/null || { [ "$dry" = 1 ] && echo "would add $kv" || { echo "$kv" >> "$cfg"; echo "$kv" >> "$R/.tessera-steamcfg"; }; }
     done
 fi
-say "done. Start Steam; a game's Properties -> Compatibility offers \"Tessera-macos\" (the default for Windows games)."
+if [ -f "$R/.tessera-switch" ]; then say "done. Start Steam; Windows games run with \"Tessera-macos\" (Properties -> Compatibility)."
+else say "done. Start Steam; pick \"Tessera-macos\" in a game's Properties -> Compatibility (or as the default in Settings -> Compatibility)."; fi
