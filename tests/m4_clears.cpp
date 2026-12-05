@@ -6,6 +6,9 @@
 //     red clear; ClearDepthStencilView 1: the draw passes.
 //  4. Two clears of the same target before a draw: the second wins.
 //  5. A clear with a rect changes only the rect.
+//  6. A clear whose rect covers the whole target (deferred like a rect-less clear), then a draw.
+//  7. Clears of three targets (two of one size, one smaller) flushed by a copy: each keeps its own
+//     colour (the two of one size share one pass).
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -156,6 +159,74 @@ int main() {
   read(4, 8, out);
   CHECK(in[2] == 255 && in[0] == 0 && out[0] == 255 && out[2] == 0,
         "clear with a rect: inside %u,%u,%u (want blue), outside %u,%u,%u (want red)", in[0], in[1], in[2], out[0], out[1], out[2]);
+
+  // 6.
+  g.begin();
+  D3D12_RECT whole = {0, 0, (LONG)W + 8, (LONG)H + 8};
+  g.list->ClearRenderTargetView(rtv, blue, 1, &whole);
+  draw_left(pso, false);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  read(28, 8, r);
+  CHECK(l[1] == 255 && l[2] == 0 && r[2] == 255 && r[0] == 0,
+        "whole-rect clear then a draw: left %u,%u,%u right %u,%u,%u (want green, blue)", l[0], l[1], l[2], r[0], r[1], r[2]);
+
+  // 7.
+  {
+    D3D12_RESOURCE_DESC sd = td;
+    sd.Width = W / 2;
+    ID3D12Resource *rt2 = nullptr, *rt3 = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&rt2));
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&rt3));
+    D3D12_DESCRIPTOR_HEAP_DESC rh3 = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+    ID3D12DescriptorHeap *h3 = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&rh3, __uuidof(ID3D12DescriptorHeap), (void **)&h3));
+    const UINT inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    D3D12_CPU_DESCRIPTOR_HANDLE v[3] = {cpu_start(h3), cpu_start(h3), cpu_start(h3)};
+    v[1].ptr += inc;
+    v[2].ptr += 2 * inc;
+    ID3D12Resource *res[3] = {rt, rt2, rt3};
+    const float *col[3] = {red, blue, green_tint};
+    ID3D12Resource *rb[3];
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT f[3];
+    for (int i = 0; i < 3; i++) {
+      g.dev->CreateRenderTargetView(res[i], nullptr, v[i]);
+      D3D12_RESOURCE_DESC d = res[i]->GetDesc();
+      UINT64 sz = 0;
+      g.dev->GetCopyableFootprints(&d, 0, 1, 0, &f[i], nullptr, nullptr, &sz);
+      rb[i] = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, sz, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    g.begin();
+    for (int i = 0; i < 3; i++) g.list->ClearRenderTargetView(v[i], col[i], 0, nullptr);
+    for (int i = 0; i < 3; i++) {
+      D3D12_RESOURCE_BARRIER b = transition(res[i], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      g.list->ResourceBarrier(1, &b);
+      D3D12_TEXTURE_COPY_LOCATION dst = {rb[i], D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+      dst.PlacedFootprint = f[i];
+      D3D12_TEXTURE_COPY_LOCATION src = {res[i], D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+      g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      b = transition(res[i], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      g.list->ResourceBarrier(1, &b);
+    }
+    g.submit_and_wait();
+    for (int i = 0; i < 3; i++) {
+      uint8_t *m = nullptr, px[4];
+      HR(rb[i]->Map(0, nullptr, (void **)&m));
+      const UINT x = (UINT)res[i]->GetDesc().Width - 1;
+      memcpy(px, m + f[i].Offset + (H - 1) * f[i].Footprint.RowPitch + x * 4, 4);
+      rb[i]->Unmap(0, nullptr);
+      CHECK(px[0] == (uint8_t)(col[i][0] * 255) && px[1] == (uint8_t)(col[i][1] * 255) && px[2] == (uint8_t)(col[i][2] * 255),
+            "three clears flushed by copies: target %d corner %u,%u,%u (want %g,%g,%g)", i, px[0], px[1], px[2], col[i][0] * 255,
+            col[i][1] * 255, col[i][2] * 255);
+      rb[i]->Release();
+    }
+    h3->Release();
+    rt3->Release();
+    rt2->Release();
+  }
 
   readback->Release();
   rheap->Release();

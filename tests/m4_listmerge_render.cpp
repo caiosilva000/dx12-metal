@@ -2,6 +2,7 @@
 // four lists draw into the same render target with different viewports, scissors and pipelines and
 // no barriers between them (only the first clears, only the last copies). The middle third is drawn
 // green by list 1 and white by list 3, so the order across lists shows; list 2 blends additively.
+// Lists 1-3 start with a WriteBufferImmediate marker (Cyberpunk 2077), which must not stop the pass going on.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -53,6 +54,13 @@ int main() {
   g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
 
+  D3D12_HEAP_PROPERTIES rbp = {D3D12_HEAP_TYPE_READBACK};
+  D3D12_RESOURCE_DESC md = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, 256, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
+  ID3D12Resource *marks = nullptr;
+  HR(g.dev->CreateCommittedResource(&rbp, D3D12_HEAP_FLAG_NONE, &md, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&marks));
+
   const int LISTS = 5;
   ID3D12CommandAllocator *allocs[LISTS];
   ID3D12GraphicsCommandList *lists[LISTS];
@@ -65,6 +73,13 @@ int main() {
     ID3D12GraphicsCommandList *c = lists[l];
     if (l < 4) {
       const Draw &d = draws[l];
+      if (l > 0) {
+        ID3D12GraphicsCommandList2 *c2 = nullptr;
+        HR(c->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&c2));
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER wp = {marks->GetGPUVirtualAddress() + 4 * l, 0xc0de0000u + l};
+        c2->WriteBufferImmediate(1, &wp, nullptr);
+        c2->Release();
+      }
       c->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
       if (l == 0) {
         const float black[4] = {0, 0, 0, 1};
@@ -107,6 +122,12 @@ int main() {
   }
   CHECK(bad == 0, "4 lists drawing into one target without barriers: red | white (list 3 over list 1's green) | blue "
         "(%u of %u pixels wrong in 5 runs)", bad, 5 * W * H);
+  uint32_t *mk = nullptr;
+  HR(marks->Map(0, nullptr, (void **)&mk));
+  CHECK(mk[1] == 0xc0de0001u && mk[2] == 0xc0de0002u && mk[3] == 0xc0de0003u, "markers of lists 1-3: %08x %08x %08x", mk[1],
+        mk[2], mk[3]);
+  marks->Unmap(0, nullptr);
+  marks->Release();
   for (int l = 0; l < LISTS; l++) { lists[l]->Release(); allocs[l]->Release(); }
   rb->Release(); rtvs->Release(); rt->Release(); add->Release(); opaque->Release(); root->Release();
   g.release();

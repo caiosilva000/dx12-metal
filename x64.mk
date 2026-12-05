@@ -83,9 +83,9 @@ install: $(DLL) $(DXGI) $(SO) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
 	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
-	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"; \
-	  if [ -f build/dxc/lib/libdxilconv.dylib ]; then cp build/dxc/lib/libdxilconv.dylib $$lib/aarch64-unix/ && echo "installed libdxilconv.dylib (DXBC -> DXIL)"; fi; \
-	  if [ -f build/dxc/lib/libdxcompiler.dylib ]; then cp build/dxc/lib/libdxcompiler.dylib $$lib/aarch64-unix/ && echo "installed libdxcompiler.dylib (64-bit atomic emulation)"; fi; \
+	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && rm -f $$lib/aarch64-unix/d3d12.so && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"; \
+	  if [ -f build/dxc/lib/libdxilconv.dylib ]; then rm -f $$lib/aarch64-unix/libdxilconv.dylib && cp build/dxc/lib/libdxilconv.dylib $$lib/aarch64-unix/ && echo "installed libdxilconv.dylib (DXBC -> DXIL)"; fi; \
+	  if [ -f build/dxc/lib/libdxcompiler.dylib ]; then rm -f $$lib/aarch64-unix/libdxcompiler.dylib && cp build/dxc/lib/libdxcompiler.dylib $$lib/aarch64-unix/ && echo "installed libdxcompiler.dylib (64-bit atomic emulation)"; fi; \
 	  mkdir -p $$lib/ffx_metalfx && cp $(FFX_MFX) $$lib/ffx_metalfx/ && echo "installed the MetalFX FFX upscaler DLL (D3D12METAL_METALFX=1)"; \
 	  mkdir -p $$lib/xess_metalfx && cp $(XESS_MFX) $$lib/xess_metalfx/ && echo "installed the MetalFX XeSS DLL"; \
 	  mkdir -p $$lib/ags_metal && cp $(AGS_MTL) $$lib/ags_metal/ && echo "installed the AGS (HDR) DLL"; \

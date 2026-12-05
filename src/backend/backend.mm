@@ -206,6 +206,9 @@ struct SubmitSummary {
 
 bool sync_all();
 std::atomic<uint32_t> g_pass_end_by[64];
+// Clear encoders of their own (D3D12MTL_PROFILE), by why: [op] flushed by that op, [61] the end of a list,
+// [62] the pass binding them took the others, [63] clears with rects or several layers.
+std::atomic<uint32_t> g_clear_why[64], g_clears_batched;
 // Barriers in render passes (D3D12MTL_PROFILE): the pass went on / ended for a barrier naming one of
 // its targets / ended for one naming none, because its draws write UAVs.
 std::atomic<uint32_t> g_pass_barrier_kept, g_pass_barrier_target, g_pass_barrier_uav;
@@ -359,6 +362,8 @@ public:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
       case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
       case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
+      case D3DMTL_CMD_WRITE_IMMEDIATE: // markers stay pending (written at the next compute encoder or the submit's end)
+        if (!clear_batch()) return false;
         break;
       case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH:
         if (!targets) g_render_block_op[62]++;
@@ -437,7 +442,7 @@ public:
         }
       }
     }
-    if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears();
+    if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears(61);
     if (profile_on()) {
       last_list_render_ = kind_ == Kind::Render;
       if (last_list_render_) { last_list_rts_ = gfx_.rts; g_render_list_ends++; }
@@ -991,14 +996,58 @@ private:
     }
   }
 
-  void flush_clears() {
+  void flush_clears(int why = -1) {
     std::vector<PendingClear> list;
     list.swap(pclears_);
-    for (auto &pc : list) {
-      if (pc.depth) clear_dsv_slice(&pc.dsv);
-      else clear_rtv_slice(&pc.rtv, pc.rtv.slice);
+    if (profile_on() && !list.empty()) g_clear_why[why >= 0 ? why : std::min<uint32_t>(cur_op_, 60)] += (uint32_t)list.size();
+    // Pending colour clears are whole-view clears of distinct attachments: those of one size and sample
+    // count (and distinct textures) clear together as the load actions of one pass, not a pass each.
+    std::vector<bool> done(list.size());
+    for (size_t i = 0; i < list.size(); i++) {
+      if (done[i]) continue;
+      done[i] = true;
+      if (list[i].depth || !clear_batch()) {
+        if (list[i].depth) clear_dsv_slice(&list[i].dsv);
+        else clear_rtv_slice(&list[i].rtv, list[i].rtv.slice);
+        continue;
+      }
+      const d3dmtl_cmd_clear_rtv *group[D3DMTL_MAX_RTS] = {&list[i].rtv};
+      uint32_t n = 1;
+      id<MTLTexture> t0 = borrow<id<MTLTexture>>(list[i].rtv.texture);
+      const NSUInteger w0 = std::max<NSUInteger>(1, t0.width >> list[i].rtv.level), h0 = std::max<NSUInteger>(1, t0.height >> list[i].rtv.level);
+      for (size_t j = i + 1; j < list.size() && n < D3DMTL_MAX_RTS; j++) {
+        if (done[j] || list[j].depth) continue;
+        id<MTLTexture> t = borrow<id<MTLTexture>>(list[j].rtv.texture);
+        bool fits = std::max<NSUInteger>(1, t.width >> list[j].rtv.level) == w0 && std::max<NSUInteger>(1, t.height >> list[j].rtv.level) == h0 &&
+                    t.sampleCount == t0.sampleCount;
+        for (uint32_t k = 0; k < n && fits; k++) fits = group[k]->texture != list[j].rtv.texture;
+        if (!fits) continue;
+        done[j] = true;
+        group[n++] = &list[j].rtv;
+      }
+      if (n == 1) { clear_rtv_slice(group[0], group[0]->slice); continue; }
+      end_encoder();
+      MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+      for (uint32_t k = 0; k < n; k++) {
+        id<MTLTexture> t = borrow<id<MTLTexture>>(group[k]->texture);
+        pass.colorAttachments[k].texture = t;
+        pass.colorAttachments[k].level = group[k]->level;
+        if (t.textureType == MTLTextureType3D) pass.colorAttachments[k].depthPlane = group[k]->slice;
+        else pass.colorAttachments[k].slice = group[k]->slice;
+        pass.colorAttachments[k].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[k].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[k].clearColor = clear_color(t.pixelFormat, group[k]->color);
+      }
+      id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
+      g_enc_site[3]++;
+      if (profile_on()) g_clears_batched += n - 1;
+      apply_pending_barrier(enc);
+      [enc endEncoding];
     }
   }
+  // D3D12MTL_CLEAR_BATCH (live, default 1): 0 = as before 2026-12-05: a pass per flushed clear, whole-rect clears not
+  // deferred, a marker in a list's first commands ends the previous list's render pass.
+  static bool clear_batch() { return live_value("D3D12MTL_CLEAR_BATCH", 1) != 0; }
 
   void defer(const PendingClear &pc) {
     // A later clear of the same attachment replaces an earlier pending one.
@@ -1029,15 +1078,27 @@ private:
     pclears_.push_back(pc);
   }
 
+  // Rects that cover the whole level (Cyberpunk 2077 passes the full rect with most of its clears).
+  static bool rects_whole(const d3dmtl_cmd_clear_rtv *c, id<MTLTexture> tex) {
+    if (!c->num_rects) return true;
+    const int32_t *rects = reinterpret_cast<const int32_t *>(c + 1);
+    const int64_t lw = std::max<int64_t>(1, (int64_t)tex.width >> c->level), lh = std::max<int64_t>(1, (int64_t)tex.height >> c->level);
+    for (uint32_t i = 0; i < c->num_rects; i++)
+      if (rects[i * 4] <= 0 && rects[i * 4 + 1] <= 0 && rects[i * 4 + 2] >= lw && rects[i * 4 + 3] >= lh) return true;
+    return false;
+  }
+
   void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
-    if (defer_clears() && !c->num_rects && c->layers <= 1) {
+    if (defer_clears() && c->layers <= 1 && (!c->num_rects || (clear_batch() && rects_whole(c, borrow<id<MTLTexture>>(c->texture))))) {
       if (kind_ == Kind::Render) end_encoder(); // the next draw starts a new pass that clears
       PendingClear pc = {};
       pc.rtv = *c;
+      pc.rtv.num_rects = 0; // the rects that follow the command are not copied
       defer(pc);
       return;
     }
     flush_clears(); // earlier pending clears (of this target too) come first
+    if (profile_on()) g_clear_why[63] += std::max<uint32_t>(1, c->layers);
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->layers); l++) clear_rtv_slice(c, c->slice + l);
   }
 
@@ -1098,6 +1159,7 @@ private:
       defer(pc);
       return;
     }
+    if (profile_on()) g_clear_why[63] += std::max<uint32_t>(1, c->dsv.layers);
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->dsv.layers); l++) {
       d3dmtl_cmd_clear_dsv one = *c;
       one.dsv.slice = c->dsv.slice + l;
@@ -1225,7 +1287,7 @@ private:
         (used ? taken : rest).push_back(pc);
       }
       pclears_.swap(rest);
-      flush_clears();
+      flush_clears(62);
       for (auto &pc : taken) {
         if (pc.depth) { ds_clear = &pc; continue; }
         for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
@@ -2897,6 +2959,15 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
     for (int i = 0; i < 64; i++) {
       uint32_t n = g_pass_end_by[i].exchange(0);
       if (n) why += std::string(" ") + (i < 27 ? names[i] : "op" + std::to_string(i)) + "=" + std::to_string(n);
+    }
+    {
+      std::string cw;
+      for (int i = 0; i < 64; i++)
+        if (uint32_t n = g_clear_why[i].exchange(0))
+          cw += " " + (i == 63 ? std::string("rects/layers") : i == 62 ? std::string("other-pass") : i == 61 ? std::string("list-end")
+                       : i < 27 ? std::string(names[i]) : "op" + std::to_string(i)) + "=" + std::to_string(n);
+      if (!cw.empty()) BLOG("profile: clears flushed or immediate, by cause:%s; sharing a pass with another %u", cw.c_str(),
+                            g_clears_batched.exchange(0));
     }
     BLOG("profile: render passes ended by%s; barriers in passes: went on %u, ended (a target) %u, ended (UAV draws) %u",
          why.c_str(), g_pass_barrier_kept.exchange(0), g_pass_barrier_target.exchange(0), g_pass_barrier_uav.exchange(0));

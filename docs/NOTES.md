@@ -3323,3 +3323,18 @@ Elden Ring's camera ignored the trackpad unless `WINEMAC_INPUT_STATS` was set. `
 pointer-fallback check took their time from `macdrv_stat_clock()`, which returns 0 when stats are off: "GCMouse moved
 0 ns ago" was always true, so trackpad pointer events (GCMouse reports no trackpad) were all dropped as covered by raw
 input, and raw events carried time 0. They now use `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`.
+
+## 2026-12-05: fewer render passes in Cyberpunk 2077 (+4 %)
+- New D3D12MTL_PROFILE line "clears flushed or immediate, by cause". Cyberpunk (Low + FSR 2.1, ANR 2x, standing in
+  the street) a rendered frame: ~44 clears with rects or several layers (a pass each), ~9 flushed by a copy, ~9 by a
+  pass that does not bind them, ~3 by ExecuteIndirect; ~14 render passes a frame could not go on into the next command
+  list only because that list starts with a WriteBufferImmediate marker.
+- Three changes (one live switch, `D3D12MTL_CLEAR_BATCH`, default 1; 0 = before):
+  - a list whose first commands include markers still continues the previous list's render pass (markers stay pending
+    until the next compute encoder or the submit's end, as inside a list);
+  - pending colour clears flushed together share one pass (same size and sample count, distinct textures, up to 8);
+  - a clear whose rect covers the whole level is deferred like a rect-less one.
+- A/B in one session (alternating every 25 s, 4 rounds): 31.2 vs 29.9 fps rendered (62.3 vs 60.0 shown with ANR 2x),
+  0 GPU errors. Tests: `m4_clears` cases 6-7, markers in `m4_listmerge_render`.
+- `make -f x64.mk install` now deletes d3d12.so / the DXC dylibs before copying: overwriting them in place while a game
+  mapped them made macOS kill every new Wine process loading them (`Killed: 9` in the x64 tests).
