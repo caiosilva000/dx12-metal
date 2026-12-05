@@ -4,7 +4,10 @@
 //   3. pass N: a vertex shader reads X[k] as a texture, green into Y[k].
 // N starts its vertex stage early (a late pass), so its draw must wait mid-pass for P (a queue barrier before the
 // first draw whose vertex shader reads resources). Every pixel of every Y[k] must be green.
+// LATETEX_MID=1: a pass M (red into Z, its vertex shader reads nothing) between P and N, and a barrier before N that
+// orders fragment work only: N is a late pass after a late pass and must still wait (the barrier M owed).
 #include "test_common.hpp"
+#include <utility>
 #include "fullscreen_ps.h"
 #include "fullscreen_vs.h"
 #include "latetex_ps.h"
@@ -49,8 +52,12 @@ int main() {
   xd.Width = 4;
   xd.Height = 1;
   xd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-  ID3D12Resource *x[K] = {}, *y[K] = {};
-  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2 * K};
+  ID3D12Resource *x[K] = {}, *y[K] = {}, *z = nullptr;
+  const bool mid = getenv("LATETEX_MID") && atoi(getenv("LATETEX_MID"));
+  ID3D12PipelineState *red = gpso({fullscreen_vs, fullscreen_vs_len}, {fullscreen_ps, fullscreen_ps_len}, DXGI_FORMAT_R8G8B8A8_UNORM);
+  HR(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                    __uuidof(ID3D12Resource), (void **)&z));
+  D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2 * K + 1};
   ID3D12DescriptorHeap *rtv_heap = nullptr, *srv_heap = nullptr;
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtv_heap));
   D3D12_DESCRIPTOR_HEAP_DESC sd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, K, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -69,6 +76,7 @@ int main() {
     s.ptr += (SIZE_T)k * sinc;
     g.dev->CreateShaderResourceView(x[k], nullptr, s);
   }
+  g.dev->CreateRenderTargetView(z, nullptr, rtv(2 * K));
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, (UINT64)256 * H * K, D3D12_RESOURCE_STATE_COPY_DEST);
   const float zero[4] = {0, 0, 0, 0}, black[4] = {0, 0, 0, 1}, green_col[4] = {0, 1, 0, 1};
   bool ok_all = true;
@@ -98,6 +106,20 @@ int main() {
       g.list->DrawInstanced(3, 1, 0, 0);
       D3D12_RESOURCE_BARRIER b = transition(x[k], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &b);
+      if (mid) {
+        const float red_col[4] = {1, 0, 0, 1};
+        D3D12_CPU_DESCRIPTOR_HANDLE zr = rtv(2 * K);
+        D3D12_RESOURCE_BARRIER zb = transition(z, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        g.list->ResourceBarrier(1, &zb);
+        g.list->SetPipelineState(red);
+        g.list->OMSetRenderTargets(1, &zr, FALSE, nullptr);
+        g.list->RSSetViewports(1, &yv);
+        g.list->RSSetScissorRects(1, &ys);
+        g.list->SetGraphicsRoot32BitConstants(0, 4, red_col, 0);
+        g.list->DrawInstanced(3, 1, 0, 0);
+        std::swap(zb.Transition.StateBefore, zb.Transition.StateAfter);
+        g.list->ResourceBarrier(1, &zb);
+      }
       g.list->SetPipelineState(green);
       g.list->OMSetRenderTargets(1, &yr, FALSE, nullptr);
       g.list->RSSetViewports(1, &yv);
@@ -146,7 +168,7 @@ int main() {
   CHECK(ok_all, "vertex shaders of late passes saw the render target the pass before them wrote");
   rb->Release();
   for (UINT k = 0; k < K; k++) { x[k]->Release(); y[k]->Release(); }
-  rtv_heap->Release(); srv_heap->Release(); slow->Release(); green->Release(); root->Release();
+  z->Release(); red->Release(); rtv_heap->Release(); srv_heap->Release(); slow->Release(); green->Release(); root->Release();
   g.release();
   return finish("m4_latetex");
 }

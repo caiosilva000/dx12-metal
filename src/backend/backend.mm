@@ -1302,7 +1302,9 @@ private:
   const int late_vertex_ = (int)live_value("D3D12MTL_LATE_VERTEX", 1);
   bool late_ready_ = false;  // the encoder just ended was such a render pass and updated the fence
   const int late_force_ = (int)live_value("D3D12MTL_LATE_FORCE", 1); // 2 = no mid-pass barrier (tests only: must fail)
-  bool late_vs_barrier_ = false; // a late pass whose barrier ordered vertex work: owed before a draw reading resources
+  bool late_vs_barrier_ = false;
+  bool late_vs_owed_ = false; // the late pass just ended still owed its mid-pass barrier
+  const bool late_chain_ = live_value("D3D12MTL_LATE_CHAIN", 1) != 0; // a late pass whose barrier ordered vertex work: owed before a draw reading resources
   bool late_pass_ = false;   // the open render pass started late
 
   static bool same_targets(const d3dmtl_cmd_set_render_targets &a, const d3dmtl_cmd_set_render_targets &b) {
@@ -2479,7 +2481,8 @@ private:
     const bool late = std::exchange(late_ready_, false) && late_vertex_ &&
                       [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)] && (frag_only || late_force_);
     late_pass_ = late;
-    late_vs_barrier_ = late && !frag_only && late_force_ != 2;
+    late_vs_barrier_ = late && ((!frag_only && late_force_ != 2) || late_vs_owed_);
+    late_vs_owed_ = false;
     // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
     // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
     // draws that follow on the same render target, render-target writes between passes), and work
@@ -2523,7 +2526,11 @@ private:
     }
     if (kind_ == Kind::Compute) [compute_ endEncoding];
     if (kind_ != Kind::None) late_ready_ = false;
-    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ && !late_pass_ && queue_->late_fence) {
+    // A late pass may make the next one late too (D3D12MTL_LATE_CHAIN, live, default 1): its vertex stage waited for
+    // the pass before's, and so on back to a pass that waited for all work. A mid-pass barrier the pass still owed
+    // (no draw read resources in its vertex stage) is owed by the next pass.
+    if (kind_ == Kind::Render) late_vs_owed_ = late_pass_ && late_vs_barrier_; // end_encoder also runs with no encoder open
+    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ && (!late_pass_ || late_chain_) && queue_->late_fence) {
       [render_ updateFence:queue_->late_fence afterEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
       late_ready_ = true;
     }

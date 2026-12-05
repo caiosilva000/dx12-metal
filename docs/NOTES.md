@@ -3386,3 +3386,8 @@ buffers a fragment stage could have written need a UAV, and a pass with UAV draw
 late passes a frame, ~20 of them wait mid-pass; A/B in one session 32.73 vs 31.54 fps, 0 GPU errors.
 Test `m4_latetex`: a slow pixel shader writes a triangle's positions into a render target that the next pass's vertex
 shader reads; `D3D12MTL_LATE_FORCE=2` (no mid-pass barrier) gets 16 of 16 passes wrong, 1 and 0 none.
+- **Chains of late passes (+1.3 %).** A late pass now also makes the next pass late (`D3D12MTL_LATE_CHAIN`, live,
+  default 1): its vertex stage waited for the pass before's, back to a pass that waited for all work. A mid-pass
+  barrier a late pass still owed (no draw read resources in its vertex stage) is owed by the next one. Elden Ring:
+  ~145 late passes a frame (~40 wait mid-pass); A/B 32.92 vs 32.51 fps, 0 GPU errors. Test `m4_latetex LATETEX_MID=1`
+  (a pass between: without carrying the owed barrier 16 of 16 passes come out wrong).
