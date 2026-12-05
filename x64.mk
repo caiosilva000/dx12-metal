@@ -95,12 +95,12 @@ PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
 test: install $(TESTS)
 	@for t in $(TESTS); do \
 	  echo "== $$t (x86-64)"; \
-	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" GRAPHICS_BACKEND=wine D3D12MTL_PRESENT_PROBE=1 \
+	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_PRESENT_PROBE=1 \
 	    MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $$t || exit 1; \
 	  WINEPREFIX=$(PREFIX) $(RUNTIME)/bin/wineserver -w; \
 	done
 	@echo "== m1c_window with a stuck present queue (D3D12MTL_TEST_PQ_STALL=100: the present watchdog)"
-	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all GRAPHICS_BACKEND=wine D3D12MTL_TEST_PQ_STALL=100 MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(B)/tests/m1c_window.exe || exit 1
+	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all D3D12MTL_TEST_PQ_STALL=100 MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(B)/tests/m1c_window.exe || exit 1
 
 clean:
 	rm -rf $(B)

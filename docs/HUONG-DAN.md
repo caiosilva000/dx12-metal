@@ -216,5 +216,5 @@ Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (Tessera-macos 
   đồ hoạ (Epic, 1280×800): hãy chọn lại Low trong menu.
 
 **Cập nhật các phần lấy từ dự án khác:** chạy `tools/update_upstream.sh --check` để xem có bản mới không
-(MetalSharp-Wine, launcher của Protium, DirectX-Headers, DXC; DXMT chỉ báo). Chạy `tools/update_upstream.sh` (không có
+(launcher của Protium, DirectX-Headers, DXC; DXMT chỉ báo). Chạy `tools/update_upstream.sh` (không có
 `--check`) thì nó tự cập nhật, build lại, chạy test; chỉ khi test qua hết mới commit và push lên GitHub, còn hỏng thì trả lại như cũ.

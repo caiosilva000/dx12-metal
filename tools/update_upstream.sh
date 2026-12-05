@@ -1,12 +1,10 @@
 #!/bin/bash
 # Checks the upstream projects Tessera takes code or binaries from, moves the pins of the ones with a new release,
 # rebuilds and tests, and commits + pushes only when every test passes (else the pins go back and it says why).
-#   metalsharp  MetalSharp-Wine release (tools/make_runtime_metalsharp.sh: tag + sha): new runtime-metalsharp built
-#               and tested with the x64 suite (the old one kept as runtime-metalsharp.prev)
 #   protium     Protium release: its Steam Play launcher, vendored in third_party/protium-steamplay
 #   headers     microsoft/DirectX-Headers release (tools/fetch_deps.sh)
 #   dxc         microsoft/DirectXShaderCompiler release (tools/fetch_deps.sh; rebuilt with patches/dxc-dxilconv-macos.patch)
-#   dxmt        reported only: its releases are x86_64 builds, our arm64 runtimes get it from MetalSharp / Protium
+#   dxmt        reported only: its releases are x86_64 builds, our arm64 runtime gets it from Protium
 # Not automatic: Protium's runtime (our winemac/winebus patches are made against Protium 0.6.1's Wine).
 # Usage: tools/update_upstream.sh [--check] [--no-push] [source...]   (default: all sources)
 set -euo pipefail
@@ -16,31 +14,18 @@ check=0; push=1; want=()
 for a in "$@"; do
     case $a in --check) check=1 ;; --no-push) push=0 ;; -*) echo "unknown option $a"; exit 2 ;; *) want+=("$a") ;; esac
 done
-[ ${#want[@]} -gt 0 ] || want=(metalsharp protium headers dxc dxmt)
+[ ${#want[@]} -gt 0 ] || want=(protium headers dxc dxmt)
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 latest() { gh api "repos/$1/releases/latest" --jq .tag_name; }
 tag_sha() { gh api "repos/$1/commits/$2" --jq .sha; }
-ms=tools/make_runtime_metalsharp.sh
 pin_of() { sed -n "s/^$1=//p" "$2" | head -1; }
 dep_sha() { grep "github.com/$1 " tools/fetch_deps.sh | awk '{print $NF}'; }
-[ -z "$(git status --porcelain -- tools/fetch_deps.sh "$ms" third_party/protium-steamplay)" ] ||
+[ -z "$(git status --porcelain -- tools/fetch_deps.sh third_party/protium-steamplay)" ] ||
     { echo "pinned files have uncommitted changes: commit them first"; exit 1; }
 
-changed=(); notes=(); runtime_new=""
+changed=(); notes=()
 for s in "${want[@]}"; do
     case $s in
-    metalsharp)
-        cur=$(pin_of tag "$ms"); new=$(latest metalsharp/MetalSharp-Wine)
-        say "MetalSharp-Wine: $cur -> $new"; [ "$cur" = "$new" ] && continue; [ "$check" = 1 ] && continue
-        sum=$(gh api "repos/metalsharp/MetalSharp-Wine/releases/tags/$new" --jq '.assets[]|select(.name=="SHA256SUMS")|.browser_download_url' |
-            xargs curl -fsL | awk -v n="metalsharp-wine-${new#v}-arm64.tar.xz" '$2==n {print $1}')
-        [ -n "$sum" ] || { echo "  no arm64 tarball in $new: skipped"; continue; }
-        sed -i '' "s/^tag=.*/tag=$new/; s/^sha=.*/sha=$sum/" "$ms"
-        runtime_new=$R/runtime-metalsharp-$new
-        rm -rf "${runtime_new:?}"
-        if "$ms" "$runtime_new"; then changed+=("MetalSharp-Wine $cur -> $new"); notes+=("MetalSharp-Wine $new")
-        else git checkout -- "$ms"; rm -rf "${runtime_new:?}"; runtime_new=""; echo "  build failed: pin kept at $cur"; fi
-        ;;
     protium)
         v=third_party/protium-steamplay/VERSION; cur=v$(cat "$v"); new=$(latest 0xLeathery/protium)
         say "Protium (launcher): $cur -> $new"; [ "$cur" = "$new" ] && continue; [ "$check" = 1 ] && continue
@@ -63,7 +48,7 @@ for s in "${want[@]}"; do
         changed+=("$r $t"); notes+=("$r $t")
         ;;
     dxmt)
-        say "DXMT: latest $(latest 3Shain/dxmt) (x86_64 builds only: comes with the MetalSharp / Protium runtime)"
+        say "DXMT: latest $(latest 3Shain/dxmt) (x86_64 builds only: comes with Protium's runtime)"
         ;;
     *) echo "unknown source $s"; exit 2 ;;
     esac
@@ -83,23 +68,17 @@ deps() {   # checks out the pinned sources; DXC with our dxilconv port on top, r
 }
 rollback() {
     echo "build or tests failed: pins put back, nothing committed"
-    git checkout -- tools/fetch_deps.sh "$ms" third_party/protium-steamplay; git clean -fdq third_party/protium-steamplay
-    [ -n "$runtime_new" ] && rm -rf "${runtime_new:?}"
+    git checkout -- tools/fetch_deps.sh third_party/protium-steamplay; git clean -fdq third_party/protium-steamplay
     deps || echo "could not rebuild the old DXC: run tools/fetch_deps.sh and rebuild build/dxc"
     exit 1
 }
 deps || rollback
 make -j8 >/dev/null && make test || rollback
 make -f x64.mk test || rollback
-if [ -n "$runtime_new" ]; then
-    make -f x64.mk test RUNTIME="$runtime_new" || rollback
-    [ -d "$R/runtime-metalsharp" ] && { rm -rf "${R:?}/runtime-metalsharp.prev"; mv "$R/runtime-metalsharp" "$R/runtime-metalsharp.prev"; }
-    mv "$runtime_new" "$R/runtime-metalsharp"
-fi
 
 msg="Upstream update: $(IFS=,; echo "${changed[*]}" | sed 's/,/, /g')"
 printf '\n### %s (%s)\n%s\n' "Upstream update" "$(date +%F)" "$(printf -- '- %s\n' "${notes[@]}")" >> docs/NOTES.md
-git add tools/fetch_deps.sh "$ms" third_party/protium-steamplay docs/NOTES.md
+git add tools/fetch_deps.sh third_party/protium-steamplay docs/NOTES.md
 git commit -q -m "$msg (tools/update_upstream.sh; all tests pass)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
