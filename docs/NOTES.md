@@ -3269,3 +3269,6 @@ constants per ExecuteIndirect record); both pass.
   `posix_spawn` instead of two forks for new programs (Wukong froze ~14 s each time), I/O status blocks across a
   16-byte boundary faulting (Phantom Blade Zero), full-screen below the notch, `HwSchMode=2` in new prefixes (Wukong's
   DLSS-G toggle).
+
+### Upstream update (2026-12-05)
+- Protium v0.7.0 launcher (third_party/protium-steamplay; run tools/install.sh to install it)

@@ -88,6 +88,14 @@
    "note": "Plays its intro videos and reaches the menu. Matches untested",
    "tested": "2026-11-28",
    "verdict": "menu-only"
+  },
+  {
+   "app": 265590,
+   "graphics": "OpenGL 3.3, 32-bit",
+   "name": "The Red Solstice",
+   "note": "A steady 60 frames a second, its own limit. Needs two ticks on its page: the newer OpenGL and, in Troubleshooting, the quicker maths",
+   "tested": "2026-12-01",
+   "verdict": "works"
   }
  ]
 }

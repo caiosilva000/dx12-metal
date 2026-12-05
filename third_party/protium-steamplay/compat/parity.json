@@ -191,9 +191,9 @@
      "feature": "OpenGL",
      "linux": "native driver",
      "status": "partial",
-     "here": "up to 2.1 (check-wave5 item 7)",
-     "takes": "Zink (OpenGL on Vulkan, from Mesa) over KosmicKrisp",
-     "readme_missing": "OpenGL above 2.1"
+     "here": "macOS's own, up to 2.1, unless a newer one is turned on for the game (check-wave5 item 7). Since 0.7.0 a player can do that with a tick on the game's page in Protium's window (`WINE_USE_EGL=1`): Zink (OpenGL on Vulkan, from Mesa) over KosmicKrisp then gives the game OpenGL 4.6, core and compatibility profile, 64-bit and 32-bit, and Wine's Mac driver shows it in the game's window (check-zink.sh). Played in The Red Solstice (OpenGL 3.3, 32-bit, 2026-12-01): its menu and first level at a steady 60 frames a second, the game's own limit with V-Sync off, with Mesa patch 0006 and the quicker x87 maths turned on for it. It is off by default",
+     "takes": "More games played with it. Not tried: a game with V-Sync on, a game that asks for 2.1 or less, a window that mixes OpenGL with other drawing, child windows. Smooth lines are drawn plain (the Vulkan driver has no smoothLines). Then on by default for a game that asks for more than 2.1",
+     "readme_missing": "OpenGL above 2.1, unless the newer OpenGL is turned on for a game (since 0.7.0, see the changelog)"
     },
     {
      "feature": "Fullscreen scaling (Proton's fullscreen hack, FSR)",

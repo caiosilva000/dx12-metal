@@ -54,8 +54,8 @@
                                       frame times) over every Windows game, from its next start
     macos/steamplay game <app id> [set <name> <value> | reset | --json | --env]
                                       one game's own settings, which the app's Games page
-                                      writes: overlay, hud, controller, fsync, fexcache, tso,
-                                      debuglog, and extra (NAME=value lines); "default" as the
+                                      writes: overlay, hud, opengl, controller, fsync, fexcache,
+                                      tso, x87, debuglog, and extra (NAME=value lines); "default" as the
                                       value takes one out. --env is what steamplay-run.sh reads
     macos/steamplay game <app id> fresh
                                       a new Windows folder (prefix) at the game's next start;
@@ -70,8 +70,10 @@
                                       and the copies "fresh" kept, with their sizes
     macos/steamplay app-state         what the app's window and menu show, as JSON: the games,
                                       which of them runs, the setup and a newer version
-    macos/steamplay menu [on|off]     Protium's icon in the menu bar, and the login item that
-                                      starts the app for it without its window
+    macos/steamplay menu [on|off|refresh]
+                                      Protium's icon in the menu bar, and the login item that
+                                      starts the app for it without its window; refresh writes
+                                      the login item again when it names another copy of the app
     macos/steamplay hires [auto|off|on]
                                       whether games get a HiDPI (Retina) screen's real pixels:
                                       auto (the default) when the main screen is HiDPI, off
@@ -545,7 +547,11 @@ def current_mapping():
 
 
 def wanted_mapping():
-    """{app id: (tool, why)} for the default and every cached game that needs its own entry."""
+    """{app id: (tool, why)} for the default and every game in Steam's cache. A Windows-only game
+    gets an entry of its own as well, though the default names the same tool for it: a player
+    found Install greyed out for one such game until it had its own entry (issue 16; why Steam
+    passed over the default for it is not known). An entry of our own, at priority 250, is the
+    one Steam's compatibility log shows winning over every other."""
     choices = read_choices()
     out = {0: (PROTON, "the default, for games Steam's cache does not have yet")}
     for appid, app in app_cache().items():
@@ -554,8 +560,7 @@ def wanted_mapping():
         tool, why = rule(app)
         if appid in choices:
             tool, why = (NATIVE if choices[appid] == "native" else PROTON), "your choice"
-        if tool == NATIVE or app["oslist"] != ["windows"] or appid in choices:
-            out[appid] = (tool, why)
+        out[appid] = (tool, why)
     return out
 
 
@@ -567,10 +572,11 @@ def cmd_setup(dry_run):
     wanted = wanted_mapping()
     have = current_mapping()
     changes = {a: t for a, (t, _) in wanted.items() if have.get(a) != t}
-    native = sum(1 for t, _ in wanted.values() if t == NATIVE)
-    print("%d games will use their Mac version. %d games that have a Mac or Linux version will use their Windows "
-          "version instead. All other games use their Windows version." % (native, len(wanted) - native - 1))
     cache = app_cache()
+    native = sum(1 for t, _ in wanted.values() if t == NATIVE)
+    others = sum(1 for a, (t, _) in wanted.items() if a and t == PROTON and cache[a]["oslist"] != ["windows"])
+    print("%d games will use their Mac version. %d games that have a Mac or Linux version will use their Windows "
+          "version instead. All other games use their Windows version." % (native, others))
     names = {a: cache[a]["name"] for a in cache}
     for appid, _, lib, _ in installed_apps():
         if appid in cache and cache[appid]["type"] in ("game", "demo", "application", "beta"):
@@ -708,8 +714,13 @@ def cmd_status():
     print("Default tool for games not listed below: %s" % (have.get(0) or "none"))
     if have.get(0) != PROTON:
         problems.append("Steam has no default tool set for Windows games.")
-    stale = sum(1 for a, (t, _) in wanted.items() if have.get(a) != t)
-    print("Games assigned to Protium's tools: %d (%d still to update)" % (sum(1 for t in have.values() if t in TOOLS), stale))
+    # a game without its entry that the default gives the right tool meanwhile is no problem: the
+    # background helper writes its entry the next time Steam is closed
+    missing = [a for a, (t, _) in wanted.items() if have.get(a) != t]
+    stale = sum(1 for a in missing if (have.get(a) or have.get(0)) != wanted[a][0])
+    print("Games assigned to Protium's tools: %d (%d still to update%s)"
+          % (sum(1 for t in have.values() if t in TOOLS), stale,
+             "; %d more use the default until Steam is next closed" % (len(missing) - stale) if len(missing) > stale else ""))
     if stale:
         problems.append("%d game(s) haven't been assigned a tool yet. They may be new." % stale)
     for appid, name, lib, depots in installed_apps():
@@ -2051,6 +2062,26 @@ def menu_job_install():
     return False
 
 
+def menu_job_is_stale(binary):
+    """Whether the login item is not one that starts this app: none is written, or it names
+    another program (the app was moved, or another copy of it was the one that turned the icon
+    on)."""
+    try:
+        with open(MENU_PLIST, "rb") as f:
+            return plistlib.load(f).get("ProgramArguments") != [binary, "--menu"]
+    except (OSError, ValueError):
+        return True
+
+
+def cmd_menu_refresh():
+    """What the app asks at every start: with the icon turned on, the login item is written
+    again when it would not start this app. Says nothing."""
+    contents = app_contents()
+    if menu_wanted() and contents and menu_job_is_stale(os.path.join(contents, "MacOS", "Protium")):
+        menu_job_install()
+    return 0
+
+
 def menu_job_remove():
     """Takes the job's file away, and the job out of launchd unless its process runs: that
     process is the icon, and ends when the player quits it or the app sees the setting."""
@@ -2181,10 +2212,12 @@ DETAILED_LOG = "+loaddll,+msgbox,+seh,+process"
 GAME_CHOICES = {
     "overlay": {"on": [("PROTIUM_OVERLAY", "1")], "all": [("PROTIUM_OVERLAY", "all")]},
     "hud": {"on": [("MTL_HUD_ENABLED", "1")], "off": [("MTL_HUD_ENABLED", "0")]},
+    "opengl": {"new": [("WINE_USE_EGL", "1")]},
     "controller": {"playstation": [("PROTON_DISABLE_HIDRAW", "0")], "plain": [("PROTON_NO_SDL", "1")]},
     "fsync": {"off": [("PROTON_NO_FSYNC", "1")]},
     "fexcache": {"off": [("FEX_DISKCACHE", "0")]},
     "tso": {v: [("FEX_HARDWARE_TSO_OFF", v)] for v in ("syscall", "unix", "none")},
+    "x87": {"fast": [("FEX_X87REDUCEDPRECISION", "1")]},
     "debuglog": {"once": [("WINEDEBUG", DETAILED_LOG)]},
 }
 GAME_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)")
@@ -2906,7 +2939,10 @@ def add_result(entry):
 #   DXGI: slow frame (<program>, HH:MM:SS.s): what it waited for
 #   Vulkan: slow frame (<program>, HH:MM:SS.s): what the program's threads spent in the driver
 #   during it (win32u)
-RECORDER_LINE = re.compile(r"^(?:info:  )?(DXGI|Vulkan): (frame times|the last 30 s|a frame of the last 30 s|"
+# An OpenGL game has the three lines too, from a Wine that writes them (win32u, with the OpenGL
+# trial): a frame there is the time from one swap of a window's buffers to the next, and a frame
+# of the last 30 s says how long the swap itself took.
+RECORDER_LINE = re.compile(r"^(?:info:  )?(DXGI|Vulkan|OpenGL): (frame times|the last 30 s|a frame of the last 30 s|"
                            r"compiles of the last \d+ s|the GPU in the last \d+ s|slow frame)"
                            r"(?: \((.+?)(?:, (\d\d:\d\d:\d\d(?:\.\d)?))?\))?: (.*)$", re.M)
 _N = r"([\d.,]+)"
@@ -2924,6 +2960,7 @@ RECORDER_FIELDS = {
         re.compile(r"%s submits of %s command buffers, %s ms in the driver's submit, %s acquires %s ms, "
                    r"present %s ms \(the driver's %s ms\)" % ((_N,) * 7)),
         ("submits", "buffers", "submit_ms", "acquires", "acquire_ms", "present_ms", "driver_present_ms")),
+    ("OpenGL", "a frame of the last 30 s"): (re.compile(r"swap %s ms" % _N), ("swap_ms",)),
 }
 RECORDER_MORE = {
     "compiles": (
@@ -2959,7 +2996,7 @@ def _number(text):
 
 def recorder_rows(log):
     """The frame recorder's lines of a run's log, as one row for each program and half minute:
-    {"api": "dxgi"|"vulkan", "program", "at" (HH:MM:SS, or None in older logs), "log_line",
+    {"api": "dxgi"|"vulkan"|"opengl", "program", "at" (HH:MM:SS, or None in older logs), "log_line",
     "run": {count, seconds, median, p95, p99, worst, slow}, "window": {frames, slow, slow_at:
     [[seconds into the half minute, ms], ...]}, "waits" (DXGI) or "calls" (Vulkan): {...},
     "compiles": {shaders, shader_ms, cached, ..., total_shaders, ...} and "gpu": {busy_s, seconds,
@@ -4122,6 +4159,8 @@ def main(argv):
         sys.exit(cmd_app_state())
     elif argv in (["menu"], ["menu", "on"], ["menu", "off"]):
         sys.exit(cmd_menu(argv[1] if len(argv) > 1 else None))
+    elif argv == ["menu", "refresh"]:
+        sys.exit(cmd_menu_refresh())
     elif argv in (["hud"], ["hud", "on"], ["hud", "off"]):
         cmd_hud(argv[1] if len(argv) > 1 else None)
     elif len(argv) >= 1 and argv[0] == "links" and all(a.isdigit() for a in argv[1:]):

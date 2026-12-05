@@ -18,6 +18,8 @@
 # Environment overrides:
 #   WINE_INSTALL    the bundle (default: Protium.app's Contents/SharedSupport/runtime when this
 #                   script is the app's copy, else ~/projects/proton-macos-build/install-aarch64)
+#                   Set in a game's env.<app id> file (below), it is the Wine that one game
+#                   starts with: how a trial build is tried on one game.
 #   PROTIUM_PYTHON  the Python that runs macos/steamplay (default: Protium.app's own when this
 #                   script is the app's copy, else python3 from PATH)
 #   STEAM_ROOT      Mac Steam's data folder (default ~/Library/Application Support/Steam)
@@ -52,7 +54,19 @@
 #                   x86 memory ordering: "all" (the default), "syscall", "unix" or "none".
 #                   Giving it up costs two kernel traps for each such call; keeping it makes
 #                   the native code of that call slower where it mostly writes memory.
-#                   macos/tests/cpu-bench.sh measures both.
+#                   macos/tests/cpu-bench.sh measures both. With WINE_USE_EGL=1 (below) the
+#                   default is "none".
+#   WINE_USE_EGL    1 to have Wine give the game OpenGL through Mesa's EGL (Zink on KosmicKrisp,
+#                   OpenGL 4.6) in place of macOS's own, which stops at 2.1 for a game that
+#                   needs the old functions. New, and played in one game: off unless a game's
+#                   settings turn it on ("opengl" = "new", a checkbox on the game's page).
+#                   Anything else, or not set: macOS's OpenGL.
+#   FEX_X87REDUCEDPRECISION  1 to have FEX do the x87 maths of old 32-bit code with the Mac's
+#                   64-bit numbers. By default it does them as an Intel processor does, with
+#                   80-bit numbers, which the Mac has none of: each sum is then worked out in
+#                   software, and a game that does many crawls (The Red Solstice took minutes to
+#                   load a level, and seconds with this). Less exact, so a game may draw or
+#                   behave differently: for one game, when it is slow.
 #   WINE_MAC_RETINA auto, 1 or 0: whether the game is told a HiDPI screen's pixels (see "hires"
 #                   in macos/steamplay, which sets it when it is not set)
 #   MTL_HUD_ENABLED 1 to have macOS draw its Metal performance HUD over the game: frames per
@@ -204,9 +218,6 @@ export WINE_MAC_RETINA="${WINE_MAC_RETINA:-auto}"
 if [ -z "${MTL_HUD_ENABLED:-}" ] && [ -e "${STEAMPLAY_HOME:-$HOME/Library/Application Support/SteamPlay}/hud" ]; then
     export MTL_HUD_ENABLED=1
 fi
-# GLib in lib/external would load GIO modules from Homebrew's folder, which on a player's Mac
-# holds modules for whatever GLib Homebrew has; it gets a folder of the bundle's own instead
-export GIO_MODULE_DIR=${GIO_MODULE_DIR:-$WINE_INSTALL/lib/external/gio/modules}
 # One game's own settings, from env.<app id> next to that file (see the head of this file)
 game_env="${STEAMPLAY_HOME:-$HOME/Library/Application Support/SteamPlay}/env.$appid"
 # its text goes with the record of the run (not exported, so the game never sees it): telling
@@ -215,10 +226,20 @@ game_env_text=$game_set_text
 if [ -f "$game_env" ]; then
     game_env_text="${game_set_text:+$game_set_text
 }$(cat "$game_env")"
+    wine_before=$WINE_INSTALL
     set -a
     . "$game_env"
     set +a
+    # the file may name another Wine for this game (a trial build): everything of Wine's starts
+    # after this, so it is the one that runs
+    if [ "$WINE_INSTALL" != "$wine_before" ]; then
+        [ -x "$WINE_INSTALL/bin/wine" ] || die "no Wine in $WINE_INSTALL, which $game_env names"
+        log "this game's Wine is $WINE_INSTALL, as $game_env says (not $wine_before)"
+    fi
 fi
+# GLib in lib/external would load GIO modules from Homebrew's folder, which on a player's Mac
+# holds modules for whatever GLib Homebrew has; it gets a folder of the bundle's own instead
+export GIO_MODULE_DIR=${GIO_MODULE_DIR:-$WINE_INSTALL/lib/external/gio/modules}
 # "off" for one game while the HUD is on for every game: the variable is not passed on at all
 if [ "${MTL_HUD_ENABLED:-}" = 0 ]; then
     unset MTL_HUD_ENABLED
@@ -264,6 +285,11 @@ export PROTON_DISABLE_HIDRAW="${PROTON_DISABLE_HIDRAW:-1}"
 # one game delete each other's files, as each takes the other's for stale.
 export FEX_DISKCACHE="${FEX_DISKCACHE:-1}"
 export FEX_DISKCACHEPRUNESTALEENTRIES="${FEX_DISKCACHEPRUNESTALEENTRIES:-0}"
+# A game on Protium's own OpenGL (WINE_USE_EGL=1 in its settings) keeps
+# the processor's x86 memory ordering in native code unless it says otherwise: an old OpenGL game
+# makes a call into native code for every vertex, about two million a second in The Red Solstice,
+# and the two kernel traps of giving the ordering up at each were a third of its main thread.
+[ "${WINE_USE_EGL:-}" != 1 ] || export FEX_HARDWARE_TSO_OFF="${FEX_HARDWARE_TSO_OFF:-none}"
 unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_DRIVER_FILES PROTON_DISABLE_LSTEAMCLIENT
 
 if [ ! -f "$prefix/system.reg" ]; then

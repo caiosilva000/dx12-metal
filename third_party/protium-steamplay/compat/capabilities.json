@@ -6,7 +6,7 @@
   "d3d11": {"status": "good", "score": 1, "note": "Direct3D 11 on Metal (DXMT); IRON NEST, Just Die Already, GTFO, Call of Duty: WWII"},
   "d3d12": {"status": "partial", "score": 0, "note": "Direct3D 12 through vkd3d-proton on KosmicKrisp; IRON NEST runs, heavy titles are untested or slow to load"},
   "vulkan": {"status": "partial", "score": 0, "note": "Vulkan on KosmicKrisp; Red Dead Redemption 2 reaches gameplay"},
-  "opengl": {"status": "missing", "score": -3, "note": "OpenGL stops at 2.1 (macOS's own); newer needs Zink, which is not built yet"},
+  "opengl": {"status": "partial", "score": -2, "note": "macOS's own OpenGL stops at 2.1; a newer one, up to 4.6, is a tick on the game's page (new, played in one game)"},
   "dotnet": {"status": "missing", "score": -3, "note": ".NET Framework programs need wine-mono, which is not in the bundle yet"},
   "unreal5": {"status": "partial", "score": -1, "note": "Unreal Engine 5 wants shader model 6.6 and compiles very large shaders; untested here"},
   "x86_32": {"status": "good", "score": 0, "note": "32-bit games run through FEX's WoW64 side"},
