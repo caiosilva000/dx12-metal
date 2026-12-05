@@ -3225,7 +3225,17 @@ constants per ExecuteIndirect record); both pass.
   `HWRasterizeVS/PS` clusters, almost all of one GPU-scene instance (dropping its HW clusters alone: mask 0.265).
 - Ruled out, each with a DXIL probe in game: face culling / winding, WPO (that instance's raster bin has none),
   the reversed-winding corner swap, the `[3 x i32]` dynamic corner index, instance rotation/translation decode
-  (GPU values read back equal the CPU's). The wrong vertex math in the HW path is still not found.
+  (GPU values read back equal the CPU's).
+- Follow-up, same day: the HW path's math is right. A Python interpreter of the HW raster VS's DXIL, fed the
+  buffers bound to one skipped HW draw (instance, primitive, cluster page, view data dumped from the GPU), gives
+  bit-exact the keys and positions the GPU wrote. The "surface" is real game geometry: a backdrop mountain
+  (2.5 x 3 km, 900 m high, cast-shadow flag set) 0.6-3 km toward the sun, its huge triangles (|x| up to 40 NDC)
+  pancaked to each clipmap level's depth limit (hence the constant height that halves per level). The sun ray
+  from the camera grazes it at ~1 km. The compute rasteriser drops most of those huge triangles (only ~12k texels
+  of the plane); the non-Nanite fallback mesh does not reach the ray. Not involved: clip distance (0), array
+  slice (0), depth clip (D3D12 asks for clip, we clip), winding, draw distance, LOD (MaxPixelsPerEdge=1) or the
+  streaming pool (1024 MB): mask unchanged at 0.018. The lit picture (compute raster only) stays the default; which
+  one a PC shows is not known here.
 - Also audited: the 64-bit UMax emulation pairs depth (high word, +4) with ids (low word, +0) correctly; every
   encoder starts with a queue barrier on all earlier work; ExecuteIndirect stride/count handling: none involved.
 - Kept:
