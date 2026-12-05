@@ -211,7 +211,8 @@ Flags (after `%command%` in Steam Launch Options):
 - Our FFX DLL logs to `<game log>.ffx` (a game's stderr goes nowhere under Wine).
 - Command allocators (`MTL4CommandAllocator`) keep every byte they ever encoded into (`reset` gives none back): one past
   `D3D12MTL_ALLOC_CAP_MB` (live, default 32) is dropped when finished (`acquire_allocator` / `recycle_allocator`). Elden
-  Ring: 12-13 GB footprint growing ~0.5 GB/min → 8.5 GB flat, same fps (8/16 MB caps cost ~18 %). The fps log has a
+  Ring: 12-13 GB footprint growing ~0.5 GB/min → 8.5 GB flat, same fps (8/16 MB caps cost ~18 %). Submits above the running average
+  stream size take the largest finished allocator, the others the smallest (`D3D12MTL_ALLOC_FIT`; Elden Ring 858 → 363 MB, +1.2 %). The fps log has a
   `memory:` line (device, residency, graves, upload chunks, allocators and their MB).
 - Back-end mutexes and shared containers are never destroyed (exit races crashed games).
 - Pipelines compile on worker threads (`D3D12MTL_ASYNC_PSO`, default 1): Create*PipelineState waits up to

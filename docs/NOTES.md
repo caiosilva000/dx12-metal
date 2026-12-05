@@ -3368,3 +3368,10 @@ input, and raw events carried time 0. They now use `clock_gettime_nsec_np(CLOCK_
   results are complete then (written when the pass ends). Live `D3D12MTL_QUERY_DEFER` (default 1).
 - A/B in one session (8 × 25 s, alternating): 31.43 vs 26.25 fps, 0 GPU errors, same picture. Test: `m4_queries`
   third submit (resolves in an open pass, the slot begun again after its resolve, draws after).
+
+## 2026-12-06: command allocators picked by submit size (Elden Ring −495 MB, +1.2 %)
+An MTL4CommandAllocator keeps every byte it ever encoded into, and the pool handed out any finished one: every
+allocator grew towards the biggest submit (Elden Ring: 54-56 allocators, 722-858 MB, and ~70 a second dropped past the
+32 MB cap and made anew). Now a submit whose command streams are bigger than the running average takes the largest
+finished allocator, the others the smallest (`acquire_allocator(bytes)`, live `D3D12MTL_ALLOC_FIT`, default 1): 59
+allocators, 363 MB, none dropped. A/B in one session: 29.12 vs 28.78 fps, 0 GPU errors.

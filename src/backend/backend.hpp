@@ -117,6 +117,7 @@ inline Device *dev(d3dmtl_handle h) { return reinterpret_cast<Device *>((uintptr
 
 constexpr uint64_t kUploadChunk = 1 << 20;
 
+bool allocator_fit(); // D3D12MTL_ALLOC_FIT, live
 uint64_t allocator_cap(); // bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live)
 extern std::atomic<uint64_t> g_allocators_dropped;
 // A finished allocator ready for reuse: reset, or a new one in its place when it has grown past the cap.
@@ -172,9 +173,32 @@ struct Queue {
   // A command allocator keeps the memory it has ever encoded into: reset marks it for reuse but never gives it back,
   // and over minutes of play it kept growing (Elden Ring: 57 allocators, 4.4 GB after load, +0.5 GB a minute).
   // One that has grown past D3D12MTL_ALLOC_CAP_MB (default 32) is dropped once finished, freeing its memory.
-  id<MTL4CommandAllocator> acquire_allocator() {
+  // `bytes`: the size of the D3D12 command streams to encode (0: unknown). An allocator keeps every byte it ever
+  // encoded into, so taking any finished one let every allocator grow to the biggest submit's size (Elden Ring: 54
+  // allocators, 858 MB). Submits above the running average take the largest finished allocator, the others the
+  // smallest (D3D12MTL_ALLOC_FIT, live, default 1): the big ones stay few.
+  double avg_bytes = 0;
+  id<MTL4CommandAllocator> acquire_allocator(uint64_t bytes = 0) {
     uint64_t completed = timeline.signaledValue;
     const uint64_t cap = allocator_cap();
+    if (bytes && allocator_fit()) {
+      const bool big = bytes > avg_bytes;
+      avg_bytes += ((double)bytes - avg_bytes) * 0.05;
+      size_t best = SIZE_MAX;
+      uint64_t best_size = 0;
+      for (size_t i = 0; i < allocators.size(); i++) {
+        if (allocators[i].done_at > completed) continue;
+        const uint64_t sz = allocators[i].alloc.allocatedSize;
+        if (best == SIZE_MAX || (big ? sz > best_size : sz < best_size)) { best = i; best_size = sz; }
+      }
+      if (best != SIZE_MAX) {
+        id<MTL4CommandAllocator> a = allocators[best].alloc;
+        allocators.erase(allocators.begin() + best);
+        if (!(cap && best_size > cap)) { [a reset]; return a; }
+        g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+      }
+      return [device->mtl newCommandAllocator];
+    }
     for (size_t i = 0; i < allocators.size();) {
       if (allocators[i].done_at <= completed) {
         id<MTL4CommandAllocator> a = allocators[i].alloc;

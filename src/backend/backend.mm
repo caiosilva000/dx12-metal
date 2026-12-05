@@ -3641,7 +3641,9 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   trace::poll();
   trace::add("S %.6f %p %u %llu", timer.t0, (void *)q, a->count, (unsigned long long)trace::tid());
   q->throttle();
-  id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+  uint64_t stream_bytes = 1;
+  for (uint32_t i = 0; i < a->count; i++) stream_bytes += reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams)[i].size;
+  id<MTL4CommandAllocator> alloc = q->acquire_allocator(stream_bytes);
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
   zero_new_textures(q->device, q); // ordered on the GPU before this submit commits
@@ -4183,6 +4185,7 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
 namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_allocators_dropped{0};
 uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 32) * 1048576.0); }
+bool allocator_fit() { return live_value_impl("D3D12MTL_ALLOC_FIT", 1) != 0; }
 uint64_t views_made() { return g_views_made.load(); }
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};
 
