@@ -115,6 +115,20 @@ int main() {
   g.list->CopyBufferRegion(rb, 128, gpu, 0, 8);
   g.submit_and_wait();
 
+  // Third submit: resolves inside the open pass (they wait for the pass to end), the slot begun again after
+  // its resolve, draws after them in the same pass. Each resolve reads only its own query.
+  g.begin();
+  setup();
+  query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);
+  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 1, 1, rb, 160);
+  g.list->DrawInstanced(6, 1, 0, 0);
+  query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);
+  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 1, 1, rb, 168);
+  query(D3D12_QUERY_TYPE_OCCLUSION, 0, 1);
+  g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, rb, 176);
+  g.list->DrawInstanced(6, 1, 0, 0);
+  g.submit_and_wait();
+
   uint64_t *v = nullptr;
   HR(rb->Map(0, nullptr, (void **)&v));
   const uint64_t full = 1u << 24, pixels = W / 4 * H / 2;
@@ -127,6 +141,9 @@ int main() {
           "occlusion: hidden 0, visible %llu, binary 1/0 (got %llu %llu %llu %llu, again %llu)", (unsigned long long)pixels,
           (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2], (unsigned long long)v[3],
           (unsigned long long)v[16]);
+  if (!fake)
+    CHECK(v[20] == pixels && v[21] == pixels && v[22] == 0, "resolves in an open pass: visible %llu, again %llu, hidden %llu",
+          (unsigned long long)v[20], (unsigned long long)v[21], (unsigned long long)v[22]);
   for (int part = 0; part < 2; part++) {
     const uint64_t *t = v + part * 8 + 4;
     bool ts_ok = true;

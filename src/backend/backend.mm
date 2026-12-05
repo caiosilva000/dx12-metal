@@ -445,6 +445,7 @@ public:
         }
       }
     }
+    if (!rq_pending_.empty()) flush_resolves();
     if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears(61);
     if (profile_on()) {
       last_list_render_ = kind_ == Kind::Render;
@@ -516,6 +517,7 @@ private:
     switch (h->op) {
     case D3DMTL_CMD_BARRIER: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
+      if (!rq_pending_.empty()) flush_resolves(); // the barrier may hand the results to a reader in this pass
       app_barrier_ = true;
       // A barrier inside the current encoder orders its earlier and later commands; work of
       // earlier encoders is already ordered by the queue barrier every encoder starts with.
@@ -866,6 +868,8 @@ private:
     if (!b) return;
     if (c->begin) {
       g_queries++;
+      for (auto &r : rq_pending_)
+        if (r.src == c->buffer && c->offset >= r.src_offset && c->offset < r.src_offset + (uint64_t)r.count * 8) { flush_resolves(); break; }
       vis_want_ = b;
       vis_on_ = true;
       vis_off_ = c->offset;
@@ -880,8 +884,22 @@ private:
     }
   }
 
+  // Resolves in an open render pass wait (D3D12MTL_QUERY_DEFER, live, default 1) for the next compute
+  // encoder, a barrier, a query begun on a slot they read, or the list's end, instead of ending the pass
+  // (Elden Ring: ~80 passes a frame split, each a tile store/load and two encoders). Their counts are then
+  // complete: the visibility results of a pass are written when it ends.
+  std::vector<d3dmtl_cmd_resolve_queries> rq_pending_;
+  void flush_resolves() {
+    std::vector<d3dmtl_cmd_resolve_queries> v;
+    v.swap(rq_pending_);
+    for (auto &c : v) resolve_now(&c);
+  }
   void resolve_queries(const d3dmtl_cmd_resolve_queries *c) {
     if (!c->count) return;
+    if (kind_ == Kind::Render && live_value("D3D12MTL_QUERY_DEFER", 1) != 0) { rq_pending_.push_back(*c); return; }
+    resolve_now(c);
+  }
+  void resolve_now(const d3dmtl_cmd_resolve_queries *c) {
     id<MTLBuffer> src = borrow<id<MTLBuffer>>(c->src), dst = borrow<id<MTLBuffer>>(c->dst);
     if (!src || !dst || c->dst_offset + (uint64_t)c->count * 8 > dst.length) return;
     g_query_resolves++;
@@ -2167,6 +2185,7 @@ private:
       [compute_ setArgumentTable:queue_->args];
       cmp_.pso_dirty = true; // pipeline state does not survive encoders
       if (!wi_pending_.empty()) flush_write_immediate();
+      if (!rq_pending_.empty()) flush_resolves();
     }
     return compute_;
   }

@@ -237,6 +237,8 @@ Flags (after `%command%` in Steam Launch Options):
   `visibilityResultBuffer` (Accumulate; a query begun in a pass without it splits the pass), ResolveQueryData runs the
   `resolve_queries` kernel (copy, binary 0/1, zero). `D3D12MTL_OCCLUSION_FAKE=1` = the old constant 2^24 (live: resolves
   write it). Elden Ring: ~28 queries a frame, small fps gain, no fading objects reported. Test `m4_queries`.
+- Occlusion query resolves inside an open render pass wait for the pass's end (next compute encoder, barrier, a query
+  begun on their slot, list end) instead of splitting it (`D3D12MTL_QUERY_DEFER`, live; Elden Ring +19.7 %, test `m4_queries`).
 - Graphics PSO names end in ` h:<FNV-1a of the PS>` (stable across runs): use it with `D3D12MTL_DUMP_MATCH`,
   `D3D12MTL_SKIP` / live `D3D12MTL_SKIP_FILE=<file>` (skip a shader to see what it draws) and peek filters.
 - ResolveSubresource(Region): a render pass with MultisampleResolve (scratch texture + blit when the target is not a render target).

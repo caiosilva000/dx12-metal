@@ -3358,3 +3358,13 @@ input, and raw events carried time 0. They now use `clock_gettime_nsec_np(CLOCK_
   pending. Markers only order themselves; D3D12 guarantees nothing more across submits for them. Live
   `D3D12MTL_MARKER_CARRY` (default 1; 0 = before). A/B in one session: 33.17 vs 32.46 fps rendered, 0 new GPU errors.
   Test: `m3_compat` (markers of a lone submit written with the next one).
+
+## 2026-12-06: occlusion query resolves no longer split render passes (Elden Ring +19.7 %)
+- Elden Ring (standing in a field, ~25.5 fps): the profile showed ~80 render passes a frame ended by
+  ResolveQueryData (op 32): each ran the `resolve_queries` kernel in a compute encoder of its own between two halves
+  of a pass (two more encoders, a tile store and load).
+- A resolve in an open render pass now waits (`rq_pending_`) for the next compute encoder, a barrier (it may hand the
+  results to a reader in the same pass), a query begun on a slot it reads, or the list's end. The pass's visibility
+  results are complete then (written when the pass ends). Live `D3D12MTL_QUERY_DEFER` (default 1).
+- A/B in one session (8 × 25 s, alternating): 31.43 vs 26.25 fps, 0 GPU errors, same picture. Test: `m4_queries`
+  third submit (resolves in an open pass, the slot begun again after its resolve, draws after).
