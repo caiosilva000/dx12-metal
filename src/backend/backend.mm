@@ -208,7 +208,7 @@ bool sync_all();
 std::atomic<uint32_t> g_pass_end_by[64];
 // Clear encoders of their own (D3D12MTL_PROFILE), by why: [op] flushed by that op, [61] the end of a list,
 // [62] the pass binding them took the others, [63] clears with rects or several layers.
-std::atomic<uint32_t> g_clear_why[64], g_clears_batched;
+std::atomic<uint32_t> g_clear_why[64], g_clears_batched, g_rect_clears_in_pass;
 // Barriers in render passes (D3D12MTL_PROFILE): the pass went on / ended for a barrier naming one of
 // its targets / ended for one naming none, because its draws write UAVs.
 std::atomic<uint32_t> g_pass_barrier_kept, g_pass_barrier_target, g_pass_barrier_uav;
@@ -263,6 +263,7 @@ bool skipped(const Pipeline *p) {
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
+id<MTLRenderPipelineState> clear_pipeline_in_pass(Device *d, const MTLPixelFormat *fmts, uint32_t index, NSUInteger samples);
 
 std::atomic<uint64_t> g_ei_unhoisted{0};
 // Encoders by where they were made (D3D12MTL_PROFILE report): write-immediate, clear-by-pass, resolve,
@@ -274,7 +275,8 @@ const char *const kEncSiteName[12] = {"write-immediate", "clear by pass", "resol
 std::atomic<uint64_t> g_fill_n{0}, g_fill_bytes{0}, g_fill_cpu{0};
 std::atomic<uint64_t> g_queries{0}, g_query_splits{0}, g_query_resolves{0}; // occlusion queries
 std::mutex g_dl_lock;
-std::map<std::string, uint64_t> g_dl; // depth-only passes loading depth: by size (profile) // full-screen passes (fs_noload) // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
+std::map<std::string, uint64_t> g_dl, g_rc; // g_rc: clears with rects or layers, by kind (profile)
+std::atomic<uint32_t> g_rc_next_binds; // depth-only passes loading depth: by size (profile) // full-screen passes (fs_noload) // FILL_U64 (query resolves): count, bytes // indirect draws whose pre-pass got an encoder of its own
 constexpr uint32_t kTsCap = 4096; // the most a counter heap may hold on M1
 thread_local std::vector<uint32_t> t_ts_pending;
 bool pass_profile_on(Queue *) {
@@ -969,8 +971,10 @@ private:
     bool depth;
     d3dmtl_cmd_clear_rtv rtv;
     d3dmtl_cmd_clear_dsv dsv;
+    std::vector<int32_t> rects; // rtv.num_rects of {left, top, right, bottom}
   };
   std::vector<PendingClear> pclears_;
+  std::vector<d3dmtl_handle> rc_tex_; // profile: targets of rect clears since the last pass began
 
   static bool defer_clears() {
     static const bool on = getenv("D3D12MTL_NO_DEFER_CLEAR") == nullptr;
@@ -1006,9 +1010,9 @@ private:
     for (size_t i = 0; i < list.size(); i++) {
       if (done[i]) continue;
       done[i] = true;
-      if (list[i].depth || !clear_batch()) {
+      if (list[i].depth || !clear_batch() || list[i].rtv.num_rects) {
         if (list[i].depth) clear_dsv_slice(&list[i].dsv);
-        else clear_rtv_slice(&list[i].rtv, list[i].rtv.slice);
+        else clear_rtv_slice(&list[i].rtv, list[i].rtv.slice, list[i].rects.empty() ? nullptr : list[i].rects.data());
         continue;
       }
       const d3dmtl_cmd_clear_rtv *group[D3DMTL_MAX_RTS] = {&list[i].rtv};
@@ -1016,7 +1020,7 @@ private:
       id<MTLTexture> t0 = borrow<id<MTLTexture>>(list[i].rtv.texture);
       const NSUInteger w0 = std::max<NSUInteger>(1, t0.width >> list[i].rtv.level), h0 = std::max<NSUInteger>(1, t0.height >> list[i].rtv.level);
       for (size_t j = i + 1; j < list.size() && n < D3DMTL_MAX_RTS; j++) {
-        if (done[j] || list[j].depth) continue;
+        if (done[j] || list[j].depth || list[j].rtv.num_rects) continue;
         id<MTLTexture> t = borrow<id<MTLTexture>>(list[j].rtv.texture);
         bool fits = std::max<NSUInteger>(1, t.width >> list[j].rtv.level) == w0 && std::max<NSUInteger>(1, t.height >> list[j].rtv.level) == h0 &&
                     t.sampleCount == t0.sampleCount;
@@ -1056,6 +1060,7 @@ private:
                   (pc.depth ? it->dsv.dsv.texture == pc.dsv.dsv.texture && it->dsv.dsv.level == pc.dsv.dsv.level &&
                                   it->dsv.dsv.slice == pc.dsv.dsv.slice
                             : it->rtv.texture == pc.rtv.texture && it->rtv.level == pc.rtv.level && it->rtv.slice == pc.rtv.slice);
+      if (same && !pc.depth && pc.rtv.num_rects) continue; // a rect clear goes after the earlier ones
       if (same) {
         if (pc.depth) { // depth-only then stencil-only clears combine
           PendingClear m = pc;
@@ -1071,8 +1076,10 @@ private:
           pclears_.push_back(m);
           return;
         }
+        // A whole clear replaces every earlier pending clear of the attachment (rect ones included).
         pclears_.erase(it);
-        break;
+        defer(pc);
+        return;
       }
     }
     pclears_.push_back(pc);
@@ -1089,20 +1096,59 @@ private:
   }
 
   void clear_rtv(const d3dmtl_cmd_clear_rtv *c) {
-    if (defer_clears() && c->layers <= 1 && (!c->num_rects || (clear_batch() && rects_whole(c, borrow<id<MTLTexture>>(c->texture))))) {
+    const bool whole = !c->num_rects || (clear_batch() && rects_whole(c, borrow<id<MTLTexture>>(c->texture)));
+    // Rect clears (Cyberpunk 2077: ~38 a frame, small UI targets, each followed by a pass drawing into them) are
+    // drawn at the start of that pass instead of a pass of their own (D3D12MTL_RECT_CLEAR_DEFER, live, default 1).
+    if (defer_clears() && c->layers <= 1 && (whole || (clear_batch() && live_value("D3D12MTL_RECT_CLEAR_DEFER", 1) != 0))) {
       if (kind_ == Kind::Render) end_encoder(); // the next draw starts a new pass that clears
       PendingClear pc = {};
       pc.rtv = *c;
-      pc.rtv.num_rects = 0; // the rects that follow the command are not copied
+      if (whole) pc.rtv.num_rects = 0;
+      else {
+        const int32_t *r = reinterpret_cast<const int32_t *>(c + 1);
+        pc.rects.assign(r, r + 4 * c->num_rects);
+      }
       defer(pc);
       return;
     }
     flush_clears(); // earlier pending clears (of this target too) come first
-    if (profile_on()) g_clear_why[63] += std::max<uint32_t>(1, c->layers);
-    for (uint32_t l = 0; l < std::max<uint32_t>(1, c->layers); l++) clear_rtv_slice(c, c->slice + l);
+    if (profile_on()) {
+      g_clear_why[63] += std::max<uint32_t>(1, c->layers);
+      id<MTLTexture> t = borrow<id<MTLTexture>>(c->texture);
+      const int32_t *r = reinterpret_cast<const int32_t *>(c + 1);
+      char k[160];
+      snprintf(k, sizeof(k), "rtv %lux%lu fmt %lu layers %u rects %u first %d,%d-%d,%d", (unsigned long)(t.width >> c->level),
+               (unsigned long)(t.height >> c->level), (unsigned long)t.pixelFormat, c->layers, c->num_rects,
+               c->num_rects ? r[0] : 0, c->num_rects ? r[1] : 0, c->num_rects ? r[2] : 0, c->num_rects ? r[3] : 0);
+      { std::lock_guard<std::mutex> g(g_dl_lock); g_rc[k]++; }
+      rc_tex_.push_back(c->texture);
+    }
+    for (uint32_t l = 0; l < std::max<uint32_t>(1, c->layers); l++) clear_rtv_slice(c, c->slice + l, reinterpret_cast<const int32_t *>(c + 1));
   }
 
-  void clear_rtv_slice(const d3dmtl_cmd_clear_rtv *c, uint32_t slice) {
+  // Rect clear draws: a full-screen triangle per rect, clipped by a scissor. The caller restores state.
+  void draw_clear_rects(id<MTL4RenderCommandEncoder> enc, id<MTLRenderPipelineState> pso, id<MTLTexture> tex, uint32_t level,
+                        const float color[4], const int32_t *rects, uint32_t num_rects) {
+    const int64_t lw = std::max<int64_t>(1, (int64_t)tex.width >> level), lh = std::max<int64_t>(1, (int64_t)tex.height >> level);
+    [enc setRenderPipelineState:pso];
+    [enc setViewport:(MTLViewport){0, 0, (double)lw, (double)lh, 0, 1}];
+    void *cpu;
+    uint64_t va = up_.alloc(16, 16, &cpu);
+    const MTLClearColor cc = clear_color(tex.pixelFormat, color);
+    const float col[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
+    memcpy(cpu, col, 16);
+    [queue_->aux_args setAddress:va atIndex:0];
+    [enc setArgumentTable:queue_->aux_args atStages:MTLRenderStageFragment];
+    for (uint32_t i = 0; i < num_rects; i++) {
+      int64_t x0 = std::clamp<int64_t>(rects[i * 4], 0, lw), y0 = std::clamp<int64_t>(rects[i * 4 + 1], 0, lh);
+      int64_t x1 = std::clamp<int64_t>(rects[i * 4 + 2], 0, lw), y1 = std::clamp<int64_t>(rects[i * 4 + 3], 0, lh);
+      if (x1 <= x0 || y1 <= y0) continue;
+      [enc setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+  }
+
+  void clear_rtv_slice(const d3dmtl_cmd_clear_rtv *c, uint32_t slice, const int32_t *rects = nullptr) {
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     id<MTLTexture> tex = borrow<id<MTLTexture>>(c->texture);
@@ -1117,9 +1163,8 @@ private:
     pass.colorAttachments[0].clearColor = clear_color(tex.pixelFormat, c->color);
     // Rects (Cyberpunk 2077 clears parts of its targets): a draw per rect clipped by a scissor.
     // Rects that cover the whole level are a plain clear.
-    const int32_t *rects = reinterpret_cast<const int32_t *>(c + 1);
     const int64_t lw = std::max<int64_t>(1, (int64_t)tex.width >> c->level), lh = std::max<int64_t>(1, (int64_t)tex.height >> c->level);
-    bool whole = !c->num_rects;
+    bool whole = !c->num_rects || !rects;
     for (uint32_t i = 0; i < c->num_rects && !whole; i++)
       whole = rects[i * 4] <= 0 && rects[i * 4 + 1] <= 0 && rects[i * 4 + 2] >= lw && rects[i * 4 + 3] >= lh;
     id<MTLRenderPipelineState> pso = whole ? nil : clear_pipeline(queue_->device, tex.pixelFormat, tex.sampleCount);
@@ -1129,24 +1174,7 @@ private:
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[3]++;
     apply_pending_barrier(enc);
-    if (!whole && pso) {
-      [enc setRenderPipelineState:pso];
-      [enc setViewport:(MTLViewport){0, 0, (double)lw, (double)lh, 0, 1}];
-      void *cpu;
-      uint64_t va = up_.alloc(16, 16, &cpu);
-      const MTLClearColor cc = clear_color(tex.pixelFormat, c->color);
-      const float col[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
-      memcpy(cpu, col, 16);
-      [queue_->aux_args setAddress:va atIndex:0];
-      [enc setArgumentTable:queue_->aux_args atStages:MTLRenderStageFragment];
-      for (uint32_t i = 0; i < c->num_rects; i++) {
-        int64_t x0 = std::clamp<int64_t>(rects[i * 4], 0, lw), y0 = std::clamp<int64_t>(rects[i * 4 + 1], 0, lh);
-        int64_t x1 = std::clamp<int64_t>(rects[i * 4 + 2], 0, lw), y1 = std::clamp<int64_t>(rects[i * 4 + 3], 0, lh);
-        if (x1 <= x0 || y1 <= y0) continue;
-        [enc setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-      }
-    }
+    if (!whole && pso) draw_clear_rects(enc, pso, tex, c->level, c->color, rects, c->num_rects);
     [enc endEncoding];
   }
 
@@ -1159,7 +1187,13 @@ private:
       defer(pc);
       return;
     }
-    if (profile_on()) g_clear_why[63] += std::max<uint32_t>(1, c->dsv.layers);
+    if (profile_on()) {
+      g_clear_why[63] += std::max<uint32_t>(1, c->dsv.layers);
+      char k[96];
+      snprintf(k, sizeof(k), "dsv layers %u flags %u", c->dsv.layers, c->flags);
+      std::lock_guard<std::mutex> g(g_dl_lock);
+      g_rc[k]++;
+    }
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->dsv.layers); l++) {
       d3dmtl_cmd_clear_dsv one = *c;
       one.dsv.slice = c->dsv.slice + l;
@@ -1290,12 +1324,19 @@ private:
       flush_clears(62);
       for (auto &pc : taken) {
         if (pc.depth) { ds_clear = &pc; continue; }
+        if (pc.rtv.num_rects) continue; // drawn once the pass has begun
         for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
           if (gfx_.rts.rt[i].texture == pc.rtv.texture && gfx_.rts.rt[i].level == pc.rtv.level &&
               gfx_.rts.rt[i].slice == pc.rtv.slice)
             rt_clear[i] = &pc;
       }
       sum_->deferred_clears += (uint32_t)taken.size();
+    }
+    if (profile_on() && !rc_tex_.empty()) {
+      for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
+        for (auto t : rc_tex_)
+          if (gfx_.rts.rt[i].texture == t) g_rc_next_binds++;
+      rc_tex_.clear();
     }
     hoist_ei_prepass();
     end_encoder();
@@ -1418,6 +1459,27 @@ private:
     sum_->render_encoders++;
     kind_ = Kind::Render;
     apply_pending_barrier(render_);
+    bool vis_off = false; // clear draws must not count in an occlusion query
+    for (auto &pc : taken) {
+      if (pc.depth || !pc.rtv.num_rects) continue;
+      if (vis_buf_ && vis_on_ && !vis_off) { [render_ setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:vis_off_]; vis_off = true; }
+      if (profile_on()) g_rect_clears_in_pass++;
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true)) BLOG("rect clears are now drawn in the render pass that binds their target");
+      for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++) {
+        if (gfx_.rts.rt[i].texture != pc.rtv.texture || gfx_.rts.rt[i].level != pc.rtv.level || gfx_.rts.rt[i].slice != pc.rtv.slice) continue;
+        MTLPixelFormat fmts[D3DMTL_MAX_RTS + 2] = {};
+        for (uint32_t k = 0; k < D3DMTL_MAX_RTS; k++) fmts[k] = pass.colorAttachments[k].texture ? pass.colorAttachments[k].texture.pixelFormat : MTLPixelFormatInvalid;
+        fmts[D3DMTL_MAX_RTS] = pass.depthAttachment.texture ? pass.depthAttachment.texture.pixelFormat : MTLPixelFormatInvalid;
+        fmts[D3DMTL_MAX_RTS + 1] = pass.stencilAttachment.texture ? pass.stencilAttachment.texture.pixelFormat : MTLPixelFormatInvalid;
+        id<MTLTexture> t = pass.colorAttachments[i].texture;
+        id<MTLRenderPipelineState> pso = clear_pipeline_in_pass(queue_->device, fmts, i, t.sampleCount);
+        if (pso) draw_clear_rects(render_, pso, t, pc.rtv.level, pc.rtv.color, pc.rects.data(), pc.rtv.num_rects);
+        else BERR("rect clear in a pass: no pipeline for attachment %u", i);
+        break;
+      }
+    }
+    if (vis_off) [render_ setVisibilityResultMode:MTLVisibilityResultModeCounting offset:vis_off_];
     [render_ setArgumentTable:queue_->args
                      atStages:MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh];
     gfx_.rts_dirty = false;
@@ -2754,6 +2816,51 @@ id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUI
   return pso;
 }
 
+// A rect clear drawn in a game's render pass: the pipeline matches every attachment of the pass and writes
+// only attachment `index` (colour output [[color(index)]]).
+id<MTLRenderPipelineState> clear_pipeline_in_pass(Device *d, const MTLPixelFormat *fmts, uint32_t index, NSUInteger samples) {
+  std::string key = std::to_string((uintptr_t)d) + ":" + std::to_string(index) + ":" + std::to_string(samples);
+  for (int k = 0; k < D3DMTL_MAX_RTS + 2; k++) key += ":" + std::to_string((unsigned long)fmts[k]);
+  static std::mutex m;
+  static std::map<std::string, id<MTLRenderPipelineState>> &cache = *new std::map<std::string, id<MTLRenderPipelineState>>;
+  static id<MTLLibrary> lib; // under m
+  std::lock_guard<std::mutex> g(m);
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  NSError *err = nil;
+  if (!lib) {
+    std::string src = "#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 pos [[position]]; };\n"
+                      "vertex V clear_vs(uint i [[vertex_id]]) { V v; v.pos = float4(float2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1); return v; }\n";
+    const char *types[3][2] = {{"f", "float4"}, {"u", "uint4"}, {"i", "int4"}};
+    for (int k = 0; k < D3DMTL_MAX_RTS; k++)
+      for (auto &t : types)
+        src += std::string("struct O") + t[0] + std::to_string(k) + " { " + t[1] + " c [[color(" + std::to_string(k) + ")]]; };\n" +
+               "fragment O" + t[0] + std::to_string(k) + " clear_" + t[0] + std::to_string(k) + "(constant float4 &c [[buffer(0)]]) { O" +
+               t[0] + std::to_string(k) + " o; o.c = " + t[1] + "(c); return o; }\n";
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = [NSString stringWithUTF8String:src.c_str()];
+    lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (!lib) { BERR("in-pass clear library: %s", err.localizedDescription.UTF8String); return nil; }
+  }
+  const MTLPixelFormat f = fmts[index];
+  MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
+  vf.library = ff.library = lib;
+  vf.name = @"clear_vs";
+  ff.name = [NSString stringWithFormat:@"clear_%s%u", is_uint_format(f) ? "u" : is_sint_format(f) ? "i" : "f", index];
+  MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+  rpd.vertexFunctionDescriptor = vf;
+  rpd.fragmentFunctionDescriptor = ff;
+  for (uint32_t k = 0; k < D3DMTL_MAX_RTS; k++) {
+    rpd.colorAttachments[k].pixelFormat = fmts[k];
+    if (fmts[k] != MTLPixelFormatInvalid) rpd.colorAttachments[k].writeMask = k == index ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+  }
+  rpd.rasterSampleCount = samples;
+  id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
+  if (!pso) BERR("in-pass clear pipeline (attachment %u, format %lu): %s", index, (unsigned long)f, err.localizedDescription.UTF8String);
+  cache[key] = pso;
+  return pso;
+}
+
 NSString *const kEiPrepareSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -2966,8 +3073,8 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
         if (uint32_t n = g_clear_why[i].exchange(0))
           cw += " " + (i == 63 ? std::string("rects/layers") : i == 62 ? std::string("other-pass") : i == 61 ? std::string("list-end")
                        : i < 27 ? std::string(names[i]) : "op" + std::to_string(i)) + "=" + std::to_string(n);
-      if (!cw.empty()) BLOG("profile: clears flushed or immediate, by cause:%s; sharing a pass with another %u", cw.c_str(),
-                            g_clears_batched.exchange(0));
+      if (!cw.empty()) BLOG("profile: clears flushed or immediate, by cause:%s; sharing a pass with another %u; rect clears drawn in the pass "
+                            "that binds them %u", cw.c_str(), g_clears_batched.exchange(0), g_rect_clears_in_pass.exchange(0));
     }
     BLOG("profile: render passes ended by%s; barriers in passes: went on %u, ended (a target) %u, ended (UAV draws) %u",
          why.c_str(), g_pass_barrier_kept.exchange(0), g_pass_barrier_target.exchange(0), g_pass_barrier_uav.exchange(0));
@@ -4075,6 +4182,16 @@ std::string pass_profile_report(double frames) {
         out += "\n  " + std::to_string((unsigned long long)(v[i].first / std::max(1.0, frames))) + " a frame: " + v[i].second;
       BLOG("depth-only passes loading depth:%s", out.c_str());
       g_dl.clear();
+    }
+    if (!g_rc.empty()) {
+      std::vector<std::pair<uint64_t, std::string>> v;
+      for (auto &e : g_rc) v.push_back({e.second, e.first});
+      std::sort(v.rbegin(), v.rend());
+      std::string out;
+      for (size_t i = 0; i < v.size() && i < 10; i++)
+        out += "\n  " + std::to_string(v[i].first / std::max(1.0, frames)) + " a frame: " + v[i].second;
+      BLOG("clears with rects or layers (next pass binds the target: %.1f a frame):%s", g_rc_next_binds.exchange(0) / std::max(1.0, frames), out.c_str());
+      g_rc.clear();
     }
   }
   {

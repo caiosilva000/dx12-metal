@@ -3338,3 +3338,13 @@ input, and raw events carried time 0. They now use `clock_gettime_nsec_np(CLOCK_
   0 GPU errors. Tests: `m4_clears` cases 6-7, markers in `m4_listmerge_render`.
 - `make -f x64.mk install` now deletes d3d12.so / the DXC dylibs before copying: overwriting them in place while a game
   mapped them made macOS kill every new Wine process loading them (`Killed: 9` in the x64 tests).
+- **Rect clears drawn in the pass that binds them (+6.7 %).** New profile line "clears with rects or layers": all of
+  Cyberpunk's remaining ~38 own-pass clears a frame were single-rect clears of small RGBA8 sRGB targets (128x128 with
+  rect 0,0-92,16; 32x32 with 0,0-20,y), none layered, each followed by a render pass binding that target. They are now
+  pending like whole clears (a later whole clear drops earlier ones of the attachment, rect clears keep their order),
+  and drawn at the start of that pass with a pipeline that matches all its attachments and writes only the target
+  (`clear_pipeline_in_pass`, output `[[color(i)]]`; occlusion counting is paused around them); flushed otherwise as
+  before. Live `D3D12MTL_RECT_CLEAR_DEFER` (default 1). A/B in one session: 33.35 vs 31.24 fps rendered, 0 GPU errors.
+  Tests: `m4_clears` 8-9 (with depth bound; target as the second attachment).
+- Seen in 3 of 7 Cyberpunk starts today, also before these changes: a `MTL4CommandQueueErrorTimeout` on submit 1 (0
+  draws), a GPU wait for an event signalled late from the CPU at startup; the game goes on normally.

@@ -218,6 +218,7 @@ Flags (after `%command%` in Steam Launch Options):
   8 ms, else returns a proxy that command lists wait for at SetPipelineState. `D3D12MTL_SYNC_PSO=1` turns it off.
 - Fewer clear passes (`D3D12MTL_CLEAR_BATCH`, live, default 1): flushed colour clears of one size share a pass, whole-rect
   clears are deferred, a list starting with markers continues the previous render pass (Cyberpunk +4 %, test `m4_clears`).
+  Rect clears are drawn at the start of the pass that binds their target (`D3D12MTL_RECT_CLEAR_DEFER`, Cyberpunk +6.7 % more).
 - Render passes go on through a ResourceBarrier that names none of the bound RTs/DSV (frontend flag `D3DMTL_BARRIER_PASS`,
   no UAV draws in the pass; `D3D12MTL_PASS_BARRIER_KEEP=0` off, test `m4_passbarrier`): +0.7 % E33, +0.3 % Elden Ring.
 - Late vertex stages (from Mullion, default on, `D3D12MTL_LATE_VERTEX=0` off): after a barrier that only orders pixel work, a render

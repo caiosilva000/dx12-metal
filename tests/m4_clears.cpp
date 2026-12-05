@@ -9,6 +9,10 @@
 //  6. A clear whose rect covers the whole target (deferred like a rect-less clear), then a draw.
 //  7. Clears of three targets (two of one size, one smaller) flushed by a copy: each keeps its own
 //     colour (the two of one size share one pass).
+//  8. Whole clear, then a rect clear, then a draw into the left half with depth bound: the rect clear
+//     is drawn at the start of the draw's pass (left green, rect blue, rest red).
+//  9. The same with the cleared target bound as the second render target of a pass whose draw writes
+//     only the first: the rect clear writes attachment 1 only.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -226,6 +230,65 @@ int main() {
     h3->Release();
     rt3->Release();
     rt2->Release();
+  }
+
+  // 8.
+  g.begin();
+  g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
+  g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+  g.list->ClearRenderTargetView(rtv, blue, 1, &rc);
+  draw_left(dpso, true);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  read(24, 8, in);
+  read(28, 1, out);
+  CHECK(l[1] == 255 && l[0] == 0 && in[2] == 255 && in[0] == 0 && out[0] == 255 && out[2] == 0,
+        "rect clear before a draw: left %u,%u,%u rect %u,%u,%u outside %u,%u,%u (want green, blue, red)", l[0], l[1], l[2], in[0],
+        in[1], in[2], out[0], out[1], out[2]);
+
+  // 9.
+  {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC md = pd;
+    md.NumRenderTargets = 2;
+    md.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ID3D12PipelineState *mpso = nullptr;
+    HR(g.dev->CreateGraphicsPipelineState(&md, __uuidof(ID3D12PipelineState), (void **)&mpso));
+    ID3D12Resource *other = nullptr;
+    HR(g.dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&other));
+    D3D12_DESCRIPTOR_HEAP_DESC h2d = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+    ID3D12DescriptorHeap *h2 = nullptr;
+    HR(g.dev->CreateDescriptorHeap(&h2d, __uuidof(ID3D12DescriptorHeap), (void **)&h2));
+    D3D12_CPU_DESCRIPTOR_HANDLE two[2] = {cpu_start(h2), cpu_start(h2)};
+    two[1].ptr += g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    g.dev->CreateRenderTargetView(other, nullptr, two[0]);
+    g.dev->CreateRenderTargetView(rt, nullptr, two[1]);
+    g.begin();
+    g.list->ClearRenderTargetView(two[0], blue, 0, nullptr);
+    g.list->ClearRenderTargetView(two[1], red, 0, nullptr);
+    g.list->ClearRenderTargetView(two[1], blue, 1, &rc);
+    g.list->SetPipelineState(mpso);
+    g.list->SetGraphicsRootSignature(root);
+    g.list->SetGraphicsRoot32BitConstants(0, 4, green_tint, 0);
+    g.list->OMSetRenderTargets(2, two, FALSE, nullptr);
+    D3D12_VIEWPORT vp = {0, 0, W / 2.0f, (float)H, 0, 1};
+    D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
+    g.list->RSSetViewports(1, &vp);
+    g.list->RSSetScissorRects(1, &sc);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->DrawInstanced(3, 1, 0, 0);
+    copy_out();
+    g.submit_and_wait();
+    read(24, 8, in);
+    read(28, 1, out);
+    read(4, 8, l);
+    CHECK(in[2] == 255 && in[0] == 0 && out[0] == 255 && out[2] == 0,
+          "rect clear of the second target: rect %u,%u,%u outside %u,%u,%u left %u,%u,%u (want blue, red; left green or red)",
+          in[0], in[1], in[2], out[0], out[1], out[2], l[0], l[1], l[2]);
+    h2->Release();
+    other->Release();
+    mpso->Release();
   }
 
   readback->Release();
