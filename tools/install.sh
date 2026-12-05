@@ -4,7 +4,7 @@
 #   1. puts everything a game needs into the root (default ~/projects/protium-release, where existing prefixes
 #      and saves already live; a new Mac gets ~/Library/Application Support/Tessera):
 #        runtime-d3d12mtl  Wine + our D3D12/DXGI (from --runtime <dir|tar>, else the existing one, else built
-#                          from Protium 0.6.1's runtime with `make -f x64.mk install`)
+#                          from Protium 0.7.0's runtime with `make -f x64.mk install`)
 #        runtime-stock     the same Wine with the stock d3d12.dll/dxgi.dll back, for DXMT / Vulkan / wined3d games
 #        steamplay         Protium's Steam Play launcher (third_party/protium-steamplay, GPL-3)
 #        python            an arm64 Python for the launcher (from the package or Protium.app; else Apple's)

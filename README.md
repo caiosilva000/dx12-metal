@@ -300,7 +300,7 @@ Prerequisites:
 - **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/):** installed at `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter`.
 - **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)** (`20261020` `ucrt` `macos-universal`) & an `ARM64EC` Wine import-lib tree (`winecrt0`, `ntdll`).
 - A base runtime: an existing `runtime-d3d12mtl` (or an archive from `tools/package.sh`); for the very first one,
-  Protium 0.6.1's signed Wine runtime (`PROTIUM_APP=<Protium.app>` for `make -f x64.mk install`). Its Wine loader carries
+  Protium 0.7.0's signed Wine runtime (`PROTIUM_APP=<Protium.app>` for `make -f x64.mk install`). Its Wine loader carries
   Apple's `cross-architecture-support` entitlement (FEX's hardware TSO), which only a Developer ID build can have.
 - *(Optional)* External `ANR FG-V.B20` weights at `<root>/anr_runtime_v20` for neural `2x/3x` Frame Generation (auto-detected when present).
 

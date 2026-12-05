@@ -80,8 +80,14 @@ bottom). Open NOTES only for the history of a specific subsystem.
 ## Build and test
 - `make && make test`: native macOS lib plus 41 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
-  `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.6.1** since
-  2026-11-30; 0.4.1 kept as `Protium-0.4.1.app` / `runtime-d3d12mtl-0.4.1`).
+  `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.7.0** since
+  2026-12-05; 0.6.1 kept as `Protium-0.6.1.app` / `runtime-d3d12mtl-0.6.1`).
+  New Protium release: its Wine commit is in `SharedSupport/licenses/SOURCE.txt`; check out that commit in
+  `~/projects/wine-protium-061`, `git apply` the three `patches/wine-*-protium-0.6.1.patch` (they applied cleanly to 0.7.0),
+  copy the changed files into `~/projects/proton-macos-build-061/wine-src`, `make dlls/winemac.drv/winemac.so
+  dlls/winebus.sys/winebus.so dlls/winebus.sys/aarch64-windows/winebus.sys` in `wine-aarch64` (llvm-mingw, bison, flex on PATH);
+  new `Protium.app`, move the old runtime aside, `make -f x64.mk install`, drop the three modules in (old ones as `.protium`,
+  `codesign -f -s -`), rebuild `runtime-stock` as `install.sh` does, `tools/update_upstream.sh protium` for the launcher.
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ffx_fg`.
 - `make -f wine.mk test`: the arm64 Windows variant.
 - `.inc` files are build dependencies; shader cache key changes need a version bump in
@@ -171,8 +177,8 @@ Flags (after `%command%` in Steam Launch Options):
 - **Apple Silicon P-Core QoS Steering (`backend.mm`, `D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`):**
   - Wine sets `sched_param` on Windows threads (making `pthread_set_qos_class_self_np` fail with `EPERM`) and maps UE5 `BELOW_NORMAL`/`SLIGHTLY_BELOW_NORMAL` TaskGraph workers to `UTILITY`/`BACKGROUND` QoS, which XNU's AMP scheduler sends straight to M1 Pro's 2 slow `Icestorm` E-cores even while P-cores sit idle.
   - `backend.mm` sets `TASK_FOREGROUND_APPLICATION` + Tier-0 latency/throughput policy on `mach_task_self()`, promotes **Game/Present**, **Render/Fence**, **RHI Submit**, and **ANR Presenter** threads to **Tier-1 `QOS_CLASS_USER_INTERACTIVE` (`prio 47`)** via `pthread_override_qos_class_start_np` + clearing `THREAD_BACKGROUND_POLICY`, and sweeps `task_threads()` every 2 s to lift non-system Wine/FEX/UE5 worker threads to **Tier-2 `QOS_CLASS_USER_INITIATED` (`prio >= 37`)** on the 8 `Firestorm` P-cores.
-- **Mouselook (from Recall, Apache-2.0):** `patches/wine-winemac-mouselook-protium-0.6.1.patch` on Protium 0.6.1's Wine
-  (`refs/protium` v0.6.1 → worktree `~/projects/wine-protium-061`, built with a copy of Protium's `macos/build-wine.sh`,
+- **Mouselook (from Recall, Apache-2.0):** `patches/wine-winemac-mouselook-protium-0.6.1.patch` on Protium's Wine (0.7.0 since 2026-12-05)
+  (`refs/protium` → worktree `~/projects/wine-protium-061`, built with a copy of Protium's `macos/build-wine.sh`,
   `BUILD_ROOT=~/projects/proton-macos-build-061 MAKE_TARGETS=dlls/winemac.drv/winemac.so`, no Vulkan). The patched
   `winemac.so` is installed in `runtime-d3d12mtl/lib/wine/aarch64-unix/` (Protium's kept as `winemac.so.protium`). While a
   game hides and confines/re-centres the cursor, the Mac pointer is frozen and `GCMouse` deltas go to the game at the

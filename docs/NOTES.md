@@ -3272,3 +3272,13 @@ constants per ExecuteIndirect record); both pass.
 
 ### Upstream update (2026-12-05)
 - Protium v0.7.0 launcher (third_party/protium-steamplay; run tools/install.sh to install it)
+
+### Protium 0.7.0 runtime (2026-12-05)
+- Protium 0.7.0's Wine (protium-wine `eaa5983`, 8 commits over 0.6.1: an EGL/OpenGL 4.6 path in win32u/winemac, an aligned
+  status block for queued sends, a server-call counter) is the base of `runtime-d3d12mtl`; 0.6.1 kept as `Protium-0.6.1.app`
+  / `runtime-d3d12mtl-0.6.1`. Our three Wine patches (mouselook, winebus pad relations, rumble) applied unchanged; `winemac.so`,
+  `winebus.so`, `winebus.sys` rebuilt on its sources. Launcher vendored at 0.7.0 (`af01c12`).
+- Both test suites pass on it. Through Steam: E33 39.6–39.7 fps (2 runs), Elden Ring 60 (2), Cyberpunk 115 at the menus.
+- Its macOS fsync is already ulock-based (`__ulock_wait2` / `os_sync_wait_on_address`, shared memory, multi-object waits
+  through per-thread wake channels, no wineserver round trip): marzent's msync (Mach semaphores + ulock, for Wine 9 / CX23,
+  ~5,000 lines over ntdll and ~45 server files, multi-object waits registered with wineserver) was not ported.

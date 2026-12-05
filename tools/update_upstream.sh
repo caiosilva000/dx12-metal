@@ -5,7 +5,7 @@
 #   headers     microsoft/DirectX-Headers release (tools/fetch_deps.sh)
 #   dxc         microsoft/DirectXShaderCompiler release (tools/fetch_deps.sh; rebuilt with patches/dxc-dxilconv-macos.patch)
 #   dxmt        reported only: its releases are x86_64 builds, our arm64 runtime gets it from Protium
-# Not automatic: Protium's runtime (our winemac/winebus patches are made against Protium 0.6.1's Wine).
+# Not automatic: Protium's runtime (our winemac/winebus patches are rebuilt by hand: see CLAUDE.md, make -f x64.mk install).
 # Usage: tools/update_upstream.sh [--check] [--no-push] [source...]   (default: all sources)
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd); cd "$repo"
@@ -83,4 +83,4 @@ git commit -q -m "$msg (tools/update_upstream.sh; all tests pass)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 say "$msg"
-[ "$push" = 1 ] && git push -q && say "pushed"
+if [ "$push" = 1 ]; then git push -q && say "pushed"; fi
