@@ -141,9 +141,6 @@ set -- ${args[@]+"${args[@]}"}
 # Nanite's compute rasteriser (below) the picture is right and fps equals Nanite off.
 apple_old=0
 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*) apple_old=1 ;; esac
-# M1/M2 with (emulated) Nanite: screen-space GI. The game's Lumen left shadowed areas and characters pitch black
-# there (E33 cave, 2026-12-05: Lumen 37 fps, black; SSGI 43 fps, lit). Nanite off keeps the game's Lumen.
-[ "$apple_old" = 1 ] && [ "${D3D12METAL_NANITE:-1}" = 1 ] && : "${D3D12METAL_LUMEN:=0}"
 : "${D3D12METAL_LUMEN:=game}"
 appid=${SteamAppId:-${SteamGameId:-0}}
 data=$R/compatdata/$appid

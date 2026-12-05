@@ -3306,9 +3306,3 @@ constants per ExecuteIndirect record); both pass.
   the sRGB piecewise curve, whose linear toe lifts dark values (code 0.05: 0.0039 linear vs 0.0014 with 2.2): the
   "fog" over every game. `present_g22_fs` re-encodes `pow(v, 2.2)` into sRGB for unorm layers (normal, FG and ANR
   presents share it; scRGB/HDR untouched). `D3D12MTL_SDR_GAMMA=srgb` = old output.
-
-## 2026-12-05: SSGI by default on M1/M2 with Nanite
-- E33 cave, user's screenshots, DXM-SR Performance (864x559 -> 1728x1120): the game's Lumen with emulated Nanite
-  37 fps, rocks brown, the character a black silhouette (Lumen's surface cache black, as on 2026-12-04); SSGI + SSR
-  43 fps (+16 %), rocks and character lit. The Steam tool defaults to SSGI on M1/M2 while Nanite is on;
-  `-dxm-gi=game` = Lumen, `-dxm-no-nanite` keeps Lumen.
