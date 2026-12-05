@@ -296,8 +296,11 @@ Flags (after `%command%` in Steam Launch Options):
    threads (item 5). Fewer encoders (~20-25 us of GPU each on M1, `tests/bench/encoder_bench.mm`; ~200 a frame):
    compute encoders continue across lists of one submit (2-6 %). Narrow barriers alone: at most ~0.7 ms a frame.
 2. Cyberpunk: was CPU-bound on our replay (33 ms a frame); most of it was chunked commits at every encoder boundary,
-   now off by default (`D3D12MTL_CHUNK_US`, 24 → 30.7 fps, GPU-bound since, 0.5 ms idle a frame); ~140 render passes + ~60 clear-RTV encoders a frame (the bathroom mirror was fixed on 2026-12-03:
-   dual-source blending with no second output, see Key mechanisms).
+   now off by default (`D3D12MTL_CHUNK_US`, 24 → 30.7 fps); then fewer passes/clears/marker encoders → **33.2 fps rendered**
+   (2026-12-06, GPU 100 %). Left (per frame): ~18 passes end at submit ends (~16 submits; merging submits: +3-5 %?, risky
+   sync), ~42 passes end at a ClearRTV of a bound target (drawing it in the open pass was tried: no gain), ~49 at barriers
+   (narrowing: ≤0.7 ms, GPU-hang risk), MetalFX 1.2 ms + DXM-SR 0.75 ms. (The bathroom mirror was fixed on 2026-12-03:
+   dual-source blending with no second output, see Key mechanisms.)
    It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
    `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
 3. Nanite: Lumen's indirect light in shadowed areas comes out black with emulated Nanite (E33 canyon, cave character; NOTES 2026-12-04/05); the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
