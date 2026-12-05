@@ -9,6 +9,7 @@ set -euo pipefail
 appid=$1; secs=${2:-0}; shift; [ $# -gt 0 ] && shift; game_args=("$@")
 R=$HOME/projects/protium-release
 S="$HOME/Library/Application Support/Steam"
+L=$R/steamplay/steamplay-launch; [ -x "$L" ] || L=$R/Protium.app/Contents/Resources/steamplay/steamplay-launch
 manifest="$S/steamapps/appmanifest_$appid.acf"
 [ -f "$manifest" ] || { echo "app $appid is not installed"; exit 1; }
 dir="$S/steamapps/common/$(sed -n 's/.*"installdir"[[:space:]]*"\(.*\)"/\1/p' "$manifest")"
@@ -21,12 +22,12 @@ export WINE_INSTALL=${RUNTIME:-$R/runtime-d3d12mtl} PROTIUM_PYTHON=python3 STEAM
 export WINE_MAC_RETINA=${WINE_MAC_RETINA:-0} # points on Retina screens, as the Steam tool
 export SteamAppId=$appid SteamGameId=$appid STEAMPLAY_LOG=$R/logs/$appid.log D3D12MTL_LOG=${D3D12MTL_LOG:-1}
 if [ "$secs" -gt 0 ]; then
-  "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$exe" ${game_args[@]+"${game_args[@]}"} > "$R/logs/$appid.launch.out" 2>&1 &
+  "$L" "$exe" ${game_args[@]+"${game_args[@]}"} > "$R/logs/$appid.launch.out" 2>&1 &
   sleep "$secs"
   echo "stopping after $secs s"
   pkill -f "$(basename "$exe")" || true
   sleep 2
   WINEPREFIX=$R/compatdata/$appid/pfx "$R/runtime-d3d12mtl/bin/wineserver" -k 2>/dev/null || true
 else
-  exec "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$exe" ${game_args[@]+"${game_args[@]}"}
+  exec "$L" "$exe" ${game_args[@]+"${game_args[@]}"}
 fi

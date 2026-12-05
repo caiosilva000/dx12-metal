@@ -1,0 +1,35 @@
+#!/bin/bash
+# Steam Play compatibility tool "macos-native" (installed by macos/steamplay into Steam's
+# compatibilitytools.d): a game mapped to it gets its Mac build, which Steam would not choose while
+# it takes this Mac for a Linux machine, and runs unchanged. See macos/steamplay.
+# where the checkout and the build root are: protium.conf, written next to this script by
+# macos/steamplay when it installed the tool (the environment wins over it)
+conf="$(dirname "$0")/protium.conf"
+[ -f "$conf" ] && . "$conf"
+PROTON_DIR=${PROTON_DIR:-$HOME/projects/Proton/macos}
+LOG=${STEAMPLAY_TOOL_LOG:-$HOME/projects/proton-macos-build/evidence/steamplay/probe.log}
+# what Steam asked for, for diagnosis (not the account's name, which Steam also passes)
+{ echo "=== $(date '+%F %T') macos-native argv: $*"; echo "cwd: $(pwd)"
+  env | grep -E '^(STEAM_COMPAT|STEAM_DYLD|SteamAppId|SteamGameId)' | sort; } >> "$LOG" 2>/dev/null
+verb=${1:-}; shift || true
+case $verb in
+    waitforexitandrun|run)
+        # Steam leaves a Mac depot's symbolic links out while it takes the Mac for a Linux
+        # machine, and an app bundle whose frameworks lack theirs does not start: put back the
+        # ones that are missing (macos/steamplay links)
+        STEAMPLAY=${STEAMPLAY:-$HOME/Library/Application Support/SteamPlay/steamplay}
+        [ -f "$STEAMPLAY" ] || STEAMPLAY="$PROTON_DIR/steamplay"
+        [ -n "${SteamAppId:-}" ] && [ -f "$STEAMPLAY" ] && "${PROTIUM_PYTHON:-/usr/bin/python3}" "$STEAMPLAY" links "$SteamAppId" >> "$LOG" 2>&1
+        # a Mac game's launch entry is its app bundle: start the program inside it, so that it
+        # keeps the environment Steam gives a game (its app id among it). Steam starts this tool
+        # as an Intel program, and a universal game would follow it into Rosetta: ask for the
+        # Apple Silicon half first
+        if [ -d "${1:-}" ] && [ -f "$1/Contents/Info.plist" ]; then
+            app=$1; shift
+            exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist" 2>/dev/null)
+            [ -n "$exe" ] && [ -x "$app/Contents/MacOS/$exe" ] && exec /usr/bin/arch -arm64 -x86_64 "$app/Contents/MacOS/$exe" "$@"
+            exec /usr/bin/open -W -a "$app" --args "$@"
+        fi
+        exec "$@" ;;
+    *) exit 0 ;;
+esac

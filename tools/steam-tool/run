@@ -7,14 +7,19 @@
 # on our D3D12 still.
 # Steam runs this tool as x86-64 (Rosetta), where /usr/bin/python3 (an xcrun shim with no x86-64 slice) fails:
 # use an arm64 Python by its own path.
-PY=python3
-for p in /Library/Developer/CommandLineTools/usr/bin/python3 /Applications/Xcode.app/Contents/Developer/usr/bin/python3 \
-         /opt/homebrew/bin/python3 /usr/local/bin/python3; do
-    [ -x "$p" ] && { PY=$p; break; }
-done
 conf="$(dirname "$0")/d3d12-metal.conf"
 [ -f "$conf" ] && . "$conf"
 R=${D3D12METAL_ROOT:-$HOME/projects/protium-release}
+# The standalone install (tools/install.sh) puts the launcher, a stock runtime and Python into $R; an older
+# install still has them in $R/Protium.app.
+P=$R/Protium.app/Contents
+LAUNCH=$R/steamplay/steamplay-launch; [ -x "$LAUNCH" ] || LAUNCH=$P/Resources/steamplay/steamplay-launch
+STOCK=$R/runtime-stock; [ -x "$STOCK/bin/wine" ] || STOCK=$P/SharedSupport/runtime
+PY=python3
+for p in "$R/python/bin/python3" /Library/Developer/CommandLineTools/usr/bin/python3 /Applications/Xcode.app/Contents/Developer/usr/bin/python3 \
+         /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+    [ -x "$p" ] && { PY=$p; break; }
+done
 verb=${1:-}; shift || true
 # Launch flags: Steam on macOS cannot start a compatibility tool with "NAME=value %command%"
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
@@ -200,7 +205,7 @@ case $verb in
             detected_api=$api
         fi
         if [ "$mode" = dx11 ]; then
-            export WINE_INSTALL=$R/Protium.app/Contents/SharedSupport/runtime
+            export WINE_INSTALL=$STOCK
             # Unreal games choose their RHI by argument; others get no extra argument
             [ -d "$(dirname "${1:-.}")/Engine/Binaries" ] && extra=(-dx11)
             [ "${D3D12METAL_MODE:-auto}" = dx11 ] && extra=(-dx11)
@@ -515,13 +520,13 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # explorer, winedevice) would otherwise keep running and holding memory. Steam waits for
         # this script, so it still sees the game as running until it exits.
         compat=${STEAM_COMPAT_DATA_PATH:-"$HOME/Library/Application Support/Steam/steamapps/compatdata/$appid"}
-        wineserver=${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wineserver
+        wineserver=${WINE_INSTALL:-$STOCK}/bin/wineserver
         cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; }
         # A full-screen game window captures the displays (Wine's CaptureDisplaysForFullscreen), so
         # macOS shows its frames directly instead of compositing them: WindowServer took ~22 % of
         # the GPU while compositing Expedition 33 (30 vs 36.5 fps). D3D12METAL_CAPTURE=0 or
         # -dxm-no-capture turns it off (written into the prefix on every launch).
-        if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" ]; then
+        if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$STOCK}/bin/wine" ]; then
             cap=$([ "${D3D12METAL_CAPTURE:-1}" = 1 ] && echo y || echo n)
             # Only boot wine reg add when user.reg doesn't already have the desired value (saves 1-4 s per launch).
             need_reg=1
@@ -534,7 +539,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 need_reg=0
             fi
             if [ "$need_reg" = 1 ]; then
-                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$R/Protium.app/Contents/SharedSupport/runtime}/bin/wine" \
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKCU\Software\Wine\Mac Driver' /v CaptureDisplaysForFullscreen /t REG_SZ /d "$cap" /f >/dev/null 2>&1
             fi
         fi
@@ -584,13 +589,13 @@ sys.exit(1)' "$exe_dir" "${game_exe:-}" 2>>"$R/logs/steam-tool.log"; then D3D12M
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
         # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
         [ "${D3D12METAL_CAPTURE:-1}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}
-        if [ ! -x "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" ]; then
-            { echo "=== $(date '+%F %T') ERROR: $R/Protium.app is missing (copy it back from Protium-0.6.1.dmg); the game cannot start"; } >> "$R/logs/steam-tool.log" 2>/dev/null
-            osascript -e "display alert \"Tessera-macos\" message \"Protium.app is missing from $R. Copy it back from Protium-0.6.1.dmg.\"" >/dev/null 2>&1 &
+        if [ ! -x "$LAUNCH" ]; then
+            { echo "=== $(date '+%F %T') ERROR: no launcher in $R/steamplay (run tools/install.sh again); the game cannot start"; } >> "$R/logs/steam-tool.log" 2>/dev/null
+            osascript -e "display alert \"Tessera-macos\" message \"The Steam launcher is missing from $R/steamplay. Run Install Tessera.command again.\"" >/dev/null 2>&1 &
             exit 127
         fi
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
-        "$R/Protium.app/Contents/Resources/steamplay/steamplay-launch" "$@" ${extra[@]+"${extra[@]}"} &
+        "$LAUNCH" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
         t_start=$SECONDS
         wait "$child"; status=$?

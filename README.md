@@ -50,7 +50,7 @@ flowchart TB
   subgraph Host["1. Launcher & Wine Host (macOS)"]
     direction LR
     Steam["Steam for macOS"] --> Tool["Steam Play Tool (tools/steam-tool/run)"]
-    Tool --> Launch["Protium steamplay-launch"]
+    Tool --> Launch["steamplay-launch (from Protium)"]
     Launch --> Wine["Wine 11 Runtime (ARM64EC + fsync + winemac.drv)"]
   end
 
@@ -282,15 +282,24 @@ cmake -S third_party/dxc-src -B build/dxc -G Ninja \
   -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DHLSL_BUILD_DXILCONV=ON
 ninja -C build/dxc dxc dxcompiler dxilconv
 
-# 3. Build & verify native macOS Metal 4 library (32 validation runs)
+# 3. Build & verify native macOS Metal 4 library (41 validation runs)
 make -j8 && make test
 
 # 4. Build ARM64X d3d12.dll/dxgi.dll + FFX bridge + d3d12.so into Protium runtime copy & test under Wine/FEX
 make -f x64.mk install && make -f x64.mk test
 
-# 5. Register the compatibility tool in Steam
-tools/install_steam_tool.sh
+# 5. One-click install for Steam (or double-click "Install Tessera.command" in Finder)
+tools/install.sh
 ```
+
+`tools/install.sh` makes the install standalone: after it, games need no `Protium.app`. It puts into the root
+(`~/projects/protium-release`, or `~/Library/Application Support/Tessera` on a new Mac) the runtime, a stock copy of it
+for D3D11/Vulkan/OpenGL games (`runtime-stock`), Protium's Steam Play launcher (`third_party/protium-steamplay`,
+GPL-3, run as a separate program) and an arm64 Python. It installs the compatibility tools, turns Steam Play on
+(kept as it is when a Steam hook already runs Mac compatibility tools; otherwise Steam's platform switch
+`@sSteamCmdForcePlatformType linux`, with installed Windows games and the default mapped to `tessera-macos`), and blocks
+Steam client updates in `steam.cfg` (`--allow-steam-updates` undoes it). On another Mac:
+`tools/package.sh` packs the runtime, and `tools/install.sh --runtime tessera-runtime-*.tar.xz` installs it.
 
 Restart **Steam**, right-click a game → **Properties → Compatibility** → tick *Force the use of a specific Steam Play compatibility tool* → select **`D3D12 -> Metal 4 (Tessera-macos, experimental)`**.
 

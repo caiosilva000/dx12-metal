@@ -6,20 +6,24 @@
 #   d3d12-metal      D3D12 -> Metal 4 only;  d3d12-metal-dx11  DXMT (D3D11) only
 set -euo pipefail
 src=$(cd "$(dirname "$0")/steam-tool" && pwd)
-base="$HOME/Library/Application Support/Steam/compatibilitytools.d"
+base="${TESSERA_STEAM_ROOT:-$HOME/Library/Application Support/Steam}/compatibilitytools.d"
+root=${D3D12METAL_ROOT:-$HOME/projects/protium-release}
+# "macos" when a Steam hook (NotProton's dylib) runs compatibility tools on Mac Steam; "linux" under Steam's
+# platform switch (@sSteamCmdForcePlatformType linux, tools/install.sh)
+to_os=${TESSERA_TO_OSLIST:-macos}
 install_one() { # <folder> <display name> <mode>
   local dst="$base/$1"
   mkdir -p "$dst"
   cp "$src/toolmanifest.vdf" "$src/run" "$src/detect_api.py" "$dst/"
   mkdir -p "$dst/linux-engine" && cp "$src/../linux-engine/run.sh" "$dst/linux-engine/"  # the Linux engine (EAC games)
   chmod +x "$dst/run"
-  sed -e "s|\"d3d12-metal\"|\"$1\"|" -e "s|\"display_name\" \".*\"|\"display_name\" \"$2\"|" \
+  sed -e "s|\"d3d12-metal\"|\"$1\"|" -e "s|\"display_name\" \".*\"|\"display_name\" \"$2\"|" -e "s|\"to_oslist\" \".*\"|\"to_oslist\" \"$to_os\"|" \
     "$src/compatibilitytool.vdf" > "$dst/compatibilitytool.vdf"
   # keep the player's own settings (D3D12METAL_HUD=1 ...) across reinstalls
   keep=$(grep -v '^D3D12METAL_ROOT=\|^D3D12METAL_MODE=' "$dst/d3d12-metal.conf" 2>/dev/null || true)
   # a new tool starts with the player's settings from the old d3d12-metal tool
   [ -z "$keep" ] && [ ! -f "$dst/d3d12-metal.conf" ] && keep=$(grep -v '^D3D12METAL_ROOT=\|^D3D12METAL_MODE=' "$base/d3d12-metal/d3d12-metal.conf" 2>/dev/null || true)
-  printf 'D3D12METAL_ROOT="%s"\nD3D12METAL_MODE=%s\n' "$HOME/projects/protium-release" "$3" > "$dst/d3d12-metal.conf"
+  printf 'D3D12METAL_ROOT="%s"\nD3D12METAL_MODE=%s\n' "$root" "$3" > "$dst/d3d12-metal.conf"
   [ -n "$keep" ] && printf '%s\n' "$keep" >> "$dst/d3d12-metal.conf"
   echo "installed: $dst ($3)"
 }

@@ -3248,3 +3248,24 @@ constants per ExecuteIndirect record); both pass.
 - `tests/m4_meshshader` (native and x64 Wine): MS alone, AS + payload, ExecuteIndirect, 3D grid; all pixels exact.
 - Not done: splitting grids above Metal's mesh grid limits (Mullion splits them with an origin; D3D12 allows far
   larger AS grids), mesh draws inside our ICB paths. No game here uses mesh shaders yet.
+
+## 2026-12-05: standalone install, no Protium.app at play time
+- `tools/install.sh` (`Install Tessera.command`): `<root>/runtime-stock` = an APFS clone of `runtime-d3d12mtl` with
+  the kept `d3d12.dll.protium` / `dxgi.dll.protium` put back (identical to Protium's runtime DLLs; DXMT / Vulkan /
+  wined3d games), `<root>/steamplay` = Protium 0.6.1's launcher (vendored, unmodified, GPL-3), `<root>/python` =
+  Protium's arm64 Python. The Steam tool takes them first (`LAUNCH`, `STOCK`, `PY`) and falls back to Protium.app.
+- Checked: E33 through the installed tool (`run waitforexitandrun`, as Steam calls it) with Protium.app renamed:
+  our runtime, title screen at ~105 fps, 0 GPU errors.
+- Steam Play: this Mac's Steam already runs Mac compatibility tools through NotProton's hook
+  (`LSEnvironment DYLD_INSERT_LIBRARIES` in Steam.app's Info.plist); the installer leaves it. Without a hook it writes
+  Protium's platform switch (`@sSteamCmdForcePlatformType linux` in both `steam_dev.cfg`), installs the tools with
+  `to_oslist linux` plus Protium's `macos-native` tool, and maps installed Windows-only games and app 0 to
+  `tessera-macos` (Protium's `steamplay map`/`list`, which read only the game folders). Protium 0.6.1's own `setup`
+  fails on the current Steam: its app cache is now split (`appcache/appinfo/appinfo_XX.vdf`, no `appinfo.vdf`).
+  The switch path ran on a copy of the Steam folder (`TESSERA_STEAM_ROOT`, `TESSERA_NO_HOOK=1`), not on a live Steam.
+- Steam updates: `steam.cfg` gets `BootStrapperInhibitAll=enable`, `BootStrapperForceSelfUpdate=disable`,
+  `BootStrapperInhibitUpdateOnLaunch=enable` (an update rewrites `Steam.AppBundle`: the switch and a hook go).
+- MetalSharp-Wine 11.12–12.0 (reviewed, not ported yet; Wine-side, would need a rebuild of our Wine modules):
+  `posix_spawn` instead of two forks for new programs (Wukong froze ~14 s each time), I/O status blocks across a
+  16-byte boundary faulting (Phantom Blade Zero), full-screen below the notch, `HwSchMode=2` in new prefixes (Wukong's
+  DLSS-G toggle).

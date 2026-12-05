@@ -12,7 +12,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   `d3d12-metal` (dx12) and `d3d12-metal-dx11` stay installed for games set to them.
 - GPU families: detected up to Apple12; 64-bit atomic emulation below Apple9 (M1, M2), native from M3 (untested).
   HUD clock/power lines hidden by default (`D3D12MTL_HUD_POWER=1`).
-- Built on **Protium** (github.com/0xLeathery/protium): its Wine 11 (ARM64EC + FEX, hardware TSO,
+- Built on **Protium** (github.com/0xLeathery/protium), standalone at play time since 2026-12-05 (`tools/install.sh`): its Wine 11 (ARM64EC + FEX, hardware TSO,
   macOS fsync) and Steam Play launcher. We replace only the D3D12 path.
 - Target hardware: **MacBook Pro M1 Pro, 16-core GPU, 16 GB, macOS 27.3**. Apple7 GPU family: no
   64-bit atomics, no ray-tracing hardware, TBDR.
@@ -69,6 +69,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
   - UE `Engine.ini` cvars;
   - swapping the FFX DLLs (originals kept as `.orig`).
+- **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for DXMT/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play kept when a Steam hook exists (NotProton's dylib here), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`).
 - `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,
   `tools/fetch_deps.sh`.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
