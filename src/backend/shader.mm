@@ -81,6 +81,10 @@ struct Msc {
   MSC_FN(IRShaderReflectionCopyVertexInfo)
   MSC_FN(IRShaderReflectionReleaseVertexInfo)
   MSC_FN(IRShaderReflectionReleaseComputeInfo)
+  MSC_FN(IRShaderReflectionCopyMeshInfo)
+  MSC_FN(IRShaderReflectionReleaseMeshInfo)
+  MSC_FN(IRShaderReflectionCopyAmplificationInfo)
+  MSC_FN(IRShaderReflectionReleaseAmplificationInfo)
   MSC_FN(IRErrorGetCode)
   MSC_FN(IRErrorDestroy)
   MSC_FN(IRRootSignatureCreateFromDescriptor)
@@ -131,6 +135,8 @@ Msc &msc() {
     MSC_LOAD(IRShaderReflectionCreate) MSC_LOAD(IRShaderReflectionDestroy)
     MSC_LOAD(IRShaderReflectionGetEntryPointFunctionName) MSC_LOAD(IRErrorGetCode) MSC_LOAD(IRErrorDestroy)
     MSC_LOAD(IRShaderReflectionCopyComputeInfo) MSC_LOAD(IRShaderReflectionReleaseComputeInfo)
+    MSC_LOAD(IRShaderReflectionCopyMeshInfo) MSC_LOAD(IRShaderReflectionReleaseMeshInfo)
+    MSC_LOAD(IRShaderReflectionCopyAmplificationInfo) MSC_LOAD(IRShaderReflectionReleaseAmplificationInfo)
     MSC_LOAD(IRShaderReflectionCopyVertexInfo) MSC_LOAD(IRShaderReflectionReleaseVertexInfo)
     MSC_LOAD(IRRootSignatureCreateFromDescriptor) MSC_LOAD(IRRootSignatureDestroy)
     MSC_LOAD(IRRootSignatureGetResourceCount) MSC_LOAD(IRRootSignatureGetResourceLocations)
@@ -819,7 +825,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   IRShaderReflection *refl = m.IRShaderReflectionCreate();
   m.IRObjectGetReflection(out, stage, refl);
   *fn = @(m.IRShaderReflectionGetEntryPointFunctionName(refl));
-  if (vertex_inputs) {
+  if (vertex_inputs && want == IRShaderStageVertex) {
     IRVersionedVSInfo vs;
     memset(&vs, 0, sizeof(vs));
     if (m.IRShaderReflectionCopyVertexInfo(refl, IRReflectionVersion_1_0, &vs)) {
@@ -828,7 +834,28 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       m.IRShaderReflectionReleaseVertexInfo(&vs);
     }
   }
-  if (threads) {
+  // Mesh and amplification shaders: numthreads in `threads`, the payload size and output limits as named
+  // "vertex inputs" (so the shader cache keeps them without a format change).
+  if (threads && want == IRShaderStageMesh) {
+    IRVersionedMSInfo ms;
+    memset(&ms, 0, sizeof(ms));
+    if (!m.IRShaderReflectionCopyMeshInfo(refl, IRReflectionVersion_1_0, &ms)) { error = "no mesh shader reflection"; m.IRShaderReflectionDestroy(refl); m.IRMetalLibBinaryDestroy(bin); m.IRObjectDestroy(out); return false; }
+    for (int i = 0; i < 3; i++) threads[i] = std::max<uint32_t>(1, ms.info_1_0.num_threads[i]);
+    if (vertex_inputs) {
+      vertex_inputs->emplace_back("#payload", ms.info_1_0.max_payload_size_in_bytes);
+      vertex_inputs->emplace_back("#topology", ms.info_1_0.primitive_topology);
+      vertex_inputs->emplace_back("#vertices", ms.info_1_0.max_vertex_output_count);
+      vertex_inputs->emplace_back("#primitives", ms.info_1_0.max_primitive_output_count);
+    }
+    m.IRShaderReflectionReleaseMeshInfo(&ms);
+  } else if (threads && want == IRShaderStageAmplification) {
+    IRVersionedASInfo as;
+    memset(&as, 0, sizeof(as));
+    if (!m.IRShaderReflectionCopyAmplificationInfo(refl, IRReflectionVersion_1_0, &as)) { error = "no amplification shader reflection"; m.IRShaderReflectionDestroy(refl); m.IRMetalLibBinaryDestroy(bin); m.IRObjectDestroy(out); return false; }
+    for (int i = 0; i < 3; i++) threads[i] = std::max<uint32_t>(1, as.info_1_0.num_threads[i]);
+    if (vertex_inputs) vertex_inputs->emplace_back("#payload", as.info_1_0.max_payload_size_in_bytes);
+    m.IRShaderReflectionReleaseAmplificationInfo(&as);
+  } else if (threads) {
     IRVersionedCSInfo cs;
     memset(&cs, 0, sizeof(cs));
     if (m.IRShaderReflectionCopyComputeInfo(refl, IRReflectionVersion_1_0, &cs)) {
@@ -1291,6 +1318,77 @@ static int input_component_type(const void *ptr, uint64_t size, const std::strin
 }
 
 
+// A D3D12 mesh shader pipeline: MSC converts the amplification shader to a Metal object function and the mesh shader
+// to a mesh function; DispatchMesh is drawMeshThreadgroups (the object grid, or the mesh grid without an
+// amplification shader).
+static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_pso_create *a) {
+  std::string error;
+  id<MTLLibrary> asLib = nil, msLib = nil, psLib = nil;
+  NSString *asName = nil, *msName = nil, *psName = nil;
+  uint32_t as_threads[3] = {0, 0, 0}, ms_threads[3] = {1, 1, 1};
+  std::vector<std::pair<std::string, uint32_t>> as_info, ms_info;
+  if (a->as && !convert(d, rs, (const void *)(uintptr_t)a->as, a->as_size, IRShaderStageAmplification, &asLib, &asName, error,
+                        as_threads, &as_info))
+    return placeholder_pso(&a->pso, "amplification shader: " + error, "graphics (mesh)");
+  if (!convert(d, rs, (const void *)(uintptr_t)a->ms, a->ms_size, IRShaderStageMesh, &msLib, &msName, error, ms_threads, &ms_info))
+    return placeholder_pso(&a->pso, "mesh shader: " + error, "graphics (mesh)");
+  if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error))
+    return placeholder_pso(&a->pso, "pixel shader: " + error, "graphics (mesh)");
+  auto info = [](const std::vector<std::pair<std::string, uint32_t>> &v, const char *k) -> uint32_t {
+    for (auto &[n, x] : v) if (n == k) return x;
+    return 0;
+  };
+  auto fn = [](id<MTLLibrary> lib, NSString *name) {
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new];
+    f.library = lib;
+    f.name = name;
+    return f;
+  };
+  MTL4MeshRenderPipelineDescriptor *mpd = [MTL4MeshRenderPipelineDescriptor new];
+  if (asLib) {
+    mpd.objectFunctionDescriptor = fn(asLib, asName);
+    mpd.requiredThreadsPerObjectThreadgroup = MTLSizeMake(as_threads[0], as_threads[1], as_threads[2]);
+    if (uint32_t payload = info(as_info, "#payload")) mpd.payloadMemoryLength = payload;
+  }
+  mpd.meshFunctionDescriptor = fn(msLib, msName);
+  mpd.requiredThreadsPerMeshThreadgroup = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
+  if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+    auto *ca = mpd.colorAttachments[i];
+    ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
+    ca.writeMask = write_mask(a->rt_write_mask[i]);
+    const d3dmtl_blend_rt &b = a->blend[i];
+    if (b.enable) {
+      ca.blendingState = MTL4BlendStateEnabled;
+      ca.sourceRGBBlendFactor = blend_factor(b.src);
+      ca.destinationRGBBlendFactor = blend_factor(b.dst);
+      ca.rgbBlendOperation = blend_op(b.op);
+      ca.sourceAlphaBlendFactor = blend_factor(b.src_alpha);
+      ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
+      ca.alphaBlendOperation = blend_op(b.op_alpha);
+    }
+  }
+  if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+  mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
+  dual_source_single_target(mpd);
+  NSError *nserr = nil;
+  id<MTLRenderPipelineState> pso =
+      timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:nil error:&nserr]; });
+  if (!pso) return placeholder_pso(&a->pso, std::string("mesh pipeline: ") + (nserr ? nserr.localizedDescription.UTF8String : "unknown error"), "graphics (mesh)");
+  auto *P = new GraphicsPipeline;
+  P->pso = pso;
+  P->mesh = true;
+  P->mesh_threads = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
+  if (asLib) P->object_threads = MTLSizeMake(as_threads[0], as_threads[1], as_threads[2]);
+  P->writes_uav = true;
+  P->samples = mpd.rasterSampleCount;
+  finish_graphics(d, a, P, asLib ? [NSString stringWithFormat:@"%@+%@", asName, msName] : msName, psName);
+  BLOG("mesh PSO #%u %s: mesh numthreads %u,%u,%u (%u vertices, %u primitives, topology %u), amplification %u,%u,%u payload %u B",
+       P->id, P->name.c_str(), ms_threads[0], ms_threads[1], ms_threads[2], info(ms_info, "#vertices"), info(ms_info, "#primitives"),
+       info(ms_info, "#topology"), as_threads[0], as_threads[1], as_threads[2], info(as_info, "#payload"));
+  return D3DMTL_OK;
+}
+
 uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -1299,6 +1397,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   std::string error;
   if (a->skipped_stages & (D3DMTL_STAGE_HS | D3DMTL_STAGE_DS))
     return placeholder_pso(&a->pso, "tessellation not emulated (off, or with a geometry shader)", "graphics");
+  if (a->ms) return pso_create_mesh(d, rs, a);
 
   id<MTLLibrary> vsLib = nil, psLib = nil;
   NSString *vsName = nil, *psName = nil;
@@ -1878,7 +1977,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   // Copies of everything the game may free once the call returns.
   struct Job {
     d3dmtl_graphics_pso_create args;
-    std::vector<uint8_t> vs, ps, gs, hs, ds;
+    std::vector<uint8_t> vs, ps, gs, hs, ds, as, ms;
     std::vector<d3dmtl_input_element> elems;
   };
   auto job = std::make_shared<Job>();
@@ -1893,13 +1992,15 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   job->args.gs = take(a->gs, a->gs_size, job->gs);
   job->args.hs = take(a->hs, a->hs_size, job->hs);
   job->args.ds = take(a->ds, a->ds_size, job->ds);
+  job->args.as = take(a->as, a->as_size, job->as);
+  job->args.ms = take(a->ms, a->ms_size, job->ms);
   if (a->elements && a->num_elements) {
     auto *e = (const d3dmtl_input_element *)(uintptr_t)a->elements;
     job->elems.assign(e, e + a->num_elements);
     job->args.elements = (uint64_t)(uintptr_t)job->elems.data();
   }
   const bool uav = (a->vs && dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size)) ||
-                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size)) || a->gs || a->hs;
+                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size)) || a->gs || a->hs || a->ms;
   Pipeline *P = start_async([job]() -> Pipeline * {
     if (pso_create_graphics_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);
     d3dmtl_handle h = 0;

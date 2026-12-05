@@ -285,6 +285,10 @@ RootSignature::~RootSignature() {
 PipelineState::PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
     : ComObject(device), desc_(desc) {}
 
+PipelineState::PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, const D3D12_SHADER_BYTECODE &as,
+                             const D3D12_SHADER_BYTECODE &ms)
+    : ComObject(device), desc_(desc), as_(as), ms_(ms) {}
+
 PipelineState::PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc)
     : ComObject(device), cdesc_(desc), compute_(true) {}
 
@@ -341,7 +345,7 @@ HRESULT PipelineState::init() {
   if (d.pRootSignature) {
     root_ = static_cast<RootSignature *>(d.pRootSignature);
     root_->AddRef();
-  } else if (!(root_ = embedded_root_signature({&d.VS, &d.PS, &d.GS, &d.HS, &d.DS}))) {
+  } else if (!(root_ = embedded_root_signature({&d.VS, &d.PS, &d.GS, &d.HS, &d.DS, &as_, &ms_}))) {
     D3D12MTL_ERR("CreateGraphicsPipelineState: no root signature (none given, none in the shaders)");
     return E_INVALIDARG;
   }
@@ -369,6 +373,12 @@ HRESULT PipelineState::init() {
   if (!skipped && d.GS.BytecodeLength) {
     a.gs = (uint64_t)(uintptr_t)d.GS.pShaderBytecode;
     a.gs_size = d.GS.BytecodeLength;
+  }
+  if (ms_.BytecodeLength) {
+    a.ms = (uint64_t)(uintptr_t)ms_.pShaderBytecode;
+    a.ms_size = ms_.BytecodeLength;
+    a.as = (uint64_t)(uintptr_t)as_.pShaderBytecode;
+    a.as_size = as_.pShaderBytecode ? as_.BytecodeLength : 0;
   }
   if (tess) {
     a.hs = (uint64_t)(uintptr_t)d.HS.pShaderBytecode;
@@ -448,6 +458,9 @@ HRESULT PipelineState::init() {
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: a.topology_class = 2; break;
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: a.topology_class = 3; break;
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: a.topology_class = 0; break; // a mesh pipeline: no input topology
+  case D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED:
+    if (ms_.BytecodeLength) { a.topology_class = 0; break; } // mesh pipelines have no input topology
+    [[fallthrough]];
   default:
     D3D12MTL_ERR("PSO: primitive topology type %u not supported", d.PrimitiveTopologyType);
     return E_INVALIDARG;

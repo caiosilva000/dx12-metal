@@ -387,6 +387,7 @@ public:
   void STDMETHODCALLTYPE SetComputeRootDescriptorTable(UINT RootParameterIndex,
                                                        D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) override;
   void STDMETHODCALLTYPE Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override;
+  void STDMETHODCALLTYPE DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override;
   void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override;
   void STDMETHODCALLTYPE IASetVertexBuffers(UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW *pViews) override;
   void STDMETHODCALLTYPE DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
@@ -502,6 +503,9 @@ class PipelineState final
                        ID3D12Pageable, ID3D12DeviceChild, ID3D12Object> {
 public:
   PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc);
+  // A mesh shader pipeline: desc without VS/GS/HS/DS, `as` may be empty.
+  PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, const D3D12_SHADER_BYTECODE &as,
+                const D3D12_SHADER_BYTECODE &ms);
   PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc);
   ~PipelineState();
   HRESULT init();
@@ -520,6 +524,7 @@ private:
   RootSignature *embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders);
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_ = {};
   D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc_ = {};
+  D3D12_SHADER_BYTECODE as_ = {}, ms_ = {};
   bool compute_ = false;
   RootSignature *root_ = nullptr;
   d3dmtl_handle handle_ = 0;

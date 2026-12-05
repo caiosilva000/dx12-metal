@@ -326,7 +326,8 @@ HRESULT STDMETHODCALLTYPE Device::CreatePipelineState(const D3D12_PIPELINE_STATE
     rt.LogicOp = D3D12_LOGIC_OP_NOOP;
     rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
   }
-  bool compute = false, mesh = false;
+  bool compute = false;
+  D3D12_SHADER_BYTECODE as = {}, ms = {};
 
   const uint8_t *p = static_cast<const uint8_t *>(desc->pPipelineStateSubobjectStream);
   const uint8_t *end = p + desc->SizeInBytes;
@@ -348,8 +349,8 @@ HRESULT STDMETHODCALLTYPE Device::CreatePipelineState(const D3D12_PIPELINE_STATE
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: SUB(D3D12_SHADER_BYTECODE, g.HS = v)
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: SUB(D3D12_SHADER_BYTECODE, g.GS = v)
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: SUB(D3D12_SHADER_BYTECODE, c.CS = v; compute = v.BytecodeLength > 0)
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: SUB(D3D12_SHADER_BYTECODE, (void)v)
-    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: SUB(D3D12_SHADER_BYTECODE, mesh = v.BytecodeLength > 0)
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS: SUB(D3D12_SHADER_BYTECODE, as = v)
+    case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS: SUB(D3D12_SHADER_BYTECODE, ms = v)
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT: SUB(D3D12_STREAM_OUTPUT_DESC, g.StreamOutput = v)
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND: SUB(D3D12_BLEND_DESC, g.BlendState = v)
     case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK: SUB(UINT, g.SampleMask = v)
@@ -378,10 +379,7 @@ HRESULT STDMETHODCALLTYPE Device::CreatePipelineState(const D3D12_PIPELINE_STATE
 #undef SUB
     p += step;
   }
-  if (mesh) {
-    D3D12MTL_ERR("CreatePipelineState: mesh shader pipelines are not implemented yet (M5)");
-    return E_NOTIMPL;
-  }
+  if (ms.pShaderBytecode && ms.BytecodeLength) return create_object<PipelineState>(riid, ppv, this, g, as, ms);
   if (compute) return create_object<PipelineState>(riid, ppv, this, c);
   return create_object<PipelineState>(riid, ppv, this, g);
 }

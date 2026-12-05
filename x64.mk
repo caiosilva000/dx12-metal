@@ -47,11 +47,12 @@ DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe \
-         $(B)/tests/m4_ffx_fg.exe
+         $(B)/tests/m4_ffx_fg.exe $(B)/tests/m4_meshshader.exe
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
                   build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
-                  build/shaders/formats_cs.h build/shaders/layered_vs.h build/shaders/layered_ps.h build/shaders/uavtex_cs.h build/shaders/wave_cs66.h build/shaders/uavread_cs.h build/shaders/uav3d_cs.h build/shaders/stencilread_cs.h build/shaders/tilecount_cs.h
+                  build/shaders/formats_cs.h build/shaders/layered_vs.h build/shaders/layered_ps.h build/shaders/uavtex_cs.h build/shaders/wave_cs66.h build/shaders/uavread_cs.h build/shaders/uav3d_cs.h build/shaders/stencilread_cs.h build/shaders/tilecount_cs.h \
+                  build/shaders/meshshader_as.h build/shaders/meshshader_ms.h build/shaders/meshshader_ms1.h build/shaders/meshshader_ps.h
 
 all: $(DLL) $(DXGI) $(TESTS) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL)
 

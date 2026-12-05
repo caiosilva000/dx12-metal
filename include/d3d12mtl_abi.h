@@ -298,6 +298,7 @@ struct d3dmtl_graphics_pso_create {
   uint64_t ps, ps_size;           /* DXIL container, 0 = no pixel shader */
   uint64_t gs, gs_size;           /* DXIL container, 0 = no geometry shader */
   uint64_t hs, hs_size, ds, ds_size; /* DXIL containers, 0 = no tessellation */
+  uint64_t as, as_size, ms, ms_size; /* DXIL containers: a mesh shader pipeline (ms != 0; as = 0: none); vs is 0 */
   uint32_t num_rts;
   uint32_t rt_format[D3DMTL_MAX_RTS];     /* MTLPixelFormat */
   uint32_t rt_write_mask[D3DMTL_MAX_RTS]; /* D3D12 mask: R=1 G=2 B=4 A=8 */
@@ -447,6 +448,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_RESOLVE,              /* struct d3dmtl_cmd_resolve */
   D3DMTL_CMD_QUERY,                /* struct d3dmtl_cmd_query: BeginQuery/EndQuery (occlusion) */
   D3DMTL_CMD_RESOLVE_QUERIES,      /* struct d3dmtl_cmd_resolve_queries */
+  D3DMTL_CMD_DISPATCH_MESH,        /* struct d3dmtl_cmd_dispatch: DispatchMesh's threadgroup counts */
 };
 
 
@@ -681,6 +683,7 @@ struct d3dmtl_cmd_clear_dsv {
 #define D3DMTL_EI_DRAW 0
 #define D3DMTL_EI_DRAW_INDEXED 1
 #define D3DMTL_EI_DISPATCH 2
+#define D3DMTL_EI_DISPATCH_MESH 3
 #define D3DMTL_MAX_EI_PATCHES 16
 
 struct d3dmtl_ei_patch {

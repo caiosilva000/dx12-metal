@@ -31,6 +31,8 @@ HRESULT CommandSignature::init() {
       kind = D3DMTL_EI_DRAW_INDEXED; action_offset = offset; offset += 20; have_action = true; break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
       kind = D3DMTL_EI_DISPATCH; action_offset = offset; offset += 12; have_action = true; break;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH:
+      kind = D3DMTL_EI_DISPATCH_MESH; action_offset = offset; offset += 12; have_action = true; break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
       if (!patch(a.Constant.RootParameterIndex, a.Constant.DestOffsetIn32BitValues * 4, a.Constant.Num32BitValuesToSet * 4))
         return E_INVALIDARG;

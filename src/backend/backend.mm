@@ -360,7 +360,7 @@ public:
       case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
       case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
         break;
-      case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED:
+      case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH:
         if (!targets) g_render_block_op[62]++;
         return targets;
       default:
@@ -483,7 +483,7 @@ private:
   void dispatch(const d3dmtl_cmd_header *h) {
     if (clear_uav_pending_ && h->op != D3DMTL_CMD_CLEAR_UAV) flush_clear_uav_barrier();
     switch (h->op) { // work that could read an attachment stored earlier
-    case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT:
+    case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT: case D3DMTL_CMD_DISPATCH_MESH:
     case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
     case D3DMTL_CMD_COPY_TEX_TO_TEX: case D3DMTL_CMD_RESOLVE: work_stamp_++; break;
     case D3DMTL_CMD_CLEAR_RTV: case D3DMTL_CMD_CLEAR_DSV:
@@ -620,6 +620,7 @@ private:
       break;
     }
     case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h), nullptr); break;
+    case D3DMTL_CMD_DISPATCH_MESH: dispatch_mesh(reinterpret_cast<const d3dmtl_cmd_dispatch *>(h)); break;
     case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       heaps_ = *reinterpret_cast<const d3dmtl_cmd_set_descriptor_heaps *>(h);
       break;
@@ -979,7 +980,7 @@ private:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
-    case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: // begin_render_pass takes or flushes them
+    case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: // begin_render_pass takes or flushes them
       return true;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
       return reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind != D3DMTL_EI_DISPATCH;
@@ -1465,6 +1466,7 @@ private:
       index_mode = (uint16_t)(gfx_.ib.index_type + 1);
     }
     if (gfx_.pso->gs || gfx_.pso->tess) { draw_mesh(c, ci, params); return; }
+    if (gfx_.pso->mesh) { BERR("a draw with a mesh shader pipeline (skipped)"); return; }
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
     [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c) {
@@ -1480,6 +1482,21 @@ private:
                          indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:gfx_.ib.va + first
                  indexBufferLength:gfx_.ib.size - first instanceCount:ci->instance_count
                         baseVertex:ci->base_vertex baseInstance:ci->start_instance];
+  }
+
+  // DispatchMesh: the object grid (amplification shader) or the mesh grid.
+  void dispatch_mesh(const d3dmtl_cmd_dispatch *c) {
+    if (!c->x || !c->y || !c->z || !prepare_draw()) return;
+    if (!gfx_.pso->mesh) { BERR("DispatchMesh without a mesh shader pipeline (skipped)"); return; }
+    sum_->draws++;
+    sum_->use(gfx_.pso);
+    pass_uav_ = true;
+    [render_ drawMeshThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerObjectThreadgroup:mesh_object_threads()
+        threadsPerMeshThreadgroup:gfx_.pso->mesh_threads];
+  }
+  MTLSize mesh_object_threads() const {
+    const MTLSize o = gfx_.pso->object_threads;
+    return o.width ? o : MTLSizeMake(1, 1, 1);
   }
 
   // A draw through an emulated geometry shader (MSC): IRRuntimeDrawPrimitivesGeometryEmulation /
@@ -1624,7 +1641,7 @@ private:
     if (c->num_patches) root_base = up_.alloc((uint64_t)c->max_count * root_size, 16, &cpu);
     *pp = {c->args_va, c->count_va, act_out, root_src, root_base, c->stride, c->max_count, c->action_offset,
            act_size / 4, c->num_patches ? root_size : 0, std::min<uint32_t>(c->num_patches, D3DMTL_MAX_EI_PATCHES), {},
-           dispatch ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
+           dispatch || c->kind == D3DMTL_EI_DISPATCH_MESH ? 2u : c->kind == D3DMTL_EI_DRAW_INDEXED ? 1u : 0u};
     if (queue_->ei_stats) {
       uint32_t slot = queue_->ei_next++ % Queue::kEiSlots;
       memset((uint8_t *)queue_->ei_stats.contents + slot * 16, 0, 16);
@@ -1760,7 +1777,7 @@ private:
       case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_SET_RENDER_TARGETS:
         stop = true;
         break;
-      case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_SET_VIEWPORTS:
+      case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: case D3DMTL_CMD_SET_VIEWPORTS:
       case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_QUERY:
@@ -1940,6 +1957,15 @@ private:
     if (gfx_.pso && (gfx_.pso->gs || gfx_.pso->tess)) { execute_indirect_mesh(c, act_base, act_stride, root_base); return; }
     if (!prepare_draw()) return;
     if (gfx_.pso->writes_uav) pass_uav_ = true;
+    if (c->kind == D3DMTL_EI_DISPATCH_MESH || gfx_.pso->mesh) {
+      if (c->kind != D3DMTL_EI_DISPATCH_MESH || !gfx_.pso->mesh) { BERR("ExecuteIndirect: mesh dispatch and pipeline do not match (skipped)"); return; }
+      for (uint32_t i = 0; i < c->max_count; i++) {
+        if (root_base) [queue_->args setAddress:root_base + (uint64_t)i * root_size atIndex:kIRArgumentBufferBindPoint];
+        [render_ drawMeshThreadgroupsWithIndirectBuffer:act_base + i * act_stride threadsPerObjectThreadgroup:mesh_object_threads()
+                              threadsPerMeshThreadgroup:gfx_.pso->mesh_threads];
+      }
+      return;
+    }
     const uint16_t index_mode = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
     [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c->kind == D3DMTL_EI_DRAW_INDEXED && !gfx_.ib.va) { BERR("ExecuteIndirect: indexed draws without an index buffer"); return; }

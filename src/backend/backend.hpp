@@ -282,6 +282,10 @@ struct Pipeline {
   // domain shader's input primitives per mesh threadgroup.
   bool tess = false;
   uint32_t tess_prim = 0, tess_patches = 0, tess_control_points = 0, tess_threads_per_patch = 0;
+  // D3D12 mesh shader pipeline (DispatchMesh): the amplification (object) and mesh stages' numthreads; an object
+  // size of 0,0,0 = no amplification shader.
+  bool mesh = false;
+  MTLSize mesh_threads = MTLSizeMake(1, 1, 1), object_threads = MTLSizeMake(0, 0, 0);
   std::shared_ptr<AsyncPso> async; // non-null: a proxy (placeholder = true) for a pipeline still compiling
 };
 using GraphicsPipeline = Pipeline;

@@ -209,7 +209,9 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   }
   case D3D12_FEATURE_D3D12_OPTIONS7: {
     FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS7, o)
-    o->MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    // Mesh and amplification shaders through MSC and Metal mesh pipelines (Apple7+); D3D12MTL_MESH_SHADERS=0 reports none.
+    static const bool mesh = !getenv_any("D3D12MTL_MESH_SHADERS") || *getenv_any("D3D12MTL_MESH_SHADERS") != '0';
+    o->MeshShaderTier = mesh ? D3D12_MESH_SHADER_TIER_1 : D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
     o->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
     return S_OK;
   }

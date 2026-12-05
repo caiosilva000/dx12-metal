@@ -256,6 +256,16 @@ void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
   trace_uses(cmp_, "dispatch", cur_cs_);
 }
 
+void STDMETHODCALLTYPE CommandList::DispatchMesh(UINT x, UINT y, UINT z) {
+  if (skip_draws_) return;
+  trace_uses(gfx_, "dispatch mesh", cur_pso_);
+  flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
+  auto *c = emit<d3dmtl_cmd_dispatch>(D3DMTL_CMD_DISPATCH_MESH);
+  c->x = x;
+  c->y = y;
+  c->z = z;
+}
+
 // D3D12MTL_TRACE_TEX_ARM=<file> (a Windows path under Wine): D3D12MTL_TRACE_TEX only scans while that file exists (checked every 0.5 s;
 // deep scans make the game crawl, so arm them at the scene of interest).
 static bool trace_tex_armed() {

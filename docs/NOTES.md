@@ -3237,3 +3237,14 @@ constants per ExecuteIndirect record); both pass.
   - `tests/m4_vsmraster`: UE's VSM HW raster in miniature (512x512 window, huge triangles, ExecuteIndirect with a
     StartInstance, clip distance, alpha test, UMax into a page pool slice). Passes; it does not reproduce the bug.
   - Skip lists accept `#ID` (one PSO by its id).
+
+## 2026-12-05: D3D12 mesh shaders (from Mullion's design)
+- `MeshShaderTier_1` reported (`D3D12MTL_MESH_SHADERS=0` hides it). Pipeline streams with an MS (and optional AS)
+  become `MTL4MeshRenderPipelineDescriptor`s: MSC converts the AS/MS (stages Amplification/Mesh); its mesh and
+  amplification reflection gives the thread counts and payload size (kept in the shader cache as `#payload`,
+  `#topology`, `#vertices`, `#primitives` pairs, no cache format change). Mesh PSOs carry topology type UNDEFINED.
+- `DispatchMesh` → `drawMeshThreadgroups` (object threads 1 when there is no AS); ExecuteIndirect
+  `DISPATCH_MESH` (12-byte args) → `drawMeshThreadgroupsWithIndirectBuffer`, one per command with its root args.
+- `tests/m4_meshshader` (native and x64 Wine): MS alone, AS + payload, ExecuteIndirect, 3D grid; all pixels exact.
+- Not done: splitting grids above Metal's mesh grid limits (Mullion splits them with an origin; D3D12 allows far
+  larger AS grids), mesh draws inside our ICB paths. No game here uses mesh shaders yet.
