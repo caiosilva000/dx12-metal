@@ -78,7 +78,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 41 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
+- `make && make test`: native macOS lib plus 43 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.7.0** since
   2026-12-05; 0.6.1 kept as `Protium-0.6.1.app` / `runtime-d3d12mtl-0.6.1`).
@@ -225,7 +225,8 @@ Flags (after `%command%` in Steam Launch Options):
   no UAV draws in the pass; `D3D12MTL_PASS_BARRIER_KEEP=0` off, test `m4_passbarrier`): +0.7 % E33, +0.3 % Elden Ring.
 - Late vertex stages (from Mullion, default on, `D3D12MTL_LATE_VERTEX=0` off): after a barrier that only orders pixel work, a render
   pass's vertex stage waits on a fence the pass before updates after its own vertex stage, not on all work (~6 passes a frame in E33,
-  no measurable fps change, 0 GPU errors).
+  no measurable fps change, 0 GPU errors). Since 2026-12-06 also after barriers that order vertex work (`D3D12MTL_LATE_FORCE`): the first draw whose
+  vertex stage reads an SRV/UAV waits mid-pass for all earlier work (Elden Ring +3.8 %, test `m4_latetex`).
 - Vertex shader inputs missing from the input layout read a zero buffer (buffer index 6 + 16), as D3D12 reads 0.
 - Source1 (dual-source) blend factors Metal cannot honour (several targets, or no second PS output): source 1 reads as 1
   (Source1 → One, OneMinusSource1 → Zero; Cyberpunk's mirror glass `src + dst * SRC1_COLOR` was black with the old

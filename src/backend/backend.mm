@@ -162,6 +162,7 @@ private:
 // 4 compute->render, 5 compute->compute. Only 2-5 could drop the full queue barrier (narrow barriers).
 std::atomic<uint32_t> g_enc_start[6];
 std::atomic<uint32_t> g_late_passes; // D3D12MTL_LATE_VERTEX: render passes whose vertex stage started early
+std::atomic<uint32_t> g_late_vs_barriers; // D3D12MTL_LATE_FORCE: late passes that waited mid-pass for a vertex shader reading resources
 std::atomic<uint32_t> g_lists_continued;
 // Render-pass merge headroom (D3D12MTL_PROFILE): a list ended in a render pass and the next list's
 // first pass has the same attachments with no clear and no application barrier before it.
@@ -1300,6 +1301,8 @@ private:
   // fence is what Metal's rules need, and tests/m4_latevertex passes even without it.
   const int late_vertex_ = (int)live_value("D3D12MTL_LATE_VERTEX", 1);
   bool late_ready_ = false;  // the encoder just ended was such a render pass and updated the fence
+  const int late_force_ = (int)live_value("D3D12MTL_LATE_FORCE", 1); // 2 = no mid-pass barrier (tests only: must fail)
+  bool late_vs_barrier_ = false; // a late pass whose barrier ordered vertex work: owed before a draw reading resources
   bool late_pass_ = false;   // the open render pass started late
 
   static bool same_targets(const d3dmtl_cmd_set_render_targets &a, const d3dmtl_cmd_set_render_targets &b) {
@@ -1577,6 +1580,12 @@ private:
       if (gfx_.vbs[i].va)
         [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
     // queue_->zero_vb is permanently bound at kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS in queue_create.
+    if (late_vs_barrier_ && (gfx_.pso->vs_reads || gfx_.pso->gs || gfx_.pso->tess || gfx_.pso->mesh)) {
+      late_vs_barrier_ = false;
+      g_late_vs_barriers++;
+      [render_ barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageVertex | MTLStageObject | MTLStageMesh
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+    }
     pass_drew_ = true;
     return true;
   }
@@ -2462,10 +2471,15 @@ private:
     // Before every encoder is made to wait for all stages (below): what the application's barriers
     // and our own pending orders asked for.
     const MTLStages asked_before = pending_before_;
+    // A barrier that orders vertex work too (Elden Ring: most, its barriers name ALL_SHADER_RESOURCE) still makes a
+    // late pass (D3D12MTL_LATE_FORCE, live, default 1): the first draw whose vertex stage reads an SRV or UAV
+    // (Pipeline::vs_reads) gets a queue barrier on all earlier work for the vertex stages first (prepare_draw).
+    // Vertex and constant buffers a render pass's fragments could have written need a UAV (no late pass then).
+    const bool frag_only = !(asked_before & ~(MTLStages)(MTLStageFragment | MTLStageTile));
     const bool late = std::exchange(late_ready_, false) && late_vertex_ &&
-                      [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)] &&
-                      !(asked_before & ~(MTLStages)(MTLStageFragment | MTLStageTile));
+                      [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)] && (frag_only || late_force_);
     late_pass_ = late;
+    late_vs_barrier_ = late && !frag_only && late_force_ != 2;
     // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
     // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
     // draws that follow on the same render target, render-target writes between passes), and work
@@ -3109,8 +3123,8 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
     uint32_t e[6];
     for (int i = 0; i < 6; i++) e[i] = g_enc_start[i].exchange(0);
     BLOG("profile: encoders began: first of list %u, after an app barrier %u; with none: render->render %u, render->compute %u, "
-         "compute->render %u, compute->compute %u; lists continuing a compute encoder %u; late-vertex passes %u", e[0], e[1], e[2],
-         e[3], e[4], e[5], g_lists_continued.exchange(0), g_late_passes.exchange(0));
+         "compute->render %u, compute->compute %u; lists continuing a compute encoder %u; late-vertex passes %u (%u waited mid-pass)", e[0], e[1], e[2],
+         e[3], e[4], e[5], g_lists_continued.exchange(0), g_late_passes.exchange(0), g_late_vs_barriers.exchange(0));
     BLOG("profile: lists ending in a render pass %u; next list's first pass on the same attachments, no clear, no barrier: %u; "
          "lists continuing a render pass %u", g_render_list_ends.exchange(0), g_render_merge_candidates.exchange(0),
          g_render_lists_continued.exchange(0));

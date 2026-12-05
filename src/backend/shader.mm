@@ -1012,6 +1012,7 @@ uint32_t placeholder_pso(d3dmtl_handle *out, const std::string &err, const char 
 } // namespace
 
 bool dxil_declares_uav(const void *ptr, uint64_t size);
+bool dxil_declares_resource(const void *ptr, uint64_t size);
 
 // Depth/stencil state, id, name, log and dumps of a new graphics pipeline.
 void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSString *vsName, NSString *psName) {
@@ -1620,6 +1621,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   P->pso = pso;
   P->writes_uav = dxil_declares_uav((const void *)(uintptr_t)a->vs, a->vs_size) ||
                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
+  P->vs_reads = dxil_declares_resource((const void *)(uintptr_t)a->vs, a->vs_size);
   P->samples = rpd.rasterSampleCount;
   finish_graphics(d, a, P, vsName, psName);
   return D3DMTL_OK;
@@ -1638,7 +1640,7 @@ uint32_t pso_destroy(d3dmtl_handle_arg *a) {
 // Returns -1 when it cannot tell.
 // Shipping shaders are often stripped of RDEF: then the SHEX/SHDR token stream's declarations tell
 // (dcl_uav_typed 156, dcl_uav_raw 157, dcl_uav_structured 158; custom data 53 carries its length).
-static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts) {
+static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts, bool srv) {
   for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
     uint32_t off;
     memcpy(&off, p + 32 + 4 * i, 4);
@@ -1660,6 +1662,7 @@ static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t part
         memcpy(&n, q + 4 * (k + 1), 4);
       }
       if (op >= 156 && op <= 158) return 1;
+      if (srv && (op == 88 || op == 161 || op == 162)) return 1; // dcl_resource, _raw, _structured
       if (!n) return -1;
       k += n;
     }
@@ -1668,7 +1671,7 @@ static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t part
   return -1;
 }
 
-static int dxbc_rdef_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts) {
+static int dxbc_rdef_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts, bool srv) {
   for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
     uint32_t off;
     memcpy(&off, p + 32 + 4 * i, 4);
@@ -1687,13 +1690,15 @@ static int dxbc_rdef_declares_uav(const uint8_t *p, uint64_t size, uint32_t part
       uint32_t type;
       memcpy(&type, q + roff + k * esize + 4, 4);
       if (type == 4 || (type >= 6 && type != 7 && type <= 11)) return 1;
+      if (srv && (type == 1 || type == 2 || type == 5 || type == 7)) return 1; // tbuffer, texture, structured, byte address
     }
     return 0;
   }
   return -1;
 }
 
-bool dxil_declares_uav(const void *ptr, uint64_t size) {
+// srv: SRVs count too (the shader reads more than constant buffers).
+static bool dxil_declares(const void *ptr, uint64_t size, bool srv) {
   const uint8_t *p = (const uint8_t *)ptr;
   if (!p || size < 32 || memcmp(p, "DXBC", 4)) return true;
   uint32_t parts;
@@ -1706,8 +1711,8 @@ bool dxil_declares_uav(const void *ptr, uint64_t size) {
     if (off + 4ull <= size && !memcmp(p + off, "PSV0", 4)) has_psv = true;
   }
   if (!has_psv) {
-    int r = dxbc_rdef_declares_uav(p, size, parts);
-    if (r < 0) r = dxbc_shex_declares_uav(p, size, parts);
+    int r = dxbc_rdef_declares_uav(p, size, parts, srv);
+    if (r < 0) r = dxbc_shex_declares_uav(p, size, parts, srv);
     if (r >= 0) return r == 1;
   }
   for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
@@ -1736,11 +1741,14 @@ bool dxil_declares_uav(const void *ptr, uint64_t size) {
       uint32_t type;
       memcpy(&type, q, 4);
       if (type >= 6 && type <= 9) return true; // UAVTyped, UAVRaw, UAVStructured, ...WithCounter
+      if (srv && type >= 3 && type <= 5) return true; // SRVTyped, SRVRaw, SRVStructured
     }
     return false;
   }
   return true;
 }
+bool dxil_declares_uav(const void *ptr, uint64_t size) { return dxil_declares(ptr, size, false); }
+bool dxil_declares_resource(const void *ptr, uint64_t size) { return dxil_declares(ptr, size, true); }
 
 
 // The shader's declared features, from its DXIL container (for logs): shader model, SFI0 feature

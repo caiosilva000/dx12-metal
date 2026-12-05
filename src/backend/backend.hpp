@@ -299,6 +299,7 @@ struct Pipeline {
   uint32_t id = 0; // creation order, in the log ("PSO #id")
   bool probe = false; // D3D12MTL_PROBE_PSO=h:<DXIL hash> (debugging)
   bool writes_uav = true; // a shader declares a UAV (render passes cannot merge across barriers)
+  bool vs_reads = true;   // the vertex stage declares an SRV or UAV (reads more than constant and vertex buffers)
   // Geometry shader emulated by a mesh pipeline (draws are drawMeshThreadgroups): the vertex
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;

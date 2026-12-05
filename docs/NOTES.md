@@ -3375,3 +3375,14 @@ allocator grew towards the biggest submit (Elden Ring: 54-56 allocators, 722-858
 32 MB cap and made anew). Now a submit whose command streams are bigger than the running average takes the largest
 finished allocator, the others the smallest (`acquire_allocator(bytes)`, live `D3D12MTL_ALLOC_FIT`, default 1): 59
 allocators, 363 MB, none dropped. A/B in one session: 29.12 vs 28.78 fps, 0 GPU errors.
+
+## 2026-12-06: late render passes after barriers that order vertex work too (Elden Ring +3.8 %)
+Late passes (D3D12MTL_LATE_VERTEX) needed barriers that order fragment work only; Elden Ring's name
+ALL_SHADER_RESOURCE, so ~2 a frame were late. Now such a pass is late too (`D3D12MTL_LATE_FORCE`, live, default 1),
+and the first draw whose vertex stage reads an SRV or UAV (`Pipeline::vs_reads`, from PSV0 / RDEF / SHEX like
+`writes_uav`; GS, tessellation and mesh pipelines always) gets a queue barrier on all earlier work for the vertex
+stages first (Metal 4 allows queue barriers mid-encoder, applied to the commands after them). Vertex and constant
+buffers a fragment stage could have written need a UAV, and a pass with UAV draws makes no late pass. Elden Ring: ~75
+late passes a frame, ~20 of them wait mid-pass; A/B in one session 32.73 vs 31.54 fps, 0 GPU errors.
+Test `m4_latetex`: a slow pixel shader writes a triangle's positions into a render target that the next pass's vertex
+shader reads; `D3D12MTL_LATE_FORCE=2` (no mid-pass barrier) gets 16 of 16 passes wrong, 1 and 0 none.
