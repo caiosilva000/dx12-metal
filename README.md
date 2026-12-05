@@ -324,6 +324,18 @@ tools/install.sh
 tools/package.sh
 ```
 
+**Optional: MetalSharp's Wine as the base runtime.** `tools/make_runtime_metalsharp.sh [out]` builds a runtime on
+[MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine)'s arm64 release (Wine 11.22 + FEX, AGPL-3.0; checksum-checked
+download) with our DLLs, a `winemac.so` rebuilt with `patches/wine-winemac-macdrv-functions-metalsharp-12.0.patch`, Proton's
+`steam.exe` and `steamclient64` → `lsteamclient` links. The Steam tool sets `GRAPHICS_BACKEND=wine` so their Wine loads our
+D3D12 instead of Mullion's. 64-bit games only (no hardware TSO, i386 needs their signed app); Protium's runtime stays the default.
+
+### Updating the upstream parts
+`tools/update_upstream.sh --check` lists new releases of what Tessera takes from others (MetalSharp-Wine, Protium's launcher,
+DirectX-Headers, DXC; DXMT is reported, it reaches us inside those runtimes). Without `--check` it moves the pins, rebuilds,
+runs `make test` and `make -f x64.mk test` (plus the x64 suite on a new MetalSharp runtime), and commits + pushes only when all
+pass; otherwise the old pins come back. `--no-push`, or name sources: `tools/update_upstream.sh protium dxc`.
+
 ---
 
 ## 6. Controls, Launch Flags & Configuration
@@ -445,6 +457,7 @@ Tessera-macos stands on the shoulders of extraordinary open-source and platform 
 - **[Apple Metal 4, MetalFX & Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)** — *Apple Inc.*: Explicit Metal 4 command queues/argument tables/residency sets, `MTL4FXTemporalScaler`, DXIL → Metal IR conversion with GS→Mesh emulation, and Apple's [TBDR](https://developer.apple.com/documentation/metal/tailor-your-apps-for-apple-gpus-and-tile-based-deferred-rendering) & EDR engineering guides.
 - **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** & **[DirectX-Headers](https://github.com/microsoft/DirectX-Headers)** — *Microsoft*: DXIL disassembly/assembly for Apple7 shader patching, `dxilconv` (`SM5 DXBC → DXIL`), and D3D12/DXGI C++ headers.
 - **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** & **FSR 4 Research** — *AMD GPUOpen*: Public FidelityFX Upscaler & Frame Generation ABI implemented in `src/ffx_metalfx`, and temporal jitter cadence principles (`jitter.x` 2-frame residual scheduling).
+- **[MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine)** — *the MetalSharp project*: Wine 11.22 + FEX for macOS arm64 (AGPL-3.0); `tools/make_runtime_metalsharp.sh` builds an optional Tessera runtime from their v12.0 release, unmodified except a rebuilt `winemac.so` (`patches/wine-winemac-macdrv-functions-metalsharp-12.0.patch`, layout from Protium's winemac).
 - **[Recall](https://github.com/AsherJN/recall)** — *`AsherJN`*: Overwatch on Apple Silicon; its Wine mouselook patch (Apache-2.0, frozen pointer + raw `GCMouse` input) is ported in `patches/wine-winemac-mouselook-protium-0.6.1.patch`.
 - **[fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)** — *`UzenUPoZiTiV4ik`*: Pioneering macOS Metal upscaling & ANR neural frame-generation runtime research that informed our external ANR V2 graph integration.
 - **[OptiScaler](https://github.com/optiscaler/OptiScaler)** — *`cdozdil` & the OptiScaler community*: Middleware upscaler/FG interception patterns, HUD-less UI handling, and Reversed-Z camera insights across Unreal Engine titles.
@@ -455,4 +468,4 @@ Tessera-macos stands on the shoulders of extraordinary open-source and platform 
 ## License
 
 Tessera-macos is free software licensed under the **GNU Lesser General Public License v2.1 or later** ([LICENSE](LICENSE)).
-Upstream components in the runtime and build tree (Protium, Wine, FEX-Emu, DXMT, Microsoft DirectX-Headers / DXC, AMD FidelityFX API headers, and Apple Metal Shader Converter) retain their respective licenses and copyrights. Game titles and diagnostic screenshots in `docs/` belong to their respective owners and are used strictly to document interoperability.
+Upstream components in the runtime and build tree (Protium, MetalSharp-Wine, Wine, FEX-Emu, DXMT, Microsoft DirectX-Headers / DXC, AMD FidelityFX API headers, and Apple Metal Shader Converter) retain their respective licenses and copyrights. Game titles and diagnostic screenshots in `docs/` belong to their respective owners and are used strictly to document interoperability.

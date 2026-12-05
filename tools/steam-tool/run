@@ -211,6 +211,11 @@ case $verb in
             [ "${D3D12METAL_MODE:-auto}" = dx11 ] && extra=(-dx11)
         else
             export WINE_INSTALL=$R/runtime-d3d12mtl
+            # MetalSharp Wine loads D3D12/DXGI from Mullion's folder unless its graphics lane is Wine's own
+            # (lib/wine, where our DLLs are); Protium's Wine ignores the variable
+            export GRAPHICS_BACKEND=wine
+            # a MetalSharp runtime (tools/make_runtime_metalsharp.sh): Steam's client DLL is lsteamclient
+            [ -f "$WINE_INSTALL/.metalsharp" ] && export WINEDLLOVERRIDES="steamclient64=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
             # Unreal Engine (its executables live in <Project>/Binaries/Win64): RDG's transient
             # allocator needs placed resources that alias heap memory. d3d12mtl does that with
             # MTLHeaps only with D3D12MTL_HEAP_ALIAS=1 (D3D12METAL_TRANSIENT=1, -dxm-transient,

@@ -1,0 +1,170 @@
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index c84c4d1..dc32e4f 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -236,6 +236,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+ {
+     HWND                hwnd;                   /* hwnd that this private data belongs to */
+     WineWindow         *cocoa_window;
++    void               *d3dmetal_unused_view;   /* Tessera: keeps client_view where CrossOver's layout has it, see macdrv_functions */
+     WineContentView    *client_view;
+     struct window_rects rects;                  /* window rects in monitor DPI, relative to parent client area */
+     HANDLE              drag_event;             /* event to signal that Cocoa-driven window dragging has ended */
+@@ -251,6 +252,8 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     WineRemoteChild    *remote_child;
+     unsigned int        remote_context_id;
+     HWND                remote_host;            /* the top-level window hosting it */
++    struct client_surface **d3dmetal_surfaces;  /* Tessera: client surfaces created through macdrv_functions */
++    unsigned int        d3dmetal_surface_count;
+ };
+ 
+ struct macdrv_client_surface
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 9340f98..74ff072 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1276,6 +1276,77 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
+     return &surface->client;
+ }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++
++/* Tessera (D3D12 on Metal), like DXMT under CrossOver, puts its frames into a window through this
++ * driver: its Unix library looks up "macdrv_functions" with dlsym() and reads the window data
++ * that get_win_data returns with CrossOver's layout (hwnd, cocoa_window, a view, client_view). Ported
++ * from Protium's winemac.drv (LGPL, as Wine). get_win_data makes a client surface for the window
++ * on every call, which shows the window's client view sized to its client area; the window keeps the
++ * surfaces until it is destroyed (they are not on win32u's list, which only win32u adds to). */
++
++C_ASSERT( offsetof(struct macdrv_win_data, hwnd) == 0 );
++C_ASSERT( offsetof(struct macdrv_win_data, cocoa_window) == sizeof(void *) );
++C_ASSERT( offsetof(struct macdrv_win_data, client_view) == 3 * sizeof(void *) );
++
++static void d3dmetal_init_display_devices(BOOL force)
++{
++}
++
++static struct macdrv_win_data *d3dmetal_get_win_data(HWND hwnd)
++{
++    struct client_surface *surface, **surfaces;
++    struct macdrv_win_data *data;
++
++    /* before the window data is taken: creating the surface takes it itself */
++    surface = macdrv_CreateClientSurface(hwnd, 0, FALSE);
++
++    if (!(data = get_win_data(hwnd)))
++    {
++        if (surface) client_surface_release(surface);
++        return NULL;
++    }
++    if (!surface) return data;
++
++    if ((surfaces = realloc(data->d3dmetal_surfaces, (data->d3dmetal_surface_count + 1) * sizeof(*surfaces))))
++    {
++        data->d3dmetal_surfaces = surfaces;
++        surfaces[data->d3dmetal_surface_count++] = surface;
++    }
++    else ERR("failed to keep the client surface of %p, it is leaked\n", hwnd);
++    return data;
++}
++
++struct macdrv_functions_t
++{
++    void (*macdrv_init_display_devices)(BOOL);
++    struct macdrv_win_data *(*get_win_data)(HWND hwnd);
++    void (*release_win_data)(struct macdrv_win_data *data);
++    WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, bool require_on_screen);
++    MTLDevice_id (*macdrv_create_metal_device)(void);
++    void (*macdrv_release_metal_device)(MTLDevice_id d);
++    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *v, MTLDevice_id d);
++    CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *v);
++    void (*macdrv_view_release_metal_view)(WineMetalView *v);
++    void *on_main_thread;
++};
++
++__attribute__((visibility("default"))) struct macdrv_functions_t macdrv_functions =
++{
++    d3dmetal_init_display_devices,
++    d3dmetal_get_win_data,
++    release_win_data,
++    macdrv_get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    macdrv_view_create_metal_view,
++    macdrv_view_get_metal_layer,
++    macdrv_view_release_metal_view,
++    NULL,
++};
++
++#endif
++
+ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface)
+ {
+     HWND hwnd = surface->client.hwnd;
+@@ -1378,6 +1449,10 @@ LRESULT macdrv_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ void macdrv_DestroyWindow(HWND hwnd)
+ {
+     struct macdrv_win_data *data;
++#if defined(__APPLE__) && defined(__aarch64__)
++    struct client_surface **surfaces = NULL;
++    unsigned int i, count = 0;
++#endif
+ 
+     TRACE("%p\n", hwnd);
+ 
+@@ -1386,6 +1461,10 @@ void macdrv_DestroyWindow(HWND hwnd)
+     if (data->drag_event) NtSetEvent(data->drag_event, NULL);
+ 
+     destroy_cocoa_window(data);
++#if defined(__APPLE__) && defined(__aarch64__)
++    surfaces = data->d3dmetal_surfaces;
++    count = data->d3dmetal_surface_count;
++#endif
+ 
+     if (data->remote_child)
+     {
+@@ -1398,6 +1477,12 @@ void macdrv_DestroyWindow(HWND hwnd)
+     CFDictionaryRemoveValue(win_datas, hwnd);
+     release_win_data(data);
+     free(data);
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* only now that the window data is released: releasing a surface takes win32u's surface lock and then,
++     * to detach, the window data (the order the other holders take them in); the detach finds none, which it handles */
++    for (i = 0; i < count; i++) client_surface_release(surfaces[i]);
++    free(surfaces);
++#endif
+ }
+ 
+ 
+@@ -1797,6 +1882,10 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+     struct macdrv_win_data *data;
+     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+     struct window_rects old_rects;
++#if defined(__APPLE__) && defined(__aarch64__)
++    struct client_surface **d3dmetal_surfaces = NULL;
++    unsigned int d3dmetal_count = 0, i;
++#endif
+ 
+     if (!(data = get_win_data(hwnd))) return;
+ 
+@@ -1853,7 +1942,20 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+     }
+ 
+ done:
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* win32u updates the client surfaces on its own list when a window moves or is resized; ours are not on it */
++    if (data->d3dmetal_surface_count &&
++        (d3dmetal_surfaces = malloc(data->d3dmetal_surface_count * sizeof(*d3dmetal_surfaces))))
++    {
++        d3dmetal_count = data->d3dmetal_surface_count;
++        memcpy(d3dmetal_surfaces, data->d3dmetal_surfaces, d3dmetal_count * sizeof(*d3dmetal_surfaces));
++    }
++#endif
+     release_win_data(data);
++#if defined(__APPLE__) && defined(__aarch64__)
++    for (i = 0; i < d3dmetal_count; i++) macdrv_client_surface_update(d3dmetal_surfaces[i]);
++    free(d3dmetal_surfaces);
++#endif
+ }
+ 
+ 

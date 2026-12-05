@@ -19,6 +19,8 @@ exe=$(find "$dir" -path "*Binaries/Win64/*.exe" -size +10M 2>/dev/null | head -1
 mkdir -p "$R/compatdata/$appid" "$R/logs"
 echo "app $appid: $exe"
 export WINE_INSTALL=${RUNTIME:-$R/runtime-d3d12mtl} PROTIUM_PYTHON=python3 STEAM_COMPAT_DATA_PATH=$R/compatdata/$appid
+export GRAPHICS_BACKEND=wine # MetalSharp's Wine: our D3D12 (lib/wine), not Mullion's
+[ -f "$WINE_INSTALL/.metalsharp" ] && export WINEDLLOVERRIDES="steamclient64=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export WINE_MAC_RETINA=${WINE_MAC_RETINA:-0} # points on Retina screens, as the Steam tool
 export SteamAppId=$appid SteamGameId=$appid STEAMPLAY_LOG=$R/logs/$appid.log D3D12MTL_LOG=${D3D12MTL_LOG:-1}
 if [ "$secs" -gt 0 ]; then

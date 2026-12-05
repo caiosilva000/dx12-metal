@@ -70,6 +70,11 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - UE `Engine.ini` cvars;
   - swapping the FFX DLLs (originals kept as `.orig`).
 - **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for DXMT/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play kept when a Steam hook exists (NotProton's dylib here), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`). `tools/uninstall.sh` (`Uninstall Tessera.command`) undoes it (markers `<root>/.tessera-switch`, `.tessera-steamcfg`); saves kept unless `--all`.
+- `tools/make_runtime_metalsharp.sh [out]`: optional runtime on MetalSharp-Wine v12.0 (AGPL-3.0; our DLLs, patched winemac.so
+  exporting `macdrv_functions`, Proton's steam.exe, steamclient64 → lsteamclient links, marker `.metalsharp`); needs
+  `GRAPHICS_BACKEND=wine` (tool + run_game set it). E33 hangs at start in ~1 of 3 runs on it (GameThread after XINPUT1_4), so Protium's stays default.
+- `tools/update_upstream.sh [--check] [--no-push] [source…]`: new releases of MetalSharp-Wine, Protium's launcher, DirectX-Headers,
+  DXC (DXMT reported only) → pins moved, rebuilt, both test suites, commit + push only if all pass.
 - `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,
   `tools/fetch_deps.sh`.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
