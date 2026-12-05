@@ -3309,3 +3309,11 @@ constants per ExecuteIndirect record); both pass.
   up to: the compute rasteriser drops huge triangles (as it dropped the backdrop mountain). With UE's default
   `r.Nanite.MinPixelsPerEdgeHW` the floors are there (user test). The Steam tool no longer sets it; the canyon is
   shadowed by the real mountain again, and shadowed areas come out too dark (Lumen with emulated Nanite).
+
+## 2026-12-05: raw DualSense: dead zone and quiet reports (winebus)
+- With a DualSense plugged in (raw HID, the default for E33), E33's menus stayed in pad mode: the mouse never took
+  over. A reader of the pad's own reports (IOKit, non-exclusive) showed ~1000 reports/s, every one changing (counter,
+  motion sensors, timestamps), and the right stick resting at (136, 114). XInput mode was fine: its dead zone
+  (~26 %) hides the drift.
+- `patches/wine-winebus-pad-quiet-protium-0.6.1.patch`: sticks within 20/128 of the centre are centred, and a report
+  with no real change repeats the last one passed on. User test: the mouse takes over in the menus, the pad works.

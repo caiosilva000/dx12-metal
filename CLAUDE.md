@@ -83,7 +83,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.7.0** since
   2026-12-05; 0.6.1 kept as `Protium-0.6.1.app` / `runtime-d3d12mtl-0.6.1`).
   New Protium release: its Wine commit is in `SharedSupport/licenses/SOURCE.txt`; check out that commit in
-  `~/projects/wine-protium-061`, `git apply` the three `patches/wine-*-protium-0.6.1.patch` (they applied cleanly to 0.7.0),
+  `~/projects/wine-protium-061`, `git apply` the four `patches/wine-*-protium-0.6.1.patch` (pad-quiet after rumble) (they applied cleanly to 0.7.0),
   copy the changed files into `~/projects/proton-macos-build-061/wine-src`, `make dlls/winemac.drv/winemac.so
   dlls/winebus.sys/winebus.so dlls/winebus.sys/aarch64-windows/winebus.sys` in `wine-aarch64` (llvm-mingw, bison, flex on PATH);
   new `Protium.app`, move the old runtime aside, `make -f x64.mk install`, drop the three modules in (old ones as `.protium`,
@@ -195,6 +195,11 @@ Flags (after `%command%` in Steam Launch Options):
   Protium's kept as `.protium`):** motor values go through `in^0.6` (`WINEBUS_RUMBLE_GAMMA`, `-dxm-rumble=N`) on the SDL path
   and in DualSense raw output reports (USB 0x02 / BT 0x31 with its CRC redone), which also get the firmware's improved
   rumble bit (`EnableBits3 |= 0x04`, as SDL sets).
+- **Quiet raw DualSense input (`patches/wine-winebus-pad-quiet-protium-0.6.1.patch`, applied after the rumble patch, same
+  `winebus.so`):** stick values within `WINEBUS_PAD_DEADZONE` (20 of 128) of the centre become the centre, and a report with
+  no real change (buttons, touch, sticks/triggers beyond 3) is replaced by the last one passed on (motion sensors,
+  counters frozen; BT CRC redone). The user's worn right stick rests at (136, 114): E33's menus stayed in pad mode and
+  the mouse never took over (XInput's own dead zone hid it). `WINEBUS_PAD_QUIET=0` passes reports as they come.
 - The Steam tool waits for the game and then runs `wineserver -k` on its prefix (no leftover Wine).
 - Native 16-bit shader ops reported (OPTIONS4; `D3D12MTL_NATIVE16=0` off). Packed int8 dot products are 3.5x slower
   than fp32 on M1 (no hardware for them).
