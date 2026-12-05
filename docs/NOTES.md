@@ -3297,3 +3297,12 @@ constants per ExecuteIndirect record); both pass.
 - With every cluster in Nanite's compute rasteriser, E33's canyon is lit (VSM mask 0.39-0.41) and Lumen's shadowed
   areas are not black. Same save, same settings (native 1728x1117): 7.4 fps with Nanite, 7.4 without.
 - The Steam tool no longer turns Nanite off on M1/M2; `-dxm-no-nanite` does.
+
+## 2026-12-05: SDR shown with PC gamma 2.2; HDR only when the game asks
+- The swap chain switched to HDR10 PQ decoding whenever MetalFX saw an RGBA16F scene colour (a guess for Lies of P's
+  HDR calibration preview). E33 at native AA renders RGBA16F in SDR: its SDR picture was decoded as PQ and burnt out.
+  Only `SetColorSpace1(HDR10)` switches now.
+- SDR games are graded on PC screens that decode with a 2.2 power curve; an sRGB-tagged CAMetalLayer is shown with
+  the sRGB piecewise curve, whose linear toe lifts dark values (code 0.05: 0.0039 linear vs 0.0014 with 2.2): the
+  "fog" over every game. `present_g22_fs` re-encodes `pow(v, 2.2)` into sRGB for unorm layers (normal, FG and ANR
+  presents share it; scRGB/HDR untouched). `D3D12MTL_SDR_GAMMA=srgb` = old output.
