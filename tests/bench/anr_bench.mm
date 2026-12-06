@@ -77,8 +77,14 @@ int main(int argc, char **argv) {
       double ph[2] = {phases == 1 ? 0.5 : 1.0 / 3.0, 2.0 / 3.0};
       id<MTLTexture> outs[2] = {out[0], out[1]};
       std::string e;
+      // ANR_REPEAT=N (timed frames): the frame encoded N times in one command buffer, the time divided by N,
+      // so the GPU stays busy and its clock up (single frames leave it idle between them, at lower clocks)
+      static const unsigned rep = getenv("ANR_REPEAT") ? std::max(1, atoi(getenv("ANR_REPEAT"))) : 1;
+      const unsigned reps = timed ? rep : 1;
       bool ok = f == 0 ? (rt.reset_history(cb, true, e) && rt.encode_frame(cb, color[f & 1], depth, motion, frame, 204, nullptr, nullptr, 0, e))
                        : rt.encode_frame(cb, color[f & 1], depth, motion, frame, 204, ph, outs, phases, e);
+      for (unsigned r = 1; ok && f > 0 && r < reps; r++)
+        ok = rt.encode_frame(cb, color[f & 1], depth, motion, frame, 204, ph, outs, phases, e);
       [cb endCommandBuffer];
       if (!ok) { fprintf(stderr, "encode: %s\n", e.c_str()); exit(1); }
       id<MTL4CommandBuffer> cbs[] = {cb};
@@ -90,7 +96,7 @@ int main(int argc, char **argv) {
       [ev waitUntilSignaledValue:val timeoutMS:5000];
       for (int i = 0; i < 200 && ge == 0; i++) usleep(1000);
       rt.swap_history();
-      return (ge - gs) * 1000.0;
+      return (ge - gs) * 1000.0 / reps;
     };
     for (unsigned f = 0; f < 5; f++) run(f, false); // warm-up (pipelines, history)
     // ANR_PROFILE=N: GPU time of every stage (timestamps around each dispatch), N frames, summed by kernel

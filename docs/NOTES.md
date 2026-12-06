@@ -3445,3 +3445,20 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   moving trees instead of being warped with them; 28.0 vs 27.8 fps (noise).
 - MAKO FG's own Metal runtime (V1.30, prebuilt XPC helper) on the M1 Pro, 1728x1117 2x: 7.9 ms a pair (Quality), 6.4
   (Balanced), 4.6 at 720p (0.64 ms on its AMD test GPU); ANR here 5.2 ms full size. Not used.
+
+## Faster ANR network: simdgroup-matrix conv + fsr4-native-macos v4.7 kernels (2026-12-06)
+- Single-frame GPU times swing with DVFS (the GPU idles between frames and clocks down): `ANR_REPEAT=N` in
+  `anr_bench` encodes each timed frame N times in one command buffer; with 10 the median is stable to ±0.01 ms.
+- `tools/anr/k0_conv.metal` replaces `conv_mf.slang:conv_packed_m1` (k0, the 3x3 convs, 5 a pair): Apple simdgroup
+  matrices instead of scalar half2 FMA chains. Threadgroup 32x8 (program json patched), each simdgroup one output row of
+  32 px x 16 channels as 4x2 `simdgroup_float8x8` accumulators; input tile 10x34x16 and weights 9x16x16 in half, aliased
+  with the float staging for the epilogue (same flags: input/output LeakyReLU, residual before/after, GELU, clamp).
+- The kernels come from fsr4-native-macos v4.7 `prepare.py` (not `--oracle`: its gather/final-trust/MSL rewrites), with
+  spirv-cross from `~/projects/ext/SPIRV-Cross/build`; without `xcrun metal` it writes an empty `kernels.metallib`, so
+  `tools/anr/patch_runtime.py SRC DST` switches the runtime to JIT sources, puts in k0 and redoes the manifest hashes.
+  Installed as `anr_runtime_v20` (the old one kept as `anr_runtime_v20.orig`).
+- `ANR_REPEAT=10`, GPU per real frame: 1382x894 (scale 0.8) 2x 3.44 -> 2.78 ms, 3x 4.97 -> 4.11; 1728x1117 2x 5.06 ->
+  4.04, 3x 7.33 -> 5.99 (-19 % / -18 %). Of that, the conv 3.43 -> 2.87, the v4.7 kernels 2.87 -> 2.78 (with no convs
+  at all 2.16). Output vs the old runtime: 60 dB, at most 4 levels, no pixel off by more than 8.
+- Elden Ring `-dxm-fg` 2x with it: 0 GPU errors, 59.3 shown / 29.7 rendered vs 36.7 off in that view (display-capped);
+  the view changed during the A/B, so no in-game percentage.
