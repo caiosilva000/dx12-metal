@@ -635,7 +635,8 @@ static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
     sc = [sd newSpatialScalerWithDevice:d->mtl compiler:d->compiler];
     if (S->up_tex) d->remove(S->up_tex);
     if (S->up_sr) d->remove(S->up_sr);
-    S->up_tex = S->up_sr = nil;
+    if (S->up_aa) d->remove(S->up_aa);
+    S->up_tex = S->up_sr = S->up_aa = nil;
     S->up_sc = sc;
     if (sc) {
       MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:ow height:oh mipmapped:NO];
@@ -644,8 +645,13 @@ static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
       S->up_tex = [d->mtl newTextureWithDescriptor:td];
       td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
       S->up_sr = [d->mtl newTextureWithDescriptor:td];
+      MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
+      ad.storageMode = MTLStorageModePrivate;
+      ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      S->up_aa = [d->mtl newTextureWithDescriptor:ad];
       if (S->up_tex) d->add(S->up_tex);
       if (S->up_sr) d->add(S->up_sr);
+      if (S->up_aa) d->add(S->up_aa);
       d->commit_residency();
       if (!S->up_fence) S->up_fence = [d->mtl newFence];
     }
@@ -663,6 +669,8 @@ static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
 
 static id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
   id<MTL4FXSpatialScaler> sc = S->up_sc;
+  // -dxm-aa: FXAA on the game's image first (its encoder waits for the game's work itself)
+  if (S->up_aa && dxm_aa_encode(S->device, q, cb, src, S->up_aa)) src = S->up_aa;
   // the game's rendering into src first (earlier work of this queue), then the scaler (it waits for the fence)
   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
   [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];

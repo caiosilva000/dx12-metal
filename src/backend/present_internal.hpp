@@ -62,6 +62,7 @@ struct SwapChain {
   bool up_active = false; // the drawable has the window's size (frame generation sets it back to the back buffer's)
   id up_sc;               // id<MTL4FXSpatialScaler>
   id<MTLTexture> up_tex, up_sr; // MetalFX's output, DXM-SR's output (both at the window's size)
+  id<MTLTexture> up_aa;         // FXAA's output (the back buffer's size and format), D3D12MTL_AA
   id<MTLFence> up_fence;
 };
 

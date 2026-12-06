@@ -4248,6 +4248,45 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
   [ce endEncoding];
   return true;
 }
+// -dxm-aa (D3D12MTL_AA, live): FXAA on the game's image (in -> out, same size and format), before MetalFX's spatial scaler.
+bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out) {
+  const double amount = live_value_impl("D3D12MTL_AA", 0.0);
+  if (amount <= 0.0) return false;
+  DxmCnnState::Scratch *sc = nullptr;
+  id<MTL4ArgumentTable> args = nil;
+  DxmCnnState *cnn = dxm_cnn_for(d, q, in.pixelFormat, in.width, in.height, &sc, &args);
+  if (!cnn || !args || !cnn->pso_aa) return false;
+  static std::mutex &lock = *new std::mutex;
+  static id<MTLBuffer> buf;
+  static uint32_t slot = 0;
+  uint64_t va;
+  {
+    std::lock_guard<std::mutex> g(lock);
+    if (!buf) {
+      buf = [d->mtl newBufferWithLength:64 * sizeof(DxmCnnParams) options:MTLResourceStorageModeShared];
+      if (!buf) return false;
+      d->add(buf);
+      d->commit_residency();
+    }
+    DxmCnnParams *pp = (DxmCnnParams *)buf.contents + slot;
+    pp->strength = (float)std::min(amount, 1.0); // sub-pixel amount (1 = FXAA's 0.75 x 1.33 quality default)
+    pp->crisp = 0;
+    pp->pad[0] = in.pixelFormat == MTLPixelFormatRGBA16Float ? 1u : 0u;
+    pp->pad[1] = 0;
+    va = buf.gpuAddress + slot * sizeof(DxmCnnParams);
+    slot = (slot + 1) % 64;
+  }
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+  [ce setComputePipelineState:cnn->pso_aa];
+  [args setTexture:in.gpuResourceID atIndex:0];
+  [args setTexture:out.gpuResourceID atIndex:1];
+  [args setAddress:va atIndex:1];
+  [ce setArgumentTable:args];
+  [ce dispatchThreadgroups:MTLSizeMake((in.width + 15) / 16, (in.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [ce endEncoding];
+  return true;
+}
 uint64_t lib_cache_cap() { return (uint64_t)(live_value_impl("D3D12MTL_LIB_CACHE_MB", 32) * 1048576.0); }
 uint64_t views_made() { return g_views_made.load(); }
 std::atomic<uint64_t> g_residency_us{0}, g_residency_commits{0}, g_throttle_us{0}, g_replay_us{0}, g_commit_us{0};

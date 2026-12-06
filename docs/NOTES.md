@@ -3475,3 +3475,13 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   ~0.45 together, barriers ~0.04 in all. The big four are spirv-cross output of Slang we do not have (600-1500 lines
   each, threadgroup float atomics by CAS loops, 20+ buffers): only a rewrite from the maths would speed them up.
   The other lever is `D3D12MTL_ANR_SCALE` (0.8 kept by the user's choice).
+
+## FXAA before the spatial upscale: `-dxm-aa` (2026-12-06)
+- MetalFX's temporal scaler (E33, Lies of P, Cyberpunk, also at "Native AA" 1:1) anti-aliases through its jittered history;
+  its spatial scaler (`-dxm-upscale`, Elden Ring) does not, so the game's own AA is all there is.
+- `dxm_fxaa` (metalfx_cnn.inc, `dxm_aa_encode` in backend.mm, called from `upscale_encode` in present.mm): FXAA 3.11
+  (quality 12 edge search, sub-pixel amount = `D3D12MTL_AA`, 1 = 0.75 x 1.33 default; HDR luma y / (1 + y)) on the game's
+  back buffer into a texture of its size and format, then MetalFX spatial, then DXM-SR. `D3D12MTL_AA` live, default 0.
+- Elden Ring 1168x755 -> 1728x1117, its Antialiasing OFF: the stair-steps and crawl on the sword, apron lace and sleeve
+  edges are gone, lace texture kept, foliage a little smoother (the compass text softens); 37-38 fps with and without,
+  0 GPU errors. With the game's AA on HIGH the edges were already smooth: use it with the game's AA off or low.

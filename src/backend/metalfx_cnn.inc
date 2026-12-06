@@ -272,10 +272,99 @@ kernel void dxm_clean_sr_v5(texture2d<half, access::sample> src [[texture(0)]],
   float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
   dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);
 }
+
+// dxm_fxaa: FXAA 3.11 (quality 12 search) on the game's image before MetalFX's spatial scaler (-dxm-aa, for games whose
+// own anti-aliasing is off or weak). P.strength = sub-pixel amount, P.pad[0] = 1 for HDR (luma compressed y / (1 + y)).
+static inline float aa_luma(float3 c, bool hdr) {
+  float y = dot(max(c, 0.0f), float3(0.299f, 0.587f, 0.114f));
+  return hdr ? y / (1.0f + y) : y;
+}
+
+kernel void dxm_fxaa(texture2d<float, access::sample> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     constant DxmCnnParams &P [[buffer(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+  const int W = (int)dst.get_width(), H = (int)dst.get_height();
+  if ((int)gid.x >= W || (int)gid.y >= H) return;
+  constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+  const bool hdr = P.pad[0] != 0u;
+  const float2 px = 1.0f / float2(W, H);
+  const float2 uv = (float2(gid) + 0.5f) * px;
+  auto rd = [&](int dx, int dy) {
+    return src.read(uint2(clamp((int)gid.x + dx, 0, W - 1), clamp((int)gid.y + dy, 0, H - 1))).rgb;
+  };
+  const float3 cM = rd(0, 0);
+  const float lM = aa_luma(cM, hdr), lN = aa_luma(rd(0, -1), hdr), lS = aa_luma(rd(0, 1), hdr);
+  const float lW = aa_luma(rd(-1, 0), hdr), lE = aa_luma(rd(1, 0), hdr);
+  const float rmax = max(lM, max(max(lN, lS), max(lW, lE)));
+  const float rmin = min(lM, min(min(lN, lS), min(lW, lE)));
+  const float range = rmax - rmin;
+  if (range < max(0.0312f, rmax * 0.125f)) { dst.write(float4(cM, 1.0f), gid); return; }
+  const float lNW = aa_luma(rd(-1, -1), hdr), lNE = aa_luma(rd(1, -1), hdr);
+  const float lSW = aa_luma(rd(-1, 1), hdr), lSE = aa_luma(rd(1, 1), hdr);
+  const float lNS = lN + lS, lWE = lW + lE;
+  const float edgeH1 = -2.0f * lM + lNS, edgeV1 = -2.0f * lM + lWE;
+  const float lNESE = lNE + lSE, lNWNE = lNW + lNE, lNWSW = lNW + lSW, lSWSE = lSW + lSE;
+  const float edgeH2 = -2.0f * lE + lNESE, edgeV2 = -2.0f * lN + lNWNE;
+  const float edgeH3 = -2.0f * lW + lNWSW, edgeV3 = -2.0f * lS + lSWSE;
+  const float edgeH = fabs(edgeH3) + fabs(edgeH1) * 2.0f + fabs(edgeH2);
+  const float edgeV = fabs(edgeV3) + fabs(edgeV1) * 2.0f + fabs(edgeV2);
+  const bool horz = edgeH >= edgeV;
+  float lengthSign = horz ? px.y : px.x;
+  float lA = horz ? lN : lW, lB = horz ? lS : lE;
+  const float subpixA = (lNS + lWE) * 2.0f + (lNWSW + lNESE);
+  const float subpixB = subpixA * (1.0f / 12.0f) - lM;
+  const float gradA = lA - lM, gradB = lB - lM;
+  float lAA = lA + lM, lBB = lB + lM;
+  const bool pairA = fabs(gradA) >= fabs(gradB);
+  const float gradient = max(fabs(gradA), fabs(gradB));
+  if (pairA) lengthSign = -lengthSign;
+  const float subpixC = saturate(fabs(subpixB) / range);
+  float2 posB = uv;
+  const float2 offNP = horz ? float2(px.x, 0.0f) : float2(0.0f, px.y);
+  if (horz) posB.y += lengthSign * 0.5f; else posB.x += lengthSign * 0.5f;
+  float2 posN = posB - offNP, posP = posB + offNP;
+  const float subpixF = (-2.0f * subpixC + 3.0f) * subpixC * subpixC;
+  float endN = aa_luma(src.sample(smp, posN, level(0)).rgb, hdr);
+  float endP = aa_luma(src.sample(smp, posP, level(0)).rgb, hdr);
+  if (!pairA) lAA = lBB;
+  const float gradScaled = gradient * 0.25f;
+  const float lMM = lM - lAA * 0.5f;
+  const bool lMMneg = lMM < 0.0f;
+  endN -= lAA * 0.5f; endP -= lAA * 0.5f;
+  bool doneN = fabs(endN) >= gradScaled, doneP = fabs(endP) >= gradScaled;
+  if (!doneN) posN -= offNP;
+  if (!doneP) posP += offNP;
+  const float steps[10] = {1.0f, 1.0f, 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f};
+  for (int i = 0; i < 10 && (!doneN || !doneP); i++) {
+    if (!doneN) endN = aa_luma(src.sample(smp, posN, level(0)).rgb, hdr);
+    if (!doneP) endP = aa_luma(src.sample(smp, posP, level(0)).rgb, hdr);
+    if (!doneN) endN -= lAA * 0.5f;
+    if (!doneP) endP -= lAA * 0.5f;
+    doneN = fabs(endN) >= gradScaled;
+    doneP = fabs(endP) >= gradScaled;
+    if (!doneN) posN -= offNP * steps[i];
+    if (!doneP) posP += offNP * steps[i];
+  }
+  float dstN = horz ? uv.x - posN.x : uv.y - posN.y;
+  float dstP = horz ? posP.x - uv.x : posP.y - uv.y;
+  const bool dirN = dstN < dstP;
+  const float endSel = dirN ? endN : endP;
+  const float spanLen = dstP + dstN;
+  const float dstMin = dirN ? dstN : dstP;
+  const bool goodSpan = (endSel < 0.0f) != lMMneg;
+  const float pixelOffset = dstMin * (-1.0f / spanLen) + 0.5f;
+  const float offGood = goodSpan ? pixelOffset : 0.0f;
+  const float offSub = max(offGood, subpixF * subpixF * P.strength);
+  float2 posM = uv;
+  if (horz) posM.y += offSub * lengthSign; else posM.x += offSub * lengthSign;
+  dst.write(float4(src.sample(smp, posM, level(0)).rgb, 1.0f), gid);
+}
 )";
 struct DxmCnnState {
   id<MTLComputePipelineState> pso_v4;
   id<MTLComputePipelineState> pso_v5;
+  id<MTLComputePipelineState> pso_aa;
   id<MTLBuffer> weights_v5;
   struct Scratch {
     MTLPixelFormat fmt;
@@ -315,6 +404,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     };
     st->pso_v4 = make_pso(@"dxm_clean_sr_v4");
     st->pso_v5 = make_pso(@"dxm_clean_sr_v5");
+    st->pso_aa = make_pso(@"dxm_fxaa");
     if (!st->pso_v4) {
       BERR("DXM-SR PSO compile failed: %s", err.localizedDescription.UTF8String);
       by_dev[d] = st;

@@ -34,6 +34,7 @@ verb=${1:-}; shift || true
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
 #   -dxm-fg                              ANR frame generation for games without FSR frame generation: motion estimated
 #                                        from the frames (D3D12MTL_FG_FORCE=1; Option+G / F9 switch 2x <-> 3x)
+#   -dxm-aa[=0..1]                       FXAA on the game's image before -dxm-upscale's MetalFX scaler (D3D12MTL_AA, live)
 #   -dxm-upscale                         games without an upscaler: set the game to a lower resolution than the window;
 #                                        MetalFX's spatial scaler brings it to the window's size (D3D12MTL_UPSCALE=1)
 #   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
@@ -105,6 +106,8 @@ for a in "$@"; do
         -dxm-fg) D3D12METAL_METALFX_FG=1; export D3D12MTL_FG_FORCE=1 ;;
         -dxm-upscale) export D3D12MTL_UPSCALE=1 ;;
         -dxm-no-upscale) export D3D12MTL_UPSCALE=0 ;;
+        -dxm-aa) export D3D12MTL_AA=1 ;;
+        -dxm-aa=*) export D3D12MTL_AA=${a#-dxm-aa=} ;;
         -dxm-anr-scale=*) export D3D12MTL_ANR_SCALE=${a#-dxm-anr-scale=} ;;
         -dxm-no-mouselook) D3D12METAL_MOUSELOOK=0 ;;
         -dxm-pad-xinput) D3D12METAL_PAD_XINPUT=1 ;;
