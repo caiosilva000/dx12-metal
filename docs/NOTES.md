@@ -3496,3 +3496,7 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   with Nanite off (different ivy, so not like for like). Not found yet: why diffuse GI is ~0 under the canopy.
 - Tool: `D3D12MTL_PEEK_MAX=N` (render-pass and compute peeks) crops up to NxN instead of 1024x1024 / 1440x1024, so a whole
   4096x4096 Lumen atlas shows in the thumbnail (with `D3D12MTL_PEEK_MB` raised).
+- Surface cache content checked (2026-12-06, peek of the `LumenCardCopyPS` copies into the 4096x4096 atlases): albedo
+  (mean 0.052/0.052/0.050, alpha 0.690), opacity (0.886), normal and emissive atlases are the same with Nanite on and off
+  (0.050/0.050/0.048, alpha 0.690, 0.889), and the albedo atlas shows real stone/rock/foliage cards. So card capture of
+  emulated Nanite meshes is not empty or hollow: the lost bounce is not in the captured albedo/opacity.
