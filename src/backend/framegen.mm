@@ -54,6 +54,7 @@ struct AnrState {
   MTLPixelFormat src_fmt = MTLPixelFormatInvalid;
   std::atomic<bool> have_history{false};
   bool swap_pending = false;
+  bool prev_real_ok = false; // real_copy of the other set holds the previous real frame
   std::atomic<bool> shutting_down{false};
   double last_wall = 0;
   std::string fail_key;
@@ -122,6 +123,7 @@ namespace {
 struct FgFrame {
   id<MTLTexture> depth, motion, hudless;
   d3dmtl_cmd_metalfx_fg_prepare p;
+  bool estimated = false; // motion from flow_frame (D3D12MTL_FG_FORCE): no HUD-less image
   uint64_t seq = 0;
 };
 std::mutex &fg_lock = *new std::mutex; // never destroyed: presents can race the process exit
@@ -223,6 +225,7 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
                        texture2d<float, access::write> output     [[texture(1)]],
                        texture2d<float, access::read> cleanColor  [[texture(2)]],
                        texture2d<float, access::read> ui          [[texture(3)]],
+                       texture2d<float, access::read> prevColor   [[texture(4)]],
                        constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.width || gid.y >= p.height) return;
   const uint enc = p.encoding & 3u;
@@ -271,6 +274,22 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
       float uiOp = clamp(lower * 1.2f, 0.f, 1.f) * contrast;
       rgb = hud.rgb + (1.f - uiOp) * (rgb - clean);
     }
+  }
+  if (uiMode == 3u) {
+    // No HUD-less image (estimated motion): pixels whose 3x3 neighbourhood did not change between the two
+    // real frames (HUD, text, crosshairs, a still scene) keep the real frame instead of the warped blend
+    // (idea from MAKO FG's static-overlay stage).
+    float d = 0.f;
+    float3 cur = cleanColor.read(gid).rgb;
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+      const uint2 c = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), int2(p.width - 1, p.height - 1)));
+      const float3 a = cleanColor.read(c).rgb, b = prevColor.read(c).rgb;
+      d = max(d, max(abs(a.x - b.x), max(abs(a.y - b.y), abs(a.z - b.z))));
+    }
+    if ((p.encoding & 16u) != 0u && enc == 1u) cur = srgb_encode(cur);
+    const float flr = max(p.uiNoiseFloor, 1.e-7f) * max(1.f, max(cur.x, max(cur.y, cur.z)));
+    const float keep = 1.f - smoothstep(0.25f * flr, flr, d);
+    if (isfinite(d) && all(isfinite(cur))) rgb = mix(rgb, cur, keep);
   }
   if ((p.encoding & 64u) != 0u && enc == 1u) rgb = srgb_decode(rgb);
   output.write(float4(rgb, 1.f), gid);
@@ -624,7 +643,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                            (f.hudless.usage & MTLTextureUsageShaderRead) && live_value("D3D12MTL_ANR_UI", 1.0) > 0.0;
   id<MTLTexture> clean_src = use_hudless ? f.hudless : src;
   id<MTLTexture> ui_src = use_hudless ? src : nil;
-  const uint32_t ui_mode = use_hudless ? 2u : 0u;
+  // estimated motion: keep static pixels of the real frame (HUD); needs the previous real frame (async path)
+  const bool keep_static = !use_hudless && f.estimated && A->prev_real_ok &&
+                           live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0 && live_value("D3D12MTL_FG_HUD", 1.0) > 0.0;
+  const uint32_t ui_mode = use_hudless ? 2u : keep_static ? 3u : 0u;
 
   const bool is_v2 = A->rt->is_v2();
   const int eff_mult = !is_v2 ? 2 : (mult >= 3 ? 3 : 2);
@@ -733,8 +755,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       id<MTL4ArgumentTable> args = A->export_args[slot][pidx];
       [args setAddress:A->constants[slot].gpuAddress atIndex:0];
       id<MTLTexture> dst = A->out[set_idx][pidx];
-      id<MTLTexture> texs[4] = {A->generated, dst, clean_src, ui_src ?: clean_src};
-      for (unsigned i = 0; i < 4; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+      id<MTLTexture> texs[5] = {A->generated, dst, clean_src, ui_src ?: clean_src,
+                                keep_static ? A->real_copy[set_idx ^ 1u] : clean_src};
+      for (unsigned i = 0; i < 5; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
       [enc setComputePipelineState:A->pso_export];
       [enc setArgumentTable:args];
       [enc dispatchThreadgroups:h_groups threadsPerThreadgroup:h_threads];
@@ -761,6 +784,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     }
     A->have_history = true;
     A->swap_pending = true;
+    A->prev_real_ok = false;
     *primed = true;
     return false;
   }
@@ -801,6 +825,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     submit(cb1, alloc1, nil, 0);
     const uint64_t ready_val = q->submits;
     A->slot_done[slot] = ready_val;
+    A->prev_real_ok = true;
     A->have_history = true;
     A->swap_pending = true;
     S->fg_generated += phase_cnt;
@@ -926,6 +951,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     return true;
   }
 
+  A->prev_real_ok = false; // this path keeps no copy of the real frame
   const double t_gen0 = CACurrentMediaTime();
   id<CAMetalDrawable> gen0 = [S->layer nextDrawable];
   S->fg_wait_drawable += CACurrentMediaTime() - t_gen0;
@@ -1239,6 +1265,7 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   f->depth = F->depth;
   f->motion = F->mv[0];
   f->hudless = nil;
+  f->estimated = true;
   f->p.render_w = (uint32_t)F->mv[0].width;
   f->p.render_h = (uint32_t)F->mv[0].height;
   f->p.mv_scale_x = f->p.mv_scale_y = 1.f;

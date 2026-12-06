@@ -41,6 +41,12 @@ static inline float rgb_to_mulaw_f(float3 rgb) {
   return fast::log2(150.0f * yl + 1.0f) * kLogScale;
 }
 
+// How far past the local 3x3 min/max (mu-law luma) a sharpened value may go. Half the range at low contrast,
+// a smaller share at high contrast where overshoot shows as a bright or dark halo (idea from MAKO's scaler).
+static inline float halo_env(float rng) {
+  return min(0.5f * rng, 0.02f + 0.25f * rng);
+}
+
 static inline half4 apply_clean_landing(texture2d<half, access::sample> src,
                                            threadgroup const half *y_tile,
                                            threadgroup const half *y_tent,
@@ -120,9 +126,9 @@ static inline half4 apply_clean_landing(texture2d<half, access::sample> src,
     rgb_base = mix(rgb_base, c_box, 0.65f * stipple);
   }
 
-  // Hard halo limit at half the local range past the 3x3 min/max. The old tanh soft clamp towards
+  // Hard halo limit past the 3x3 min/max (halo_env). The old tanh soft clamp towards
   // the range midpoint flattened texture (offline: -0.9 dB vs MetalFX alone; this landing: +2.9 dB).
-  float v_new = max(0.0f, clamp(v_base + dy_res, (float)mn - 0.5f * rng, (float)mx + 0.5f * rng));
+  float v_new = max(0.0f, clamp(v_base + dy_res, (float)mn - halo_env(rng), (float)mx + halo_env(rng)));
   float yl_new = (fast::exp2(v_new * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
 
   float yl_old = 0.25f * rgb_base.r + 0.5f * rgb_base.g + 0.25f * rgb_base.b;
@@ -253,6 +259,15 @@ kernel void dxm_clean_sr_v5(texture2d<half, access::sample> src [[texture(0)]],
   float3 rgb = max(float3(base.rgb), 0.0f);
   float y4 = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
   float vn = fast::log2(150.0f * y4 + 1.0f) * kLogScale + clamp(dv, -0.25f, 0.25f);
+  { // the learned residual within the same halo limit as the landing
+    uint row = (tid2.y + 2u) * 22u + (tid2.x + 2u);
+    float lo = 1e9f, hi = -1e9f;
+    for (uint ky = 0; ky < 3u; ky++) for (uint kx = 0; kx < 3u; kx++) {
+      float t = (float)y_tile[row + ky * 22u + kx]; lo = min(lo, t); hi = max(hi, t);
+    }
+    float e = halo_env(hi - lo);
+    vn = clamp(vn, lo - e, hi + e);
+  }
   float yn = (fast::exp2(max(vn, 0.0f) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
   float3 o = clamp(rgb * ((y4 > 1e-5f) ? yn / y4 : 1.0f), 0.0f, 65000.0f);
   dst.write(half4((half)o.r, (half)o.g, (half)o.b, base.a), gid2);

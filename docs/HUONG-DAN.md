@@ -119,7 +119,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-foliage=0.5` | Giảm mật độ cỏ cây của game UE5 (mặc định 1). E33 ở Native: +11 % |
 | `-dxm-nanite-edge=N` | `r.Nanite.MaxPixelsPerEdge` (mặc định 2: +3 % ở E33, hình không đổi; 1 = mặc định của Unreal) |
 | `-dxm-anr-scale=N` | Kích thước mạng ANR so với màn hình (mặc định 0.8: +5–7 % fps thật khi bật frame gen, khung tạo thêm hơi mềm; 1 = đầy đủ, nét nhất) |
-| `-dxm-fg` | Bật frame gen ANR cho game không có frame gen (như Elden Ring): chuyển động được ước lượng từ chính khung hình. Khung tạo thêm mềm hơn, chữ HUD đang chạy có thể nhòe. Elden Ring: 32 → 56,8 fps (2x) / 79,6 (3x). Không dùng chung với `-dxm-upscale` |
+| `-dxm-fg` | Bật frame gen ANR cho game không có frame gen (như Elden Ring): chuyển động được ước lượng từ chính khung hình. Khung tạo thêm mềm hơn; HUD đứng yên được giữ nguyên từ khung thật, chỉ chữ HUD đang chạy có thể nhòe. Elden Ring: 32 → 56,8 fps (2x) / 79,6 (3x). Không dùng chung với `-dxm-upscale` |
 | `-dxm-upscale` | Cho game không có upscale: chọn độ phân giải thấp hơn màn hình trong game, MetalFX (spatial) phóng lên bằng cửa sổ rồi qua DXM-SR của mình cho nét (`-dxm-no-sr` để tắt), không đổi chế độ màn hình. Elden Ring 1168x755: 36,8 fps (1728x1117: ~32). Chuột có thể lệch menu ở game không tự co giãn chuột |
 | `-dxm-low-latency` | Chỉ cho tối đa 1 khung chờ trên GPU (giảm trễ khoảng 2 ms; Unreal vốn đã giữ hàng đợi ngắn) |
 | `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |

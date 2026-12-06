@@ -3432,3 +3432,16 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
 - Elden Ring (`-dxm-fg`, live A/B, clear weather): off 31.9 fps, 2x at 0.8 27.3 real, at 0.25 29.8 (output capped at
   60 Hz). The game thread waits ~0 ms for the presenter or the GPU and spends 0.4-1.1 ms in frame generation (new
   fields in the FG fps line): the cost is the network's GPU time. ~2 fps for 2x would need the network ~3x faster.
+
+## Halo limit and static HUD in generated frames (from MAKO, 2026-12-06)
+- DXM-SR: the sharpening limit past the 3x3 mu-law luma range is `min(0.5 * range, 0.02 + 0.25 * range)` (`halo_env`,
+  smaller at high contrast, the idea of MAKO's scaler envelope), and v5's learned residual is now held to it too (it was
+  added after the landing's clamp). `cleansr_eval` reports halos (sRGB luma past the native frame's 3x3 range): E33
+  held-out set 0.054 -> 0.044 levels/px, pixels > 8 levels 0.084 -> 0.066 %; 121-frame set 0.031 -> 0.021, 0.018 ->
+  0.016 %; PSNR -0.09 / -0.01 dB. A tighter limit (0.01 + 0.15 range) halved halo pixels but cost 0.5 dB.
+- Frame generation with estimated motion (`-dxm-fg`, no HUD-less image): the export keeps the real frame where the 3x3
+  neighbourhood did not change between the two real frames (export `uiMode` 3, previous real frame from `real_copy`,
+  async presenter only; `D3D12MTL_FG_HUD=0` off, live). Elden Ring walking: the compass line and ticks stay whole over
+  moving trees instead of being warped with them; 28.0 vs 27.8 fps (noise).
+- MAKO FG's own Metal runtime (V1.30, prebuilt XPC helper) on the M1 Pro, 1728x1117 2x: 7.9 ms a pair (Quality), 6.4
+  (Balanced), 4.6 at 720p (0.64 ms on its AMD test GPU); ANR here 5.2 ms full size. Not used.

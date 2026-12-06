@@ -41,7 +41,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, cross-queue `zero_new_textures` sync, MetalFX + `DXM-SR` upscale, Apple Silicon P-core QoS steering.
-  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default **v5** = v4 landing + our own MLX-trained sep8 luma CNN (`dxm_clean_sr_v5`, weights in `metalfx_v5_weights.inc`, training in `tools/sr/`); v4 = `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, ±0.5-range halo clamp).
+  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default **v5** = v4 landing + our own MLX-trained sep8 luma CNN (`dxm_clean_sr_v5`, weights in `metalfx_v5_weights.inc`, training in `tools/sr/`); v4 = `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, halo clamp `min(0.5·range, 0.02 + 0.25·range)` that also bounds v5's residual).
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
   - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
   - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
@@ -128,7 +128,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | DXM-SR off / detail gain (default `0.5`) |
 | `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` or `3x` (default: the mode last picked with the hotkey, per game in `<prefix dir>/anr-fg-mode`, `D3D12MTL_FG_STATE`; `Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
-| `-dxm-fg` | ANR FG for games without FSR FG (`D3D12MTL_FG_FORCE=1`): motion block-matched from the frames (`flow_frame`, framegen.mm), constant depth; Elden Ring 32 → 56.8 shown 2x / 79.6 3x. Not with `-dxm-upscale` |
+| `-dxm-fg` | ANR FG for games without FSR FG (`D3D12MTL_FG_FORCE=1`): motion block-matched from the frames (`flow_frame`, framegen.mm), constant depth, static pixels (HUD) kept from the real frame (`D3D12MTL_FG_HUD=0` off); Elden Ring 32 → 56.8 shown 2x / 79.6 3x. Not with `-dxm-upscale` |
 | `-dxm-upscale` | games without an upscaler: the game set to a lower resolution, MetalFX spatial to the window size, then `DXM-SR` (`dxm_sr_encode`; `D3D12MTL_UPSCALE=1`, live; fullscreen keeps the desktop mode); Elden Ring 1168x755 36.8 fps vs ~32 native |
 | `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`: +7 % real fps in 3x, slightly softer generated frames; `1` = full) |
 | `-dxm-low-latency` | at most 1 presented frame unfinished on the GPU (UE already keeps ~0.8 extra; saves ~2 ms) |

@@ -30,6 +30,7 @@ int main(int argc, char **argv) { @autoreleasepool {
   std::vector<std::string> files; for (auto &de : std::filesystem::directory_iterator(dir)) { auto p = de.path().string(); if (p.size() > 8 && p.substr(p.size() - 8) == ".mfx.ppm") files.push_back(p); }
   std::sort(files.begin(), files.end());
   double se_m = 0, se_c = 0, n = 0, gpu = 0; int frames = 0;
+  double ov_m = 0, ov_c = 0, halo_m = 0, halo_c = 0, np = 0; // overshoot past the native frame's 3x3 luma range (halos)
   for (size_t k = 0; k < files.size(); k++) {
     std::string mp = files[k], gp = mp.substr(0, mp.size() - 8) + ".gt.ppm";
     int W, H, W2, H2; auto m = ppm(mp.c_str(), W, H); auto gt = ppm(gp.c_str(), W2, H2);
@@ -54,8 +55,23 @@ int main(int argc, char **argv) { @autoreleasepool {
       for (size_t i = 0; i < (size_t)W * H; i++) for (int c = 0; c < 3; c++) fputc((int)lroundf(enc(out[i * 4 + c]) * 255), f); fclose(f); }
     for (size_t i = 0; i < (size_t)W * H; i++) for (int c = 0; c < 3; c++) {
       float t = gt[i * 3 + c], a = m[i * 3 + c], b = enc(out[i * 4 + c]) * 255; se_m += (a - t) * (a - t); se_c += (b - t) * (b - t); n++; }
+    { // halos: sRGB luma (r + 2g + b) / 4 beyond the native 3x3 min/max
+      auto L = [&](auto get, int x, int y) { return 0.25f * (get(x, y, 0) + 2 * get(x, y, 1) + get(x, y, 2)); };
+      auto g_ = [&](int x, int y, int c) { return (float)gt[((size_t)y * W + x) * 3 + c]; };
+      auto m_ = [&](int x, int y, int c) { return (float)m[((size_t)y * W + x) * 3 + c]; };
+      auto o_ = [&](int x, int y, int c) { return enc(out[((size_t)y * W + x) * 4 + c]) * 255; };
+      for (int y = 1; y < H - 1; y++) for (int x = 1; x < W - 1; x++) {
+        float lo = 1e9f, hi = -1e9f;
+        for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) { float v = L(g_, x + dx, y + dy); lo = std::min(lo, v); hi = std::max(hi, v); }
+        float a = L(m_, x, y), b = L(o_, x, y);
+        float oa = std::max(0.f, a - hi) + std::max(0.f, lo - a), ob = std::max(0.f, b - hi) + std::max(0.f, lo - b);
+        ov_m += oa; ov_c += ob; halo_m += oa > 8; halo_c += ob > 8; np++;
+      }
+    }
     frames++;
   }
   printf("strength %.2f: MetalFX %.3f dB, +DXM-SR %.3f dB (%+.3f), %.2f ms/frame GPU, %d frames\n", strength,
          10 * log10(65025 / (se_m / n)), 10 * log10(65025 / (se_c / n)), 10 * log10(se_m / se_c), gpu / frames, frames);
+  printf("halos (luma past the native 3x3 range): MetalFX %.3f levels/px, %.3f %% of pixels > 8; +DXM-SR %.3f, %.3f %%\n",
+         ov_m / np, 100 * halo_m / np, ov_c / np, 100 * halo_c / np);
 } return 0; }
