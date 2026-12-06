@@ -76,6 +76,8 @@ args=()
 for a in "$@"; do
     case $a in
         -dxm-metalfx) D3D12METAL_METALFX=1 ;;
+        -dxm-dlss) D3D12METAL_DLSS=1 ;;
+        -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
@@ -403,15 +405,34 @@ case $verb in
             ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi
-        # DLSS -> MetalFX was removed on 2026-11-30 (the user's choice: MetalFX through the game's FSR
-        # instead). Files an older version put in place go away: our NGX core next to the game, our
-        # nvapi64.dll in the prefix.
+        # DLSS -> MetalFX for games whose only upscaler is DLSS (default: no AMD FidelityFX or XeSS DLL next to the game;
+        # -dxm-dlss forces it, -dxm-no-dlss / D3D12METAL_DLSS=0 turns it off). Games built with the DLSS SDK load an NGX
+        # core (nvngx.dll) from their own folder and offer DLSS on an NVIDIA GPU only. Ours (src/ngx_metalfx) answers DLSS
+        # Super Resolution with MetalFX's temporal scaler (then DXM-SR); the GPU is reported as NVIDIA (0x10DE) and our
+        # dxgi.dll lets the game's signature check accept our core (signer read from the game's own nvngx_dlss.dll).
+        dlss_active=0
         if [ "$mode" = dx12 ]; then
             game_dir=$exe_dir
             [ -n "${game_exe:-}" ] && game_dir=$(dirname "$game_exe")
-            [ -f "$game_dir/nvngx.dll" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$game_dir/nvngx.dll" && rm -f "$game_dir/nvngx.dll"
-            nvapi="$data/pfx/drive_c/windows/system32/nvapi64.dll"
-            [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi" && rm -f "$nvapi"
+            ngx="$game_dir/nvngx.dll"
+            ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
+            other=0
+            for f in "$game_dir"/amd_fidelityfx_*dx12*.dll "$game_dir"/amd_fidelityfx_*dx12*.dll.orig "$game_dir/libxess.dll" "$game_dir/libxess.dll.orig"; do
+                [ -f "$f" ] && other=1
+            done
+            dlss_want=${D3D12METAL_DLSS:-}
+            [ -z "$dlss_want" ] && dlss_want=$((1 - other))
+            signed=""
+            if [ "$dlss_want" = 1 ] && [ -f "$ours" ]; then
+                signed=$(find "$game_dir" "$exe_dir" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
+            fi
+            if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
+                cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
+                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
+                dlss_active=1
+            elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
+                rm -f "$ngx"
+            fi
         fi
         # MetalFX behind FSR (D3D12METAL_METALFX=1, the default). Games on AMD's FidelityFX API load
         # amd_fidelityfx_*_dx12.dll from their own folder; ours does the upscale with MetalFX's temporal
@@ -493,7 +514,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 fi
                 # DLSS is no longer offered (no NVIDIA GPU is reported): a saved DLSS choice becomes FSR,
                 # which our FFX DLL answers with MetalFX (Expedition 33's key).
-                if grep -qE "^CurrentSelectedUpscaler=DLSS\r?$" "$gus"; then
+                if [ "${dlss_active:-0}" = 0 ] && grep -qE "^CurrentSelectedUpscaler=DLSS\r?$" "$gus"; then
                     perl -pi -e 's/^(CurrentSelectedUpscaler=)DLSS(\r?)$/${1}FFXFSR4TemporalUpscaling${2}/' "$gus"
                 fi
             fi

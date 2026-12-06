@@ -43,18 +43,20 @@ FFX_MFX := $(B)/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll
 XESS_MFX := $(B)/xess_metalfx/libxess.dll
 # HDR for games that ask AMD's AGS 5.0.x (Elden Ring) instead of DXGI
 AGS_MTL := $(B)/ags_metal/amd_ags_x64.dll
+# MetalFX behind the DLSS settings: an NGX core (nvngx.dll) for games built with the DLSS SDK (Super Resolution only)
+NGX_MFX := $(B)/ngx_metalfx/nvngx.dll
 DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe \
-         $(B)/tests/m4_ffx_fg.exe $(B)/tests/m4_meshshader.exe
+         $(B)/tests/m4_ffx_fg.exe $(B)/tests/m4_ngx.exe $(B)/tests/m4_meshshader.exe
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
                   build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
                   build/shaders/formats_cs.h build/shaders/layered_vs.h build/shaders/layered_ps.h build/shaders/uavtex_cs.h build/shaders/wave_cs66.h build/shaders/uavread_cs.h build/shaders/uav3d_cs.h build/shaders/stencilread_cs.h build/shaders/tilecount_cs.h \
                   build/shaders/meshshader_as.h build/shaders/meshshader_ms.h build/shaders/meshshader_ms1.h build/shaders/meshshader_ps.h
 
-all: $(DLL) $(DXGI) $(TESTS) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL)
+all: $(DLL) $(DXGI) $(TESTS) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL) $(NGX_MFX)
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
@@ -79,7 +81,7 @@ $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(DXGI) $(SO) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL)
+install: $(DLL) $(DXGI) $(SO) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL) $(NGX_MFX)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
 	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
@@ -89,7 +91,7 @@ install: $(DLL) $(DXGI) $(SO) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL)
 	  mkdir -p $$lib/ffx_metalfx && cp $(FFX_MFX) $$lib/ffx_metalfx/ && echo "installed the MetalFX FFX upscaler DLL (D3D12METAL_METALFX=1)"; \
 	  mkdir -p $$lib/xess_metalfx && cp $(XESS_MFX) $$lib/xess_metalfx/ && echo "installed the MetalFX XeSS DLL"; \
 	  mkdir -p $$lib/ags_metal && cp $(AGS_MTL) $$lib/ags_metal/ && echo "installed the AGS (HDR) DLL"; \
-	  rm -rf $$lib/ngx_metalfx $$lib/nvapi   # DLSS -> MetalFX, removed 2026-11-30
+	  mkdir -p $$lib/ngx_metalfx && cp $(NGX_MFX) $$lib/ngx_metalfx/ && echo "installed the MetalFX NGX core (DLSS -> MetalFX)"; \
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
 test: install $(TESTS)
@@ -114,6 +116,11 @@ clean:
 $(XESS_MFX): src/xess_metalfx/xess.cpp include/d3d12mtl_metalfx.h include/d3d12mtl_abi.h
 	@mkdir -p $(dir $@)
 	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<
+
+$(NGX_MFX): src/ngx_metalfx/nvngx.cpp include/d3d12mtl_metalfx.h include/d3d12mtl_abi.h
+	@mkdir -p $(dir $@) $(B)/tests
+	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<
+	cp $@ $(B)/tests/nvngx.dll   # m4_ngx loads it from its own folder
 
 $(AGS_MTL): src/ags_metal/ags.cpp
 	@mkdir -p $(dir $@)

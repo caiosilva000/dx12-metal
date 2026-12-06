@@ -55,6 +55,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/xess_metalfx/xess.cpp`: drop-in `libxess.dll` (Intel XeSS) → the same MetalFX command (Cyberpunk).
 - `src/ags_metal/ags.cpp`: drop-in `amd_ags_x64.dll` (AMD AGS 5.0.x) → HDR10 display + `agsSetDisplayMode` → swap chain colour space
   (Elden Ring offers HDR only through AGS on an AMD GPU; the tool swaps it in and reports vendor AMD).
+- `src/ngx_metalfx/nvngx.cpp` (+ `src/dxgi/ngx_trust.hpp`): NGX core (`nvngx.dll`) for games whose only upscaler is DLSS: Super Resolution through MetalFX's temporal scaler + `DXM-SR`
+  (back since 2026-12-06 for DLSS-only games; DLSS frame generation / Streamline / NVAPI stay removed, `-dxm-fg`/ANR is the frame generation). Test `m4_ngx`.
 - `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale,
   frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
   command list (UE5's plugin skips FG without one).
@@ -97,7 +99,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 ## Defaults (Steam tool, as of 2026-12-02)
 On by default:
 - **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1` (0 = v4 only), `D3D12MTL_MFX_CRISP=0.5`, `D3D12MTL_MFX_AE=0`: MetalFX auto exposure off, it blacked out frames in E33).
-  **DLSS → MetalFX was removed on 2026-11-30 (the user's choice);** the tool deletes our old `nvngx.dll` /
+  **DLSS → MetalFX was removed on 2026-11-30 (the user's choice) for games that have FSR/XeSS, and came back on 2026-12-06 only for DLSS-only games;** the tool deletes our old `nvngx.dll` /
   `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and `r.Tonemapper.Sharpen=0` (v4 already restores detail; 0.5 without DXM-SR).
 - **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable `2x ↔ 3x`)**: whenever
   `~/projects/protium-release/anr_runtime_v20/manifest.json` exists, `tools/steam-tool/run` automatically sets
@@ -124,6 +126,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | cascaded shadows / virtual shadow maps (default) |
 | `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default) / Lumen in light settings / SSGI + SSR |
 | `-dxm-skincache` | GPU skin cache back on |
+| `-dxm-dlss` / `-dxm-no-dlss` | DLSS -> MetalFX through our NGX core: default only for games with `nvngx_dlss.dll` and no AMD FidelityFX / XeSS DLL; reports an NVIDIA GPU, the signature check accepts our core (`D3D12MTL_NGX_SIGNED_FILE`) |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | DXM-SR off / detail gain (default `0.5`) |

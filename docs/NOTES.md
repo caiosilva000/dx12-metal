@@ -3541,3 +3541,16 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
 - Elden Ring 1168x755 -> 1728x1117, `-dxm-fg -dxm-upscale`: HUD `DXM-SR Active, 1168x755 -> 1728x1117`, `ANR 2x Active 27 -> 54
   fps`, 0 GPU errors. About the same shown fps as full-size FG (56.8): the lower render size saves what the extra scaling costs.
   The picture on screen was not captured (screenshots show the back buffer).
+
+## DLSS -> MetalFX for DLSS-only games (Phase 4, 2026-12-06)
+- Restored from before the 2026-11-30 removal: `src/ngx_metalfx/nvngx.cpp` (NGX core, Super Resolution only: DLSS frame
+  generation / Streamline / NVAPI are not offered, `dlssg_explore()` is false), `src/dxgi/ngx_trust.hpp` (WinVerifyTrust
+  filter that accepts a file named nvngx.dll carrying our marker; now only active when `D3D12MTL_NGX_SIGNED_FILE` is set),
+  test `m4_ngx` (without the frame generation part). Its evaluate records the same MetalFX command as the FFX/XeSS
+  shims, so `DXM-SR` follows.
+- Steam tool: with `nvngx_dlss.dll` in the game and no `amd_fidelityfx_*dx12*.dll` / `libxess.dll` next to the exe (or
+  `-dxm-dlss`), our core is copied in as `nvngx.dll`, the GPU is reported as NVIDIA and the signer is read from the game's
+  own DLSS file; otherwise a core we left earlier is removed. A saved `CurrentSelectedUpscaler=DLSS` becomes FSR only when
+  DLSS is not active. E33, Lies of P, Cyberpunk, Elden Ring keep their usual path (they ship FSR, XeSS or no DLSS).
+- Tested: `m4_ngx` (create, evaluate x4 on real textures, MetalFX output 0.250 0.499 0.749 vs 0.25 0.50 0.75, signature
+  check). Not tested in a real DLSS-only game: none installed.
