@@ -3526,6 +3526,8 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
 - `D3D12MTL_STALL_MS` (default 6000, 0 = off): no Present for that long while the app is active -> once per stall the log gets
   the swap chain's present-queue event, the zeroing event, every queue's submit / timeline / commit counters and a frame-pointer
   stack of every thread (`STALL:` lines; tested with `m1c_window` holding the window, `D3D12MTL_STALL_MS=600`).
-- Tried and dropped: feeding ANR a guarded motion (foreground dilation at halos, neighbour mean at un-vectored pixels): same
-  fps, but no way to measure less ghosting here, so no code kept. The TAA-style luma/chroma check needs the previous frame's
-  colour in the import and was not done.
+- Motion guards, on by default since the user's choice (`D3D12MTL_ANR_GUARD=0` off, live): in the import, a pixel next to a
+  silhouette takes the motion of its nearer neighbour (foreground dilation), an un-vectored pixel (own motion ~0, 5+ of 8
+  same-surface neighbours moving) takes their mean. Forces the import pass when the network runs at render size.
+  E33: 55.4 fps shown (same as without), 0 GPU errors; less ghosting is not measured. The TAA-style luma/chroma check needs
+  the previous frame's colour in the import and was not done.

@@ -25,7 +25,7 @@ struct AnrConvert {
   float ui_noise_floor;
   uint32_t anr_w, anr_h; // the network's size (D3D12MTL_ANR_SCALE); width/height are the output's
   float sharp;           // export: contrast-adaptive sharpening of the upscaled generated frame
-  uint32_t flags;        // bit 0: D3D12MTL_ANR_DEBUG tracking overlay (export)
+  uint32_t flags;        // bit 0: D3D12MTL_ANR_DEBUG tracking overlay (export), bit 1: D3D12MTL_ANR_GUARD motion guards (import, default on)
   float mv_px;           // one render pixel in motion-texture units (1 / mv_scale)
 };
 static_assert(sizeof(AnrConvert) == 56, "AnrConvert ABI");
@@ -244,6 +244,7 @@ kernel void anr_import(texture2d<float, access::read> color       [[texture(0)]]
   depthCopy.write(float4(z, 0.f, 0.f, 0.f), gid);
   float2 mv = motion.read(low).xy;
   mv = select(mv, float2(0), !isfinite(mv));
+  if ((p.flags & 2u) != 0u) mv = track(depth, motion, low, p.depthReversed != 0u, p.mvPx).mv; // reprojection guards
   motionCopy.write(float4(mv, 0.f, 0.f), gid);
 }
 
@@ -259,6 +260,7 @@ kernel void anr_import_dm(texture2d<float, access::read> depth       [[texture(1
   depthCopy.write(float4(z, 0.f, 0.f, 0.f), gid);
   float2 mv = motion.read(low).xy;
   mv = select(mv, float2(0), !isfinite(mv));
+  if ((p.flags & 2u) != 0u) mv = track(depth, motion, low, p.depthReversed != 0u, p.mvPx).mv; // reprojection guards
   motionCopy.write(float4(mv, 0.f, 0.f), gid);
 }
 
@@ -709,8 +711,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool dm_native = depth.pixelFormat == MTLPixelFormatR32Float && motion.pixelFormat == MTLPixelFormatRG16Float &&
                          rw == uw && rh == uh;
   // A smaller network needs the import (downsample) and the export (upsample) passes.
-  const bool tracking = live_value("D3D12MTL_ANR_DEBUG", 0.0) > 0.0;
-  const bool direct_import = !anr_scaled && color_native && dm_native;
+  const bool tracking = live_value("D3D12MTL_ANR_DEBUG", 0.0) > 0.0, guards = live_value("D3D12MTL_ANR_GUARD", 1.0) > 0.0;
+  const bool direct_import = !anr_scaled && !guards && color_native && dm_native;
   const bool dm_only_import = !anr_scaled && !direct_import && is_v2 && color_native;
   const bool direct_export = !anr_scaled && !tracking && (ui_mode == 0) && !out_linear &&
                              (is_v2 ? format_matches_anr_v2_native(out_fmt, A->rt->encoding())
@@ -764,7 +766,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
   const float anr_sharp = anr_scaled ? (float)std::clamp(live_value("D3D12MTL_ANR_SHARP", 2.0), 0.0, 4.0) : 0.f;
   AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor, aw, ah, anr_sharp,
-                    tracking ? 1u : 0u, 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f)};
+                    (tracking ? 1u : 0u) | (guards ? 2u : 0u), 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f)};
   memcpy(A->constants[slot].contents, &conv, sizeof(conv));
   uint8_t hard_frame[204];
   pack_anr_frame_constants(aw, ah, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
