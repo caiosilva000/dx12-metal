@@ -49,14 +49,14 @@ DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe \
-         $(B)/tests/m4_ffx_fg.exe $(B)/tests/m4_ngx.exe $(B)/tests/m4_meshshader.exe
+         $(B)/tests/m4_ffx_fg.exe $(B)/tests/m4_meshshader.exe
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
                   build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
                   build/shaders/formats_cs.h build/shaders/layered_vs.h build/shaders/layered_ps.h build/shaders/uavtex_cs.h build/shaders/wave_cs66.h build/shaders/uavread_cs.h build/shaders/uav3d_cs.h build/shaders/stencilread_cs.h build/shaders/tilecount_cs.h \
                   build/shaders/meshshader_as.h build/shaders/meshshader_ms.h build/shaders/meshshader_ms1.h build/shaders/meshshader_ps.h
 
-all: $(DLL) $(DXGI) $(TESTS) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL) $(NGX_MFX)
+all: $(DLL) $(DXGI) $(TESTS) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL) $(NGX_MFX) $(B)/tests/m4_ngx.exe
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
@@ -107,6 +107,8 @@ test: install $(TESTS)
 	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINE_MAC_RETINA=0 M1C_WINDOW_SCALE=2 D3D12MTL_UPSCALE=1 D3D12MTL_LOG=1 D3D12MTL_PRESENT_PROBE=1 MTL_DEBUG_LAYER=1 \
 	  $(RUNTIME)/bin/wine $(B)/tests/m1c_window.exe > $(B)/m1c_up.log 2>&1; r=$$?; grep -E "passed|FAIL|upscale:|probe" $(B)/m1c_up.log; \
 	  [ $$r = 0 ] && grep -q "upscale: MetalFX spatial + DXM-SR 640x480 -> 1280x960 .*: ok" $(B)/m1c_up.log || exit 1
+	@echo "== m4_ngx (DLSS -> MetalFX through our NGX core; kept last: run before the window tests, the upscale window test lost its log line, cause not found)"
+	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(B)/tests/m4_ngx.exe || exit 1
 
 clean:
 	rm -rf $(B)
