@@ -3554,3 +3554,17 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   DLSS is not active. E33, Lies of P, Cyberpunk, Elden Ring keep their usual path (they ship FSR, XeSS or no DLSS).
 - Tested: `m4_ngx` (create, evaluate x4 on real textures, MetalFX output 0.250 0.499 0.749 vs 0.25 0.50 0.75, signature
   check). Not tested in a real DLSS-only game: none installed.
+
+## 2026-12-06: DLSS frame generation (Streamline) -> ANR, multi-frame (x3)
+- Back, on top of the Super Resolution core: the NGX core offers feature 11 (`FrameGeneration.Available`, `D3D12MTL_DLSSG=0` off) and
+  publishes `DLSSG.MultiFrameCountMax = 2`, so a game's menu can offer 3x. Streamline's `sl.dlss_g` evaluates once per generated
+  frame (`DLSSG.MultiFrameIndex`); the first evaluation of a frame copies Streamline's depth/motion/HUD-less textures (it reuses them)
+  and records the FG prepare (`d3dmtl_metalfx_fg_params`), the others only copy the back buffer into the unused outputs. The frames
+  are made at present by ANR (2x/3x, `Option+G`/`F9` as before); Streamline's own generated presents are dropped in the swap chain
+  (`D3DMTL_MFX_FG_SKIP_ONE` / `SKIP_TWO` = 1 or 2 presents, from `DLSSG.MultiFrameCount`).
+- NVAPI shim (`src/nvapi`, test `m4_nvapi`) back: Streamline starts its NVIDIA features only after NVAPI names the GPU; the Steam tool
+  copies it into the prefix while DLSS is active (`-dxm-no-nvapi`). The D3DKMT hardware-scheduling filter rides on `D3D12MTL_NGX_SIGNED_FILE`.
+- Left out of the old version: motion resampling for output-size vectors and the "Needs DLSS" HUD state (Streamline's vectors are
+  used as given, depth-size). The ANR mode is the hotkey's, not the game's MFG setting.
+- Tested: `m4_ngx` (capability: FG offered, max 2), `m4_nvapi`, x64 suite 0 failures. NOT tested in a real Streamline game yet
+  (Cyberpunk ships `sl.dlss_g.dll` with the MFG parameters; run it with `-dxm-dlss` and watch `logs/*.log` for "frame generation (ANR at present)").

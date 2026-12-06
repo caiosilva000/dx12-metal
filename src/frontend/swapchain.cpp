@@ -94,6 +94,14 @@ public:
 
   HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override {
     if (flags & DXGI_PRESENT_TEST) return S_OK;
+    if (take_skip_present()) { // a frame Streamline generated: not shown (ours is made at the real present)
+      static std::atomic<int> logged{0};
+      if (!logged++) D3D12MTL_ERR("DLSS frame generation: Streamline's generated frames are dropped; ANR makes them at present");
+      index_ = (index_ + 1) % desc_.BufferCount;
+      present_count_++;
+      if (latency_event_) SetEvent(latency_event_);
+      return S_OK;
+    }
     const bool hk_down = ((GetAsyncKeyState(VK_F9) & 0x8000) != 0) ||
                          (((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) && ((GetAsyncKeyState('G') & 0x8000) != 0) &&
                           ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0));

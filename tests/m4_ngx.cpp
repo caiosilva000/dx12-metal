@@ -110,6 +110,11 @@ int main() {
   Parameter_GetI(caps, "#\x01", &avail_short);
   CHECK(avail == 1 && avail_v == 1 && avail_short == 1, "DLSS available (C %d, vtable %d, short code %d)", avail, avail_v,
         avail_short);
+  int fg_avail = -1;
+  unsigned mfg_max = 0;
+  vtable_get_i(caps, "FrameGeneration.Available", &fg_avail);
+  Parameter_GetUI(caps, "DLSSG.MultiFrameCountMax", &mfg_max);
+  CHECK(fg_avail == 1 && mfg_max == 2, "frame generation offered, multi-frame up to 2 generated (%d, %u)", fg_avail, mfg_max);
   int needs_driver = -1;
   vtable_get_i(caps, "SuperSampling.NeedsUpdatedDriver", &needs_driver);
   CHECK(needs_driver == 0, "no driver update needed (%d)", needs_driver);

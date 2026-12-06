@@ -271,6 +271,12 @@ private:
 };
 
 // What a CPU descriptor handle of an RTV heap points at.
+// DLSS frame generation through Streamline: set by a frame generation prepare with
+// D3DMTL_MFX_FG_SKIP_ONE/TWO (our NGX core), taken by the next Present of any swap chain: Streamline
+// presents its generated frame(s) first, then the real one; ANR makes ours at the real one's present.
+void skip_next_presents(int n);
+bool take_skip_present();
+
 struct RtvDescriptor {
   d3dmtl_handle texture;
   d3dmtl_handle resource; // the resource's own texture (texture may be a view of it)

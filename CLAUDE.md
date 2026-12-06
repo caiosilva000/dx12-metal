@@ -127,6 +127,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | the game's own GI (default) / Lumen in light settings / SSGI + SSR |
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-dlss` / `-dxm-no-dlss` | DLSS -> MetalFX through our NGX core: default only for games with `nvngx_dlss.dll` and no AMD FidelityFX / XeSS DLL; reports an NVIDIA GPU, the signature check accepts our core (`D3D12MTL_NGX_SIGNED_FILE`) |
+| `-dxm-no-nvapi` | with DLSS: leave out our `nvapi64.dll` (NVIDIA Streamline: DLSS frame generation -> ANR, multi-frame up to 3x; `D3D12MTL_DLSSG=0` turns the frame generation offer off; NOTES 2026-12-06, not yet tested in a Streamline game) |
 | `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | DXM-SR off / detail gain (default `0.5`) |

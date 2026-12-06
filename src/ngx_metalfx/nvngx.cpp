@@ -241,7 +241,10 @@ Result __cdecl optimal_settings(Params *p) {
 }
 
 // DLSS frame generation (feature 11) is not offered: frame generation comes from ANR (FSR/XeSS paths, -dxm-fg).
-bool dlssg_explore() { return false; }
+bool dlssg_explore() {
+  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSSG"); return !e || e[0] != '0'; }();
+  return on;
+}
 void dump_params(const char *what, Params *p) {
   std::lock_guard<std::mutex> g(p->lock);
   log("%s: %zu parameters", what, p->values.size());
@@ -270,6 +273,7 @@ void populate(Params *p) {
   p->set_i("SuperSamplingDenoising.Available", 0);
   p->set_i("SuperSamplingDenoising.FeatureInitResult", (int)kFeatureNotSupported);
   p->set_i("FrameGeneration.Available", dlssg_explore() ? 1 : 0);
+  if (dlssg_explore()) p->set_ui("DLSSG.MultiFrameCountMax", 2); // multi-frame generation: up to 2 generated frames (ANR 3x)
   if (dlssg_explore()) {
     p->set_i("FrameGeneration.NeedsUpdatedDriver", 0);
     p->set_i("FrameGeneration.FeatureInitResult", (int)kSuccess);
@@ -326,6 +330,106 @@ struct SrInputs {
 SrInputs g_sr = {};
 uint64_t g_sr_used = 0;
 
+// ---- DLSS frame generation (Streamline sl.dlss_g, feature 11) -> ANR through the FG prepare ----
+// Streamline calls evaluate once per generated frame (DLSSG.MultiFrameIndex; 2 per frame with
+// DLSSG.MultiFrameCount 2) and presents Backbuffer's real frame plus its generated ones. We make the
+// frames at present (ANR 2x / 3x, Option+G / F9 switches), so the first call of a frame records the
+// prepare and tells the swap chain to drop Streamline's generated presents (SKIP_ONE / SKIP_TWO).
+const GUID kFgGuid = D3DMTL_METALFX_FG_GUID_INIT;
+float mv_sx() { static const float v = getenv("D3D12MTL_DLSSG_MV_SX") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SX")) : -0.5f; return v; }
+float mv_sy() { static const float v = getenv("D3D12MTL_DLSSG_MV_SY") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SY")) : 0.5f; return v; }
+LARGE_INTEGER g_fg_last;
+int g_fg_prev_index = 1 << 20;
+ID3D12Resource *g_fg_copies[2][3]; // [set][0 depth, 1 motion, 2 hudless]
+
+void copy_whole(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Resource *src) {
+  const D3D12_RESOURCE_DESC sd = desc_of(src), dd = desc_of(dst);
+  if (dd.Width == sd.Width && dd.Height == sd.Height && dd.Format == sd.Format) {
+    list->CopyResource(dst, src);
+    return;
+  }
+  D3D12_TEXTURE_COPY_LOCATION d = {dst, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, s = {src, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+  D3D12_BOX box = {0, 0, 0, (UINT)std::min<UINT64>(dd.Width, sd.Width), std::min(dd.Height, sd.Height), 1};
+  list->CopyTextureRegion(&d, 0, 0, 0, &s, &box);
+}
+
+// A copy of one of Streamline's textures: it reuses them before the present that reads ours.
+ID3D12Resource *frame_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *src, int set, int which) {
+  ID3D12Resource *&dst = g_fg_copies[set][which];
+  const D3D12_RESOURCE_DESC sd = desc_of(src);
+  if (dst) {
+    const D3D12_RESOURCE_DESC dd = desc_of(dst);
+    if (dd.Width != sd.Width || dd.Height != sd.Height || dd.Format != sd.Format) { dst->Release(); dst = nullptr; }
+  }
+  if (!dst) {
+    ID3D12Device *dev = nullptr;
+    if (FAILED(list->GetDevice(__uuidof(ID3D12Device), (void **)&dev))) return src;
+    D3D12_RESOURCE_DESC d = sd;
+    d.Alignment = 0;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
+    HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              __uuidof(ID3D12Resource), (void **)&dst);
+    dev->Release();
+    log("frame generation: copy %d/%d: %llux%u format %u (hr %#x)", set, which, (unsigned long long)sd.Width, sd.Height, (unsigned)sd.Format, (unsigned)hr);
+    if (FAILED(hr)) { dst = nullptr; return src; }
+  }
+  list->CopyResource(dst, src);
+  return dst;
+}
+
+Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
+  auto *bb = (ID3D12Resource *)p->p("DLSSG.Backbuffer");
+  auto *real = (ID3D12Resource *)p->p("DLSSG.OutputReal");
+  auto *interp = (ID3D12Resource *)p->p("DLSSG.OutputInterpolated");
+  auto *hudless = (ID3D12Resource *)p->p("DLSSG.HUDLess");
+  auto *depth = (ID3D12Resource *)p->p("DLSSG.Depth");
+  auto *mvec = (ID3D12Resource *)p->p("DLSSG.MVecs");
+  if (!bb || !real || !interp) {
+    static int logged;
+    if (logged++ < 5) log("frame generation: no back buffer or outputs (%p, %p, %p)", (void *)bb, (void *)real, (void *)interp);
+    return kInvalidParameter;
+  }
+  const int count = std::max(1, p->i("DLSSG.MultiFrameCount", 1)), index = p->i("DLSSG.MultiFrameIndex", 0);
+  const bool first = index <= g_fg_prev_index; // index counts up within a frame, from 0 or 1
+  g_fg_prev_index = index;
+  copy_whole(list, interp, bb); // never shown: its present is dropped (a stand-in if the prepare is refused)
+  if (!first) return kSuccess;
+  copy_whole(list, real, bb);
+  if (!depth || !mvec) return kSuccess;
+
+  LARGE_INTEGER now, freq;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&freq);
+  const float dt_ms = g_fg_last.QuadPart ? (float)((now.QuadPart - g_fg_last.QuadPart) * 1000.0 / (double)freq.QuadPart) : 0.0f;
+  g_fg_last = now;
+
+  d3dmtl_metalfx_fg_params fp = {};
+  fp.version = D3DMTL_METALFX_VERSION;
+  fp.flags = D3DMTL_MFX_FG_ENABLED | (count >= 2 ? D3DMTL_MFX_FG_SKIP_TWO : D3DMTL_MFX_FG_SKIP_ONE) |
+             (p->i("DLSSG.Reset") ? D3DMTL_MFX_RESET : 0) | (p->i("DLSSG.DepthInverted") ? D3DMTL_MFX_DEPTH_REVERSED : 0);
+  const int set = (int)(n & 1);
+  fp.depth = frame_copy(list, depth, set, 0);
+  fp.motion = frame_copy(list, mvec, set, 1);
+  if (hudless) fp.hudless = frame_copy(list, hudless, set, 2);
+  fp.render_w = p->ui("DLSSG.DepthSubrectWidth");
+  fp.render_h = p->ui("DLSSG.DepthSubrectHeight");
+  const D3D12_RESOURCE_DESC md = desc_of(mvec);
+  const float mw = (float)(p->ui("DLSSG.MVecsSubrectWidth") ? p->ui("DLSSG.MVecsSubrectWidth") : (unsigned)md.Width);
+  const float mh = (float)(p->ui("DLSSG.MVecsSubrectHeight") ? p->ui("DLSSG.MVecsSubrectHeight") : md.Height);
+  fp.mv_scale_x = mv_sx() * p->f("DLSSG.MvecScaleX", 1.0f) * mw;
+  fp.mv_scale_y = mv_sy() * p->f("DLSSG.MvecScaleY", 1.0f) * mh;
+  fp.frame_time_ms = dt_ms > 0 && dt_ms < 250 ? dt_ms : 0;
+  // As Unreal's FSR plugin hands FSR (the clean path): inverted infinite depth, near = FLT_MAX, far = 1.
+  fp.near_plane = 3.402823466e38f;
+  fp.far_plane = 1.0f;
+  fp.fov_y = p->f("DLSSG.CameraFOV", 1.0f);
+  const bool ok = list->SetPrivateData(kFgGuid, sizeof(fp), &fp) == S_OK;
+  if (n < 2 || n % 600 == 0)
+    log("frame generation (ANR at present): prepare %s: %d generated by the game, render %ux%u, mv scale %.1f %.1f, dt %.1f ms, fov %.3f",
+        ok ? "ok" : "REFUSED", count, fp.render_w, fp.render_h, fp.mv_scale_x, fp.mv_scale_y, fp.frame_time_ms, fp.fov_y);
+  return kSuccess;
+}
+
 Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   if (!list || !h || !p) return kInvalidParameter;
   Feature f;
@@ -342,6 +446,7 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
     log("evaluate: %s", checked ? "d3d12mtl found, upscaling with MetalFX" : "not running on d3d12mtl: no upscale");
   }
   if (!checked) return kFail;
+  if (f.flags == -11) return evaluate_fg(list, p, f.evaluations);
 
   d3dmtl_metalfx_params m = {};
   m.version = D3DMTL_METALFX_VERSION;

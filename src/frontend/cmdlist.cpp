@@ -905,12 +905,22 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   c->bytes_per_image = (uint32_t)(fp.Footprint.RowPitch * rows_per_image);
 }
 
+static std::atomic<int> g_skip_presents{0};
+void skip_next_presents(int n) { g_skip_presents.store(n); }
+bool take_skip_present() {
+  int n = g_skip_presents.load();
+  while (n > 0 && !g_skip_presents.compare_exchange_weak(n, n - 1)) {}
+  return n > 0;
+}
+
 HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, const void *data) {
   static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT, kFg = D3DMTL_METALFX_FG_GUID_INIT;
   if (guid == kProbe) return D3DMTL_METALFX_PROBE_OK;
   if (guid == kFg) {
     auto *f = static_cast<const d3dmtl_metalfx_fg_params *>(data);
     if (!f || size < sizeof(*f) || f->version != D3DMTL_METALFX_VERSION || !f->depth || !f->motion) return E_INVALIDARG;
+    if (f->flags & D3DMTL_MFX_FG_SKIP_TWO) skip_next_presents(2);
+    else if (f->flags & D3DMTL_MFX_FG_SKIP_ONE) skip_next_presents(1);
     auto *c = emit<d3dmtl_cmd_metalfx_fg_prepare>(D3DMTL_CMD_METALFX_FG_PREPARE);
     c->depth = static_cast<Resource *>(f->depth)->handle();
     c->motion = static_cast<Resource *>(f->motion)->handle();

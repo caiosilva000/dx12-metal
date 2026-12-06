@@ -469,6 +469,12 @@ struct d3dmtl_cmd_header {
 /* MetalFX frame generation: this frame's depth and motion vectors (render resolution) and camera.
    The next present of the swap chain interpolates a frame between the previous and this one. */
 #define D3DMTL_MFX_FG_ENABLED 16u
+/* With a frame generation prepare (CPU side, when recorded): the swap chain drops the next Present
+   (SKIP_ONE) or the next two (SKIP_TWO). DLSS frame generation (Streamline) presents its own generated
+   frame(s) first, 1 for 2x, 2 for multi-frame 3x, then the real one; ours are made at the real one's
+   present (ANR), so theirs are dropped. */
+#define D3DMTL_MFX_FG_SKIP_ONE 64u
+#define D3DMTL_MFX_FG_SKIP_TWO 512u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle depth, motion, hudless;

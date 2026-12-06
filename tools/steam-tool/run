@@ -78,6 +78,7 @@ for a in "$@"; do
         -dxm-metalfx) D3D12METAL_METALFX=1 ;;
         -dxm-dlss) D3D12METAL_DLSS=1 ;;
         -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
+        -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
         -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
@@ -432,6 +433,18 @@ case $verb in
                 dlss_active=1
             elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
                 rm -f "$ngx"
+            fi
+            # NVAPI (src/nvapi) in the prefix's system32 while the game sees an NVIDIA GPU: NVIDIA
+            # Streamline (Reflex, DLSS frame generation) only starts its NVIDIA features after NVAPI
+            # names the GPU, and NVIDIA's NVAPI library loads nvapi64.dll from system32 only.
+            # -dxm-no-nvapi (D3D12METAL_NVAPI=0) leaves it out. A new prefix gets it from the
+            # second launch on (the prefix is made by the first).
+            nvapi="$data/pfx/drive_c/windows/system32/nvapi64.dll"
+            nvapi_ours="$R/runtime-d3d12mtl/lib/wine/nvapi/nvapi64.dll"
+            if [ "$dlss_active" = 1 ] && [ "${D3D12METAL_NVAPI:-1}" = 1 ] && [ -f "$nvapi_ours" ] && [ -d "$(dirname "$nvapi")" ]; then
+                cmp -s "$nvapi_ours" "$nvapi" || cp "$nvapi_ours" "$nvapi"
+            elif [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi"; then
+                rm -f "$nvapi"
             fi
         fi
         # MetalFX behind FSR (D3D12METAL_METALFX=1, the default). Games on AMD's FidelityFX API load
