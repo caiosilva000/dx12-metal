@@ -273,7 +273,7 @@ void populate(Params *p) {
   p->set_i("SuperSamplingDenoising.Available", 0);
   p->set_i("SuperSamplingDenoising.FeatureInitResult", (int)kFeatureNotSupported);
   p->set_i("FrameGeneration.Available", dlssg_explore() ? 1 : 0);
-  if (dlssg_explore()) p->set_ui("DLSSG.MultiFrameCountMax", 2); // multi-frame generation: up to 2 generated frames (ANR 3x)
+  if (dlssg_explore()) p->set_ui("DLSSG.MultiFrameCountMax", getenv("D3D12MTL_DLSSG_MAXFRAMES") ? (unsigned)atoi(getenv("D3D12MTL_DLSSG_MAXFRAMES")) : 2u); // multi-frame generation: up to 2 generated frames (ANR 3x)
   if (dlssg_explore()) {
     p->set_i("FrameGeneration.NeedsUpdatedDriver", 0);
     p->set_i("FrameGeneration.FeatureInitResult", (int)kSuccess);
