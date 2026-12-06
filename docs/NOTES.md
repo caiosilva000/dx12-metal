@@ -3462,3 +3462,16 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   at all 2.16). Output vs the old runtime: 60 dB, at most 4 levels, no pixel off by more than 8.
 - Elden Ring `-dxm-fg` 2x with it: 0 GPU errors, 59.3 shown / 29.7 rendered vs 36.7 off in that view (display-capped);
   the view changed during the A/B, so no in-game percentage.
+
+## ANR optimisation: summary and where the time is left (2026-12-06)
+- Kept: simdgroup-matrix 3x3 conv (`tools/anr/k0_conv.metal`), fsr4-native-macos v4.7 kernels, `patch_runtime.py`
+  (rebuild the runtime with it after every `prepare.py`), `ANR_REPEAT` stable bench. 2x at 1728x1117: 5.06 -> 4.04 ms.
+- Model of the idea from Sony's PS5 Pro seminar (PSSR, a U-Net CNN): fuse the layers of a tile so intermediates stay
+  on chip. `DXM-SR` v5 already is one fused kernel (22x22 in, 16x16 out). ANR is 33 dispatches through memory, but
+  its cost is not in the convs any more.
+- What is left of 2.78 ms (1382x894, 2x; cost of a stage = time with it removed): `phase_gather_sil_pd` ~0.5,
+  `final_trust_image_fill_tex_srgb8_low_r32` ~0.4, `reverse_gather` ~0.4, `trust_half_image_pick_occl_tex_sil_low` ~0.4,
+  `pair_inputs_logdepth...` ~0.16, `conv_fuse_packed_m1` (a 1x1 conv, bound by its gather loads) ~0.15, the 5 convs
+  ~0.45 together, barriers ~0.04 in all. The big four are spirv-cross output of Slang we do not have (600-1500 lines
+  each, threadgroup float atomics by CAS loops, 20+ buffers): only a rewrite from the maths would speed them up.
+  The other lever is `D3D12MTL_ANR_SCALE` (0.8 kept by the user's choice).

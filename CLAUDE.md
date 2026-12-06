@@ -296,7 +296,8 @@ Flags (after `%command%` in Steam Launch Options):
   - **`ANR 3x`:** **`77.0–77.9 fps`** displayed (`25.7–26.0` rendered; **`99.0 fps`** peak at `33.0` rendered, `0.0 ms` GPU idle waiting for CPU). (`ANR 4x` rejected: exceeds 3-drawable `CAMetalLayer` pool, `54.4 ms` drawable wait, `72.6 fps`.)
 
 ## Open work, roughly by value
-1. Use the pass profile (`D3D12MTL_PASS_PROFILE=1`) to pick GPU targets: HWRasterize (Nanite HW raster,
+1. ANR FG: the four image kernels left (NOTES, "ANR optimisation: summary"), ~1.7 of 2.78 ms at scale 0.8.
+1b. Use the pass profile (`D3D12MTL_PASS_PROFILE=1`) to pick GPU targets: HWRasterize (Nanite HW raster,
    ~2.8 ms), base pass 2.7, ReflectionTemporalReprojection 2.3, the batched indirect run 1.7, MetalFX 1.7,
    FILL_U64 (atomic64 emulation clears) 0.6 ms in 12.
    (Now GPU-bound at ~96 %.) History: GPU idle ~13 ms/frame in E33 (before the +29 %): the game's CPU work between its ~18 fence waits a frame, plus our encoding at
