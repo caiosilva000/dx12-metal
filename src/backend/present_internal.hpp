@@ -40,6 +40,8 @@ struct SwapChain {
   uint64_t fg_generated = 0;
   double fg_wait_drawable = 0; // CPU seconds in nextDrawable (profile)
   double fg_wait_backlog = 0;  // game thread seconds waiting for the ANR presenter (profile)
+  double fg_wait_gpu = 0;      // game thread seconds waiting for the queue lock / an ANR slot's GPU work (profile)
+  double fg_cpu = 0;           // game thread seconds in fg_try_present (profile)
   // D3D12MTL_PRESENT_QUEUE (live, default 1): normal presents on their own queue, so a drawable that macOS
   // never hands back (seen after Cmd+Tab with display capture) cannot stall the game queue: the present
   // watchdog (present.mm) force-signals pq_ev when the present queue makes no progress for 1 s.

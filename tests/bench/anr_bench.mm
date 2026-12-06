@@ -93,6 +93,58 @@ int main(int argc, char **argv) {
       return (ge - gs) * 1000.0;
     };
     for (unsigned f = 0; f < 5; f++) run(f, false); // warm-up (pipelines, history)
+    // ANR_PROFILE=N: GPU time of every stage (timestamps around each dispatch), N frames, summed by kernel
+    if (const char *pe = getenv("ANR_PROFILE")) {
+      const unsigned n = std::max(1, atoi(pe));
+      MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
+      hd.type = MTL4CounterHeapTypeTimestamp;
+      hd.count = 1024;
+      NSError *herr = nil;
+      id<MTL4CounterHeap> heap = [dev newCounterHeapWithDescriptor:hd error:&herr];
+      const double freq = (double)[dev queryTimestampFrequency];
+      std::map<std::string, std::pair<double, unsigned>> per;
+      double total = 0;
+      for (unsigned f = 0; f < n; f++) {
+        fill(color[f & 1], (int)(3 * f));
+        [alloc reset];
+        id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:alloc];
+        uint8_t frame[204];
+        pack(W, H, 0, 0, true, frame);
+        std::vector<anr::StageProfile> st;
+        std::string e;
+        bool ok = rt.profile_pair(cb, heap, 0, color[f & 1], depth, motion, frame, 204, st, e);
+        const unsigned np = (unsigned)st.size();
+        for (unsigned k = 0; ok && k < phases; k++) {
+          std::vector<anr::StageProfile> s2;
+          ok = rt.profile_interpolation(cb, heap, (unsigned)st.size() * 2, phases == 1 ? 0.5 : (k ? 2.0 / 3.0 : 1.0 / 3.0), out[k], s2, e);
+          for (auto &x : s2) { x.label = "phase " + x.label; st.push_back(x); }
+        }
+        (void)np;
+        [cb endCommandBuffer];
+        if (!ok) { fprintf(stderr, "profile: %s\n", e.c_str()); return 1; }
+        id<MTL4CommandBuffer> cbs[] = {cb};
+        [q commit:cbs count:1];
+        [q signalEvent:ev value:++val];
+        [ev waitUntilSignaledValue:val timeoutMS:5000];
+        rt.swap_history();
+        NSData *d = [heap resolveCounterRange:NSMakeRange(0, st.size() * 2)];
+        const uint64_t *ts = (const uint64_t *)d.bytes;
+        for (size_t i = 0; i < st.size(); i++) {
+          if (!ts[2 * i] || ts[2 * i + 1] < ts[2 * i]) continue;
+          const double ms = (ts[2 * i + 1] - ts[2 * i]) / freq * 1000.0;
+          auto &a = per[st[i].kernel + " (" + st[i].label + ")"];
+          a.first += ms; a.second++;
+          total += ms;
+        }
+      }
+      std::vector<std::pair<double, std::string>> v;
+      for (auto &kv : per) v.push_back({kv.second.first / n, kv.first});
+      std::sort(v.rbegin(), v.rend());
+      printf("ANR %ux %ux%u per real frame: %.2f ms in %zu stages\n", phases + 1, W, H, total / n, v.size());
+      for (auto &x : v) printf("  %6.3f ms  %s\n", x.first, x.second.c_str());
+      return 0;
+    }
     std::vector<double> t;
     for (unsigned f = 5; f < 5 + frames; f++) t.push_back(run(f, true));
     std::sort(t.begin(), t.end());

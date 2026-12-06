@@ -664,21 +664,24 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
           S->fg_shutting_down.load(std::memory_order_acquire))
         break;
     }
-    S->fg_wait_backlog += CACurrentMediaTime() - tw0;
     if (!acquired) {
+      S->fg_wait_backlog += CACurrentMediaTime() - tw0;
       A->have_history = false;
       return false;
     }
     const uint64_t need_ev = A->set_free_at[set_idx].load();
     if (need_ev && A->pq_ev.signaledValue < need_ev)
       [A->pq_ev waitUntilSignaledValue:need_ev timeoutMS:300];
+    S->fg_wait_backlog += CACurrentMediaTime() - tw0;
   }
 
+  const double tl0 = CACurrentMediaTime();
   std::unique_lock<QueueMutex> g(q->lock);
   const unsigned slot = A->next_slot;
   A->next_slot = (slot + 1) & 3u;
   if (A->slot_done[slot] && q->timeline.signaledValue < A->slot_done[slot])
     [q->timeline waitUntilSignaledValue:A->slot_done[slot] timeoutMS:1000];
+  S->fg_wait_gpu += CACurrentMediaTime() - tl0;
 
   if (A->swap_pending) {
     A->rt->swap_history();
@@ -1021,11 +1024,14 @@ static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
   if (t - S->fps_t0 < 5.0) return;
   const double real_frames = std::max(1.0, S->fps_n / (double)mult);
   BLOG("fps: %.1f%s displayed with %s frame generation (%.1f rendered; %llu generated so far); CPU waiting for drawables "
-       "%.1f ms, game waiting for the frame generation thread %.1f ms",
+       "%.1f ms, game waiting for the frame generation thread %.1f ms, for the queue/GPU %.1f ms, in frame generation %.1f ms",
        S->fps_n / (t - S->fps_t0), live_tag().c_str(), engine, real_frames / (t - S->fps_t0), (unsigned long long)S->fg_generated,
-       S->fg_wait_drawable * 1000 / real_frames, S->fg_wait_backlog * 1000 / real_frames);
+       S->fg_wait_drawable * 1000 / real_frames, S->fg_wait_backlog * 1000 / real_frames, S->fg_wait_gpu * 1000 / real_frames,
+       S->fg_cpu * 1000 / real_frames);
   S->fg_wait_drawable = 0;
   S->fg_wait_backlog = 0;
+  S->fg_wait_gpu = 0;
+  S->fg_cpu = 0;
   uint64_t gu, gc, gn;
   gpu_gap_stats(&gu, &gc, &gn);
   BLOG("gpu idle (game queue): %.1f ms over %.1f s in %llu gaps (%.1f ms per real frame); %.1f ms of it waiting for work the CPU "
@@ -1243,6 +1249,7 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
 }
 
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
+  struct CpuTime { SwapChain *S; double t0 = CACurrentMediaTime(); ~CpuTime() { S->fg_cpu += CACurrentMediaTime() - t0; } } cpu_time{S};
   FgFrame fgf;
   const bool taken = fg_take(&fgf);
   const bool allow = present_fg_allowed() || (S->probe != nil);
