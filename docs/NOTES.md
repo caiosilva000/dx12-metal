@@ -3423,3 +3423,12 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   frame while strafing sits 24 px from the next real one in the right direction (interpolated, not extrapolated);
   softer than real frames, the compass text smears.
 - `keysend` knows `f1`…`f12`.
+
+## ANR 2x cost per stage (2026-12-06)
+- `ANR_PROFILE=N build/anr_bench 1 1 "" W H` times every stage (timestamps). 1382x894 (scale 0.8), 2x: ~4.5 ms a real
+  frame in 38 dispatches. Top: `trust_half_image_pick_occl_tex_sil_low` 0.54, `final_trust_image_fill_tex_srgb8_low_r32`
+  0.51, `phase_gather_sil_pd` 0.45, `reverse_gather` 0.34, five `conv_packed_m1` ~1.1 together. No single hot spot:
+  the kernels are spirv-cross output of the addon's Slang (fp32, buffer-heavy). 864x559: ~2.2 ms.
+- Elden Ring (`-dxm-fg`, live A/B, clear weather): off 31.9 fps, 2x at 0.8 27.3 real, at 0.25 29.8 (output capped at
+  60 Hz). The game thread waits ~0 ms for the presenter or the GPU and spends 0.4-1.1 ms in frame generation (new
+  fields in the FG fps line): the cost is the network's GPU time. ~2 fps for 2x would need the network ~3x faster.
