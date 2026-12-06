@@ -406,7 +406,7 @@ case $verb in
             ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi
-        # DLSS -> MetalFX for games whose only upscaler is DLSS, and Cyberpunk 2077 (default: no AMD FidelityFX or XeSS DLL next to the game;
+        # DLSS -> MetalFX for every game that ships nvngx_dlss.dll (default since 2026-12-07; before: only without an AMD FidelityFX or XeSS DLL;
         # -dxm-dlss forces it, -dxm-no-dlss / D3D12METAL_DLSS=0 turns it off). Games built with the DLSS SDK load an NGX
         # core (nvngx.dll) from their own folder and offer DLSS on an NVIDIA GPU only. Ours (src/ngx_metalfx) answers DLSS
         # Super Resolution with MetalFX's temporal scaler (then DXM-SR); the GPU is reported as NVIDIA (0x10DE) and our
@@ -421,10 +421,9 @@ case $verb in
             for f in "$game_dir"/amd_fidelityfx_*dx12*.dll "$game_dir"/amd_fidelityfx_*dx12*.dll.orig "$game_dir/libxess.dll" "$game_dir/libxess.dll.orig"; do
                 [ -f "$f" ] && other=1
             done
-            # Cyberpunk 2077 ships FSR 2.1, XeSS and DLSS: DLSS (Streamline DLSS frame generation -> ANR, up to 3x) is its default here too
-            case "${game_exe:-} $exe_dir" in *Cyberpunk2077*|*"Cyberpunk 2077"*) other=0 ;; esac
-            dlss_want=${D3D12METAL_DLSS:-}
-            [ -z "$dlss_want" ] && dlss_want=$((1 - other))
+            # DLSS is the default for every game that ships nvngx_dlss.dll (the user's choice, 2026-12-07), also when it has FSR or XeSS
+            # DLLs: -dxm-no-dlss / D3D12METAL_DLSS=0 keeps the FSR / XeSS path. (`other` only tells which DLLs are there.)
+            dlss_want=${D3D12METAL_DLSS:-1}
             signed=""
             if [ "$dlss_want" = 1 ] && [ -f "$ours" ]; then
                 signed=$(find "$game_dir" "$exe_dir" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
@@ -433,6 +432,10 @@ case $verb in
                 cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
                 export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
                 dlss_active=1
+                # An NVIDIA GPU makes Unreal games rerun their benchmark and overwrite the user's quality levels: keep a copy once.
+                find "$data/pfx/drive_c/users" -name SharedGameUserSettings.sav 2>/dev/null | while read -r sav; do
+                    [ -f "$sav.dxm-bak" ] || cp -p "$sav" "$sav.dxm-bak"
+                done
             elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
                 rm -f "$ngx"
             fi
