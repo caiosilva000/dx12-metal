@@ -74,6 +74,10 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 bool present_fg_allowed();
 bool present_app_active();
+// -dxm-upscale (present.mm), also used by frame generation: prepare sets the drawable to the window's size (true when on);
+// encode scales a texture (MetalFX spatial + DXM-SR) into the swap chain's up texture.
+bool upscale_prepare(SwapChain *S, id<MTLTexture> src);
+id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src);
 
 // pacing.mm
 void ensure_app_lifecycle_observers();

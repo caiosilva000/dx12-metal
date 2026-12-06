@@ -680,7 +680,7 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 // D3D12MTL_UPSCALE (live, default 0; the Steam tool's -dxm-upscale): for games without an upscaler. Play at a lower
 // resolution than the window (the game's own setting); the back buffer then goes to the window's size through MetalFX's
 // spatial scaler. upscale_prepare: true when on (the drawable gets the window's size); upscale_encode: the scaled texture.
-static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
+bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
   CGSize b = S->layer.bounds.size;
   const char *retina = getenv("WINE_MAC_RETINA");
   double k = 1.0; // Wine's Retina mode: the game sees pixels, the layer's bounds are points
@@ -746,7 +746,7 @@ static bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
   return true;
 }
 
-static id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
+id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
   id<MTL4FXSpatialScaler> sc = S->up_sc;
   // -dxm-aa: FXAA on the game's image first (its encoder waits for the game's work itself)
   if (S->up_aa && dxm_aa_encode(S->device, q, cb, src, S->up_aa)) src = S->up_aa;

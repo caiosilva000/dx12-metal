@@ -3531,3 +3531,13 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   same-surface neighbours moving) takes their mean. Forces the import pass when the network runs at render size.
   E33: 55.4 fps shown (same as without), 0 GPU errors; less ghosting is not measured. The TAA-style luma/chroma check needs
   the previous frame's colour in the import and was not done.
+
+## `-dxm-fg` together with `-dxm-upscale` (2026-12-06)
+- Before, frame generation reset the drawable to the back buffer's size, so the two flags excluded each other. Now
+  `fg_try_present` calls `upscale_prepare` (drawable at the window's size) and the FG presenter (`pq_blit_present`) runs
+  `upscale_encode` (MetalFX spatial + `DXM-SR`, and `-dxm-aa`'s FXAA) on every shown frame, real or generated, before the
+  drawable pass. The network keeps the back buffer's size (times `D3D12MTL_ANR_SCALE`), so the extra cost is one spatial
+  scale per shown frame.
+- Elden Ring 1168x755 -> 1728x1117, `-dxm-fg -dxm-upscale`: HUD `DXM-SR Active, 1168x755 -> 1728x1117`, `ANR 2x Active 27 -> 54
+  fps`, 0 GPU errors. About the same shown fps as full-size FG (56.8): the lower render size saves what the extra scaling costs.
+  The picture on screen was not captured (screenshots show the back buffer).

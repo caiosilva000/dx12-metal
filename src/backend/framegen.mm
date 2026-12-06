@@ -967,6 +967,12 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcb = [d->mtl newCommandBuffer];
         [pcb beginCommandBufferWithAllocator:pa];
         if (id<MTLResidencySet> rs = S->layer.residencySet) [pcb useResidencySet:rs];
+        if (S->up_active) { // scaled to the window's size first
+          tex = upscale_encode(S, q, pcb, tex);
+          id<MTL4ComputeCommandEncoder> be = [pcb computeCommandEncoder];
+          [be barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+          [be endEncoding];
+        }
         MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
         pass.colorAttachments[0].texture = drw.texture;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -1341,11 +1347,9 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   }
   const bool fg_on = allow && (taken || forced) && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
   if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
-  if (fg_on && S->up_active) { // frame generation draws at the back buffer's size (no D3D12MTL_UPSCALE)
-    S->layer.drawableSize = CGSizeMake(src.width, src.height);
-    if (S->layer.bounds.size.width > 0) S->layer.contentsScale = src.width / S->layer.bounds.size.width;
-    S->up_active = false;
-  }
+  // -dxm-upscale with frame generation: the network and the generated frames stay at the back buffer's size; every frame
+  // shown (real or generated) is scaled to the window in the presenter (MetalFX spatial + DXM-SR, like a normal present).
+  if (fg_on) upscale_prepare(S, src);
   if (fg_on && fg_present(S, q, src, fgf)) return true;
   if (!fg_on) {
     if (S->anr) S->anr->have_history = false;
