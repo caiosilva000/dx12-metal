@@ -1020,18 +1020,21 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         [A->pq commit:pcbs count:1];
         [A->pq signalDrawable:drw];
         if (live_value("D3D12MTL_PACE_LOG", 0) > 0) { // D3D12MTL_PACE_LOG=1: how evenly the frames reach the screen
+          const bool is_real = tex == A->real_copy[set_idx];
           [drw addPresentedHandler:^(id<MTLDrawable> d) {
-            static double last, sum, sum2, mx; static int n; static std::mutex m;
+            static double last; static double sum[2], sum2[2], mx[2]; static int n[2]; static std::mutex m;
             std::lock_guard<std::mutex> g(m);
             const double t = d.presentedTime;
             if (t <= 0) return;
-            if (last > 0) {
+            if (last > 0) { // [0]: interval ending at a generated frame (real -> generated), [1]: ending at a real frame
               const double dt = (t - last) * 1000.0;
-              sum += dt; sum2 += dt * dt; mx = std::max(mx, dt); n++;
-              if (n >= 120) {
-                const double mean = sum / n;
-                BLOG("pacing: %d shown frames, interval mean %.2f ms, sd %.2f ms, max %.2f ms", n, mean, sqrt(std::max(0.0, sum2 / n - mean * mean)), mx);
-                sum = sum2 = mx = 0; n = 0;
+              const int k = is_real ? 1 : 0;
+              sum[k] += dt; sum2[k] += dt * dt; mx[k] = std::max(mx[k], dt); n[k]++;
+              if (n[0] + n[1] >= 120 && n[0] > 0 && n[1] > 0) {
+                const double m0 = sum[0] / n[0], m1 = sum[1] / n[1];
+                BLOG("pacing: shown frames %d: before generated mean %.2f ms sd %.2f max %.2f | before real mean %.2f ms sd %.2f max %.2f",
+                     n[0] + n[1], m0, sqrt(std::max(0.0, sum2[0] / n[0] - m0 * m0)), mx[0], m1, sqrt(std::max(0.0, sum2[1] / n[1] - m1 * m1)), mx[1]);
+                sum[0] = sum[1] = sum2[0] = sum2[1] = mx[0] = mx[1] = 0; n[0] = n[1] = 0;
               }
             }
             last = t;
