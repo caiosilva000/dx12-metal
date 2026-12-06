@@ -2569,7 +2569,8 @@ private:
     if (!bpp || t.sampleCount > 1) return;
     bool vol = t.textureType == MTLTextureType3D;
     uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> peek_level_), fh = std::max<uint32_t>(1, (uint32_t)t.height >> peek_level_);
-    uint32_t w = std::min<uint32_t>(fw, 1024), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
+    static const uint32_t peek_max = getenv("D3D12MTL_PEEK_MAX") ? (uint32_t)std::clamp(atoi(getenv("D3D12MTL_PEEK_MAX")), 16, 8192) : 1024; // crop size
+    uint32_t w = std::min<uint32_t>(fw, peek_max), h = std::min<uint32_t>(fh, peek_max), bpr = (w * bpp + 255) & ~255u;
     if (!peek_reserve_bytes((uint64_t)bpr * h)) return;
     id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
     queue_->device->add(b);
@@ -2610,7 +2611,8 @@ private:
     bool vol = t.textureType == MTLTextureType3D; // its middle depth plane
     uint32_t fw = std::max<uint32_t>(1, (uint32_t)t.width >> c->level), fh = std::max<uint32_t>(1, (uint32_t)t.height >> c->level);
     if (fw > 8192) return;
-    uint32_t w = std::min<uint32_t>(fw, 1440), h = std::min<uint32_t>(fh, 1024), bpr = (w * bpp + 255) & ~255u;
+    static const uint32_t peek_max = getenv("D3D12MTL_PEEK_MAX") ? (uint32_t)std::clamp(atoi(getenv("D3D12MTL_PEEK_MAX")), 16, 8192) : 0; // crop size (0: 1440x1024)
+    uint32_t w = std::min<uint32_t>(fw, peek_max ? peek_max : 1440), h = std::min<uint32_t>(fh, peek_max ? peek_max : 1024), bpr = (w * bpp + 255) & ~255u;
     if (!peek_reserve_bytes((uint64_t)bpr * h)) return;
     id<MTLBuffer> b = [queue_->device->mtl newBufferWithLength:(NSUInteger)bpr * h options:MTLResourceStorageModeShared];
     queue_->device->add(b);

@@ -3485,3 +3485,14 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
 - Elden Ring 1168x755 -> 1728x1117, its Antialiasing OFF: the stair-steps and crawl on the sword, apron lace and sleeve
   edges are gone, lace texture kept, foliage a little smoother (the compass text softens); 37-38 fps with and without,
   0 GPU errors. With the game's AA on HIGH the edges were already smooth: use it with the game's AA off or low.
+
+## E33 greenhouse: dark shade with Lumen + Nanite, what is narrowed down (2026-12-06)
+- Same save, same spot (greenhouse, 1728x1117): default (game's Lumen, Nanite on): dense ivy, dappled sun, the character and
+  everything in shade near black. `r.DynamicGlobalIlluminationMethod=0` (no GI): bright and lush. Nanite off: the ivy is
+  its sparse fallback mesh and the scene is evenly lit. Nanite compute raster only (`MinPixelsPerEdgeHW=100000`): still dark.
+  Lumen `ScreenProbeGather.ShortRangeAO=0`, `TraceMeshSDFs=0`, `ScreenTraces=0`, `DownsampleFactor=8`: no change.
+- The surface cache is alive: card capture runs, the direct lighting atlas has mean (3.0, 2.2, 1.5) with sunlit pages, the
+  radiosity atlas (0.31, 0.64, 1.04) is bluish sky bounce; screen probe diffuse mean 0.036/0.046/0.061 vs 0.05/0.065/0.085
+  with Nanite off (different ivy, so not like for like). Not found yet: why diffuse GI is ~0 under the canopy.
+- Tool: `D3D12MTL_PEEK_MAX=N` (render-pass and compute peeks) crops up to NxN instead of 1024x1024 / 1440x1024, so a whole
+  4096x4096 Lumen atlas shows in the thumbnail (with `D3D12MTL_PEEK_MB` raised).
