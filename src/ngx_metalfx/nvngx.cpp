@@ -421,8 +421,8 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   // Vectors in NDC (scale 1): x * 0.5 * size pixels. Cyberpunk gives a scale of 1728 (the width): fractions of the
   // screen, so the scale is already the pixel factor (the old formula gave 1.5e6).
   const float ksx = p->f("DLSSG.MvecScaleX", 1.0f), ksy = p->f("DLSSG.MvecScaleY", 1.0f);
-  fp.mv_scale_x = ksx > 4.0f ? (mv_sx() < 0 ? -ksx : ksx) : mv_sx() * ksx * mw;
-  fp.mv_scale_y = ksy > 4.0f ? (mv_sy() < 0 ? -ksy : ksy) : mv_sy() * ksy * mh;
+  fp.mv_scale_x = ksx > 4.0f ? ksx : mv_sx() * ksx * mw; // measured: same sign convention as FFX's scale (positive) for the same motion
+  fp.mv_scale_y = ksy > 4.0f ? ksy : mv_sy() * ksy * mh;
   fp.frame_time_ms = dt_ms > 0 && dt_ms < 250 ? dt_ms : 0;
   // As Unreal's FSR plugin hands FSR (the clean path): inverted infinite depth, near = FLT_MAX, far = 1.
   fp.near_plane = 3.402823466e38f;

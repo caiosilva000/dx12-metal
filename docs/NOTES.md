@@ -3580,3 +3580,9 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
 - Seen twice in ten testkit starts: a GPU error on the very first submit ("queue waits for event >= 1 (after submit 0)", 0 draws); a retry runs clean. Not investigated.
 - `D3D12MTL_PACE_LOG=1` also logs the real frames' cadence at the presenter (`pacing: real frames 60, interval mean/sd/max`): DLSS FG x2 in Cyberpunk
   27 ms, sd 0.3-0.5 ms; FSR at native 35.5 ms, sd 0.8-2.5 ms. `m4_clears` cases 10-11 (draw, whole clear, draw / copy) added.
+
+## 2026-12-06 (night): DLSS-G generated frames were copies of the real frame
+- Measured with `D3D12MTL_SCREENSHOT_DIR` dumps (real n-1, n and the generated frame): FSR FG puts the generated frame at t = 0.5 between them; DLSS-G's was identical to the real frame n (52 dB, t = 1.0), so the screen showed 36 fps of motion at 72 fps. The earlier "47 dB vs real = HUD ghost fixed" was this bug.
+- Cause 1: Cyberpunk's HUD-less colour is already PQ-coded (RG11B10 holds the same codes as the RGB10A2 back buffer, 0.277 vs 0.279), not linear: the `D3D12MTL_ANR_CLEAN_NITS` conversion made `hud - clean` large everywhere, so the whole picture was treated as UI and the real frame was copied over. Conversion now off (`D3D12MTL_ANR_CLEAN_LIN=1` brings it back).
+- Cause 2: motion scale sign. The motion texture holds +0.009 for the same sideways walk as FSR's +0.010, FSR's scale is positive, DLSS-G's was set to -1152. Now positive.
+- After both: generated frame 38 dB from the next real frame, 37 dB from the previous (neighbours 34 dB), HUD sharp.

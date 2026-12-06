@@ -731,7 +731,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool ui_srgb = ui_src && is_srgb_tex_format(ui_src.pixelFormat);
   const bool out_linear = is_srgb_tex_format(src.pixelFormat);
   // A float HUD-less colour next to a PQ back buffer (Streamline's, Cyberpunk): linear, brought to PQ codes in the shaders.
-  const bool clean_lin = use_hudless && color_enc == 2 && (clean_src.pixelFormat == MTLPixelFormatRG11B10Float || clean_src.pixelFormat == MTLPixelFormatRGBA16Float);
+  const bool clean_lin = use_hudless && live_value("D3D12MTL_ANR_CLEAN_LIN", 0.0) > 0.0 && color_enc == 2 && (clean_src.pixelFormat == MTLPixelFormatRG11B10Float || clean_src.pixelFormat == MTLPixelFormatRGBA16Float);
   const float clean_nits = (float)live_value("D3D12MTL_ANR_CLEAN_NITS", 203.0);
 
   const bool color_native = !clean_srgb && (is_v2 ? format_matches_anr_v2_native(clean_src.pixelFormat, A->rt->encoding())
