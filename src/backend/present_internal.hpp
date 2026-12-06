@@ -94,5 +94,6 @@ void fg_destroy(SwapChain *S);
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src);
 void fg_cycle_hotkey_mode(const char *source);
 bool fg_osd_state(int *mode_out, float *alpha_out);
+void fg_game_mode(int mode); // the game's own frame generation setting (2 or 3)
 
 } // namespace d3d12mtl::backend

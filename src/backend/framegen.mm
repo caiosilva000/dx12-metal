@@ -27,8 +27,9 @@ struct AnrConvert {
   float sharp;           // export: contrast-adaptive sharpening of the upscaled generated frame
   uint32_t flags;        // bit 0: D3D12MTL_ANR_DEBUG tracking overlay (export), bit 1: D3D12MTL_ANR_GUARD motion guards (import, default on)
   float mv_px;           // one render pixel in motion-texture units (1 / mv_scale)
+  float clean_nits;      // encoding bit 128: the nits of a HUD-less float colour's 1.0 (D3D12MTL_ANR_CLEAN_NITS)
 };
-static_assert(sizeof(AnrConvert) == 56, "AnrConvert ABI");
+static_assert(sizeof(AnrConvert) == 60, "AnrConvert ABI");
 
 struct AnrState {
   std::unique_ptr<anr::Runtime> rt;
@@ -145,6 +146,7 @@ struct AnrConvert {
   float sharp;
   uint flags;
   float mvPx;
+  float cleanNits;
 };
 inline bool scaled(constant AnrConvert &p) { return p.anrWidth != p.width || p.anrHeight != p.height; }
 // Bilinear fetch from a read-only texture at a pixel-centre position `pos` (in that texture's pixels).
@@ -232,6 +234,7 @@ kernel void anr_import(texture2d<float, access::read> color       [[texture(0)]]
   float3 rgb = scaled(p) ? bilinear(color, (float2(gid) + .5f) * float2(p.width, p.height) / float2(p.anrWidth, p.anrHeight)).rgb
                          : color.read(gid).rgb;
   if ((p.encoding & 16u) != 0u && enc == 1u) rgb = srgb_encode(rgb);
+  if ((p.encoding & 128u) != 0u) rgb = pq_encode(rgb, p.cleanNits);
   if (!nativePass) {
     if (enc == 1u) rgb = srgb_decode(rgb);
     if (enc != 2u) rgb = pq_encode(rgb, p.whiteNits);
@@ -304,6 +307,7 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
     float3 clean = cleanColor.read(gid).rgb;
     if ((p.encoding & 32u) != 0u && enc == 1u) hud.rgb = srgb_encode(hud.rgb);
     if ((p.encoding & 16u) != 0u && enc == 1u) clean = srgb_encode(clean);
+    if ((p.encoding & 128u) != 0u) clean = pq_encode(clean, p.cleanNits);
     if (all(isfinite(hud.rgb)) && all(isfinite(clean))) {
       float3 delta = hud.rgb - clean;
       float uiDiff = max(abs(delta.x), max(abs(delta.y), abs(delta.z)));
@@ -332,6 +336,7 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
       d = max(d, max(abs(a.x - b.x), max(abs(a.y - b.y), abs(a.z - b.z))));
     }
     if ((p.encoding & 16u) != 0u && enc == 1u) cur = srgb_encode(cur);
+    if ((p.encoding & 128u) != 0u) cur = pq_encode(cur, p.cleanNits);
     const float flr = max(p.uiNoiseFloor, 1.e-7f) * max(1.f, max(cur.x, max(cur.y, cur.z)));
     const float keep = 1.f - smoothstep(0.25f * flr, flr, d);
     if (isfinite(d) && all(isfinite(cur))) rgb = mix(rgb, cur, keep);
@@ -469,6 +474,16 @@ void fg_cycle_hotkey_mode(const char *source) {
     if (FILE *fp = fopen(f, "w")) { fprintf(fp, "%d\n", next); fclose(fp); }
   BERR("Frame generation hotkey (%s): %s -> %s (press Option+G or F9 to switch ANR 2x <-> ANR 3x)",
        source ? source : "key", fg_mode_name(cur), fg_mode_name(next));
+}
+
+// The game's own frame generation setting (DLSS multi-frame count): follows ANR's mode when it changes.
+void fg_game_mode(int mode) {
+  static std::atomic<int> last{0};
+  if (last.exchange(mode) == mode) return;
+  g_hotkey_mode.store(mode, std::memory_order_release);
+  g_osd_mode.store(mode, std::memory_order_release);
+  g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
+  BERR("Frame generation: the game asks for %s", fg_mode_name(mode));
 }
 
 bool fg_osd_state(int *mode_out, float *alpha_out) {
@@ -693,10 +708,20 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
   const bool use_hudless = f.hudless && f.hudless != src && f.hudless.width == src.width && f.hudless.height == src.height &&
                            (f.hudless.usage & MTLTextureUsageShaderRead) && live_value("D3D12MTL_ANR_UI", 1.0) > 0.0;
+  {
+    static uint64_t last_sig;
+    const uint64_t sig = ((uint64_t)src.pixelFormat << 32) ^ (f.hudless ? (uint64_t)f.hudless.pixelFormat : 1u) ^ ((uint64_t)use_hudless << 20);
+    if (sig != last_sig) {
+      last_sig = sig;
+      BERR("ANR colour: back buffer format %d, HUD-less %s %d, %s", (int)src.pixelFormat, f.hudless ? "format" : "none", f.hudless ? (int)f.hudless.pixelFormat : 0,
+           use_hudless ? "HUD-less used for the UI" : "HUD kept by static pixels / not separated");
+    }
+  }
   id<MTLTexture> clean_src = use_hudless ? f.hudless : src;
   id<MTLTexture> ui_src = use_hudless ? src : nil;
   // estimated motion: keep static pixels of the real frame (HUD); needs the previous real frame (async path)
-  const bool keep_static = !use_hudless && f.estimated && A->prev_real_ok &&
+  const bool game_dlssg = (f.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO)) != 0; // DLSS-G: its HUD-less colour is another format, so the HUD is kept as static pixels
+  const bool keep_static = !use_hudless && (f.estimated || game_dlssg) && A->prev_real_ok &&
                            live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0 && live_value("D3D12MTL_FG_HUD", 1.0) > 0.0;
   const uint32_t ui_mode = use_hudless ? 2u : keep_static ? 3u : 0u;
 
@@ -705,6 +730,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool clean_srgb = is_srgb_tex_format(clean_src.pixelFormat);
   const bool ui_srgb = ui_src && is_srgb_tex_format(ui_src.pixelFormat);
   const bool out_linear = is_srgb_tex_format(src.pixelFormat);
+  // A float HUD-less colour next to a PQ back buffer (Streamline's, Cyberpunk): linear, brought to PQ codes in the shaders.
+  const bool clean_lin = use_hudless && color_enc == 2 && (clean_src.pixelFormat == MTLPixelFormatRG11B10Float || clean_src.pixelFormat == MTLPixelFormatRGBA16Float);
+  const float clean_nits = (float)live_value("D3D12MTL_ANR_CLEAN_NITS", 203.0);
 
   const bool color_native = !clean_srgb && (is_v2 ? format_matches_anr_v2_native(clean_src.pixelFormat, A->rt->encoding())
                                                   : (color_enc == 2 && clean_src.pixelFormat == MTLPixelFormatRGB10A2Unorm));
@@ -723,7 +751,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                               ? (2.5f / 1023.f)
                               : (2.5f / 255.f);
   const uint32_t enc_bits = (uint32_t)color_enc | (is_v2 ? 8u : 0u) | (clean_srgb ? 16u : 0u) | (ui_srgb ? 32u : 0u) |
-                            (out_linear ? 64u : 0u);
+                            (out_linear ? 64u : 0u) | (clean_lin ? 128u : 0u);
 
   const unsigned set_idx = A->next_set;
   const bool async_present = live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0;
@@ -766,7 +794,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
   const float anr_sharp = anr_scaled ? (float)std::clamp(live_value("D3D12MTL_ANR_SHARP", 2.0), 0.0, 4.0) : 0.f;
   AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor, aw, ah, anr_sharp,
-                    (tracking ? 1u : 0u) | (guards ? 2u : 0u), 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f)};
+                    (tracking ? 1u : 0u) | (guards ? 2u : 0u), 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f), clean_nits};
   memcpy(A->constants[slot].contents, &conv, sizeof(conv));
   uint8_t hard_frame[204];
   pack_anr_frame_constants(aw, ah, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
@@ -991,6 +1019,24 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcbs[] = {pcb};
         [A->pq commit:pcbs count:1];
         [A->pq signalDrawable:drw];
+        if (live_value("D3D12MTL_PACE_LOG", 0) > 0) { // D3D12MTL_PACE_LOG=1: how evenly the frames reach the screen
+          [drw addPresentedHandler:^(id<MTLDrawable> d) {
+            static double last, sum, sum2, mx; static int n; static std::mutex m;
+            std::lock_guard<std::mutex> g(m);
+            const double t = d.presentedTime;
+            if (t <= 0) return;
+            if (last > 0) {
+              const double dt = (t - last) * 1000.0;
+              sum += dt; sum2 += dt * dt; mx = std::max(mx, dt); n++;
+              if (n >= 120) {
+                const double mean = sum / n;
+                BLOG("pacing: %d shown frames, interval mean %.2f ms, sd %.2f ms, max %.2f ms", n, mean, sqrt(std::max(0.0, sum2 / n - mean * mean)), mx);
+                sum = sum2 = mx = 0; n = 0;
+              }
+            }
+            last = t;
+          }];
+        }
         if (after > 0 && (present_fg_allowed() || probing)) [drw presentAfterMinimumDuration:after];
         else [drw present];
         const uint64_t sig = ++A->pq_val;
@@ -1340,6 +1386,7 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   FgFrame fgf;
   const bool taken = fg_take(&fgf);
   const bool allow = present_fg_allowed() || (S->probe != nil);
+  if (taken && (fgf.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO))) fg_game_mode((fgf.p.flags & D3DMTL_MFX_FG_WANT_3X) ? 3 : 2);
   bool forced = false;
   if (!taken && allow && src && live_value("D3D12MTL_FG_FORCE", 0) > 0 && fg_effective_mode() > 0) {
     // no frame from the game's FSR frame generation: estimate the motion ourselves

@@ -3568,3 +3568,13 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   used as given, depth-size). The ANR mode is the hotkey's, not the game's MFG setting.
 - Tested: `m4_ngx` (capability: FG offered, max 2), `m4_nvapi`, x64 suite 0 failures. NOT tested in a real Streamline game yet
   (Cyberpunk ships `sl.dlss_g.dll` with the MFG parameters; run it with `-dxm-dlss` and watch `logs/*.log` for "frame generation (ANR at present)").
+
+## 2026-12-06 (later): DLSS-G in Cyberpunk, measured
+- Fixed: motion scale (Cyberpunk's `MvecScaleX` = 1728 is already the pixel factor), FOV in degrees -> radians, the game's x2/x3 setting
+  (`DLSSG.MultiFrameCount`) drives ANR's mode (`fg_game_mode`, flag `D3DMTL_MFX_FG_WANT_3X`; the hotkey overrides until the game changes it).
+- HUD ghosting: the game's HUD-less colour is linear R11G11B10 next to a PQ (HDR10) back buffer. It is converted in the ANR shaders
+  (`encoding` bit 128, `D3D12MTL_ANR_CLEAN_NITS`, default 203, live): generated frame vs real 47 dB, HUD as sharp as the real frame; used raw it
+  washed the colours out. `D3D12MTL_DLSSG_HUDLESS=0` leaves it out.
+- `D3D12MTL_PACE_LOG=1`: per 120 shown frames, interval mean/sd/max from `presentedTime`. FSR FG vs DLSS FG x2 at the same spot: same
+  sd (3.9 ms; the 120 Hz screen shows 78 / 71 fps unevenly), DLSS path ~9 % fewer real fps (35.5 vs 38.5) before dropping a full-frame copy.
+- Seen twice in ten testkit starts: a GPU error on the very first submit ("queue waits for event >= 1 (after submit 0)", 0 draws); a retry runs clean. Not investigated.

@@ -475,6 +475,8 @@ struct d3dmtl_cmd_header {
    present (ANR), so theirs are dropped. */
 #define D3DMTL_MFX_FG_SKIP_ONE 64u
 #define D3DMTL_MFX_FG_SKIP_TWO 512u
+/* With a frame generation prepare: the game asks for 3x (DLSS multi-frame); a change of this bit sets ANR's mode (the hotkey can override until it changes). */
+#define D3DMTL_MFX_FG_WANT_3X 1024u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle depth, motion, hudless;
