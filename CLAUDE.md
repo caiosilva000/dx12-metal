@@ -138,7 +138,7 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-rumble=N` | rumble curve `out = in^N` (default `0.6`: stronger low/mid rumble; `1` = as the game sends it) |
 | `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
 | `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
-| `-dxm-env:D3D12MTL_ANR_DEBUG=1` | tint generated ANR frames where motion/depth are doubtful (red halo, magenta un-vectored, cyan motion boundary); `D3D12MTL_ANR_GUARD=0` turns the default motion guards off (silhouette dilation, un-vectored fill); `-dxm-env:D3D12MTL_STALL_MS=N` logs a diagnostic dump when no Present completes for N ms (default 6000, 0 off) |
+| `-dxm-env:D3D12MTL_ANR_DEBUG=1` | tint generated ANR frames where motion/depth are doubtful (red halo, magenta un-vectored, cyan motion boundary); `-dxm-env:D3D12MTL_STALL_MS=N` logs a diagnostic dump when no Present completes for N ms (default 6000, 0 off) |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
 | `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s only with `-dxm-env:FEX_PROFILESTATS=1` (it crashed Elden Ring), CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens; also puts back a game's own AMD AGS DLL) |
