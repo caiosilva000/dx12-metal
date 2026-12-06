@@ -1296,6 +1296,12 @@ struct Runtime::Impl {
                     if (kernel.pipeline) g_pipelineCache.emplace(cacheKey, kernel.pipeline);
                 }
             }
+            if (kernel.pipeline && getenv("ANR_PSO_INFO")) {
+                fprintf(stderr, "ANR pso %s: tg mem %lu B, max threads %lu, width %lu, tg %ux%ux%u\n", utf8(key).c_str(),
+                        (unsigned long)kernel.pipeline.staticThreadgroupMemoryLength,
+                        (unsigned long)kernel.pipeline.maxTotalThreadsPerThreadgroup,
+                        (unsigned long)kernel.pipeline.threadExecutionWidth, (unsigned)maxThreads, 0u, 0u);
+            }
             if (!kernel.pipeline) {
                 return fail(error, "ANR v2 pipeline " + utf8(key) + ": " + utf8(metalError.localizedDescription));
             }

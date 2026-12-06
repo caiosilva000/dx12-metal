@@ -156,6 +156,18 @@ int main(int argc, char **argv) {
     std::sort(t.begin(), t.end());
     printf("ANR %ux, %ux%u: GPU per real frame median %.2f ms, p10 %.2f, p90 %.2f (%u frames)\n", phases + 1, W, H,
            t[t.size() / 2], t[t.size() / 10], t[t.size() * 9 / 10], frames);
+    // ANR_AB_DUMP=<dir> (with ANR_DUMP_BUFFERS=1: shared, unaliased buffers): every runtime buffer and the output after the
+    // timed frames, for tools/anr/ab.py (original runtime vs one patched by patch_runtime.py, same synthetic frames).
+    if (const char *ab = getenv("ANR_AB_DUMP")) {
+      for (unsigned i = 0; id<MTLBuffer> b = rt.diagnostic_buffer(i); i++) {
+        char fn[512]; snprintf(fn, sizeof fn, "%s/buf%03u.bin", ab, i);
+        if (FILE *fp = fopen(fn, "wb")) { fwrite(b.contents, 1, b.length, fp); fclose(fp); }
+      }
+      std::vector<uint8_t> o(W * H * 4);
+      [out[0] getBytes:o.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+      char fn[512]; snprintf(fn, sizeof fn, "%s/out0.bin", ab);
+      if (FILE *fp = fopen(fn, "wb")) { fwrite(o.data(), 1, o.size(), fp); fclose(fp); }
+    }
     if (dump) {
       std::vector<uint8_t> o(W * H * 4);
       [out[0] getBytes:o.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];

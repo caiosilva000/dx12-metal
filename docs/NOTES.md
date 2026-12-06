@@ -3500,3 +3500,18 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   (mean 0.052/0.052/0.050, alpha 0.690), opacity (0.886), normal and emissive atlases are the same with Nanite on and off
   (0.050/0.050/0.048, alpha 0.690, 0.889), and the albedo atlas shows real stone/rock/foliage cards. So card capture of
   emulated Nanite meshes is not empty or hollow: the lost bounce is not in the captured albedo/opacity.
+
+## ANR heavy kernels: A/B harness and what bounds them (2026-12-06)
+- Harness (kept): `tools/anr/build_bench.sh` builds `build/anr_bench`; `ANR_DUMP_BUFFERS=1 ANR_AB_DUMP=<dir> FSR4_ANR_RUNTIME=<rt>
+  build/anr_bench 2 20` writes every runtime buffer plus the output; `python3 tools/anr/ab.py A B [float16]` lists the buffers
+  that differ (bytes, max/mean abs diff). Two runs of the same runtime differ only in one buffer by 6e-43 (denormals): usable
+  as a bit-exactness gate for a rewritten kernel (`patch_runtime.py` builds the patched runtime). `ANR_PSO_INFO=1` prints each
+  pipeline's threadgroup memory and thread limit.
+- What bounds the four (1382x894, 2x, profile timings): `phase_gather_sil_pd` (0.60 ms) and `reverse_gather` (0.43) hold a
+  25.6 KB threadgroup float accumulator (5 / 4 channels x 40x32 cells, bilinear splats by CAS-loop float atomics) and use
+  29.5 / 27.7 KB of the M1's 32 KB, so one 512-thread group per core (half the threads). Replacing the CAS adds by a plain
+  (racy, wrong) add bounds the atomics' share: -0.18 and -0.09 ms, so at most ~0.27 ms of the 2.78. `final_trust_image_fill_tex_srgb8_low_r32`
+  (0.60) and `trust_half_image_pick_occl_tex_sil_low` (0.56) use 4.4 / 1.1 KB and no atomics: their cost is ALU / loads, not
+  occupancy. The 1.5 ms target needs the algorithms rewritten from the maths (the Slang sources are not available); a
+  fixed-point integer accumulator (native `atomic_fetch_add`) is the only cheap lever, and the weight channel (divisor of the
+  motion sums) needs more fractional bits than a shared scale gives.
