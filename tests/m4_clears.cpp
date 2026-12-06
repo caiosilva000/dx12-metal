@@ -141,6 +141,30 @@ int main() {
   read(4, 8, l);
   CHECK(l[1] == 255 && l[0] == 0, "depth cleared to 1, draw at z 0 with LESS: %u,%u,%u (want green)", l[0], l[1], l[2]);
 
+  // 10. A pass draws into the target, then a whole clear and another draw into the left half: the first pass's store is
+  // dropped (D3D12MTL_STORE_DONTCARE), the clear must still win everywhere the second draw leaves alone.
+  g.begin();
+  draw_left(pso, false);
+  g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+  draw_left(pso, false);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  read(28, 8, r);
+  CHECK(l[1] == 255 && l[2] == 0 && r[2] == 255 && r[0] == 0,
+        "draw, whole clear, draw: left %u,%u,%u right %u,%u,%u (want green, blue)", l[0], l[1], l[2], r[0], r[1], r[2]);
+
+  // 11. The same with a copy instead of the second draw: all blue.
+  g.begin();
+  draw_left(pso, false);
+  g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+  copy_out();
+  g.submit_and_wait();
+  read(4, 8, l);
+  read(28, 8, r);
+  CHECK(l[2] == 255 && l[1] == 0 && r[2] == 255 && r[0] == 0, "draw, whole clear, copy: left %u,%u,%u right %u,%u,%u (want blue)", l[0],
+        l[1], l[2], r[0], r[1], r[2]);
+
   // 4.
   g.begin();
   g.list->ClearRenderTargetView(rtv, red, 0, nullptr);

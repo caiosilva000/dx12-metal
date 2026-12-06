@@ -1387,6 +1387,20 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   const bool taken = fg_take(&fgf);
   const bool allow = present_fg_allowed() || (S->probe != nil);
   if (taken && (fgf.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO))) fg_game_mode((fgf.p.flags & D3DMTL_MFX_FG_WANT_3X) ? 3 : 2);
+  if (taken && live_value("D3D12MTL_PACE_LOG", 0) > 0) { // the game's own cadence: real frames reaching the presenter
+    static double last, sum, sum2, mx; static int n;
+    const double t = CACurrentMediaTime();
+    if (last > 0) {
+      const double dt = (t - last) * 1000.0;
+      sum += dt; sum2 += dt * dt; mx = std::max(mx, dt); n++;
+      if (n >= 60) {
+        const double mean = sum / n;
+        BLOG("pacing: real frames %d, interval mean %.2f ms, sd %.2f ms, max %.2f ms", n, mean, sqrt(std::max(0.0, sum2 / n - mean * mean)), mx);
+        sum = sum2 = mx = 0; n = 0;
+      }
+    }
+    last = t;
+  }
   bool forced = false;
   if (!taken && allow && src && live_value("D3D12MTL_FG_FORCE", 0) > 0 && fg_effective_mode() > 0) {
     // no frame from the game's FSR frame generation: estimate the motion ourselves

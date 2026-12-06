@@ -3578,3 +3578,5 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
 - `D3D12MTL_PACE_LOG=1`: per 120 shown frames, interval mean/sd/max from `presentedTime`. FSR FG vs DLSS FG x2 at the same spot: same
   sd (3.9 ms; the 120 Hz screen shows 78 / 71 fps unevenly), DLSS path ~9 % fewer real fps (35.5 vs 38.5) before dropping a full-frame copy.
 - Seen twice in ten testkit starts: a GPU error on the very first submit ("queue waits for event >= 1 (after submit 0)", 0 draws); a retry runs clean. Not investigated.
+- `D3D12MTL_PACE_LOG=1` also logs the real frames' cadence at the presenter (`pacing: real frames 60, interval mean/sd/max`): DLSS FG x2 in Cyberpunk
+  27 ms, sd 0.3-0.5 ms; FSR at native 35.5 ms, sd 0.8-2.5 ms. `m4_clears` cases 10-11 (draw, whole clear, draw / copy) added.
