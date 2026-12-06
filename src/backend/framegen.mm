@@ -25,8 +25,10 @@ struct AnrConvert {
   float ui_noise_floor;
   uint32_t anr_w, anr_h; // the network's size (D3D12MTL_ANR_SCALE); width/height are the output's
   float sharp;           // export: contrast-adaptive sharpening of the upscaled generated frame
+  uint32_t flags;        // bit 0: D3D12MTL_ANR_DEBUG tracking overlay (export)
+  float mv_px;           // one render pixel in motion-texture units (1 / mv_scale)
 };
-static_assert(sizeof(AnrConvert) == 48, "AnrConvert ABI");
+static_assert(sizeof(AnrConvert) == 56, "AnrConvert ABI");
 
 struct AnrState {
   std::unique_ptr<anr::Runtime> rt;
@@ -141,6 +143,8 @@ struct AnrConvert {
   float uiNoiseFloor;
   uint anrWidth, anrHeight;
   float sharp;
+  uint flags;
+  float mvPx;
 };
 inline bool scaled(constant AnrConvert &p) { return p.anrWidth != p.width || p.anrHeight != p.height; }
 // Bilinear fetch from a read-only texture at a pixel-centre position `pos` (in that texture's pixels).
@@ -178,6 +182,43 @@ inline uint2 depth_motion_coord(uint2 gid, constant AnrConvert &p) {
 //   bit 4 (16) : cleanColor texture has hardware _sRGB format (.read() returns linear)
 //   bit 5 (32) : ui texture has hardware _sRGB format (.read() returns linear)
 //   bit 6 (64) : output texture expects linear RGB (because swapchain source was _sRGB)
+
+// Tracking overlay (D3D12MTL_ANR_DEBUG). Depth is compared both ways
+// (d and 1 - d, 10 % relative tolerance) so reversed-Z precision near 0 (distant geometry vs sky) and near 1 both hold.
+inline bool rel_close(float a, float b, float tol) {
+  return abs(a - b) / max(max(abs(a), abs(b)), 1.e-6f) < tol;
+}
+inline bool same_surface(float a, float b, float tol) { return rel_close(a, b, tol) || rel_close(1.f - a, 1.f - b, tol); }
+struct Track { float2 mv; uint flags; }; // flags: 1 silhouette halo, 2 un-vectored motion, 4 motion boundary on one surface
+inline Track track(texture2d<float, access::read> depth, texture2d<float, access::read> motion, uint2 c, bool reversed, float px) {
+  const int2 ext = int2(depth.get_width(), depth.get_height());
+  const float z = depth.read(c).x;
+  float2 mv = motion.read(c).xy;
+  mv = select(mv, float2(0), !isfinite(mv));
+  float zc = z; float2 mc = mv, msum = float2(0);
+  int ns = 0, nmove = 0; bool halo = false, bound = false;
+  for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+    if (dx == 0 && dy == 0) continue;
+    const uint2 n = uint2(clamp(int2(c) + int2(dx, dy), int2(0), ext - 1));
+    const float zn = depth.read(n).x;
+    float2 mn = motion.read(n).xy;
+    mn = select(mn, float2(0), !isfinite(mn));
+    if (same_surface(z, zn, 0.1f)) {
+      ns++; msum += mn;
+      if (length(mn) > 0.5f * px) nmove++;
+      if (length(mn - mv) > 2.f * px) bound = true;
+    } else if (!same_surface(z, zn, 0.2f)) {
+      halo = true;
+      const bool nearer = reversed ? zn > zc : zn < zc;
+      if (nearer && isfinite(zn) && zn != (reversed ? 0.f : 1.f)) { zc = zn; mc = mn; }
+    }
+  }
+  Track t; t.mv = mv; t.flags = 0;
+  if (halo) { t.flags |= 1u; t.mv = mc; }
+  if (length(mv) < 0.01f * px && nmove >= 5) { t.flags |= 2u; if (!halo) t.mv = msum / float(ns); }
+  if (bound && !halo) t.flags |= 4u;
+  return t;
+}
 kernel void anr_import(texture2d<float, access::read> color       [[texture(0)]],
                        texture2d<float, access::read> depth       [[texture(1)]],
                        texture2d<float, access::read> motion      [[texture(2)]],
@@ -226,6 +267,8 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
                        texture2d<float, access::read> cleanColor  [[texture(2)]],
                        texture2d<float, access::read> ui          [[texture(3)]],
                        texture2d<float, access::read> prevColor   [[texture(4)]],
+                       texture2d<float, access::read> trkDepth    [[texture(5)]],
+                       texture2d<float, access::read> trkMotion   [[texture(6)]],
                        constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.width || gid.y >= p.height) return;
   const uint enc = p.encoding & 3u;
@@ -290,6 +333,13 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
     const float flr = max(p.uiNoiseFloor, 1.e-7f) * max(1.f, max(cur.x, max(cur.y, cur.z)));
     const float keep = 1.f - smoothstep(0.25f * flr, flr, d);
     if (isfinite(d) && all(isfinite(cur))) rgb = mix(rgb, cur, keep);
+  }
+  if ((p.flags & 1u) != 0u) { // tracking overlay: red = silhouette halo, magenta = un-vectored motion, cyan = motion boundary
+    const uint2 tc = min(uint2((float2(gid) + .5f) * float2(p.anrWidth, p.anrHeight) / float2(p.width, p.height)),
+                         uint2(p.anrWidth - 1u, p.anrHeight - 1u));
+    const uint f = track(trkDepth, trkMotion, tc, p.depthReversed != 0u, p.mvPx).flags;
+    const float3 tint = (f & 1u) ? float3(1, 0, 0) : (f & 2u) ? float3(1, 0, 1) : (f & 4u) ? float3(0, 1, 1) : float3(0);
+    rgb = mix(rgb, tint, f ? 0.55f : 0.f);
   }
   if ((p.encoding & 64u) != 0u && enc == 1u) rgb = srgb_decode(rgb);
   output.write(float4(rgb, 1.f), gid);
@@ -578,7 +628,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       else ok_slots = false;
       MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
       atd.maxBufferBindCount = 1;
-      atd.maxTextureBindCount = 6;
+      atd.maxTextureBindCount = 8;
       A->import_args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
       for (int k = 0; k < 3; k++) {
         A->export_args[i][k] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
@@ -659,9 +709,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool dm_native = depth.pixelFormat == MTLPixelFormatR32Float && motion.pixelFormat == MTLPixelFormatRG16Float &&
                          rw == uw && rh == uh;
   // A smaller network needs the import (downsample) and the export (upsample) passes.
+  const bool tracking = live_value("D3D12MTL_ANR_DEBUG", 0.0) > 0.0;
   const bool direct_import = !anr_scaled && color_native && dm_native;
   const bool dm_only_import = !anr_scaled && !direct_import && is_v2 && color_native;
-  const bool direct_export = !anr_scaled && (ui_mode == 0) && !out_linear &&
+  const bool direct_export = !anr_scaled && !tracking && (ui_mode == 0) && !out_linear &&
                              (is_v2 ? format_matches_anr_v2_native(out_fmt, A->rt->encoding())
                                     : (color_enc == 2 && out_fmt == MTLPixelFormatRGB10A2Unorm));
 
@@ -712,7 +763,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   A->rt->set_frame_slot(slot);
 
   const float anr_sharp = anr_scaled ? (float)std::clamp(live_value("D3D12MTL_ANR_SHARP", 2.0), 0.0, 4.0) : 0.f;
-  AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor, aw, ah, anr_sharp};
+  AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor, aw, ah, anr_sharp,
+                    tracking ? 1u : 0u, 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f)};
   memcpy(A->constants[slot].contents, &conv, sizeof(conv));
   uint8_t hard_frame[204];
   pack_anr_frame_constants(aw, ah, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
@@ -755,9 +807,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       id<MTL4ArgumentTable> args = A->export_args[slot][pidx];
       [args setAddress:A->constants[slot].gpuAddress atIndex:0];
       id<MTLTexture> dst = A->out[set_idx][pidx];
-      id<MTLTexture> texs[5] = {A->generated, dst, clean_src, ui_src ?: clean_src,
-                                keep_static ? A->real_copy[set_idx ^ 1u] : clean_src};
-      for (unsigned i = 0; i < 5; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+      id<MTLTexture> texs[7] = {A->generated, dst, clean_src, ui_src ?: clean_src,
+                                keep_static ? A->real_copy[set_idx ^ 1u] : clean_src, A->depth, A->motion};
+      for (unsigned i = 0; i < 7; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
       [enc setComputePipelineState:A->pso_export];
       [enc setArgumentTable:args];
       [enc dispatchThreadgroups:h_groups threadsPerThreadgroup:h_threads];

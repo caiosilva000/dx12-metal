@@ -423,11 +423,90 @@ static void pq_unwatch(SwapChain *S) {
   pq_watched().erase(S);
 }
 
+
+// STALL watchdog (D3D12MTL_STALL_MS, default 6000, 0 = off): when no Present has completed for that long while the app is
+// active, log once per stall the swap chain's present queue, every queue's timeline / commit counters, the zeroing event,
+// and the frame-pointer stack of every thread, to diagnose the rare Wine/FEX/Metal deadlocks. Logs only, changes nothing.
+static std::atomic<double> g_present_t{0};
+static std::atomic<SwapChain *> g_present_sc{nullptr};
+static void stall_dump(SwapChain *S, double idle) {
+  BERR("STALL: no present for %.1f s (presents %llu, generated %llu, fg_paused %d)", idle, (unsigned long long)S->presents,
+       (unsigned long long)S->fg_generated, (int)S->fg_paused);
+  if (S->pq_ev)
+    BERR("STALL: present queue event %llu of %llu, forced %d, latency marks %zu (front %llu)", (unsigned long long)S->pq_ev.signaledValue,
+         (unsigned long long)S->pq_val.load(), (int)S->pq_forced.load(), S->latency_marks.size(),
+         S->latency_marks.empty() ? 0ull : (unsigned long long)S->latency_marks.front());
+  if (Device *d = S->device) {
+    if (d->zero_event)
+      BERR("STALL: zero_event %llu of zero_serial %llu", (unsigned long long)d->zero_event.signaledValue, (unsigned long long)d->zero_serial);
+    for (Queue *q : d->queues)
+      BERR("STALL: queue %p: submits %llu, timeline %llu, commits issued %llu done %llu, waited since commit %d", (void *)q,
+           (unsigned long long)q->submits, (unsigned long long)(q->timeline ? q->timeline.signaledValue : 0),
+           (unsigned long long)q->commits_issued.load(), (unsigned long long)q->commits_done.load(), (int)q->waited_since_commit.load());
+  }
+  thread_act_array_t th; mach_msg_type_number_t n = 0;
+  if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) return;
+  const mach_port_t me = mach_thread_self();
+  struct Stack { mach_port_t t; int depth; uint64_t pc[24]; };
+  std::vector<Stack> st(n);
+  for (mach_msg_type_number_t i = 0; i < n; i++) { // only plain loads while the thread is suspended: no allocation, no locks
+    st[i].t = th[i]; st[i].depth = 0;
+    if (th[i] == me || thread_suspend(th[i]) != KERN_SUCCESS) continue;
+    arm_thread_state64_t ts; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&ts, &cnt) == KERN_SUCCESS) {
+      st[i].pc[st[i].depth++] = arm_thread_state64_get_pc(ts);
+      uint64_t fp = arm_thread_state64_get_fp(ts);
+      while (st[i].depth < 24 && fp && !(fp & 7)) {
+        vm_size_t got = 0; uint64_t fr[2];
+        if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) != KERN_SUCCESS || got != 16 || !fr[1]) break;
+        st[i].pc[st[i].depth++] = fr[1];
+        if (fr[0] <= fp) break;
+        fp = fr[0];
+      }
+    }
+    thread_resume(th[i]);
+  }
+  for (mach_msg_type_number_t i = 0; i < n; i++) {
+    char name[64] = ""; pthread_t pt = pthread_from_mach_thread_np(st[i].t);
+    if (pt) pthread_getname_np(pt, name, sizeof name);
+    BERR("STALL: thread %u '%s'%s", (unsigned)i, name, st[i].t == me ? " (watchdog)" : "");
+    for (int k = 0; k < st[i].depth; k++) {
+      Dl_info di; const bool ok = dladdr((void *)st[i].pc[k], &di) && di.dli_sname;
+      BERR("STALL:   #%d %#llx %s", k, (unsigned long long)st[i].pc[k], ok ? di.dli_sname : "?");
+    }
+    mach_port_deallocate(mach_task_self(), st[i].t);
+  }
+  mach_port_deallocate(mach_task_self(), me);
+  vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof(thread_t));
+}
+static void stall_note_present(SwapChain *S) {
+  g_present_t.store(CACurrentMediaTime());
+  g_present_sc.store(S);
+  static std::once_flag once;
+  std::call_once(once, [] {
+    static const double ms = getenv("D3D12MTL_STALL_MS") ? atof(getenv("D3D12MTL_STALL_MS")) : 6000.0;
+    if (ms <= 0) return;
+    std::thread([] {
+      pthread_setname_np("d3d12mtl.stall_watchdog");
+      double dumped_for = 0;
+      for (;;) {
+        usleep(500000);
+        SwapChain *S = g_present_sc.load();
+        const double t = g_present_t.load(), idle = CACurrentMediaTime() - t;
+        if (!S || idle * 1000.0 < ms || t == dumped_for || !present_app_active()) continue;
+        dumped_for = t;
+        stall_dump(S, idle);
+      }
+    }).detach();
+  });
+}
+
 uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->handle);
   if (!S) return D3DMTL_OK;
   S->fg_shutting_down.store(true, std::memory_order_release);
   pq_unwatch(S);
+  { SwapChain *e = S; g_present_sc.compare_exchange_strong(e, nullptr); }
   if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000]; // presents still on their queue
   if (S->probe && (S->probe_queue || S->pq)) {
     if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
@@ -1074,6 +1153,7 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   bool generated = false;
   uint32_t r = swapchain_present_impl(a, &generated);
   if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) {
+    stall_note_present(S);
     pacing_after_present(S, que(a->queue));
     hud_tick(S->width, S->height, S->fg_generated, S->fg_paused);
     capture_guard(S);

@@ -3515,3 +3515,17 @@ Elden Ring's whole footprint is now ~8.2 GB (was ~8.7 before the allocator chang
   occupancy. The 1.5 ms target needs the algorithms rewritten from the maths (the Slang sources are not available); a
   fixed-point integer accumulator (native `atomic_fetch_add`) is the only cheap lever, and the weight channel (divisor of the
   motion sums) needs more fractional bits than a shared scale gives.
+
+## ANR tracking overlay and STALL watchdog (2026-12-06)
+- `D3D12MTL_ANR_DEBUG=1` (live): the generated frames carry a tint where the inputs ANR gets are doubtful, computed in
+  `anr_export` from the network-size depth and motion copies (`track`, framegen.mm): red = silhouette halo (neighbour more
+  than 20 % away in depth, both as `d` and `1 - d`), magenta = un-vectored motion (own motion ~0 while 5+ of 8 same-surface
+  neighbours move), cyan = motion boundary inside one surface (neighbour's motion differs by 2+ px, 10 % depth tolerance).
+  E33 greenhouse: cyan outlines the moving character and the thin ironwork, magenta marks sparse foliage points; 54.9 vs
+  ~56 shown fps, 0 GPU errors. Only the generated frames carry it (`D3D12MTL_SCREENSHOT_DIR/gen`); the real frames do not.
+- `D3D12MTL_STALL_MS` (default 6000, 0 = off): no Present for that long while the app is active -> once per stall the log gets
+  the swap chain's present-queue event, the zeroing event, every queue's submit / timeline / commit counters and a frame-pointer
+  stack of every thread (`STALL:` lines; tested with `m1c_window` holding the window, `D3D12MTL_STALL_MS=600`).
+- Tried and dropped: feeding ANR a guarded motion (foreground dilation at halos, neighbour mean at un-vectored pixels): same
+  fps, but no way to measure less ghosting here, so no code kept. The TAA-style luma/chroma check needs the previous frame's
+  colour in the import and was not done.
