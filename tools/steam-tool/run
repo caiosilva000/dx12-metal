@@ -406,7 +406,7 @@ case $verb in
             ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi
-        # DLSS -> MetalFX for games whose only upscaler is DLSS (default: no AMD FidelityFX or XeSS DLL next to the game;
+        # DLSS -> MetalFX for games whose only upscaler is DLSS, and Cyberpunk 2077 (default: no AMD FidelityFX or XeSS DLL next to the game;
         # -dxm-dlss forces it, -dxm-no-dlss / D3D12METAL_DLSS=0 turns it off). Games built with the DLSS SDK load an NGX
         # core (nvngx.dll) from their own folder and offer DLSS on an NVIDIA GPU only. Ours (src/ngx_metalfx) answers DLSS
         # Super Resolution with MetalFX's temporal scaler (then DXM-SR); the GPU is reported as NVIDIA (0x10DE) and our
@@ -421,6 +421,8 @@ case $verb in
             for f in "$game_dir"/amd_fidelityfx_*dx12*.dll "$game_dir"/amd_fidelityfx_*dx12*.dll.orig "$game_dir/libxess.dll" "$game_dir/libxess.dll.orig"; do
                 [ -f "$f" ] && other=1
             done
+            # Cyberpunk 2077 ships FSR 2.1, XeSS and DLSS: DLSS (Streamline DLSS frame generation -> ANR, up to 3x) is its default here too
+            case "${game_exe:-} $exe_dir" in *Cyberpunk2077*|*"Cyberpunk 2077"*) other=0 ;; esac
             dlss_want=${D3D12METAL_DLSS:-}
             [ -z "$dlss_want" ] && dlss_want=$((1 - other))
             signed=""
