@@ -25,14 +25,14 @@ verb=${1:-}; shift || true
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
 # switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
-#   -dxm-metalfx / -dxm-no-metalfx       DXM-CleanSR-v3 + MetalFX behind the game's FSR on / off
+#   -dxm-dlss / -dxm-no-dlss             DXM-CleanSR-v3 + MetalFX behind the game's DLSS on / off (default on)
 #   -dxm-anr-fg[=2x|3x]                  ANR FG-V.B20 neural 2x/3x frame generation (default on when runtime installed)
 #   -dxm-no-anr-fg                       bypass ANR frame generation (1x native present; Option+G / F9 toggles live)
 #   -dxm-api=dx12|dx11|vulkan|dx9|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
-#   -dxm-fg                              ANR frame generation for games without FSR frame generation: motion estimated
+#   -dxm-fg                              ANR frame generation for games without DLSS frame generation: motion estimated
 #                                        from the frames (D3D12MTL_FG_FORCE=1; Option+G / F9 switch 2x <-> 3x)
 #   -dxm-aa[=0..1]                       FXAA on the game's image before -dxm-upscale's MetalFX scaler (D3D12MTL_AA, live)
 #   -dxm-upscale                         games without an upscaler: set the game to a lower resolution than the window;
@@ -57,9 +57,7 @@ verb=${1:-}; shift || true
 #                                        executables do not name the DualSense, e.g. Elden Ring)
 #   -dxm-pad-raw                         PlayStation pads reach the game as themselves (default when it names the DualSense)
 #   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
-#   -dxm-vendor-amd                      report an AMD GPU (the default for games that ship AMD's
-#                                        frame generation DLL, e.g. Expedition 33, which offers FSR FG
-#                                        on AMD only; the saved hardware profile is renamed to match)
+#   -dxm-vendor-amd                      report an AMD GPU (the saved hardware profile is renamed to match)
 #   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
 #   -dxm-profile                         GPU profile in the log every 2 s (D3D12MTL_PROFILE=1)
 #   -dxm-profile-ms=<ms>                 and every submit slower than <ms>
@@ -75,11 +73,9 @@ dxm_print=0
 args=()
 for a in "$@"; do
     case $a in
-        -dxm-metalfx) D3D12METAL_METALFX=1 ;;
         -dxm-dlss) D3D12METAL_DLSS=1 ;;
         -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
         -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
-        -dxm-no-metalfx) D3D12METAL_METALFX=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
         -dxm-no-sr) export D3D12MTL_MFX_SR=0 ;;
@@ -102,11 +98,10 @@ for a in "$@"; do
         -dxm-hud) D3D12METAL_HUD=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
-        -dxm-amd-fg) D3D12METAL_METALFX_FG=0; export D3D12MTL_ANR_FG=-1 ;;
-        -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=2 ;;
-        -dxm-anr-fg=3|-dxm-anr-fg=3x) D3D12METAL_METALFX_FG=1; export D3D12MTL_ANR_FG=3 ;;
+        -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) export D3D12MTL_ANR_FG=2 ;;
+        -dxm-anr-fg=3|-dxm-anr-fg=3x) export D3D12MTL_ANR_FG=3 ;;
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
-        -dxm-fg) D3D12METAL_METALFX_FG=1; export D3D12MTL_FG_FORCE=1 ;;
+        -dxm-fg) export D3D12MTL_FG_FORCE=1 ;;
         -dxm-upscale) export D3D12MTL_UPSCALE=1 ;;
         -dxm-no-upscale) export D3D12MTL_UPSCALE=0 ;;
         -dxm-aa) export D3D12MTL_AA=1 ;;
@@ -304,9 +299,9 @@ case $verb in
                 # compute UAVs (causing black skin on Medium/High). Restrict PreferCompute=1 to UE5 only.
                 [ $ue5 = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
                 # Sharpening after the upscale: DXM-SR v4 already restores gated detail (it runs before the
-                # tonemapper's sharpen), so none on top; 0.5 when DXM-SR / MetalFX is off.
+                # tonemapper's sharpen), so none on top; 0.5 when DLSS / DXM-SR is off.
                 def_sharp=0
-                [ "${D3D12METAL_METALFX:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
+                [ "${D3D12METAL_DLSS:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
                 kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
                 case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
                     kvs="$kvs r.MorphTarget.Mode=0"
@@ -388,13 +383,13 @@ case $verb in
             fi
         fi
         # The game's own executable when Steam starts something else and it is not Unreal: a launcher in
-        # the install folder (Cyberpunk 2077: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe). The
-        # game's binary folder is the one with AMD's FidelityFX DLLs; its largest .exe is the game.
+        # the install folder (Cyberpunk 2077: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe). Find
+        # the binary folder via its upscaler DLLs (read-only lookup); its largest .exe is the game.
         game_exe=${ue_exe:-}
         if [ -z "$game_exe" ] && [ "$mode" = dx12 ]; then
-            ffx_any=$(find "$exe_dir" -maxdepth 3 -name 'amd_fidelityfx_*_dx12.dll*' 2>/dev/null | head -1)
-            if [ -n "$ffx_any" ]; then
-                game_exe=$(ls -S "$(dirname "$ffx_any")"/*.exe 2>/dev/null | head -1)
+            bin_dll=$(find "$exe_dir" -maxdepth 3 \( -iname 'nvngx_dlss.dll' -o -name 'amd_fidelityfx_*_dx12.dll*' \) 2>/dev/null | head -1)
+            if [ -n "$bin_dll" ]; then
+                game_exe=$(ls -S "$(dirname "$bin_dll")"/*.exe 2>/dev/null | head -1)
             fi
         fi
         # Mouselook (patches/wine-winemac-mouselook-protium-0.6.1.patch, ported from Recall, Apache-2.0):
@@ -406,23 +401,18 @@ case $verb in
             ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi
-        # DLSS -> MetalFX for every game that ships nvngx_dlss.dll (default since 2026-12-07; before: only without an AMD FidelityFX or XeSS DLL;
-        # -dxm-dlss forces it, -dxm-no-dlss / D3D12METAL_DLSS=0 turns it off). Games built with the DLSS SDK load an NGX
+        # DLSS -> MetalFX for every game that ships nvngx_dlss.dll (default on; -dxm-dlss forces it,
+        # -dxm-no-dlss / D3D12METAL_DLSS=0 turns it off). Games built with the DLSS SDK load an NGX
         # core (nvngx.dll) from their own folder and offer DLSS on an NVIDIA GPU only. Ours (src/ngx_metalfx) answers DLSS
-        # Super Resolution with MetalFX's temporal scaler (then DXM-SR); the GPU is reported as NVIDIA (0x10DE) and our
-        # dxgi.dll lets the game's signature check accept our core (signer read from the game's own nvngx_dlss.dll).
+        # Super Resolution with MetalFX's temporal scaler (then DXM-SR) and DLSS Frame Generation with ANR; the GPU is
+        # reported as NVIDIA (0x10DE) and our dxgi.dll lets the game's signature check accept our core (signer read from
+        # the game's own nvngx_dlss.dll). Native AMD FSR and Intel XeSS DLLs are left untouched.
         dlss_active=0
         if [ "$mode" = dx12 ]; then
             game_dir=$exe_dir
             [ -n "${game_exe:-}" ] && game_dir=$(dirname "$game_exe")
             ngx="$game_dir/nvngx.dll"
             ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
-            other=0
-            for f in "$game_dir"/amd_fidelityfx_*dx12*.dll "$game_dir"/amd_fidelityfx_*dx12*.dll.orig "$game_dir/libxess.dll" "$game_dir/libxess.dll.orig"; do
-                [ -f "$f" ] && other=1
-            done
-            # DLSS is the default for every game that ships nvngx_dlss.dll (the user's choice, 2026-12-07), also when it has FSR or XeSS
-            # DLLs: -dxm-no-dlss / D3D12METAL_DLSS=0 keeps the FSR / XeSS path. (`other` only tells which DLLs are there.)
             dlss_want=${D3D12METAL_DLSS:-1}
             signed=""
             if [ "$dlss_want" = 1 ] && [ -f "$ours" ]; then
@@ -452,49 +442,16 @@ case $verb in
                 rm -f "$nvapi"
             fi
         fi
-        # MetalFX behind FSR (D3D12METAL_METALFX=1, the default). Games on AMD's FidelityFX API load
-        # amd_fidelityfx_*_dx12.dll from their own folder; ours does the upscale with MetalFX's temporal
-        # scaler (src/ffx_metalfx). The game's own file is kept as .orig and put back otherwise.
+        # ANR neural frame generation runtime (used by DLSS Frame Generation and -dxm-fg).
+        if [ "$mode" = dx12 ] && [ -f "$R/anr_runtime_v20/manifest.json" ]; then
+            export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
+        fi
+        # Restore any original AMD FSR or Intel XeSS DLL backups left by older installs.
         if [ "$mode" = dx12 ] && [ -n "${game_exe:-}" ]; then
-            # The upscaler DLL (FSR 3.1/4, or the single amd_fidelityfx_dx12.dll of SDK 1.1) is replaced
-            # by ours: upscaling with MetalFX's temporal scaler. Frame generation is ANR when its runtime
-            # is installed (D3D12METAL_METALFX_FG=1), else AMD's own amd_fidelityfx_framegeneration_dx12.dll
-            # (-dxm-amd-fg keeps AMD's).
-            ours="$R/runtime-d3d12mtl/lib/wine/ffx_metalfx/amd_fidelityfx_upscaler_dx12.dll"
-            if [ -f "$R/anr_runtime_v20/manifest.json" ] && [ -z "${D3D12METAL_METALFX_FG+x}" ]; then
-                D3D12METAL_METALFX_FG=1
-                export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
-            fi
-            [ "${D3D12MTL_ANR_FG:-0}" != 0 ] && D3D12METAL_METALFX_FG=1 && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
-            export D3D12METAL_METALFX_FG=${D3D12METAL_METALFX_FG:-0}
-            fgdll="$(dirname "$game_exe")/amd_fidelityfx_framegeneration_dx12.dll"
-            # Games offer FSR frame generation by GPU vendor (Expedition 33: AMD only): report AMD
-            # when the game ships AMD's frame generation, unless a vendor was chosen.
-            # (Unreal only: Cyberpunk offers FSR frame generation on any GPU, and an AMD ID would send it to AMD's driver extensions.)
-            if [ -n "${ue_exe:-}" ] && { [ -f "$fgdll" ] || [ -f "$fgdll.orig" ]; }; then
-                export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x1002}
-            fi
-            for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll; do
-                ffx="$(dirname "$game_exe")/$name"
-                want=${D3D12METAL_METALFX:-1}
-                [ "$name" = amd_fidelityfx_framegeneration_dx12.dll ] && [ "${D3D12METAL_METALFX_FG:-0}" != 1 ] && want=0
-                if [ "$want" = 1 ] && [ -f "$ffx" ] && [ -f "$ours" ]; then
-                    LC_ALL=C grep -q -a "ffx-metalfx" "$ffx" || cp -p "$ffx" "$ffx.orig"
-                    cmp -s "$ours" "$ffx" || cp "$ours" "$ffx"
-                elif [ -f "$ffx.orig" ]; then
-                    mv -f "$ffx.orig" "$ffx"
-                fi
+            for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll libxess.dll; do
+                orig="$(dirname "$game_exe")/$name.orig"
+                [ -f "$orig" ] && mv -f "$orig" "${orig%.orig}"
             done
-            # XeSS (libxess.dll) the same way: MetalFX behind the game's XeSS setting. Cyberpunk 2077 offers only
-            # FSR 2.1 (compiled into the game) and XeSS upscaling; Intel's XeSS runs its DP4a path, far too slow on M1.
-            xess="$(dirname "$game_exe")/libxess.dll"
-            xours="$R/runtime-d3d12mtl/lib/wine/xess_metalfx/libxess.dll"
-            if [ "${D3D12METAL_METALFX:-1}" = 1 ] && [ -f "$xess" ] && [ -f "$xours" ]; then
-                LC_ALL=C grep -q -a "xess-metalfx" "$xess" || cp -p "$xess" "$xess.orig"
-                cmp -s "$xours" "$xess" || cp "$xours" "$xess"
-            elif [ -f "$xess.orig" ]; then
-                mv -f "$xess.orig" "$xess"
-            fi
         fi
         # HDR through AMD's AGS (src/ags_metal): games that ask AGS 5.0.x for HDR displays instead of DXGI (Elden Ring)
         # get ours, which reports the EDR screen as HDR10 and passes agsSetDisplayMode to the swap chain. Other AGS
@@ -530,11 +487,6 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 if grep -qE "^UserConfigHardwareProfile=.*(4203|4318|4098|32902)\r?$" "$gus" && ! grep -qE "^UserConfigHardwareProfile=.*${vend}\r?$" "$gus"; then
                     perl -pi -e 's/^(UserConfigHardwareProfile=[^\r\n]*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
                 fi
-                # DLSS is no longer offered (no NVIDIA GPU is reported): a saved DLSS choice becomes FSR,
-                # which our FFX DLL answers with MetalFX (Expedition 33's key).
-                if [ "${dlss_active:-0}" = 0 ] && grep -qE "^CurrentSelectedUpscaler=DLSS\r?$" "$gus"; then
-                    perl -pi -e 's/^(CurrentSelectedUpscaler=)DLSS(\r?)$/${1}FFXFSR4TemporalUpscaling${2}/' "$gus"
-                fi
             fi
         fi
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-$PY}
@@ -562,7 +514,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
-            { echo "launch flags: mode=$mode api=${detected_api:-forced} metalfx=${D3D12METAL_METALFX:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
+            { echo "launch flags: mode=$mode api=${detected_api:-forced} dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINEMAC|FSR4)_|^PROTON_NO_FSYNC' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null

@@ -54,8 +54,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
 | Hiện fps, tải GPU và thông số Tessera-macos trên màn hình | `%command% -dxm-hud` |
-| Dùng FSR gốc của game thay MetalFX (mặc định: chọn FSR trong game là upscale bằng MetalFX) | `%command% -dxm-no-metalfx` |
-| Frame gen FSR gốc của AMD thay cho ANR (mặc định là ANR) | `%command% -dxm-amd-fg` |
+| Tắt hook DLSS → MetalFX / ANR (FSR và XeSS luôn chạy DLL gốc của game) | `%command% -dxm-no-dlss` |
 | **Game không có frame gen** (như Elden Ring): bật frame gen ANR | `%command% -dxm-fg` |
 | **Game không có upscale**: chọn độ phân giải thấp hơn trong game, MetalFX phóng lên cho nét | `%command% -dxm-upscale` |
 | Ánh sáng mềm, tự nhiên hơn (Lumen bản nhẹ, chậm hơn ~10%) | `%command% -dxm-lumen` |
@@ -63,8 +62,9 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | Ghi log hiệu năng để báo lỗi | `%command% -dxm-hud -dxm-profile` |
 | Xem trước các flag làm gì mà không mở game | `%command% -dxm-nanite -dxm-print` (kết quả ở `~/projects/protium-release/logs/steam-tool.log`) |
 
-**Frame generation:** bật **FSR / AMD Frame Generation** trong menu đồ hoạ của game.
-Tessera-macos sẽ thực hiện nó bằng ANR. Bấm **Option + G** hoặc **F9** để đổi 2x ↔ 3x; lần mở game sau
+**Upscale & Frame generation:** chọn **DLSS** và **DLSS Frame Generation** trong menu đồ hoạ của game.
+Tessera-macos sẽ thực hiện upscale bằng MetalFX + DXM-SR và frame generation bằng ANR (FSR và XeSS của game
+chạy nguyên bản bằng DLL gốc). Bấm **Option + G** hoặc **F9** để đổi 2x ↔ 3x; lần mở game sau
 sẽ vào lại đúng chế độ đã chọn (mỗi game nhớ riêng).
 
 Có thể kết hợp nhiều flag, ví dụ `%command% -dxm-fast-shadows -dxm-hud -dxm-lumen`. Muốn quay về
@@ -76,7 +76,7 @@ mặc định thì xoá trống ô Launch Options.
 |---|---|
 | Clair Obscur: Expedition 33 | Chơi được. Đo ngày 30/11/2026, FSR chế độ 6 (MetalFX, 576×373 → 1728×1117), Nanite bật, cảnh nhà kính: **38.3 fps**; bật frame gen FSR của AMD: **~64 fps hiển thị**. |
 | Lies of P | Chơi được. **~26–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
-| Cyberpunk 2077 | Chơi được (3/12/2026): New Game vào game. Low + FSR 2.1 Performance: **~30 fps** ở quán bar đầu game. Trong Settings → Graphics chọn *Frame Generation: AMD FSR 3.1 Frame Generation* rồi khởi động lại game → ANR 2x của ta: **~56 fps hiển thị**. Game không có FSR 3.1 upscale (chỉ có FSR 2.1 gắn sẵn); hãy chọn *Resolution Scaling: Intel XeSS* (nên để Balanced): tool thay `libxess.dll` bằng bản MetalFX + DXM-SR của ta. Gương phòng tắm cảnh đầu đã có hình phản chiếu (sửa 3/12/2026). |
+| Cyberpunk 2077 | Chơi được: New Game vào game. Chọn *DLSS Super Resolution* để upscale bằng MetalFX + DXM-SR và *DLSS Frame Generation* để chạy ANR 2x / 3x của ta (`nvngx.dll` + `nvapi64.dll`); FSR và XeSS chạy DLL gốc của game. Gương phòng tắm cảnh đầu đã có hình phản chiếu. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
 
@@ -85,7 +85,7 @@ Mỗi dòng một tuỳ chọn dạng `TÊN=giá_trị`. File được giữ ngu
 
 | Tuỳ chọn | Tác dụng |
 |---|---|
-| `D3D12METAL_METALFX=1` | **Bật mặc định.** Thay bộ upscale FSR của game (game dùng AMD FidelityFX như Expedition 33) bằng **MetalFX** của Apple. Nhanh hơn khoảng 10%, hình nét. File gốc của game được giữ thành `.orig` và được trả lại khi bạn tắt tuỳ chọn. |
+| `D3D12METAL_DLSS=1` | **Bật mặc định.** Chặn DLSS (`nvngx.dll`) của game sang **MetalFX + DXM-SR** và **ANR Frame Generation** của Apple/Tessera. FSR và XeSS gốc của game không bị can thiệp. |
 | `D3D12METAL_NANITE=1` | **Bật mặc định.** Nanite cho game UE5 (giả lập atomic 64-bit trên M1). Hình đầy đủ hơn ở cảnh nhiều cây (17.5 fps thay vì 13), Lỗi crash khi xoay camera ở Expedition 33 đã được chặn (xoay liên tục 15 phút không thoát). Nếu game vẫn treo lúc tải, dùng `-dxm-no-nanite`. |
 | `D3D12METAL_FAST_SHADOWS=1` | Bóng đổ CSM nhẹ hơn. Nên đi kèm Nanite. Không có Nanite thì chỉ nhanh hơn ~6% và mất một số bóng. |
 | `D3D12METAL_LUMEN=1` | Lumen bản nhẹ thay GI màn hình: ánh sáng mềm hơn, chậm hơn khoảng 10%. |
@@ -107,12 +107,11 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 
 | Flag | Tác dụng |
 |---|---|
-| `-dxm-metalfx` / `-dxm-no-metalfx` | Bật/tắt upscale bằng MetalFX (game dùng FidelityFX như Expedition 33) |
+| `-dxm-dlss` / `-dxm-no-dlss` | Bật (mặc định)/tắt hook DLSS → MetalFX + ANR FG (`nvngx.dll`) |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Game Unreal: làm nét sau upscale. Mặc định 0 khi có DXM-SR (DXM-SR đã làm nét), 0.5 khi tắt DXM-SR |
 | `-dxm-no-nn` | Tắt mạng CNN tự huấn luyện (v5), chỉ giữ v4 (nhanh hơn ~2–3 %, kém nét hơn) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | Tắt DXM-SR (lớp làm nét sau MetalFX) / chỉnh độ nét của nó (mặc định 0.5) |
-| `-dxm-amd-fg` | Dùng frame gen FSR gốc của AMD thay cho ANR |
-| `-dxm-vendor-amd` | Báo GPU AMD. Mặc định đã bật với game có frame gen FSR (như Expedition 33); tên hồ sơ cài đặt được đổi theo nên cài đặt không bị reset |
+| `-dxm-vendor-amd` | Báo GPU AMD; tên hồ sơ cài đặt được đổi theo nên cài đặt không bị reset |
 | `-dxm-nanite` / `-dxm-no-nanite` | Bật (mặc định)/tắt Nanite (UE5; M1/M2 giả lập atomic 64-bit) |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Bóng đổ CSM / virtual shadow maps (UE5, mặc định) |
 | `-dxm-lumen` / `-dxm-no-lumen` | Lumen bản nhẹ thay GI màn hình (ánh sáng mềm hơn, chậm hơn ~10%) |
@@ -201,7 +200,7 @@ Chế độ 6 của game = 576×373 → 1728×1117 khi chọn FSR.
 | MetalFX qua DLSS (đã bỏ), 864×559 | 31.5 | nét nhất nhưng lấm tấm |
 | TSR | 23.5 | mịn nhất, mềm nhất |
 
-Cách dùng: trong menu đồ hoạ chọn **FSR** làm upscaler (Tessera-macos làm bằng MetalFX), bật **Frame Generation** nếu muốn.
+Cách dùng: trong menu đồ hoạ chọn **DLSS** làm upscaler (Tessera-macos thực hiện bằng MetalFX + DXM-SR), bật **DLSS Frame Generation** nếu muốn (ANR). Chọn FSR hoặc XeSS sẽ chạy bằng DLL gốc của game.
 
 ## Engine Linux cho game có Easy Anti-Cheat (thử nghiệm, 03/12/2026)
 - Game có anti-cheat EAC (ví dụ Elden Ring) chạy bằng Wine bản Linux bên trong macOS (voile-lkd + FEX), vẫn dùng lớp
