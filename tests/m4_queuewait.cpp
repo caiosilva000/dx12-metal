@@ -72,6 +72,37 @@ int main() {
   }
   CHECK(bad[0] == 0, "waits for values already reached: 20 rounds read the writer's data (%d wrong)", bad[0]);
   CHECK(bad[1] == 0, "waits queued before the signal: 20 rounds read the writer's data (%d wrong)", bad[1]);
+
+  // 3. A wait queued before a late CPU fence->Signal() (Cyberpunk startup PSO-compile pattern):
+  //    qb->Wait(fc, 1) + ExecuteCommandLists + Signal(fb) returns immediately without blocking the
+  //    calling thread, and flushes cleanly once fc->Signal(1) fires on the CPU.
+  ID3D12Fence *fc = nullptr;
+  HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fc));
+  const uint32_t cpu_pat = 0xCAFE1234u;
+  for (UINT64 i = 0; i < size / 4; i++) upp[i] = cpu_pat ^ (uint32_t)i;
+  g.begin();
+  g.list->CopyBufferRegion(mid, 0, up, 0, size);
+  g.submit_and_wait();
+  ab->Reset();
+  lb->Reset(ab, nullptr);
+  lb->CopyBufferRegion(rb, 0, mid, 0, size);
+  lb->Close();
+  qb->Wait(fc, 1);
+  {
+    ID3D12CommandList *l[] = {lb};
+    qb->ExecuteCommandLists(1, l);
+  }
+  qb->Signal(fb, ++vb);
+  HR(fc->Signal(1));
+  fb->SetEventOnCompletion(vb, nullptr);
+  {
+    uint32_t *r = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&r));
+    bool ok_cpu = (r[0] == cpu_pat) && (r[1024] == (cpu_pat ^ 1024u));
+    rb->Unmap(0, nullptr);
+    CHECK(ok_cpu, "wait queued before late CPU fence->Signal flushes and reads data");
+  }
+  fc->Release();
   up->Unmap(0, nullptr);
   up->Release(); mid->Release(); rb->Release();
   fa->Release(); fb->Release(); lb->Release(); ab->Release(); qb->Release();

@@ -761,8 +761,12 @@ id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, 
   sc.inputContentHeight = src.height;
   sc.fence = S->up_fence;
   [sc encodeToCommandBuffer:cb];
-  // then our DXM-SR (detail and noise clean-up after MetalFX, as after the temporal upscale; D3D12MTL_MFX_SR=0 off)
-  const bool sr = S->up_sr && dxm_sr_encode(S->device, q, cb, S->up_tex, S->up_sr);
+  // then our DXM-SR (detail and noise clean-up after MetalFX, decoded to linear as in training; D3D12MTL_MFX_SR=0 off)
+  const MTLPixelFormat pf = S->up_tex.pixelFormat;
+  const uint32_t sr_enc = (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatBGRA8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm_sRGB)
+                            ? 0u
+                            : swapchain_is_hdr10_pq(S, S->up_tex) ? 2u : 1u;
+  const bool sr = S->up_sr && dxm_sr_encode(S->device, q, cb, S->up_tex, S->up_sr, sr_enc);
   hud_note_upscale((uint32_t)src.width, (uint32_t)src.height, (uint32_t)S->up_tex.width, (uint32_t)S->up_tex.height, sr);
   return sr ? S->up_sr : S->up_tex;
 }
@@ -907,6 +911,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
 
   const double tw0 = CACurrentMediaTime();
   if (own_pq) {
+    flush_queue_waits_now(q);
     // the present queue: after everything the game queue has been given, then the drawable
     [S->pq waitForEvent:q->timeline value:q->submits];
     // D3D12MTL_TEST_PQ_STALL=N (tests only): present N waits for an event nobody signals, as a drawable

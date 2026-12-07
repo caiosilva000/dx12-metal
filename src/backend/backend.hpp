@@ -121,7 +121,7 @@ bool allocator_fit(); // D3D12MTL_ALLOC_FIT, live
 uint64_t lib_cache_cap(); // D3D12MTL_LIB_CACHE_MB (live), bytes, 0 = no cap
 // DXM-SR (metalfx_cnn.inc) on an upscaled image: in (shader read) -> out (shader write), same size, in a compute encoder
 // of cb that waits for all earlier work of the queue. Reads D3D12MTL_MFX_SR / _CRISP / _NN (live). False when off.
-bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
+bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out, uint32_t color_enc = 0);
 // FXAA (D3D12MTL_AA, live) in -> out, same size and format: false when off
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted; // shader.mm
@@ -146,6 +146,17 @@ struct Queue {
   id<MTLSharedEvent> timeline;
   uint64_t submits = 0;
   uint64_t zero_waited = 0; // highest Device::zero_serial awaited by this queue
+  struct PendingWait { id<MTLSharedEvent> ev; uint64_t val; };
+  struct DeferredOp {
+    id<MTL4CommandBuffer> cb; // non-nil = command buffer commit; nil = standalone queue_signal
+    MTL4CommitOptions *opts = nil;
+    uint64_t timeline_val = 0;
+    std::vector<PendingWait> waits;
+    id<MTLSharedEvent> sig_ev;
+    uint64_t sig_val = 0;
+  };
+  std::vector<PendingWait> pending_waits;
+  std::deque<DeferredOp> deferred;
   // Command buffers committed and finished (feedback) on this queue: how much work the GPU has queued.
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
   std::atomic<bool> waited_since_commit{false};
@@ -324,6 +335,7 @@ struct Pipeline {
 using GraphicsPipeline = Pipeline;
 
 MTL4CommitOptions *commit_options(Queue *q);
+void flush_queue_waits_now(Queue *q);
 bool trace_sync();
 bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 uint32_t a64_pitch(); // dxil_patch.cpp: row pitch of emulated 64-bit textures (D3D12MTL_A64_PITCH)

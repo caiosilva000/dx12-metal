@@ -165,6 +165,79 @@ int main() {
   bb->Release();
 
   CHECK(destroy(&swapctx, nullptr) == 0, "swap chain context destroyed");
+
+  // 5. Auto-reactive mask generation (kDispatchReactiveMask, 0x10006): |0.7 - 0.2| * 1.0 = 0.5 written to UAV.
+  {
+    struct Dims { uint32_t w, h; };
+    struct CreateUpscale { Header header; uint32_t flags; Dims maxRender, maxUpscale; void *fpMessage; };
+    struct DispatchReactive {
+      Header header;
+      void *commandList;
+      Resource opaque, preUpscale, outReactive;
+      Dims renderSize;
+      float scale, cutoff, binaryVal;
+      uint32_t flags;
+    };
+    CreateUpscale cu = {{0x10000, nullptr}, 0, {16, 16}, {16, 16}, nullptr};
+    void *upctx = nullptr;
+    CHECK(create(&upctx, &cu.header, nullptr) == 0 && upctx, "upscale context created for reactive mask");
+    D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
+    auto mktex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource * {
+      D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 16, 16, 1, 1, fmt, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, fl};
+      ID3D12Resource *r = nullptr;
+      dev->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, st, nullptr, __uuidof(ID3D12Resource), (void **)&r);
+      return r;
+    };
+    ID3D12Resource *t_op = mktex(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *t_pr = mktex(DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *t_rm = mktex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    D3D12_DESCRIPTOR_HEAP_DESC rhd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+    ID3D12DescriptorHeap *rh = nullptr;
+    HR(dev->CreateDescriptorHeap(&rhd, __uuidof(ID3D12DescriptorHeap), (void **)&rh));
+    D3D12_CPU_DESCRIPTOR_HANDLE r0 = cpu_start(rh), r1 = r0;
+    r1.ptr += dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    dev->CreateRenderTargetView(t_op, nullptr, r0);
+    dev->CreateRenderTargetView(t_pr, nullptr, r1);
+    ID3D12CommandAllocator *ca = nullptr;
+    ID3D12GraphicsCommandList *cl = nullptr;
+    HR(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&ca));
+    HR(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, ca, nullptr, __uuidof(ID3D12GraphicsCommandList), (void **)&cl));
+    const float c0[4] = {0.2f, 0.2f, 0.2f, 1.0f}, c1[4] = {0.7f, 0.2f, 0.2f, 1.0f};
+    cl->ClearRenderTargetView(r0, c0, 0, nullptr);
+    cl->ClearRenderTargetView(r1, c1, 0, nullptr);
+    DispatchReactive dr = {};
+    dr.header.type = 0x10006;
+    dr.commandList = cl;
+    dr.opaque.resource = t_op;
+    dr.preUpscale.resource = t_pr;
+    dr.outReactive.resource = t_rm;
+    dr.renderSize = {16, 16};
+    dr.scale = 1.0f;
+    dr.flags = 8u; // USE_COMPONENTS_MAX
+    CHECK(dispatch(&upctx, &dr.header) == 0, "kDispatchReactiveMask dispatched");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT rfp = {};
+    UINT64 rtot = 0;
+    D3D12_RESOURCE_DESC rmd = desc_of(t_rm);
+    dev->GetCopyableFootprints(&rmd, 0, 1, 0, &rfp, nullptr, nullptr, &rtot);
+    ID3D12Resource *rrb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, rtot, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RESOURCE_BARRIER rb_bar = transition(t_rm, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cl->ResourceBarrier(1, &rb_bar);
+    D3D12_TEXTURE_COPY_LOCATION dloc = {rrb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, sloc = {t_rm, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    dloc.PlacedFootprint = rfp;
+    cl->CopyTextureRegion(&dloc, 0, 0, 0, &sloc, nullptr);
+    cl->Close();
+    ID3D12CommandList *cls[] = {cl};
+    queue->ExecuteCommandLists(1, cls);
+    HR(queue->Signal(fence, ++fv));
+    if (fence->GetCompletedValue() < fv) fence->SetEventOnCompletion(fv, nullptr);
+    float *rmap = nullptr;
+    HR(rrb->Map(0, nullptr, (void **)&rmap));
+    float rv = rmap[0];
+    rrb->Unmap(0, nullptr);
+    CHECK(rv > 0.48f && rv < 0.52f, "reactive mask output %.3f (expected 0.50)", rv);
+    destroy(&upctx, nullptr);
+    rrb->Release(); cl->Release(); ca->Release(); rh->Release(); t_rm->Release(); t_pr->Release(); t_op->Release();
+  }
   sc->Release();
   src->Release();
   dst->Release();

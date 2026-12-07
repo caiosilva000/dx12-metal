@@ -434,8 +434,7 @@ static const char *fg_state_file() {
   return f && *f ? f : nullptr;
 }
 
-int fg_effective_mode() {
-  if (resolve_anr_runtime_dir(1920, 1080).empty()) return -1;
+static void fg_load_saved_mode() {
   static std::once_flag loaded;
   std::call_once(loaded, [] {
     if (const char *f = fg_state_file())
@@ -443,12 +442,17 @@ int fg_effective_mode() {
         int m = 0;
         if (fscanf(fp, "%d", &m) == 1 && (m == 2 || m == 3)) {
           int unset = kHotkeyUnset;
-          g_hotkey_mode.compare_exchange_strong(unset, m);
-          BLOG("frame generation: ANR %dx, as picked last time (%s)", m, f);
+          if (g_hotkey_mode.compare_exchange_strong(unset, m))
+            BLOG("frame generation: ANR %dx, as picked last time (%s)", m, f);
         }
         fclose(fp);
       }
   });
+}
+
+int fg_effective_mode() {
+  if (resolve_anr_runtime_dir(1920, 1080).empty()) return -1;
+  fg_load_saved_mode();
   const int hk = g_hotkey_mode.load(std::memory_order_acquire);
   if (hk == 2 || hk == 3) return hk;
   const int v = (int)std::lround(live_value("D3D12MTL_ANR_FG", 2.0));
@@ -478,6 +482,7 @@ void fg_cycle_hotkey_mode(const char *source) {
 
 // The game's own frame generation setting (DLSS multi-frame count): follows ANR's mode when it changes.
 void fg_game_mode(int mode) {
+  fg_load_saved_mode();
   static std::atomic<int> last{0};
   if (last.exchange(mode) == mode) return;
   g_hotkey_mode.store(mode, std::memory_order_release);
@@ -755,6 +760,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
   const unsigned set_idx = A->next_set;
   const bool async_present = live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0;
+  double this_backlog = 0.0;
   if (!do_prime && async_present) {
     const double tw0 = CACurrentMediaTime();
     bool acquired = false;
@@ -768,15 +774,19 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         break;
     }
     if (!acquired) {
-      S->fg_wait_backlog += CACurrentMediaTime() - tw0;
+      this_backlog = CACurrentMediaTime() - tw0;
+      S->fg_wait_backlog += this_backlog;
+      S->fg_prev_backlog = this_backlog;
       A->have_history = false;
       return false;
     }
     const uint64_t need_ev = A->set_free_at[set_idx].load();
     if (need_ev && A->pq_ev.signaledValue < need_ev)
       [A->pq_ev waitUntilSignaledValue:need_ev timeoutMS:300];
-    S->fg_wait_backlog += CACurrentMediaTime() - tw0;
+    this_backlog = CACurrentMediaTime() - tw0;
+    S->fg_wait_backlog += this_backlog;
   }
+  S->fg_prev_backlog = this_backlog;
 
   const double tl0 = CACurrentMediaTime();
   std::unique_lock<QueueMutex> g(q->lock);
@@ -888,6 +898,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     id<MTL4CommandAllocator> alloc1 = q->acquire_allocator();
     id<MTL4CommandBuffer> cb1 = [d->mtl newCommandBuffer];
     [cb1 beginCommandBufferWithAllocator:alloc1];
+    // Fold real_copy into ANR's existing compute encoder instead of opening an extra encoder + MTLStageAll barrier.
+    extras.retire = ^(id encoder) {
+      [(id<MTL4ComputeCommandEncoder>)encoder copyFromTexture:src toTexture:A->real_copy[set_idx]];
+    };
     std::string err;
     const bool ok = A->rt->encode_frame(cb1, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), phases, targets, phase_cnt, err, extras);
     if (!ok) {
@@ -897,12 +911,6 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       A->have_history = false;
       dispatch_semaphore_signal(A->sem);
       return false;
-    }
-    {
-      id<MTL4ComputeCommandEncoder> ce = [cb1 computeCommandEncoder];
-      [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-      [ce copyFromTexture:src toTexture:A->real_copy[set_idx]];
-      [ce endEncoding];
     }
     submit(cb1, alloc1, nil, 0);
     const uint64_t ready_val = q->submits;
@@ -1050,8 +1058,12 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       };
 
       [A->pq waitForEvent:game_tl value:ready_val];
-      const double step = std::clamp(eff_period / (double)eff_mult, 1.0 / 360.0, 0.05);
-      pq_blit_present(A->out[set_idx][0], A->present_args[set_idx][0], 0);
+      const double raw_step = eff_period / (double)eff_mult;
+      // Pace every shown frame (including gen0 after the previous real frame) with a ~2.8 ms vblank margin
+      // (~1/3 of an 8.33 ms 120 Hz refresh) so a 16.67 ms target lands cleanly on VBlank #2 instead of
+      // slipping to VBlank #3 (25.0 ms), and >= 90 fps runs free at every refresh.
+      const double step = raw_step <= (1.0 / 90.0) ? 0.0 : std::clamp(raw_step - 0.0028, 0.0, 0.045);
+      pq_blit_present(A->out[set_idx][0], A->present_args[set_idx][0], step);
       for (unsigned k = 1; k < phase_cnt; k++)
         pq_blit_present(A->out[set_idx][k], A->present_args[set_idx][k], step);
       A->set_free_at[set_idx] = pq_blit_present(A->real_copy[set_idx], A->present_args[set_idx][3], step);
@@ -1125,8 +1137,12 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
 
   const double now_top = CACurrentMediaTime();
   if (S->fg_last > 0) {
-    const double dt = now_top - S->fg_last;
-    S->fg_period = S->fg_period > 0 ? S->fg_period * 0.8 + dt * 0.2 : dt;
+    // Subtract the presenter wait of the previous frame so presentAfterMinimumDuration never feeds its own
+    // drawable delay back into fg_period (which previously locked 3x at 51.4 fps and 2x at 80.0 fps on 120 Hz).
+    const double raw_dt = now_top - S->fg_last;
+    const double dt = std::clamp(raw_dt - S->fg_prev_backlog, 0.003, 0.12);
+    const double alpha = (S->fg_period > 0 && dt < S->fg_period) ? 0.45 : 0.20;
+    S->fg_period = S->fg_period > 0 ? S->fg_period * (1.0 - alpha) + dt * alpha : dt;
   }
   S->fg_last = now_top;
 

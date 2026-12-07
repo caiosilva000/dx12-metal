@@ -544,9 +544,9 @@ struct Runtime::Impl {
                 if (!encoder) return fail(error, "ANR compute encoder allocation failed");
                 if (metal4) {
                     auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
-                    [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch
+                    [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit
                                visibilityOptions:MTL4VisibilityOptionDevice];
-                    if (firstDispatch && extras.fence) [enc waitForFence:extras.fence beforeEncoderStages:MTLStageDispatch];
+                    if (firstDispatch && extras.fence) [enc waitForFence:extras.fence beforeEncoderStages:MTLStageDispatch | MTLStageBlit];
                 } else {
                     auto enc = (id<MTLComputeCommandEncoder>)encoder;
                     [enc useResources:m3Resources.data() count:m3Resources.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];

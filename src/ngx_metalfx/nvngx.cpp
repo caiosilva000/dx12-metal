@@ -336,10 +336,11 @@ uint64_t g_sr_used = 0;
 // frames at present (ANR 2x / 3x, Option+G / F9 switches), so the first call of a frame records the
 // prepare and tells the swap chain to drop Streamline's generated presents (SKIP_ONE / SKIP_TWO).
 const GUID kFgGuid = D3DMTL_METALFX_FG_GUID_INIT;
-float mv_sx() { static const float v = getenv("D3D12MTL_DLSSG_MV_SX") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SX")) : -0.5f; return v; }
-float mv_sy() { static const float v = getenv("D3D12MTL_DLSSG_MV_SY") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SY")) : 0.5f; return v; }
+float mv_sx() { static const float v = getenv("D3D12MTL_DLSSG_MV_SX") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SX")) : 1.0f; return v; }
+float mv_sy() { static const float v = getenv("D3D12MTL_DLSSG_MV_SY") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SY")) : 1.0f; return v; }
 LARGE_INTEGER g_fg_last;
 int g_fg_prev_index = 1 << 20;
+uint64_t g_fg_real_seq = 0;
 ID3D12Resource *g_fg_copies[2][3]; // [set][0 depth, 1 motion, 2 hudless]
 
 void copy_whole(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Resource *src) {
@@ -384,17 +385,20 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   auto *hudless = (ID3D12Resource *)p->p("DLSSG.HUDLess");
   auto *depth = (ID3D12Resource *)p->p("DLSSG.Depth");
   auto *mvec = (ID3D12Resource *)p->p("DLSSG.MVecs");
-  if (!bb || !real || !interp) {
+  const int count = std::max(1, p->i("DLSSG.MultiFrameCount", 1)), index = p->i("DLSSG.MultiFrameIndex", 0);
+  const bool first = index <= g_fg_prev_index; // index counts up within a frame, from 0 or 1
+  g_fg_prev_index = index;
+  // On the second call of 3x MFG (MultiFrameIndex = 2), Streamline passes OutputReal = nullptr because the real
+  // output was already filled on index 1; failing here made Streamline skip its 2nd present while SKIP_TWO dropped two.
+  if (!bb || (!first && !interp) || (first && !real && !interp)) {
     static int logged;
     if (logged++ < 5) log("frame generation: no back buffer or outputs (%p, %p, %p)", (void *)bb, (void *)real, (void *)interp);
     return kInvalidParameter;
   }
   { static int dumped; if (dumped++ < 3) dump_params("evaluate: DLSS frame generation", p); }
-  const int count = std::max(1, p->i("DLSSG.MultiFrameCount", 1)), index = p->i("DLSSG.MultiFrameIndex", 0);
-  const bool first = index <= g_fg_prev_index; // index counts up within a frame, from 0 or 1
-  g_fg_prev_index = index;
   if (!first) { copy_whole(list, interp, bb); return kSuccess; } // never shown (its present is dropped)
-  copy_whole(list, real, bb);
+  if (real) copy_whole(list, real, bb);
+  else copy_whole(list, interp, bb);
   if (!depth || !mvec) return kSuccess;
 
   LARGE_INTEGER now, freq;
@@ -407,22 +411,21 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   fp.version = D3DMTL_METALFX_VERSION;
   fp.flags = D3DMTL_MFX_FG_ENABLED | (count >= 2 ? D3DMTL_MFX_FG_SKIP_TWO | D3DMTL_MFX_FG_WANT_3X : D3DMTL_MFX_FG_SKIP_ONE) |
              (p->i("DLSSG.Reset") ? D3DMTL_MFX_RESET : 0) | (p->i("DLSSG.DepthInverted") ? D3DMTL_MFX_DEPTH_REVERSED : 0);
-  const int set = (int)(n & 1);
+  const int set = (int)(g_fg_real_seq++ & 1); // alternate per real frame (in 3x `n` increments by 2 per frame!)
   fp.depth = frame_copy(list, depth, set, 0);
   fp.motion = frame_copy(list, mvec, set, 1);
-  // The HUD-less colour (Cyberpunk's is linear R11G11B10 next to a PQ back buffer; the back end converts it); D3D12MTL_DLSSG_HUDLESS=0 leaves it out.
+  // The HUD-less colour (Cyberpunk's is RG11B10 PQ codes, UE5's is R10G10B10A2); D3D12MTL_DLSSG_HUDLESS=0 leaves it out.
   static const bool use_hudless = !(getenv("D3D12MTL_DLSSG_HUDLESS") && getenv("D3D12MTL_DLSSG_HUDLESS")[0] == '0');
   if (hudless && use_hudless) fp.hudless = frame_copy(list, hudless, set, 2);
   fp.render_w = p->ui("DLSSG.DepthSubrectWidth");
   fp.render_h = p->ui("DLSSG.DepthSubrectHeight");
-  const D3D12_RESOURCE_DESC md = desc_of(mvec);
-  const float mw = (float)(p->ui("DLSSG.MVecsSubrectWidth") ? p->ui("DLSSG.MVecsSubrectWidth") : (unsigned)md.Width);
-  const float mh = (float)(p->ui("DLSSG.MVecsSubrectHeight") ? p->ui("DLSSG.MVecsSubrectHeight") : md.Height);
-  // Vectors in NDC (scale 1): x * 0.5 * size pixels. Cyberpunk gives a scale of 1728 (the width): fractions of the
-  // screen, so the scale is already the pixel factor (the old formula gave 1.5e6).
+  fp.jitter_x = p->f("DLSSG.JitterOffsetX", 0.0f);
+  fp.jitter_y = p->f("DLSSG.JitterOffsetY", 0.0f);
+  // Streamline's sl.dlss_g already converts mvecScale into pixel factors in DLSSG.MvecScaleX/Y:
+  // Cyberpunk UV [0..1] passes (1152, 745); UE5 (Expedition 33) passes pixel-space MVs with (1.0, 1.0), matching DLSS SR.
   const float ksx = p->f("DLSSG.MvecScaleX", 1.0f), ksy = p->f("DLSSG.MvecScaleY", 1.0f);
-  fp.mv_scale_x = ksx > 4.0f ? ksx : mv_sx() * ksx * mw; // measured: same sign convention as FFX's scale (positive) for the same motion
-  fp.mv_scale_y = ksy > 4.0f ? ksy : mv_sy() * ksy * mh;
+  fp.mv_scale_x = (ksx == 0.0f ? 1.0f : ksx) * mv_sx();
+  fp.mv_scale_y = (ksy == 0.0f ? 1.0f : ksy) * mv_sy();
   fp.frame_time_ms = dt_ms > 0 && dt_ms < 250 ? dt_ms : 0;
   // As Unreal's FSR plugin hands FSR (the clean path): inverted infinite depth, near = FLT_MAX, far = 1.
   fp.near_plane = 3.402823466e38f;
@@ -462,7 +465,8 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   m.depth = static_cast<ID3D12Resource *>(p->p("Depth"));
   m.motion = static_cast<ID3D12Resource *>(p->p("MotionVectors"));
   m.exposure = static_cast<ID3D12Resource *>(p->p("ExposureTexture"));
-  m.reactive = nullptr;
+  m.reactive = static_cast<ID3D12Resource *>(p->p("DLSS.Input.Bias.Current.Color.Mask"));
+  if (!m.reactive) m.reactive = static_cast<ID3D12Resource *>(p->p("TransparencyMask"));
   if (!m.color || !m.output || !m.depth || !m.motion) {
     log("evaluate: missing input (color %p output %p depth %p motion %p)", (void *)m.color, (void *)m.output,
         (void *)m.depth, (void *)m.motion);
@@ -595,6 +599,7 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *list,
     unsigned id;
     {
       std::lock_guard<std::mutex> g(g_lock);
+      g_fg_prev_index = 1 << 20;
       id = g_next_id++;
       g_features[id] = f;
     }
@@ -634,6 +639,8 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_ReleaseFeature(Handle *h) {
   if (!h) return kInvalidParameter;
   {
     std::lock_guard<std::mutex> g(g_lock);
+    auto it = g_features.find(h->Id);
+    if (it != g_features.end() && it->second.flags == -11) g_fg_prev_index = 1 << 20;
     g_features.erase(h->Id);
   }
   log("release: DLSS #%u", h->Id);

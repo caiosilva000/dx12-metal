@@ -226,6 +226,41 @@ int main() {
     CHECK(D3D12_ReleaseFeature(h) == kNgxOk, "release");
   }
 
+  // 5. DLSS-G 3x multi-frame generation (feature 11): index 1 has OutputReal, index 2 has OutputReal = nullptr
+  //    (Streamline's 3x sequence in Expedition 33), plus pixel-space MvecScale (1.0, 1.0).
+  void *fg_params = nullptr;
+  NgxHandle *fgh = nullptr;
+  CHECK(D3D12_AllocateParameters(&fg_params) == kNgxOk && fg_params, "FG parameters");
+  if (fg_params) {
+    g.begin();
+    CHECK(D3D12_CreateFeature(g.list, 11, fg_params, &fgh) == kNgxOk && fgh, "create DLSS-G feature");
+    ID3D12Resource *bb = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource *out_real = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    ID3D12Resource *out_interp = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    Parameter_SetD3d12Resource(fg_params, "DLSSG.Backbuffer", bb);
+    Parameter_SetD3d12Resource(fg_params, "DLSSG.OutputReal", out_real);
+    Parameter_SetD3d12Resource(fg_params, "DLSSG.OutputInterpolated", out_interp);
+    Parameter_SetD3d12Resource(fg_params, "DLSSG.Depth", depth);
+    Parameter_SetD3d12Resource(fg_params, "DLSSG.MVecs", motion);
+    Parameter_SetUI(fg_params, "DLSSG.DepthSubrectWidth", IW);
+    Parameter_SetUI(fg_params, "DLSSG.DepthSubrectHeight", IH);
+    Parameter_SetF(fg_params, "DLSSG.MvecScaleX", 1.0f);
+    Parameter_SetF(fg_params, "DLSSG.MvecScaleY", 1.0f);
+    Parameter_SetI(fg_params, "DLSSG.DepthInverted", 1);
+    Parameter_SetI(fg_params, "DLSSG.MultiFrameCount", 2);
+    Parameter_SetI(fg_params, "DLSSG.MultiFrameIndex", 1);
+    CHECK(D3D12_EvaluateFeature(g.list, fgh, fg_params, nullptr) == kNgxOk, "evaluate DLSS-G 3x index 1");
+    Parameter_SetD3d12Resource(fg_params, "DLSSG.OutputReal", nullptr);
+    Parameter_SetI(fg_params, "DLSSG.MultiFrameIndex", 2);
+    CHECK(D3D12_EvaluateFeature(g.list, fgh, fg_params, nullptr) == kNgxOk, "evaluate DLSS-G 3x index 2 (null OutputReal)");
+    g.submit_and_wait();
+    if (fgh) CHECK(D3D12_ReleaseFeature(fgh) == kNgxOk, "release DLSS-G feature");
+    out_interp->Release();
+    out_real->Release();
+    bb->Release();
+    D3D12_DestroyParameters(fg_params);
+  }
+
   D3D12_DestroyParameters(params);
   D3D12_DestroyParameters(caps);
   readback->Release();

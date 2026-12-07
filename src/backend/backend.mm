@@ -725,6 +725,7 @@ private:
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
+    case D3DMTL_CMD_METALFX_GEN_REACTIVE: metalfx_gen_reactive(reinterpret_cast<const d3dmtl_cmd_metalfx_gen_reactive *>(h)); break;
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
       id<MTLTexture> depth = borrow<id<MTLTexture>>(c->depth), motion = borrow<id<MTLTexture>>(c->motion);
@@ -2380,15 +2381,17 @@ private:
     }
     const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
     const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
+    const float scale_ratio = (float)output.width / (float)std::max<NSUInteger>(1, in_w);
 
     // DXM-SR after MetalFX. D3D12MTL_MFX_SR (live, default 1; 0 off). D3D12MTL_MFX_NN (live, default 1; 0 = v4):
     // the strength of v5's learned luma residual on top of the v4 landing.
     const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
     float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
     float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
-    if (in_w >= output.width && in_h >= output.height) { // gentle on 1.0x DLAA
-      sr_crisp *= 0.35f;
-      sr_nn *= 0.35f;
+    if (scale_ratio < 1.45f) { // smooth ramp from 0.35 on 1.0x DLAA up to 1.0 at >= 1.45x Quality
+      const float gain = 0.35f + 0.65f * std::clamp((scale_ratio - 1.0f) / 0.45f, 0.0f, 1.0f);
+      sr_crisp *= gain;
+      sr_nn *= gain;
     }
     DxmCnnState::Scratch *cnn_sc = nullptr;
     id<MTL4ArgumentTable> cnn_args = nil;
@@ -2413,12 +2416,19 @@ private:
     sc.depthReversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
     sc.fence = fence;
     flush_clears();
-    end_encoder();
-    id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
-    g_enc_site[9]++;
-    apply_pending_barrier(before);
-    [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit]; // the stages a compute encoder has
-    [before endEncoding];
+    if (kind_ == Kind::Compute && compute_) {
+      // Reuse the already-open compute encoder to signal MetalFX's fence instead of opening an empty encoder.
+      flush_write_immediate();
+      [compute_ updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+      end_encoder();
+    } else {
+      end_encoder();
+      id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
+      g_enc_site[9]++;
+      apply_pending_barrier(before);
+      [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit]; // the stages a compute encoder has
+      [before endEncoding];
+    }
     [sc encodeToCommandBuffer:cb_];
     if (tsprof_) ts_mark("MetalFX upscale");
     sum_->encoders++;
@@ -2428,7 +2438,8 @@ private:
       uint64_t p_va = up_.alloc(sizeof(DxmCnnParams), 16, (void **)&pp);
       pp->strength = sr_nn;
       pp->crisp = sr_crisp;
-      pp->pad[0] = pp->pad[1] = 0;
+      pp->pad[0] = 0u; // linear pre-tonemap HDR scene colour
+      pp->pad[1] = scale_ratio >= 1.95f ? 1u : 0u; // extra shadow-stipple suppression at Performance / UltraPerf
 
       const bool direct_write = (output.usage & MTLTextureUsageShaderWrite) != 0;
       id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
@@ -2457,6 +2468,41 @@ private:
     hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
                      cnn != nullptr && cnn_sc != nullptr);
     // MetalFX's encoders are queue work: the next encoder's queue barrier waits for them.
+    pending_after_ = pending_before_ = MTLStageAll;
+    pending_vis_ = MTL4VisibilityOptionDevice;
+  }
+
+  void metalfx_gen_reactive(const d3dmtl_cmd_metalfx_gen_reactive *c) {
+    Device *d = queue_->device;
+    id<MTLTexture> opaque = borrow<id<MTLTexture>>(c->opaque);
+    id<MTLTexture> pre_up = borrow<id<MTLTexture>>(c->pre_upscale);
+    id<MTLTexture> out_mask = borrow<id<MTLTexture>>(c->out_reactive);
+    if (!opaque || !pre_up || !out_mask || !(out_mask.usage & MTLTextureUsageShaderWrite)) return;
+    id<MTL4ArgumentTable> args = nil;
+    DxmCnnState *cnn = dxm_cnn_for(d, queue_, out_mask.pixelFormat, 0, 0, nullptr, &args);
+    if (!cnn || !cnn->pso_reactive || !args) return;
+    const NSUInteger rw = std::min<NSUInteger>(c->render_w ? c->render_w : out_mask.width, out_mask.width);
+    const NSUInteger rh = std::min<NSUInteger>(c->render_h ? c->render_h : out_mask.height, out_mask.height);
+    if (!rw || !rh) return;
+    DxmReactiveParams *rp = nullptr;
+    uint64_t rp_va = up_.alloc(sizeof(DxmReactiveParams), 16, (void **)&rp);
+    rp->scale = c->scale;
+    rp->cutoff = c->cutoff;
+    rp->binary_val = c->binary_value;
+    rp->flags = c->flags;
+    flush_clears(); // ensure any deferred clear on out_mask runs before we write it
+    end_encoder();
+    id<MTL4ComputeCommandEncoder> ce = [cb_ computeCommandEncoder];
+    apply_pending_barrier(ce);
+    [ce setComputePipelineState:cnn->pso_reactive];
+    [args setTexture:opaque.gpuResourceID atIndex:0];
+    [args setTexture:pre_up.gpuResourceID atIndex:1];
+    [args setTexture:out_mask.gpuResourceID atIndex:2];
+    [args setAddress:rp_va atIndex:1];
+    [ce setArgumentTable:args];
+    [ce dispatchThreadgroups:MTLSizeMake((rw + 15) / 16, (rh + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [ce endEncoding];
+    sum_->encoders++;
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
   }
@@ -2996,6 +3042,85 @@ id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, NSString *name = @"ei
 
 void reap_graves(Device *d);
 
+// Deferred GPU event-wait guard: in D3D12, a thread may call QueueA->Wait(fence, v) + ExecuteCommandLists
+// seconds before another thread finishes compiling startup PSOs and signals `fence >= v` (Cyberpunk 2077
+// hit Metal's ~5 s MTL4CommandQueueErrorTimeout on ~20 % of starts). We hold such submits off MTL4CommandQueue
+// until `fence >= v` has either been signaled on CPU or queued via signalEvent on a Metal queue.
+std::mutex &g_sig_lock = *new std::mutex;
+std::unordered_map<const void *, uint64_t> &g_queued_signals = *new std::unordered_map<const void *, uint64_t>;
+std::mutex &g_live_queues_lock = *new std::mutex;
+std::vector<Queue *> &g_live_queues = *new std::vector<Queue *>;
+std::atomic<uint64_t> g_deferred_items{0};
+
+void register_live_queue(Queue *q, bool add) {
+  std::lock_guard<std::mutex> g(g_live_queues_lock);
+  if (add) g_live_queues.push_back(q);
+  else g_live_queues.erase(std::remove(g_live_queues.begin(), g_live_queues.end(), q), g_live_queues.end());
+}
+
+void note_mtl_signal(id<MTLSharedEvent> ev, uint64_t val, bool reset = false) {
+  if (!ev) return;
+  std::lock_guard<std::mutex> g(g_sig_lock);
+  uint64_t &cur = g_queued_signals[(__bridge const void *)ev];
+  if (reset || val > cur) cur = val;
+}
+
+bool is_event_queued_or_signaled(id<MTLSharedEvent> ev, uint64_t val) {
+  if (!ev || ev.signaledValue >= val) return true;
+  std::lock_guard<std::mutex> g(g_sig_lock);
+  auto it = g_queued_signals.find((__bridge const void *)ev);
+  return it != g_queued_signals.end() && it->second >= val;
+}
+
+bool flush_queue_deferred_locked(Queue *q, bool force_all = false) {
+  bool woke_signal = false;
+  while (!q->deferred.empty()) {
+    auto &op = q->deferred.front();
+    if (!force_all) {
+      bool ready = true;
+      for (const auto &w : op.waits)
+        if (!is_event_queued_or_signaled(w.ev, w.val)) { ready = false; break; }
+      if (!ready) break;
+    }
+    for (const auto &w : op.waits) [q->mtl waitForEvent:w.ev value:w.val];
+    if (op.cb) {
+      q->device->commit_residency();
+      id<MTL4CommandBuffer> cbs[] = {op.cb};
+      [q->mtl commit:cbs count:1 options:op.opts];
+      [q->mtl signalEvent:q->timeline value:op.timeline_val];
+      note_mtl_signal(q->timeline, op.timeline_val);
+    } else if (op.sig_ev) {
+      [q->mtl signalEvent:op.sig_ev value:op.sig_val];
+      note_mtl_signal(op.sig_ev, op.sig_val);
+      woke_signal = true;
+    }
+    q->deferred.pop_front();
+    g_deferred_items.fetch_sub(1, std::memory_order_release);
+  }
+  if (force_all && !q->pending_waits.empty()) {
+    for (const auto &w : q->pending_waits) [q->mtl waitForEvent:w.ev value:w.val];
+    q->pending_waits.clear();
+  }
+  return woke_signal;
+}
+
+void wake_deferred_queues() {
+  if (g_deferred_items.load(std::memory_order_acquire) == 0) return;
+  std::vector<Queue *> qs;
+  {
+    std::lock_guard<std::mutex> g(g_live_queues_lock);
+    qs = g_live_queues;
+  }
+  bool again = true;
+  while (again && g_deferred_items.load(std::memory_order_acquire) > 0) {
+    again = false;
+    for (Queue *q : qs) {
+      std::lock_guard<QueueMutex> ql(q->lock);
+      if (flush_queue_deferred_locked(q, false)) again = true;
+    }
+  }
+}
+
 uint32_t queue_create(d3dmtl_queue_create *a) {
   Device *d = dev(a->device);
   id<MTL4CommandQueue> q = [d->mtl newMTL4CommandQueue];
@@ -3042,6 +3167,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
     std::lock_guard<std::mutex> g(d->grave_lock);
     d->queues.push_back(Q);
   }
+  register_live_queue(Q, true);
   a->queue = (d3dmtl_handle)(uintptr_t)Q;
   return D3DMTL_OK;
 }
@@ -3049,6 +3175,11 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
 uint32_t queue_destroy(d3dmtl_handle_arg *a) {
   Queue *q = que(a->handle);
   if (!q) return D3DMTL_OK;
+  {
+    std::lock_guard<QueueMutex> ql(q->lock);
+    flush_queue_waits_now(q);
+  }
+  register_live_queue(q, false);
   // Wait for the queue to drain so allocators and upload memory are not freed under the GPU.
   [q->timeline waitUntilSignaledValue:q->submits timeoutMS:10000];
   for (auto &c : q->chunks) q->device->remove(c.buf);
@@ -3684,6 +3815,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     // every encoder boundary (0) Cyberpunk's replay took 33 ms a frame instead of 6.6 (24 vs 30.7 fps); E33 now
     // gains nothing from it (0: 30.2, 1000: 30.3, off: 30.6 fps). It once gave E33 13.30 vs 13.00 fps.
     const double chunk_us = live_value_impl("D3D12MTL_CHUNK_US", -1.0);
+    if (chunk_us >= 0 || sync_all()) flush_queue_deferred_locked(q, true);
     if (chunk_us >= 0) {
       r.chunk_us = chunk_us;
       r.chunk_t0 = CACurrentMediaTime();
@@ -3709,12 +3841,31 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   double tc = CACurrentMediaTime();
   [cb endCommandBuffer];
   q->device->commit_residency(); // after replay: upload chunks may have been created
-  id<MTL4CommandBuffer> cbs[] = {cb};
-  [q->mtl commit:cbs count:1 options:commit_options_impl(q, &sum)];
-  g_commit_us += (uint64_t)((CACurrentMediaTime() - tc) * 1e6);
+  MTL4CommitOptions *opts = commit_options_impl(q, &sum);
   q->submits++;
-  [q->mtl signalEvent:q->timeline value:q->submits];
   q->allocators.push_back({alloc, q->submits});
+  flush_queue_deferred_locked(q, false);
+  bool waits_ready = q->deferred.empty();
+  if (waits_ready) {
+    for (const auto &w : q->pending_waits)
+      if (!is_event_queued_or_signaled(w.ev, w.val)) { waits_ready = false; break; }
+  }
+  if (waits_ready || sync_all()) {
+    for (const auto &w : q->pending_waits) [q->mtl waitForEvent:w.ev value:w.val];
+    q->pending_waits.clear();
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [q->mtl commit:cbs count:1 options:opts];
+    [q->mtl signalEvent:q->timeline value:q->submits];
+    note_mtl_signal(q->timeline, q->submits);
+  } else {
+    static std::atomic<int> def_logged{0};
+    if (def_logged++ < 20)
+      BLOG("queue %p deferring submit %llu until un-queued fence wait is signalled", (void *)q, (unsigned long long)q->submits);
+    q->deferred.push_back({cb, opts, q->submits, std::move(q->pending_waits), nil, 0});
+    q->pending_waits.clear();
+    g_deferred_items.fetch_add(1, std::memory_order_release);
+  }
+  g_commit_us += (uint64_t)((CACurrentMediaTime() - tc) * 1e6);
   q->trim_chunks();
   reap_graves(q->device);
   if (nanite_check()) nanite_scan_done();
@@ -3783,47 +3934,64 @@ void dump_sync(uint64_t event) {
 
 uint32_t queue_signal(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
-  std::lock_guard<QueueMutex> g(q->lock);
-  note_sync(q, a->event, a->value, false);
-  if (profile_on()) wake_prof::note_signal(a->event, a->value, q);
-  trace::add("Q %.6f %p %llx %llu %llu", CACurrentMediaTime(), (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
-             (unsigned long long)q->commits_issued.load());
-  if (nanite_mgr()) {
-    struct Priv { id<MTLSharedEvent> ev; uint64_t n; std::atomic<int> inflight{0}; };
-    static std::map<Queue *, Priv> &privs = *new std::map<Queue *, Priv>;
-    static std::mutex &privs_lock = *new std::mutex;
-    Priv *pv;
-    {
-      std::lock_guard<std::mutex> g2(privs_lock);
-      pv = &privs[q];
+  bool signaled_now = false;
+  {
+    std::lock_guard<QueueMutex> g(q->lock);
+    note_sync(q, a->event, a->value, false);
+    if (profile_on()) wake_prof::note_signal(a->event, a->value, q);
+    trace::add("Q %.6f %p %llx %llu %llu", CACurrentMediaTime(), (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
+               (unsigned long long)q->commits_issued.load());
+    id<MTLSharedEvent> ev = borrow<id<MTLSharedEvent>>(a->event);
+    if (nanite_mgr()) {
+      struct Priv { id<MTLSharedEvent> ev; uint64_t n; std::atomic<int> inflight{0}; };
+      static std::map<Queue *, Priv> &privs = *new std::map<Queue *, Priv>;
+      static std::mutex &privs_lock = *new std::mutex;
+      Priv *pv;
+      {
+        std::lock_guard<std::mutex> g2(privs_lock);
+        pv = &privs[q];
+      }
+      if (pv->inflight.load() != 0 || nanite_pending(q)) {
+        flush_queue_deferred_locked(q, true);
+        static MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
+            initWithDispatchQueue:dispatch_queue_create("d3d12mtl.nanite",
+                                                        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))];
+        if (!pv->ev) pv->ev = [q->device->mtl newSharedEvent];
+        pv->inflight++;
+        const uint64_t n = ++pv->n, v = a->value;
+        id<MTLSharedEvent> game = ev;
+        [q->mtl signalEvent:pv->ev value:n];
+        [pv->ev notifyListener:listener atValue:n block:^(id<MTLSharedEvent>, uint64_t) {
+          nanite_scan_done();
+          if (game.signaledValue < v) game.signaledValue = v;
+          note_mtl_signal(game, v);
+          pv->inflight--;
+          wake_deferred_queues();
+        }];
+        if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
+        return D3DMTL_OK;
+      }
     }
-    // Deferred only after a request readback (about once a frame) and while such a deferred signal
-    // is still on its way, so that a later direct signal cannot overtake it.
-    if (pv->inflight.load() == 0 && !nanite_pending(q)) {
-      [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
-      if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
-      return D3DMTL_OK;
+    flush_queue_deferred_locked(q, false);
+    bool waits_ready = q->deferred.empty();
+    if (waits_ready) {
+      for (const auto &w : q->pending_waits)
+        if (!is_event_queued_or_signaled(w.ev, w.val)) { waits_ready = false; break; }
     }
-    // The Nanite fix: the game must not see this fence before its request readbacks are filtered.
-    // The queue signals a private event after all earlier work (its waits included); a listener
-    // filters the finished readbacks and then signals the game's fence from the CPU.
-    static MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
-        initWithDispatchQueue:dispatch_queue_create("d3d12mtl.nanite",
-                                                    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0))];
-    if (!pv->ev) pv->ev = [q->device->mtl newSharedEvent];
-    pv->inflight++;
-    const uint64_t n = ++pv->n, v = a->value;
-    id<MTLSharedEvent> game = borrow<id<MTLSharedEvent>>(a->event);
-    [q->mtl signalEvent:pv->ev value:n];
-    [pv->ev notifyListener:listener atValue:n block:^(id<MTLSharedEvent>, uint64_t) {
-      nanite_scan_done();
-      if (game.signaledValue < v) game.signaledValue = v;
-      pv->inflight--;
-    }];
-  } else {
-    [q->mtl signalEvent:borrow<id<MTLSharedEvent>>(a->event) value:a->value];
+    if (waits_ready) {
+      for (const auto &w : q->pending_waits) [q->mtl waitForEvent:w.ev value:w.val];
+      q->pending_waits.clear();
+      [q->mtl signalEvent:ev value:a->value];
+      note_mtl_signal(ev, a->value);
+      signaled_now = true;
+    } else {
+      q->deferred.push_back({nil, nil, 0, std::move(q->pending_waits), ev, a->value});
+      q->pending_waits.clear();
+      g_deferred_items.fetch_add(1, std::memory_order_release);
+    }
+    if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
   }
-  if (trace_sync_impl()) BLOG("queue %p signal event %llx = %llu", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value);
+  if (signaled_now) wake_deferred_queues();
   return D3DMTL_OK;
 }
 
@@ -3832,8 +4000,6 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
   std::lock_guard<QueueMutex> g(q->lock);
   note_sync(q, a->event, a->value, true);
   id<MTLSharedEvent> ev = borrow<id<MTLSharedEvent>>(a->event);
-  // A GPU wait for a value nothing has signalled yet: if the signal comes late (from the CPU after
-  // seconds of pipeline compiles), Metal fails the waiting command buffers with a timeout.
   if (ev.signaledValue < a->value) {
     static std::atomic<int> n{0};
     if (n++ < 50)
@@ -3842,10 +4008,11 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
            (unsigned long long)q->submits + 1);
   }
   (ev.signaledValue >= a->value ? g_waits_met : g_waits_pending)++;
-  [q->mtl waitForEvent:ev value:a->value];
+  q->pending_waits.push_back({ev, a->value});
   q->waited_since_commit = true;
+  q->ts_failed = true;
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
-                         (unsigned long long)borrow<id<MTLSharedEvent>>(a->event).signaledValue);
+                         (unsigned long long)ev.signaledValue);
   return D3DMTL_OK;
 }
 
@@ -4094,6 +4261,7 @@ uint32_t event_create(d3dmtl_event_create *a) {
   id<MTLSharedEvent> e = [dev(a->device)->mtl newSharedEvent];
   if (!e) return D3DMTL_E_FAIL;
   e.signaledValue = a->initial_value;
+  note_mtl_signal(e, a->initial_value, true);
   a->event = retain(e);
   return D3DMTL_OK;
 }
@@ -4104,8 +4272,11 @@ uint32_t event_value(d3dmtl_event_op *a) {
 }
 
 uint32_t event_signal_cpu(d3dmtl_event_op *a) {
-  borrow<id<MTLSharedEvent>>(a->event).signaledValue = a->value;
+  id<MTLSharedEvent> e = borrow<id<MTLSharedEvent>>(a->event);
+  e.signaledValue = a->value;
+  note_mtl_signal(e, a->value);
   if (trace_sync_impl()) BLOG("CPU signal event %llx = %llu", (unsigned long long)a->event, (unsigned long long)a->value);
+  wake_deferred_queues();
   return D3DMTL_OK;
 }
 
@@ -4210,11 +4381,10 @@ std::atomic<uint64_t> g_allocators_dropped{0};
 uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 32) * 1048576.0); }
 bool allocator_fit() { return live_value_impl("D3D12MTL_ALLOC_FIT", 1) != 0; }
 std::atomic<uint64_t> g_mem_lib_bytes{0}, g_mem_lib_evicted{0};
-bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out) {
+bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out, uint32_t color_enc) {
   if (live_value_impl("D3D12MTL_MFX_SR", 1.0) <= 0.0) return false;
-  DxmCnnState::Scratch *sc = nullptr;
   id<MTL4ArgumentTable> args = nil;
-  DxmCnnState *cnn = dxm_cnn_for(d, q, out.pixelFormat, out.width, out.height, &sc, &args);
+  DxmCnnState *cnn = dxm_cnn_for(d, q, out.pixelFormat, 0, 0, nullptr, &args);
   if (!cnn || !args) return false;
   const float nn = (float)live_value_impl("D3D12MTL_MFX_NN", 1.0);
   const bool v5 = nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
@@ -4234,13 +4404,17 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
     DxmCnnParams *pp = (DxmCnnParams *)buf.contents + slot;
     pp->strength = nn;
     pp->crisp = (float)live_value_impl("D3D12MTL_MFX_CRISP", 0.5);
-    pp->pad[0] = pp->pad[1] = 0;
+    pp->pad[0] = color_enc;
+    pp->pad[1] = 0;
     va = buf.gpuAddress + slot * sizeof(DxmCnnParams);
     slot = (slot + 1) % 64;
   }
   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
   [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-  [ce setComputePipelineState:v5 ? cnn->pso_v5 : cnn->pso_v4];
+  const bool spatial_enc = color_enc != 0u;
+  id<MTLComputePipelineState> pso = v5 ? (spatial_enc && cnn->pso_v5_spatial ? cnn->pso_v5_spatial : cnn->pso_v5)
+                                       : (spatial_enc && cnn->pso_v4_spatial ? cnn->pso_v4_spatial : cnn->pso_v4);
+  [ce setComputePipelineState:pso];
   [args setTexture:in.gpuResourceID atIndex:0];
   [args setTexture:out.gpuResourceID atIndex:1];
   if (v5) [args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
@@ -4254,9 +4428,8 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out) {
   const double amount = live_value_impl("D3D12MTL_AA", 0.0);
   if (amount <= 0.0) return false;
-  DxmCnnState::Scratch *sc = nullptr;
   id<MTL4ArgumentTable> args = nil;
-  DxmCnnState *cnn = dxm_cnn_for(d, q, in.pixelFormat, in.width, in.height, &sc, &args);
+  DxmCnnState *cnn = dxm_cnn_for(d, q, in.pixelFormat, 0, 0, nullptr, &args);
   if (!cnn || !args || !cnn->pso_aa) return false;
   static std::mutex &lock = *new std::mutex;
   static id<MTLBuffer> buf;
@@ -4391,7 +4564,11 @@ void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {
   *zf = g_zero_flushes.exchange(0); *zw = g_zero_wait_us.exchange(0); *su = g_submit_us.exchange(0); *sn = g_submits.exchange(0);
 }
 
-MTL4CommitOptions *commit_options(Queue *q) { return commit_options_impl(q, nullptr, true); }
+void flush_queue_waits_now(Queue *q) { flush_queue_deferred_locked(q, true); }
+MTL4CommitOptions *commit_options(Queue *q) {
+  flush_queue_deferred_locked(q, true);
+  return commit_options_impl(q, nullptr, true);
+}
 bool trace_sync() { return trace_sync_impl(); }
 // D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.
 uint32_t sampler_create(d3dmtl_sampler_create *a) {

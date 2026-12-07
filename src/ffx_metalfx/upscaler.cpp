@@ -65,6 +65,14 @@ struct DispatchUpscale {
   float cameraNear, cameraFar, cameraFovAngleVertical, viewSpaceToMetersFactor;
   uint32_t flags;
 };
+struct DispatchReactiveMask {
+  ffxApiHeader header;
+  void *commandList;
+  Resource colorOpaqueOnly, colorPreUpscale, outReactive;
+  Dims renderSize;
+  float scale, cutoffThreshold, binaryValue;
+  uint32_t flags;
+};
 struct QueryRatio { ffxApiHeader header; uint32_t qualityMode; float *pOutUpscaleRatio; };
 struct QueryRenderRes { ffxApiHeader header; uint32_t displayWidth, displayHeight, qualityMode; uint32_t *pOutRenderWidth, *pOutRenderHeight; };
 struct QueryPhaseCount { ffxApiHeader header; uint32_t renderWidth, displayWidth; int32_t *pOutPhaseCount; };
@@ -702,7 +710,25 @@ __declspec(dllexport) uint32_t ffxDispatch(void **context, const ffxApiHeader *d
   if (c->kind == Kind::AmdProxy) return g_amd.ok() ? g_amd.dispatch(&c->amd_ctx, desc) : RET_ERROR;
   switch (desc->type) {
   case kDispatchUpscale: return dispatch_upscale(c, reinterpret_cast<const DispatchUpscale *>(desc));
-  case kDispatchReactiveMask: return RET_OK; // MetalFX makes no use of it
+  case kDispatchReactiveMask: {
+    auto *rm = reinterpret_cast<const DispatchReactiveMask *>(desc);
+    auto *list = static_cast<ID3D12GraphicsCommandList *>(rm->commandList);
+    if (!list || !rm->colorOpaqueOnly.resource || !rm->colorPreUpscale.resource || !rm->outReactive.resource) return RET_OK;
+    d3dmtl_metalfx_reactive_params rp = {};
+    rp.version = D3DMTL_METALFX_VERSION;
+    rp.flags = rm->flags;
+    rp.opaque = static_cast<ID3D12Resource *>(rm->colorOpaqueOnly.resource);
+    rp.pre_upscale = static_cast<ID3D12Resource *>(rm->colorPreUpscale.resource);
+    rp.out_reactive = static_cast<ID3D12Resource *>(rm->outReactive.resource);
+    rp.render_w = rm->renderSize.width;
+    rp.render_h = rm->renderSize.height;
+    rp.scale = rm->scale;
+    rp.cutoff = rm->cutoffThreshold;
+    rp.binary_value = rm->binaryValue;
+    static const GUID kReactiveGuid = D3DMTL_METALFX_REACTIVE_GUID_INIT;
+    list->SetPrivateData(kReactiveGuid, sizeof(rp), &rp);
+    return RET_OK;
+  }
   case kDispatchFgPrepare: case kDispatchFgPrepareV2: return dispatch_fg_prepare(c, reinterpret_cast<const PrepareFg *>(desc));
   case kDispatchFg: { // generation happens at present, in d3d12mtl's swap chain; run the list it came in
     auto *d = reinterpret_cast<const DispatchFg *>(desc);

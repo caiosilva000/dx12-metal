@@ -602,10 +602,16 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # pad (it reads XInput and DirectInput); -dxm-pad-raw forces raw.
         [ -n "${exe_dir:-}" ] || exe_dir=$(dirname "${1:-.}")
         if [ -z "${D3D12METAL_PAD_XINPUT:-}" ]; then
-            D3D12METAL_PAD_XINPUT=1
-            # The game's executables: the one found above, those in the folder Steam starts, and the three largest
-            # (> 20 MB) up to three folders down (Cyberpunk: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe).
-            if "$PY" -I -c '
+            ds_target=${game_exe:-${1:-}}
+            ds_sig=$(stat -f '%m:%z' "$ds_target" 2>/dev/null || echo "")
+            ds_cache="$data/.dualsense_probe"
+            if [ -n "$ds_sig" ] && [ -f "$ds_cache" ] && [ "$(sed -n '1p' "$ds_cache")" = "$ds_sig" ]; then
+                D3D12METAL_PAD_XINPUT=$(sed -n '2p' "$ds_cache")
+            else
+                D3D12METAL_PAD_XINPUT=1
+                # The game's executables: the one found above, those in the folder Steam starts, and the three largest
+                # (> 20 MB) up to three folders down (Cyberpunk: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe).
+                if "$PY" -I -c '
 import os, sys
 top = sys.argv[1]
 files = [f for f in sys.argv[2:] if f]
@@ -634,6 +640,8 @@ for p in files:
     if any(x in d for x in pats):
         sys.exit(0)
 sys.exit(1)' "$exe_dir" "${game_exe:-}" 2>>"$R/logs/steam-tool.log"; then D3D12METAL_PAD_XINPUT=0; fi
+                [ -n "$ds_sig" ] && printf '%s\n%s\n' "$ds_sig" "$D3D12METAL_PAD_XINPUT" > "$ds_cache"
+            fi
             echo "pads: $([ "$D3D12METAL_PAD_XINPUT" = 1 ] && echo 'XInput (game names no DualSense)' || echo 'raw HID (game knows the DualSense)') in $exe_dir" >> "$R/logs/steam-tool.log" 2>/dev/null
         fi
         if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ]; then export PROTON_DISABLE_HIDRAW=1

@@ -117,10 +117,27 @@ public:
       return S_OK;
     }
     if (log_enabled()) {
+      static const bool trace_all = getenv("D3D12MTL_TRACE_QI") && atoi(getenv("D3D12MTL_TRACE_QI")) != 0;
       const GUID &g = riid;
-      D3D12MTL_LOG("QueryInterface: no {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} on %s", (unsigned long)g.Data1,
-                   g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6],
-                   g.Data4[7], typeid(*this).name());
+      bool should_log = trace_all;
+      if (!should_log) {
+        // Deduplicate per (IID, class): Streamline probes IID_Unwrap / ID3D12GraphicsCommandList7..10 thousands of times/s.
+        static std::atomic<uint64_t> seen[64] = {};
+        const uint64_t key = ((((uint64_t)g.Data1 << 32) | ((uint64_t)g.Data2 << 16) | g.Data3) ^
+                              ((uint64_t)(uintptr_t)typeid(*this).name() * 11400714819323198485ull)) | 1ull;
+        for (auto &slot : seen) {
+          uint64_t cur = slot.load(std::memory_order_relaxed);
+          if (cur == key) break;
+          if (cur == 0 && slot.compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
+            should_log = true;
+            break;
+          }
+        }
+      }
+      if (should_log)
+        D3D12MTL_LOG("QueryInterface: no {%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} on %s", (unsigned long)g.Data1,
+                     g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6],
+                     g.Data4[7], typeid(*this).name());
     }
     return E_NOINTERFACE;
   }

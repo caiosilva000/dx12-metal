@@ -1,10 +1,10 @@
 # Plan after 2026-12-07
 
 ## 0. Close what is open (days, do first)
-1. Expedition 33 on the DLSS path: frame generation artefacts. Same method as Cyberpunk: dump real + generated frames (`tools/fgcheck/gen_position.py`, PSNR), check depth/motion scale and sign, jitter, HUD-less. Fall back: `-dxm-no-dlss` for E33.
-2. Cyberpunk: re-check x3 after the 2026-12-07 fixes; the menu starting on 3X (see CLAUDE.md "DLSS frame generation in Cyberpunk").
-3. Smoothness on the 120 Hz screen (72 fps shown = 1.67 refreshes): try a pacing mode that snaps shown frames to the refresh grid.
-4. Lies of P, Elden Ring: nothing ships `nvngx_dlss.dll`, they keep FSR / `-dxm-fg`. Confirm no regression.
+1. Expedition 33 on the DLSS path: **fixed (2026-12-07)** (`nvngx.cpp`: pixel-space `DLSSG.MvecScale = (1, 1)` kept instead of `(-501.5, +324.0)`, `MultiFrameIndex = 2` accepts `OutputReal == nullptr` in 3x MFG, `g_fg_real_seq` ping-pongs copy buffers per real frame; awaits user in-game confirmation).
+2. Cyberpunk: re-check x3 in play after the 2026-12-07 `MultiFrameIndex = 2` + copy-set ping-pong + deferred startup fence-wait fixes; the menu starting on 3X remains cosmetic (see CLAUDE.md).
+3. Smoothness on the 120 Hz screen: **fixed self-throttle trap & uneven gen0/real pacing (2026-12-07)** (`framegen.mm` subtracts `fg_prev_backlog` from `fg_period`, paces `gen0` equally with `real`, and subtracts a 2.8 ms vblank margin so 60/120 fps land cleanly without 51.4/80.0 fps hysteresis locks).
+4. Lies of P, Elden Ring: nothing ships `nvngx_dlss.dll`, they keep FSR / `-dxm-fg` (now with linear sRGB/PQ decoding in Spatial `DXM-SR` and real `kDispatchReactiveMask`). Confirm no regression.
 
 ## 1. Where the next big effort goes: D3D10/11 games (today: DXMT, stock, no upscaling or frame generation of ours)
 Options, with a recommendation:

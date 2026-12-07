@@ -97,7 +97,7 @@ install: $(DLL) $(DXGI) $(SO) $(FFX_MFX) $(XESS_MFX) $(AGS_MTL) $(NGX_MFX) $(NVA
 	  mkdir -p $$lib/nvapi && cp $(NVAPI) $$lib/nvapi/ && echo "installed nvapi64.dll (Streamline on the NVIDIA-reported GPU)"; \
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
-test: install $(TESTS)
+test: install $(TESTS) $(B)/tests/m4_ngx.exe
 	@for t in $(TESTS); do \
 	  echo "== $$t (x86-64)"; \
 	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_PRESENT_PROBE=1 \

@@ -36,7 +36,8 @@ struct SwapChain {
   Queue *probe_queue = nullptr;
   // frame generation (framegen.mm, ANR)
   bool fg_paused = false; // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
-  double fg_last = 0, fg_period = 0;   // real-frame period (smoothed), for pacing the real frame
+  double fg_last = 0, fg_period = 0;   // unthrottled real-frame period (smoothed), for pacing shown frames
+  double fg_prev_backlog = 0;          // presenter wait of the previous frame, subtracted so pacing never self-locks
   uint64_t fg_generated = 0;
   double fg_wait_drawable = 0; // CPU seconds in nextDrawable (profile)
   double fg_wait_backlog = 0;  // game thread seconds waiting for the ANR presenter (profile)
