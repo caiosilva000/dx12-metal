@@ -149,16 +149,22 @@ struct AnrConvert {
   float cleanNits;
 };
 inline bool scaled(constant AnrConvert &p) { return p.anrWidth != p.width || p.anrHeight != p.height; }
+inline float3 sanitize_hdr3(float3 c, float cap = 64000.f) {
+  return select(float3(0.f), min(c, float3(cap)), c >= float3(0.f));
+}
+inline float4 sanitize_hdr4(float4 c, float cap = 64000.f) {
+  return float4(sanitize_hdr3(c.rgb, cap), select(0.f, min(c.a, cap), c.a >= 0.f));
+}
 // Bilinear fetch from a read-only texture at a pixel-centre position `pos` (in that texture's pixels).
 inline float4 bilinear(texture2d<float, access::read> t, float2 pos) {
   float2 q = pos - .5f;
   float2 f = fract(q);
   int2 i = int2(floor(q));
   int2 hi = int2(t.get_width() - 1, t.get_height() - 1);
-  float4 a = t.read(uint2(clamp(i, int2(0), hi)));
-  float4 b = t.read(uint2(clamp(i + int2(1, 0), int2(0), hi)));
-  float4 c = t.read(uint2(clamp(i + int2(0, 1), int2(0), hi)));
-  float4 d = t.read(uint2(clamp(i + int2(1, 1), int2(0), hi)));
+  float4 a = sanitize_hdr4(t.read(uint2(clamp(i, int2(0), hi))));
+  float4 b = sanitize_hdr4(t.read(uint2(clamp(i + int2(1, 0), int2(0), hi))));
+  float4 c = sanitize_hdr4(t.read(uint2(clamp(i + int2(0, 1), int2(0), hi))));
+  float4 d = sanitize_hdr4(t.read(uint2(clamp(i + int2(1, 1), int2(0), hi))));
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 inline float3 pq_encode(float3 linear, float nits) {
@@ -232,14 +238,14 @@ kernel void anr_import(texture2d<float, access::read> color       [[texture(0)]]
   const uint enc = p.encoding & 3u;
   const bool nativePass = (p.encoding & 8u) != 0u;
   float3 rgb = scaled(p) ? bilinear(color, (float2(gid) + .5f) * float2(p.width, p.height) / float2(p.anrWidth, p.anrHeight)).rgb
-                         : color.read(gid).rgb;
+                         : sanitize_hdr3(color.read(gid).rgb);
   if ((p.encoding & 16u) != 0u && enc == 1u) rgb = srgb_encode(rgb);
   if ((p.encoding & 128u) != 0u) rgb = pq_encode(rgb, p.cleanNits);
   if (!nativePass) {
     if (enc == 1u) rgb = srgb_decode(rgb);
     if (enc != 2u) rgb = pq_encode(rgb, p.whiteNits);
   }
-  rgb = select(rgb, float3(0), !isfinite(rgb));
+  rgb = sanitize_hdr3(rgb, (enc == 0u && nativePass) ? 64000.f : 1.f);
   pq.write(float4(rgb, 1.f), gid);
   uint2 low = depth_motion_coord(gid, p);
   float z = depth.read(low).x;

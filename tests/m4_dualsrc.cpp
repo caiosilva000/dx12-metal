@@ -1,9 +1,17 @@
-// M4 dual-source blend factors with a pixel shader that writes no second output (Cyberpunk 2077's
-// mirror glass, dst * SRC1_COLOR): D3D12 hardware keeps the destination, so missing source 1 reads
-// as 1. Target 0.5 grey, shader (0.25, 0.25, 0.25, 0.5): rgb 0.25 + 0.5 * 1 = 0.75, alpha
-// 0.5 + 0.5 * (1 - 0.5) = 0.75. The old Source0 fallback gave 0.25 + 0.5 * 0.25 = 0.375.
+// M4 dual-source blending:
+// 1. Pixel shader writing only SV_Target0 (Cyberpunk 2077's mirror glass, dst * SRC1_COLOR):
+//    D3D12 hardware keeps the destination, so missing source 1 reads as 1. Target 0.5 grey,
+//    shader (0.25, 0.25, 0.25, 0.5): rgb 0.25 + 0.5 * 1 = 0.75, alpha 0.5 + 0.5 * (1 - 0.5) = 0.75.
+// 2. Pixel shader writing SV_Target0 (0.25, 0.80, 0.75, 0.20) and SV_Target1 (0.00, 0.50, 1.00, 0.40)
+//    (Cyberpunk 2077's wetness/decal masks) with SRC1_COLOR / INV_SRC1_COLOR and ONE / INV_SRC1_ALPHA,
+//    plus NumRenderTargets = 2 with RTVFormats[1] = DXGI_FORMAT_UNKNOWN:
+//    R = 0.25*0.0 + 0.5*1.0 = 0.50 (128)
+//    G = 0.80*0.5 + 0.5*0.5 = 0.65 (166)
+//    B = 0.75*1.0 + 0.5*0.0 = 0.75 (191)
+//    A = 0.20*1.0 + 0.5*0.6 = 0.50 (128)
 #include "test_common.hpp"
 #include "dualsrc_ps.h"
+#include "dualsrc_ps1.h"
 #include "dualsrc_vs.h"
 
 int main() {
@@ -37,7 +45,20 @@ int main() {
   ID3D12PipelineState *pso = nullptr;
   HRESULT hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso);
   CHECK(SUCCEEDED(hr) && pso, "pipeline with dual-source factors and one output is created (hr %08x)", (unsigned)hr);
-  if (!pso) return finish("m4_dualsrc");
+
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd2 = pd;
+  pd2.PS = {dualsrc_ps1, dualsrc_ps1_len};
+  pd2.NumRenderTargets = 2; // trailing DXGI_FORMAT_UNKNOWN slot must still qualify as single-target dual-source
+  pd2.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
+  auto &bt2 = pd2.BlendState.RenderTarget[0];
+  bt2.SrcBlend = D3D12_BLEND_SRC1_COLOR;
+  bt2.DestBlend = D3D12_BLEND_INV_SRC1_COLOR;
+  bt2.SrcBlendAlpha = D3D12_BLEND_ONE;
+  bt2.DestBlendAlpha = D3D12_BLEND_INV_SRC1_ALPHA;
+  ID3D12PipelineState *pso2 = nullptr;
+  hr = g.dev->CreateGraphicsPipelineState(&pd2, __uuidof(ID3D12PipelineState), (void **)&pso2);
+  CHECK(SUCCEEDED(hr) && pso2, "true dual-source pipeline (SV_Target0 + SV_Target1) is created (hr %08x)", (unsigned)hr);
+  if (!pso || !pso2) return finish("m4_dualsrc");
 
   const float verts[6] = {-1, 1, 3, 1, -1, -3};
   ID3D12Resource *vb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(verts), D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -63,40 +84,50 @@ int main() {
   g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  g.begin();
-  const float black[4] = {0.5f, 0.5f, 0.5f, 0.5f};
-  g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-  g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
-  D3D12_VIEWPORT vpt = {0, 0, (float)W, (float)H, 0, 1};
-  D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
-  g.list->RSSetViewports(1, &vpt);
-  g.list->RSSetScissorRects(1, &sc);
-  g.list->SetPipelineState(pso);
-  g.list->SetGraphicsRootSignature(root);
-  g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  g.list->IASetVertexBuffers(0, 1, &vbv);
-  g.list->DrawInstanced(3, 1, 0, 0);
-  D3D12_RESOURCE_BARRIER b = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-  g.list->ResourceBarrier(1, &b);
-  D3D12_TEXTURE_COPY_LOCATION dst = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
-  dst.PlacedFootprint = fp;
-  D3D12_TEXTURE_COPY_LOCATION src = {rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-  g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-  g.submit_and_wait();
-  const uint8_t *m = nullptr;
-  HR(rb->Map(0, nullptr, (void **)&m));
-  uint32_t bad = 0;
-  uint8_t first[4] = {};
-  memcpy(first, m + fp.Offset, 4);
-  for (UINT y = 0; y < H; y++)
-    for (UINT x = 0; x < W; x++) {
-      const uint8_t *p = m + fp.Offset + y * fp.Footprint.RowPitch + x * 4;
-      bad += !(p[0] >= 190 && p[0] <= 192 && p[1] >= 190 && p[1] <= 192 && p[2] >= 190 && p[2] <= 192 && p[3] >= 190 && p[3] <= 192);
-    }
-  rb->Unmap(0, nullptr);
-  CHECK(bad == 0, "missing source 1 keeps the destination: 0.75 everywhere (%u of %u pixels wrong, first %u %u %u %u)", bad, W * H,
-        first[0], first[1], first[2], first[3]);
-  rb->Release(); rtvs->Release(); rt->Release(); vb->Release(); pso->Release(); root->Release();
+  auto run_case = [&](ID3D12PipelineState *p, uint8_t er, uint8_t eg, uint8_t eb, uint8_t ea, const char *label) {
+    g.begin();
+    const float grey[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+    g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    g.list->ClearRenderTargetView(rtv, grey, 0, nullptr);
+    D3D12_VIEWPORT vpt = {0, 0, (float)W, (float)H, 0, 1};
+    D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
+    g.list->RSSetViewports(1, &vpt);
+    g.list->RSSetScissorRects(1, &sc);
+    g.list->SetPipelineState(p);
+    g.list->SetGraphicsRootSignature(root);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->IASetVertexBuffers(0, 1, &vbv);
+    g.list->DrawInstanced(3, 1, 0, 0);
+    D3D12_RESOURCE_BARRIER b = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION src = {rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER b2 = transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    g.list->ResourceBarrier(1, &b2);
+    g.submit_and_wait();
+    const uint8_t *m = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&m));
+    uint32_t bad = 0;
+    uint8_t first[4] = {};
+    memcpy(first, m + fp.Offset, 4);
+    auto near_u8 = [](uint8_t v, uint8_t e) { return (int)v >= (int)e - 1 && (int)v <= (int)e + 1; };
+    for (UINT y = 0; y < H; y++)
+      for (UINT x = 0; x < W; x++) {
+        const uint8_t *px = m + fp.Offset + y * fp.Footprint.RowPitch + x * 4;
+        bad += !(near_u8(px[0], er) && near_u8(px[1], eg) && near_u8(px[2], eb) && near_u8(px[3], ea));
+      }
+    rb->Unmap(0, nullptr);
+    CHECK(bad == 0, "%s (%u of %u pixels wrong, first %u %u %u %u, expected %u %u %u %u)", label, bad, W * H,
+          first[0], first[1], first[2], first[3], er, eg, eb, ea);
+    return 0;
+  };
+
+  run_case(pso, 191, 191, 191, 191, "missing source 1 keeps the destination: 0.75 everywhere");
+  run_case(pso2, 128, 166, 191, 128, "true dual-source blending uses SV_Target1 per channel and alpha");
+
+  rb->Release(); rtvs->Release(); rt->Release(); vb->Release(); pso2->Release(); pso->Release(); root->Release();
   g.release();
   return finish("m4_dualsrc");
 }

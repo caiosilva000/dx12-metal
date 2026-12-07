@@ -104,6 +104,7 @@ struct Msc {
   MSC_FN(IRShaderReflectionCopyFragmentInfo)
   MSC_FN(IRShaderReflectionReleaseFragmentInfo)
   MSC_FN(IRCompilerSetFramebufferFetchResourceSpace) // optional (logic-op emulation)
+  MSC_FN(IRCompilerSetDualSourceBlendingConfiguration) // optional (dual-source color(0), index(1))
 #undef MSC_FN
   bool ok = false;
   std::string error;
@@ -149,6 +150,8 @@ Msc &msc() {
 #undef MSC_LOAD
     m.IRCompilerSetFramebufferFetchResourceSpace =
         reinterpret_cast<decltype(m.IRCompilerSetFramebufferFetchResourceSpace)>(dlsym(lib, "IRCompilerSetFramebufferFetchResourceSpace"));
+    m.IRCompilerSetDualSourceBlendingConfiguration =
+        reinterpret_cast<decltype(m.IRCompilerSetDualSourceBlendingConfiguration)>(dlsym(lib, "IRCompilerSetDualSourceBlendingConfiguration"));
     if (!all) {
       m.error = "Metal Shader Converter at " + std::string(path) + " lacks symbols:" + m.error;
       BERR("%s", m.error.c_str());
@@ -649,7 +652,8 @@ void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) { // under m
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
-             const uint32_t *logic_ops = nullptr, bool writes_no_attachment = false) {
+             const uint32_t *logic_ops = nullptr, bool writes_no_attachment = false,
+             bool dual_source = false) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
@@ -677,6 +681,9 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   if (!lop_tag.empty()) head += "lop 1 " + lop_tag + "|";
   const bool ret_disc = writes_no_attachment && want == IRShaderStageFragment && ps_return_fix();
   if (ret_disc) head += "retdisc 1|";
+  const bool use_dsb = dual_source && want == IRShaderStageFragment && m.IRCompilerSetDualSourceBlendingConfiguration != nullptr &&
+                       (!getenv("D3D12MTL_DUAL_SOURCE") || getenv("D3D12MTL_DUAL_SOURCE")[0] != '0');
+  if (use_dsb) head += "dsb 1|";
   const std::string key = cache_key(head, dxil, size);
   const std::string mem_key = std::to_string((uintptr_t)(__bridge void *)d->mtl) + ":" + key;
   {
@@ -798,8 +805,14 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
   if (!in) { error = "not a DXIL container"; return false; }
+  if (use_dsb) m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceEnabled);
   IRError *err = nullptr;
   IRObject *out = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &err);
+  if (!out && use_dsb) {
+    if (err) { m.IRErrorDestroy(err); err = nullptr; }
+    m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceDisabled);
+    out = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &err);
+  }
   m.IRObjectDestroy(in);
   if (!out) {
     // Name the container's parts (DXIL has "DXIL"; SM 5.x DXBC from FXC has "SHEX"/"SHDR", which
@@ -1292,6 +1305,15 @@ template <class Desc> static void dual_source_single_target(Desc *pd) {
   fallback_source1_all(pd, targets > 1 ? 0 : 1);
 }
 
+static bool uses_single_target_dual_source(const d3dmtl_graphics_pso_create *a) {
+  auto is_src1 = [](uint32_t f) { return f >= 16 && f <= 19; };
+  int targets = 0;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) targets += a->rt_format[i] != 0;
+  if (targets != 1 || a->num_rts == 0 || !a->rt_format[0] || !a->blend[0].enable) return false;
+  const d3dmtl_blend_rt &b = a->blend[0];
+  return is_src1(b.src) || is_src1(b.dst) || is_src1(b.src_alpha) || is_src1(b.dst_alpha);
+}
+
 // Sample counts the GPU lacks (8 on Apple7) become the largest it has, for render targets and
 // pipelines alike, so that they still match.
 NSUInteger metal_sample_count(id<MTLDevice> dev, uint32_t n) {
@@ -1350,7 +1372,8 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
     return placeholder_pso(&a->pso, "amplification shader: " + error, "graphics (mesh)");
   if (!convert(d, rs, (const void *)(uintptr_t)a->ms, a->ms_size, IRShaderStageMesh, &msLib, &msName, error, ms_threads, &ms_info))
     return placeholder_pso(&a->pso, "mesh shader: " + error, "graphics (mesh)");
-  if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error))
+  if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error,
+                        nullptr, nullptr, nullptr, false, uses_single_target_dual_source(a)))
     return placeholder_pso(&a->pso, "pixel shader: " + error, "graphics (mesh)");
   auto info = [](const std::vector<std::pair<std::string, uint32_t>> &v, const char *k) -> uint32_t {
     for (auto &[n, x] : v) if (n == k) return x;
@@ -1376,7 +1399,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
     ca.writeMask = write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (b.enable) {
+    if (b.enable && a->rt_format[i]) {
       ca.blendingState = MTL4BlendStateEnabled;
       ca.sourceRGBBlendFactor = blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -1440,8 +1463,9 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
   const bool writes_none = !writes_rt && !(ds.depth_enable && ds.depth_write) && !(ds.stencil_enable && ds.stencil_write_mask);
+  const bool dual_src = uses_single_target_dual_source(a);
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
-                        nullptr, any_lop ? logic_ops : nullptr, writes_none)) {
+                        nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -1499,7 +1523,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
       ca.writeMask = write_mask(a->rt_write_mask[i]);
       const d3dmtl_blend_rt &b = a->blend[i];
-      if (b.enable) {
+      if (b.enable && a->rt_format[i]) {
         ca.blendingState = MTL4BlendStateEnabled;
         ca.sourceRGBBlendFactor = blend_factor(b.src);
         ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -1560,7 +1584,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
     ca.writeMask = write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (b.enable) {
+    if (b.enable && a->rt_format[i]) {
       ca.blendingState = MTL4BlendStateEnabled;
       ca.sourceRGBBlendFactor = blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);

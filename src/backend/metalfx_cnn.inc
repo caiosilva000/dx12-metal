@@ -43,7 +43,14 @@ static inline half4 lrelu4(half4 z) {
   return select(z * 0.125h, z, z >= 0.0h);
 }
 
+// RG11B10Float max finite is 65024 (R/G) and 64512 (10-bit B); bright SSR/specular peaks above that arrive as +Inf.
+// Map NaN/-Inf/<0 -> 0 while clamping +Inf -> 64000 so highlights stay bright instead of 0*Inf = NaN -> black rings.
+static inline float3 sanitize_hdr3(float3 c) {
+  return select(float3(0.0f), min(c, float3(64000.0f)), c >= float3(0.0f));
+}
+
 static inline float3 decode_color_f(float3 rgb, uint enc) {
+  rgb = sanitize_hdr3(rgb);
   if (enc == 1u) {
     rgb = clamp(rgb, 0.0f, 1.0f);
     return select(pow((rgb + 0.055f) * (1.0f / 1.055f), float3(2.4f)), rgb * (1.0f / 12.92f), rgb <= 0.04045f);
@@ -53,24 +60,25 @@ static inline float3 decode_color_f(float3 rgb, uint enc) {
     return pow(max(p - 3424.0f / 4096.0f, 0.0f) / max(2413.0f / 128.0f - (2392.0f / 128.0f) * p, 1e-7f),
                float3(16384.0f / 2610.0f)) * (10000.0f / 203.0f);
   }
-  return max(rgb, 0.0f);
+  return rgb;
 }
 
 static inline float3 encode_color_f(float3 rgb, uint enc) {
+  rgb = sanitize_hdr3(rgb);
   if (enc == 1u) {
     rgb = clamp(rgb, 0.0f, 1.0f);
     return select(1.055f * pow(rgb, float3(1.0f / 2.4f)) - 0.055f, 12.92f * rgb, rgb <= 0.0031308f);
   }
   if (enc == 2u) {
-    float3 y = clamp(max(rgb, 0.0f) * (203.0f / 10000.0f), 0.0f, 1.0f);
+    float3 y = clamp(rgb * (203.0f / 10000.0f), 0.0f, 1.0f);
     float3 p = pow(y, float3(2610.0f / 16384.0f));
     return pow((3424.0f / 4096.0f + (2413.0f / 128.0f) * p) / (1.0f + (2392.0f / 128.0f) * p), float3(2523.0f / 32.0f));
   }
-  return clamp(rgb, 0.0f, 65000.0f);
+  return rgb;
 }
 
 static inline float rgb_to_mulaw_lin(float3 rgb) {
-  rgb = max(rgb, 0.0f);
+  rgb = sanitize_hdr3(rgb);
   float yl = 0.25f * rgb.r + 0.5f * rgb.g + 0.25f * rgb.b;
   return fast::log2(150.0f * yl + 1.0f) * kLogScale;
 }
@@ -144,8 +152,9 @@ static inline half4 apply_clean_landing_t(texture2d<half, access::sample> src,
   float hf_dev = abs((float)yc - yt);
   float shadow_hi = hi_scale ? 0.52f : 0.46f;
   float shadow_zone = 1.0f - smoothstep(0.24f, shadow_hi, yt);
+  float outlier_zone = 1.0f - smoothstep(0.55f, 0.75f, yt); // never treat bright HDR specular peaks as shadow stipple
   float incoh = (1.0f - smoothstep(0.16f, 0.44f, coh)) * (is_line ? 0.0f : 1.0f);
-  float is_outlier = ((yc > mx_nb || yc < mn_nb) && !is_line) ? 1.0f : 0.0f;
+  float is_outlier = (((yc > mx_nb || yc < mn_nb) && !is_line) ? 1.0f : 0.0f) * outlier_zone;
   float stipple = clamp(shadow_zone * incoh * smoothstep(0.008f, hi_scale ? 0.042f : 0.050f, hf_dev) + 0.65f * is_outlier * incoh, 0.0f, 1.0f);
 
   float sil_damp = smoothstep(0.14f, 0.30f, rng) * smoothstep(0.60f, 0.86f, coh);
@@ -155,21 +164,26 @@ static inline half4 apply_clean_landing_t(texture2d<half, access::sample> src,
   float dy_v4 = P.crisp * foliage_crisp * ((float)yc - yt);
 
   half4 rgba = src.read(gid2);
-  float3 rgb_base = SpatialEnc ? decode_color_f(float3(rgba.rgb), enc) : max(float3(rgba.rgb), 0.0f);
-  float yc_clean = is_outlier > 0.5f ? mix((float)yc, clamp((float)yc, (float)mn_nb, (float)mx_nb), 0.75f * incoh) : (float)yc;
+  float3 rgb_base = SpatialEnc ? decode_color_f(float3(rgba.rgb), enc) : sanitize_hdr3(float3(rgba.rgb));
+  float yc_clean = is_outlier > 0.5f ? mix((float)yc, clamp((float)yc, (float)mn_nb, (float)mx_nb), 0.75f * incoh * is_outlier) : (float)yc;
   float v_base = mix(yc_clean, yt, 0.78f * stipple);
 
   if (stipple > 0.08f && g2 <= 1e-3f) {
-    constexpr sampler tent_s(coord::pixel, address::clamp_to_edge, filter::linear);
-    float2 p0 = float2(gid2) + 0.5f;
-    float3 c0 = float3(src.sample(tent_s, p0 + float2( 0.5f,  0.5f)).rgb);
-    float3 c1 = float3(src.sample(tent_s, p0 + float2(-0.5f,  0.5f)).rgb);
-    float3 c2 = float3(src.sample(tent_s, p0 + float2( 0.5f, -0.5f)).rgb);
-    float3 c3 = float3(src.sample(tent_s, p0 + float2(-0.5f, -0.5f)).rgb);
-    float3 c_box = SpatialEnc
-        ? 0.25f * (decode_color_f(c0, enc) + decode_color_f(c1, enc) + decode_color_f(c2, enc) + decode_color_f(c3, enc))
-        : 0.25f * (max(c0, 0.0f) + max(c1, 0.0f) + max(c2, 0.0f) + max(c3, 0.0f));
-    rgb_base = mix(rgb_base, c_box, 0.65f * stipple);
+    // Integer 3x3 tent average in linear RGB instead of hardware filter::linear (hardware bilinear on an +Inf
+    // RG11B10Float neighbour produces 0*Inf = NaN inside the texture unit before shader clamping).
+    const int w = (int)src.get_width(), h = (int)src.get_height();
+    float3 c_acc = float3(0.0f);
+    for (int dy = -1; dy <= 1; dy++) {
+      int sy = clamp((int)gid2.y + dy, 0, h - 1);
+      float wy = (dy == 0) ? 0.5f : 0.25f;
+      for (int dx = -1; dx <= 1; dx++) {
+        int sx = clamp((int)gid2.x + dx, 0, w - 1);
+        float wxy = wy * ((dx == 0) ? 0.5f : 0.25f);
+        float3 sc = float3(src.read(uint2(sx, sy)).rgb);
+        c_acc += wxy * (SpatialEnc ? decode_color_f(sc, enc) : sanitize_hdr3(sc));
+      }
+    }
+    rgb_base = mix(rgb_base, c_acc, 0.65f * stipple);
   }
 
   // Single-pass fused v4 + v5 halo clamp & exp2 reconstruction (eliminates duplicate log2/3x3/exp2).
@@ -181,7 +195,7 @@ static inline half4 apply_clean_landing_t(texture2d<half, access::sample> src,
 
   float yl_old = 0.25f * rgb_base.r + 0.5f * rgb_base.g + 0.25f * rgb_base.b;
   float ratio = (yl_old > 1e-5f) ? (yl_new / yl_old) : 1.0f;
-  float3 rgb_out = SpatialEnc ? encode_color_f(rgb_base * ratio, enc) : clamp(rgb_base * ratio, 0.0f, 65000.0f);
+  float3 rgb_out = SpatialEnc ? encode_color_f(rgb_base * ratio, enc) : clamp(rgb_base * ratio, 0.0f, 64000.0f);
   return half4((half)rgb_out.r, (half)rgb_out.g, (half)rgb_out.b, rgba.a);
 }
 // DXM-SR v4: the landing alone, no CNN residual (D3D12MTL_MFX_NN=0).
@@ -388,7 +402,7 @@ kernel void dxm_clean_sr_v5_spatial(texture2d<half, access::sample> src [[textur
 // dxm_fxaa: FXAA 3.11 (quality 12 search) on the game's image before MetalFX's spatial scaler (-dxm-aa, for games whose
 // own anti-aliasing is off or weak). P.strength = sub-pixel amount, P.pad[0] = 1 for HDR (luma compressed y / (1 + y)).
 static inline float aa_luma(float3 c, bool hdr) {
-  float y = dot(max(c, 0.0f), float3(0.299f, 0.587f, 0.114f));
+  float y = dot(sanitize_hdr3(c), float3(0.299f, 0.587f, 0.114f));
   return hdr ? y / (1.0f + y) : y;
 }
 
@@ -403,7 +417,7 @@ kernel void dxm_fxaa(texture2d<float, access::sample> src [[texture(0)]],
   const float2 px = 1.0f / float2(W, H);
   const float2 uv = (float2(gid) + 0.5f) * px;
   auto rd = [&](int dx, int dy) {
-    return src.read(uint2(clamp((int)gid.x + dx, 0, W - 1), clamp((int)gid.y + dy, 0, H - 1))).rgb;
+    return sanitize_hdr3(src.read(uint2(clamp((int)gid.x + dx, 0, W - 1), clamp((int)gid.y + dy, 0, H - 1))).rgb);
   };
   const float3 cM = rd(0, 0);
   const float lM = aa_luma(cM, hdr), lN = aa_luma(rd(0, -1), hdr), lS = aa_luma(rd(0, 1), hdr);
@@ -470,7 +484,7 @@ kernel void dxm_fxaa(texture2d<float, access::sample> src [[texture(0)]],
   const float offSub = max(offGood, subpixF * subpixF * P.strength);
   float2 posM = uv;
   if (horz) posM.y += offSub * lengthSign; else posM.x += offSub * lengthSign;
-  dst.write(float4(src.sample(smp, posM, level(0)).rgb, 1.0f), gid);
+  dst.write(float4(sanitize_hdr3(src.sample(smp, posM, level(0)).rgb), 1.0f), gid);
 }
 
 struct DxmReactiveParams {
@@ -488,10 +502,8 @@ kernel void dxm_gen_reactive(texture2d<float, access::read> opaque      [[textur
   if (gid.x >= out_mask.get_width() || gid.y >= out_mask.get_height()) return;
   uint2 ic0 = min(gid, uint2(opaque.get_width() - 1u, opaque.get_height() - 1u));
   uint2 ic1 = min(gid, uint2(pre_upscale.get_width() - 1u, pre_upscale.get_height() - 1u));
-  float3 c0 = max(opaque.read(ic0).rgb, 0.0f);
-  float3 c1 = max(pre_upscale.read(ic1).rgb, 0.0f);
-  c0 = select(c0, float3(0.0f), !isfinite(c0));
-  c1 = select(c1, float3(0.0f), !isfinite(c1));
+  float3 c0 = sanitize_hdr3(opaque.read(ic0).rgb);
+  float3 c1 = sanitize_hdr3(pre_upscale.read(ic1).rgb);
   if ((R.flags & 1u) != 0u) { c0 = c0 / (1.0f + c0); c1 = c1 / (1.0f + c1); }
   if ((R.flags & 2u) != 0u) { c0 = c0 / max(1.0f - c0, 1e-4f); c1 = c1 / max(1.0f - c1, 1e-4f); }
   float3 d = abs(c1 - c0);

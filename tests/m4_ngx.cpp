@@ -261,6 +261,122 @@ int main() {
     D3D12_DestroyParameters(fg_params);
   }
 
+  // 6. RG11B10Float HDR specular puddle with +Inf (Cyberpunk 2077 wet-alley SSR reflections + reactive mask):
+  //    neither MetalFX nor DXM-SR v5 may turn the +Inf puddle core black (0*Inf = NaN -> 0) or produce Inf/NaN rings.
+  {
+    ID3D12Resource *c11 = tex(IW, IH, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource *o11 = tex(OW, OH, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *rm  = tex(IW, IH, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_RESOURCE_DESC cd11 = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, IW, IH, 1, 1, DXGI_FORMAT_R11G11B10_FLOAT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_RESOURCE_DESC od11 = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, OW, OH, 1, 1, DXGI_FORMAT_R11G11B10_FLOAT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    D3D12_RESOURCE_DESC rmd  = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, IW, IH, 1, 1, DXGI_FORMAT_R8_UNORM, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT cfp = {}, ofp = {}, rfp = {};
+    UINT64 ctot = 0, otot = 0, rtot = 0;
+    g.dev->GetCopyableFootprints(&cd11, 0, 1, 0, &cfp, nullptr, nullptr, &ctot);
+    g.dev->GetCopyableFootprints(&od11, 0, 1, 0, &ofp, nullptr, nullptr, &otot);
+    g.dev->GetCopyableFootprints(&rmd,  0, 1, 0, &rfp, nullptr, nullptr, &rtot);
+    ID3D12Resource *up_c = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, ctot, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *up_r = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, rtot, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *rb_o = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, otot, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint8_t *cm = nullptr, *rmm = nullptr;
+    HR(up_c->Map(0, nullptr, (void **)&cm));
+    HR(up_r->Map(0, nullptr, (void **)&rmm));
+    for (UINT y = 0; y < IH; y++) {
+      uint32_t *row = (uint32_t *)(cm + y * cfp.Footprint.RowPitch);
+      uint8_t *rrow = rmm + y * rfp.Footprint.RowPitch;
+      for (UINT x = 0; x < IW; x++) {
+        bool puddle = (x >= 26 && x < 38 && y >= 26 && y < 38);
+        row[x] = puddle ? 0xF83E07C0u : 0x781E03C0u; // +Inf puddle core surrounded by 1.0f linear stone
+        rrow[x] = puddle ? 0xFFu : 0x10u;            // high current-color bias on reflective puddle
+      }
+    }
+    up_c->Unmap(0, nullptr);
+    up_r->Unmap(0, nullptr);
+
+    void *p11 = nullptr;
+    NgxHandle *h11 = nullptr;
+    CHECK(D3D12_AllocateParameters(&p11) == kNgxOk && p11, "RG11B10 parameters");
+    Parameter_SetUI(p11, "Width", IW);
+    Parameter_SetUI(p11, "Height", IH);
+    Parameter_SetUI(p11, "OutWidth", OW);
+    Parameter_SetUI(p11, "OutHeight", OH);
+    Parameter_SetI(p11, "PerfQualityValue", 0);
+    Parameter_SetI(p11, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 3) | (1 << 6));
+    g.begin();
+    D3D12_TEXTURE_COPY_LOCATION dc = {c11, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, sc = {up_c, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    sc.PlacedFootprint = cfp;
+    g.list->CopyTextureRegion(&dc, 0, 0, 0, &sc, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION dr = {rm, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, sr = {up_r, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+    sr.PlacedFootprint = rfp;
+    g.list->CopyTextureRegion(&dr, 0, 0, 0, &sr, nullptr);
+    D3D12_RESOURCE_BARRIER in_b[2] = {
+        transition(c11, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        transition(rm,  D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+    g.list->ResourceBarrier(2, in_b);
+    CHECK(D3D12_CreateFeature(g.list, 1, p11, &h11) == kNgxOk && h11, "create RG11B10 DLSS feature");
+    for (int f = 0; f < 3 && h11; f++) {
+      if (f) g.begin();
+      Parameter_SetD3d12Resource(p11, "Color", c11);
+      Parameter_SetD3d12Resource(p11, "Depth", depth);
+      Parameter_SetD3d12Resource(p11, "MotionVectors", motion);
+      Parameter_SetD3d12Resource(p11, "DLSS.Input.Bias.Current.Color.Mask", rm);
+      Parameter_SetD3d12Resource(p11, "Output", o11);
+      Parameter_SetF(p11, "Jitter.Offset.X", 0.0f);
+      Parameter_SetF(p11, "Jitter.Offset.Y", 0.0f);
+      Parameter_SetF(p11, "MV.Scale.X", 1.0f);
+      Parameter_SetF(p11, "MV.Scale.Y", 1.0f);
+      Parameter_SetI(p11, "Reset", f == 0);
+      Parameter_SetUI(p11, "DLSS.Render.Subrect.Dimensions.Width", IW);
+      Parameter_SetUI(p11, "DLSS.Render.Subrect.Dimensions.Height", IH);
+      CHECK(D3D12_EvaluateFeature(g.list, h11, p11, nullptr) == kNgxOk, "evaluate RG11B10 frame %d", f);
+      if (f == 2) {
+        D3D12_RESOURCE_BARRIER ob = transition(o11, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->ResourceBarrier(1, &ob);
+        D3D12_TEXTURE_COPY_LOCATION do11 = {rb_o, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, so11 = {o11, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        do11.PlacedFootprint = ofp;
+        g.list->CopyTextureRegion(&do11, 0, 0, 0, &so11, nullptr);
+      }
+      g.submit_and_wait();
+    }
+    if (h11) {
+      auto dec11 = [](uint32_t bits) -> float {
+        int e = (bits >> 6) & 31, m = bits & 63;
+        if (e == 31) return m ? NAN : INFINITY;
+        return e ? ldexpf(1.0f + m / 64.0f, e - 15) : ldexpf(m / 64.0f, -14);
+      };
+      auto dec10 = [](uint32_t bits) -> float {
+        int e = (bits >> 5) & 31, m = bits & 31;
+        if (e == 31) return m ? NAN : INFINITY;
+        return e ? ldexpf(1.0f + m / 32.0f, e - 15) : ldexpf(m / 32.0f, -14);
+      };
+      uint8_t *om = nullptr;
+      HR(rb_o->Map(0, nullptr, (void **)&om));
+      UINT nonfinite = 0, dark_core = 0, dark_ring = 0;
+      float core_r = 0.0f;
+      for (UINT y = 0; y < OH; y++) {
+        const uint32_t *row = (const uint32_t *)(om + y * ofp.Footprint.RowPitch);
+        for (UINT x = 0; x < OW; x++) {
+          uint32_t p = row[x];
+          float r = dec11(p & 0x7FFu), gr = dec11((p >> 11) & 0x7FFu), b = dec10((p >> 22) & 0x3FFu);
+          if (!std::isfinite(r) || !std::isfinite(gr) || !std::isfinite(b)) nonfinite++;
+          if (x >= 56 && x < 72 && y >= 56 && y < 72) {
+            if (r < 100.0f || gr < 100.0f || b < 100.0f) dark_core++;
+            if (x == 64 && y == 64) core_r = r;
+          } else if (r < 0.7f || gr < 0.7f || b < 0.7f) {
+            dark_ring++;
+          }
+        }
+      }
+      rb_o->Unmap(0, nullptr);
+      CHECK(nonfinite == 0 && dark_core == 0 && dark_ring == 0,
+            "RG11B10 +Inf puddle stays finite bright without black core or dark ring (core=%.1f, nonfinite=%u, dark_core=%u, dark_ring=%u)",
+            core_r, nonfinite, dark_core, dark_ring);
+      D3D12_ReleaseFeature(h11);
+    }
+    D3D12_DestroyParameters(p11);
+    rb_o->Release(); up_r->Release(); up_c->Release(); rm->Release(); o11->Release(); c11->Release();
+  }
+
   D3D12_DestroyParameters(params);
   D3D12_DestroyParameters(caps);
   readback->Release();

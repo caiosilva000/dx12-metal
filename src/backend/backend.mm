@@ -284,6 +284,99 @@ bool pass_profile_on(Queue *) {
   return live_value("D3D12MTL_PASS_PROFILE", 0) != 0;
 }
 
+// ---- ray tracing: D3D12 acceleration structures on MTLAccelerationStructure ----
+constexpr uint64_t kRtInstanceStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+static_assert(sizeof(MTLIndirectAccelerationStructureInstanceDescriptor) == 72, "instance descriptor layout (rt_convert_instances)");
+static_assert(offsetof(MTLIndirectAccelerationStructureInstanceDescriptor, accelerationStructureID) == 64, "instance descriptor layout");
+
+id<MTLAccelerationStructure> as_find(Device *d, uint64_t va) {
+  std::lock_guard<std::mutex> g(d->as_lock);
+  auto it = d->as_by_va.find(va);
+  return it == d->as_by_va.end() ? nil : it->second;
+}
+
+// An acceleration structure the GPU may still read: freed once every queue is past the work submitted so far.
+void as_bury(Device *d, id<MTLAccelerationStructure> as) {
+  std::lock_guard<std::mutex> g(d->grave_lock);
+  Device::Grave gr{retain(as), {}};
+  for (Queue *q : d->queues) gr.wait.push_back({q, q->submits + 1});
+  d->graves.push_back(std::move(gr));
+}
+
+MTLAccelerationStructureUsage as_usage(uint32_t f) {
+  MTLAccelerationStructureUsage u = MTLAccelerationStructureUsageNone;
+  if (f & 1u) u |= MTLAccelerationStructureUsageRefit;                 // ALLOW_UPDATE
+  if (f & 4u) u |= MTLAccelerationStructureUsagePreferFastIntersection; // PREFER_FAST_TRACE
+  if (f & 8u) u |= MTLAccelerationStructureUsagePreferFastBuild;        // PREFER_FAST_BUILD
+  if (f & 16u) u |= MTLAccelerationStructureUsageMinimizeMemory;        // MINIMIZE_MEMORY
+  return u;
+}
+
+MTLAttributeFormat rt_vertex_format(uint32_t dxgi) {
+  switch (dxgi) {
+  case 16: return MTLAttributeFormatFloat2;              // R32G32_FLOAT
+  case 10: return MTLAttributeFormatHalf4;               // R16G16B16A16_FLOAT
+  case 34: return MTLAttributeFormatHalf2;               // R16G16_FLOAT
+  case 13: return MTLAttributeFormatShort4Normalized;    // R16G16B16A16_SNORM
+  case 37: return MTLAttributeFormatShort2Normalized;    // R16G16_SNORM
+  default: return MTLAttributeFormatFloat3;              // R32G32B32_FLOAT
+  }
+}
+
+// `for_prebuild`: sizes are asked with no real buffers; Metal wants non-zero addresses then.
+MTL4AccelerationStructureDescriptor *make_as_descriptor(bool tlas, uint32_t build_flags, uint32_t count,
+                                                        const d3dmtl_rt_geom_desc *geoms, uint64_t inst_va, bool for_prebuild) {
+  const uint64_t dummy = for_prebuild ? 4096ull : 0ull;
+  if (tlas) {
+    MTL4InstanceAccelerationStructureDescriptor *d = [MTL4InstanceAccelerationStructureDescriptor new];
+    d.usage = as_usage(build_flags);
+    d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    d.instanceCount = count;
+    d.instanceDescriptorStride = kRtInstanceStride;
+    if (count) d.instanceDescriptorBuffer = MTL4BufferRangeMake(inst_va ? inst_va : dummy, count * kRtInstanceStride);
+    return d;
+  }
+  MTL4PrimitiveAccelerationStructureDescriptor *d = [MTL4PrimitiveAccelerationStructureDescriptor new];
+  d.usage = as_usage(build_flags);
+  NSMutableArray<MTL4AccelerationStructureGeometryDescriptor *> *arr = [NSMutableArray arrayWithCapacity:count];
+  for (uint32_t i = 0; i < count; i++) {
+    const d3dmtl_rt_geom_desc &g = geoms[i];
+    if (g.type == 0) {
+      MTL4AccelerationStructureTriangleGeometryDescriptor *td = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+      td.opaque = (g.flags & 1u) != 0;
+      td.allowDuplicateIntersectionFunctionInvocation = (g.flags & 2u) == 0;
+      td.vertexFormat = rt_vertex_format(g.vertex_format);
+      const uint64_t vstride = g.vertex_stride ? g.vertex_stride : 12;
+      td.vertexStride = vstride;
+      if (g.vertex_count) td.vertexBuffer = MTL4BufferRangeMake(g.vertex_va ? g.vertex_va : dummy, g.vertex_count * vstride);
+      if (g.index_count && g.index_format) {
+        const bool u16 = g.index_format == 57; // DXGI_FORMAT_R16_UINT
+        td.indexType = u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+        td.indexBuffer = MTL4BufferRangeMake(g.index_va ? g.index_va : dummy, (uint64_t)g.index_count * (u16 ? 2 : 4));
+        td.triangleCount = g.index_count / 3;
+      } else {
+        td.triangleCount = g.vertex_count / 3;
+      }
+      if (g.transform_va) {
+        td.transformationMatrixBuffer = MTL4BufferRangeMake(g.transform_va, 48);
+        td.transformationMatrixLayout = MTLMatrixLayoutRowMajor; // D3D12's 3x4 row-major
+      }
+      [arr addObject:td];
+    } else {
+      MTL4AccelerationStructureBoundingBoxGeometryDescriptor *bd = [MTL4AccelerationStructureBoundingBoxGeometryDescriptor new];
+      bd.opaque = (g.flags & 1u) != 0;
+      bd.allowDuplicateIntersectionFunctionInvocation = (g.flags & 2u) == 0;
+      const uint64_t stride = g.aabb_stride ? g.aabb_stride : 24;
+      bd.boundingBoxStride = stride;
+      bd.boundingBoxCount = g.aabb_count;
+      if (g.aabb_count) bd.boundingBoxBuffer = MTL4BufferRangeMake(g.aabb_va ? g.aabb_va : dummy, g.aabb_count * stride);
+      [arr addObject:bd];
+    }
+  }
+  d.geometryDescriptors = arr;
+  return d;
+}
+
 class Replayer {
 public:
   Replayer(Queue *q, id<MTL4CommandBuffer> cb, Uploader &up, SubmitSummary *sum = nullptr)
@@ -525,7 +618,7 @@ private:
       // Ending the encoder instead (as before) cost a render pass's tile load/store and a full
       // GPU drain per D3D12 barrier.
       if (kind_ == Kind::Compute) {
-        const MTLStages st = MTLStageDispatch | MTLStageBlit;
+        const MTLStages st = MTLStageDispatch | MTLStageBlit | rt_stages();
         [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
         sum_->barriers++;
         // An encoder barrier orders this encoder only: later encoders (a render pass sampling
@@ -725,6 +818,10 @@ private:
     case D3DMTL_CMD_CLEAR_UAV: clear_uav(reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h)); break;
     case D3DMTL_CMD_PEEK: peek_uav(reinterpret_cast<const d3dmtl_cmd_peek *>(h)); break;
     case D3DMTL_CMD_METALFX_UPSCALE: metalfx_upscale(reinterpret_cast<const d3dmtl_cmd_metalfx_upscale *>(h)); break;
+    case D3DMTL_CMD_BUILD_AS: build_as(reinterpret_cast<const d3dmtl_cmd_build_as *>(h)); break;
+    case D3DMTL_CMD_COPY_AS: copy_as(reinterpret_cast<const d3dmtl_cmd_copy_as *>(h)); break;
+    case D3DMTL_CMD_EMIT_AS_POSTBUILD: emit_as_postbuild(reinterpret_cast<const d3dmtl_cmd_emit_as_postbuild *>(h)); break;
+    case D3DMTL_CMD_METALFX_DENOISE: metalfx_denoise(reinterpret_cast<const d3dmtl_cmd_metalfx_denoise *>(h)); break;
     case D3DMTL_CMD_METALFX_GEN_REACTIVE: metalfx_gen_reactive(reinterpret_cast<const d3dmtl_cmd_metalfx_gen_reactive *>(h)); break;
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
@@ -2472,6 +2569,237 @@ private:
     pending_vis_ = MTL4VisibilityOptionDevice;
   }
 
+  // ---- ray tracing ----
+  MTLStages rt_stages() const { return queue_->device->mtl.supportsRaytracing ? MTLStageAccelerationStructure : (MTLStages)0; }
+
+  // The IRRaytracingAccelerationStructureGPUHeader at an acceleration structure's address (id, instance contributions);
+  // words = 1 writes the id only (a size output is a single 64-bit value).
+  void rt_header(id<MTL4ComputeCommandEncoder> enc, uint64_t va, uint64_t value, uint32_t words) {
+    struct { uint64_t va, id; uint32_t words, pad; } p = {va, value, words, 0};
+    void *cpu;
+    const uint64_t base = up_.alloc(sizeof(p), 16, &cpu);
+    memcpy(cpu, &p, sizeof(p));
+    [enc setComputePipelineState:queue_->rt_write_header];
+    [queue_->aux_args setAddress:base atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc setArgumentTable:queue_->args];
+    cmp_.pso_dirty = true;
+  }
+  void rt_barrier(id<MTL4ComputeCommandEncoder> enc) {
+    const MTLStages all = MTLStageDispatch | MTLStageBlit | rt_stages();
+    [enc barrierAfterEncoderStages:all beforeEncoderStages:all visibilityOptions:MTL4VisibilityOptionDevice];
+    pending_after_ |= all;
+    pending_before_ |= all;
+    pending_vis_ |= MTL4VisibilityOptionDevice;
+  }
+
+  void build_as(const d3dmtl_cmd_build_as *c) {
+    Device *d = queue_->device;
+    if (!d->mtl.supportsRaytracing || !c->dst_va || !c->count) return;
+    const auto *geoms = reinterpret_cast<const d3dmtl_rt_geom_desc *>(c + 1);
+    flush_clears();
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    sum_->dispatches++;
+    uint64_t inst_va = 0;
+    if (c->is_tlas) { // D3D12 instance descriptors -> Metal's indirect ones (the BLAS id is read from its header)
+      struct { uint64_t src, dst; uint32_t count, pointers, stride, pad; } p = {};
+      void *cpu;
+      inst_va = up_.alloc((uint64_t)c->count * kRtInstanceStride, 16, &cpu);
+      p.src = c->instance_va; p.dst = inst_va; p.count = c->count; p.pointers = (c->flags & D3DMTL_AS_POINTERS) ? 1 : 0;
+      p.stride = (uint32_t)kRtInstanceStride;
+      void *pc;
+      const uint64_t pbase = up_.alloc(sizeof(p), 16, &pc);
+      memcpy(pc, &p, sizeof(p));
+      [enc setComputePipelineState:queue_->rt_convert_instances];
+      [queue_->aux_args setAddress:pbase atIndex:0];
+      [enc setArgumentTable:queue_->aux_args];
+      [enc dispatchThreads:MTLSizeMake(c->count, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(c->count, 64), 1, 1)];
+      [enc setArgumentTable:queue_->args];
+      cmp_.pso_dirty = true;
+      [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageAccelerationStructure visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+    MTL4AccelerationStructureDescriptor *desc = make_as_descriptor(c->is_tlas, c->build_flags, c->count, geoms, inst_va, false);
+    const MTLAccelerationStructureSizes sz = [d->mtl accelerationStructureSizesWithDescriptor:desc];
+    if (!sz.accelerationStructureSize) return;
+    id<MTLAccelerationStructure> src_as = (c->flags & D3DMTL_AS_UPDATE) ? as_find(d, c->src_va ? c->src_va : c->dst_va) : nil;
+    id<MTLAccelerationStructure> dst_as = as_find(d, c->dst_va);
+    if (!dst_as || dst_as.size < sz.accelerationStructureSize) {
+      id<MTLAccelerationStructure> made = [d->mtl newAccelerationStructureWithSize:sz.accelerationStructureSize];
+      if (!made) { BERR("acceleration structure of %lu bytes: out of memory", (unsigned long)sz.accelerationStructureSize); return; }
+      d->add(made);
+      id<MTLAccelerationStructure> old = nil;
+      {
+        std::lock_guard<std::mutex> g(d->as_lock);
+        auto it = d->as_by_va.find(c->dst_va);
+        if (it != d->as_by_va.end()) old = it->second;
+        d->as_by_va[c->dst_va] = made;
+      }
+      if (old) as_bury(d, old);
+      if (src_as == old) src_as = nil; // refit source was replaced: rebuild
+      dst_as = made;
+    }
+    const bool refit = src_as != nil && (c->build_flags & 1u);
+    const uint64_t need = refit ? sz.refitScratchBufferSize : sz.buildScratchBufferSize;
+    MTL4BufferRange scratch = MTL4BufferRangeMake(0, 0);
+    if (need) {
+      uint64_t sva = c->scratch_va;
+      if (!sva) { void *tmp; sva = up_.alloc(need, 256, &tmp); }
+      scratch = MTL4BufferRangeMake(sva, need);
+    }
+    if (refit) [enc refitAccelerationStructure:src_as descriptor:desc destination:(src_as == dst_as ? nil : dst_as) scratchBuffer:scratch];
+    else [enc buildAccelerationStructure:dst_as descriptor:desc scratchBuffer:scratch];
+    rt_header(enc, c->dst_va, dst_as.gpuResourceID._impl, 2);
+    rt_barrier(enc);
+  }
+
+  void copy_as(const d3dmtl_cmd_copy_as *c) {
+    Device *d = queue_->device;
+    id<MTLAccelerationStructure> src_as = as_find(d, c->src_va);
+    if (!src_as || !c->dst_va) return;
+    flush_clears();
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    sum_->dispatches++;
+    id<MTLAccelerationStructure> dst_as = as_find(d, c->dst_va);
+    if (src_as == dst_as) return;
+    if (!dst_as || dst_as.size < src_as.size) {
+      id<MTLAccelerationStructure> made = [d->mtl newAccelerationStructureWithSize:src_as.size];
+      if (!made) return;
+      d->add(made);
+      id<MTLAccelerationStructure> old = nil;
+      {
+        std::lock_guard<std::mutex> g(d->as_lock);
+        auto it = d->as_by_va.find(c->dst_va);
+        if (it != d->as_by_va.end()) old = it->second;
+        d->as_by_va[c->dst_va] = made;
+      }
+      if (old) as_bury(d, old);
+      dst_as = made;
+    }
+    if (c->mode == 1) [enc copyAndCompactAccelerationStructure:src_as toAccelerationStructure:dst_as];
+    else [enc copyAccelerationStructure:src_as toAccelerationStructure:dst_as];
+    rt_header(enc, c->dst_va, dst_as.gpuResourceID._impl, 2);
+    rt_barrier(enc);
+  }
+
+  void emit_as_postbuild(const d3dmtl_cmd_emit_as_postbuild *c) {
+    Device *d = queue_->device;
+    if (!d->mtl.supportsRaytracing || !c->count) return;
+    const uint64_t *srcs = reinterpret_cast<const uint64_t *>(c + 1);
+    flush_clears();
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    sum_->dispatches++;
+    for (uint32_t i = 0; i < c->count; i++) {
+      id<MTLAccelerationStructure> as = as_find(d, srcs[i]);
+      if (!as) continue;
+      if (c->info_type == 0) // COMPACTED_SIZE
+        [enc writeCompactedAccelerationStructureSize:as toBuffer:MTL4BufferRangeMake(c->dst_va + (uint64_t)i * 8, 8)];
+      else if (c->info_type == 3) // CURRENT_SIZE
+        rt_header(enc, c->dst_va + (uint64_t)i * 8, as.size, 1);
+    }
+    rt_barrier(enc);
+  }
+
+  // DLSS ray reconstruction: MetalFX's temporal denoised scaler.
+  void metalfx_denoise(const d3dmtl_cmd_metalfx_denoise *c) {
+    Device *d = queue_->device;
+    if (@available(macOS 26.0, *)) {
+      if (![MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:d->mtl]) return;
+      auto tex = [](d3dmtl_handle h) -> id<MTLTexture> { return h ? borrow<id<MTLTexture>>(h) : nil; };
+      id<MTLTexture> color = tex(c->color), depth = tex(c->depth), motion = tex(c->motion), diffuse = tex(c->diffuse_albedo),
+                     specular = tex(c->specular_albedo), normal = tex(c->normal), rough = tex(c->roughness),
+                     output = tex(c->output), exposure = tex(c->exposure), reactive = tex(c->reactive);
+      if (!color || !depth || !motion || !diffuse || !specular || !normal || !rough || !output) return;
+      if (exposure && exposure.pixelFormat != MTLPixelFormatR16Float) exposure = nil;
+      if (reactive && (reactive.textureType != MTLTextureType2D || reactive.width != color.width || reactive.height != color.height ||
+                       !(reactive.usage & MTLTextureUsageShaderRead)))
+        reactive = nil;
+      const bool ae = (c->flags & D3DMTL_MFX_AUTO_EXPOSURE) || !exposure;
+      std::array<uint64_t, 12> key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat, diffuse.pixelFormat,
+                                      specular.pixelFormat, normal.pixelFormat, rough.pixelFormat,
+                                      reactive ? reactive.pixelFormat : 0, output.pixelFormat,
+                                      color.width << 32 | color.height, output.width << 32 | output.height, ae ? 1u : 0u};
+      id<MTL4FXTemporalDenoisedScaler> sc = nil;
+      {
+        std::lock_guard<std::mutex> g(d->denoise_lock);
+        for (auto &e : d->denoisers)
+          if (e.first == key) sc = e.second;
+        if (!sc) {
+          MTLFXTemporalDenoisedScalerDescriptor *td = [MTLFXTemporalDenoisedScalerDescriptor new];
+          td.colorTextureFormat = color.pixelFormat;
+          td.depthTextureFormat = depth.pixelFormat;
+          td.motionTextureFormat = motion.pixelFormat;
+          td.diffuseAlbedoTextureFormat = diffuse.pixelFormat;
+          td.specularAlbedoTextureFormat = specular.pixelFormat;
+          td.normalTextureFormat = normal.pixelFormat;
+          td.roughnessTextureFormat = rough.pixelFormat;
+          td.outputTextureFormat = output.pixelFormat;
+          td.inputWidth = color.width;
+          td.inputHeight = color.height;
+          td.outputWidth = output.width;
+          td.outputHeight = output.height;
+          td.autoExposureEnabled = ae;
+          if (reactive) {
+            td.reactiveMaskTextureEnabled = YES;
+            td.reactiveMaskTextureFormat = reactive.pixelFormat;
+          }
+          sc = [td newTemporalDenoisedScalerWithDevice:d->mtl compiler:d->compiler];
+          if (!sc && reactive) {
+            td.reactiveMaskTextureEnabled = NO;
+            reactive = nil;
+            key[7] = 0;
+            sc = [td newTemporalDenoisedScalerWithDevice:d->mtl compiler:d->compiler];
+          }
+          BERR("MetalFX: temporal denoised scaler %lux%lu -> %lux%lu: %s", (unsigned long)color.width, (unsigned long)color.height,
+               (unsigned long)output.width, (unsigned long)output.height, sc ? "ok" : "FAILED");
+          if (!sc) return;
+          if (d->denoisers.size() >= 4) d->denoisers.erase(d->denoisers.begin());
+          d->denoisers.push_back({key, sc});
+        }
+        if (!d->denoise_fence) d->denoise_fence = [d->mtl newFence];
+      }
+      sc.colorTexture = color;
+      sc.depthTexture = depth;
+      sc.motionTexture = motion;
+      sc.diffuseAlbedoTexture = diffuse;
+      sc.specularAlbedoTexture = specular;
+      sc.normalTexture = normal;
+      sc.roughnessTexture = rough;
+      sc.outputTexture = output;
+      sc.exposureTexture = ae ? nil : exposure;
+      sc.reactiveMaskTexture = reactive;
+      sc.jitterOffsetX = c->jitter_x;
+      sc.jitterOffsetY = c->jitter_y;
+      sc.motionVectorScaleX = c->mv_scale_x;
+      sc.motionVectorScaleY = c->mv_scale_y;
+      sc.preExposure = c->pre_exposure > 0 ? c->pre_exposure : 1.0f;
+      sc.shouldResetHistory = (c->flags & D3DMTL_MFX_RESET) != 0;
+      sc.depthReversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+      simd_float4x4 w2v, v2c;
+      memcpy(&w2v, c->world_to_view, sizeof(w2v));
+      memcpy(&v2c, c->view_to_clip, sizeof(v2c));
+      sc.worldToViewMatrix = w2v;
+      sc.viewToClipMatrix = v2c;
+      sc.fence = d->denoise_fence;
+      flush_clears();
+      if (kind_ == Kind::Compute && compute_) {
+        flush_write_immediate();
+        [compute_ updateFence:d->denoise_fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+        end_encoder();
+      } else {
+        end_encoder();
+        id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
+        apply_pending_barrier(before);
+        [before updateFence:d->denoise_fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+        [before endEncoding];
+      }
+      [sc encodeToCommandBuffer:cb_];
+      sum_->encoders++;
+      pending_after_ = pending_before_ = MTLStageAll;
+      pending_vis_ = MTL4VisibilityOptionDevice;
+    }
+  }
+
   void metalfx_gen_reactive(const d3dmtl_cmd_metalfx_gen_reactive *c) {
     Device *d = queue_->device;
     id<MTLTexture> opaque = borrow<id<MTLTexture>>(c->opaque);
@@ -2538,10 +2866,13 @@ private:
     // command list included (it did not until 2026-11-27: intermittent GPU timeouts and garbage
     // in Expedition 33 that went away whenever the GPU ran slower). Coarse; refined in M5.
     {
-      const MTLStages all = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+      const MTLStages all = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch | MTLStageBlit | rt_stages();
       pending_after_ |= all;
       pending_before_ |= all;
       pending_vis_ |= MTL4VisibilityOptionDevice;
+      // UpdateTileMappings / CopyTileMappings ran on the queue since: "you are responsible for issuing a barrier against
+      // stage MTLStageResourceState" (MTL4CommandQueue.h).
+      if (queue_->sparse_dirty.exchange(false, std::memory_order_acquire)) pending_after_ |= MTLStageResourceState;
     }
     encoders_++;
     sum_->encoders++;
@@ -2806,7 +3137,11 @@ uint32_t device_create(d3dmtl_device_create *a) {
   for (int n = 12; n >= 1; n--)
     if ([mtl supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) { a->gpu_family_apple = n; break; }
   d->apple_family = a->gpu_family_apple;
-  BLOG("device %s, apple%u, Metal 4", a->name, a->gpu_family_apple);
+  if (@available(macOS 26.4, *)) a->supports_placement_sparse = mtl.supportsPlacementSparse;
+  a->supports_raytracing = mtl.supportsRaytracing;
+  if (@available(macOS 26.0, *)) a->supports_denoiser = [MTLFXTemporalDenoisedScalerDescriptor supportsMetal4FX:mtl];
+  BLOG("device %s, apple%u, Metal 4, sparse %u, raytracing %u, denoiser %u", a->name, a->gpu_family_apple,
+       a->supports_placement_sparse, a->supports_raytracing, a->supports_denoiser);
   return D3DMTL_OK;
 }
 
@@ -3013,6 +3348,32 @@ NSString *const kEiPrepareSource = @
 "kernel void write_immediate(device const WriteImm *w [[buffer(0)]], constant uint &n [[buffer(1)]]) {\n"
 "  for (uint i = 0; i < n; i++) *(device uint *)w[i].va = w[i].value;\n"
 "}\n"
+"// Ray tracing. D3D12 keeps an acceleration structure at a buffer address; shaders get the 64-bit Metal id from the\n"
+"// IRRaytracingAccelerationStructureGPUHeader written there (id, then the instance contributions address).\n"
+"struct RtHeader { ulong va, id; uint words, pad; };\n"
+"kernel void rt_write_header(device const RtHeader &p [[buffer(0)]]) {\n"
+"  device ulong *h = (device ulong *)p.va; h[0] = p.id; if (p.words > 1u) h[1] = 0;\n"
+"}\n"
+"// D3D12_RAYTRACING_INSTANCE_DESC (64 B, row-major 3x4) -> MTLIndirectAccelerationStructureInstanceDescriptor\n"
+"// (packed 4x3 column-major, options, mask, table offset, user id, the BLAS's id read from its header).\n"
+"struct RtInst { ulong src, dst; uint count, pointers, stride, pad; };\n"
+"kernel void rt_convert_instances(device const RtInst &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+"  if (i >= p.count) return;\n"
+"  device const uchar *s = p.pointers ? (device const uchar *)(((device const ulong *)p.src)[i])\n"
+"                                     : (device const uchar *)p.src + (ulong)i * 64;\n"
+"  device const float *m = (device const float *)s;\n"
+"  device const uint *w = (device const uint *)(s + 48);\n"
+"  device uchar *d = (device uchar *)p.dst + (ulong)i * p.stride;\n"
+"  device float *t = (device float *)d;\n"
+"  for (uint c = 0; c < 4; c++) { t[c * 3] = m[c]; t[c * 3 + 1] = m[4 + c]; t[c * 3 + 2] = m[8 + c]; }\n"
+"  device uint *o = (device uint *)(d + 48);\n"
+"  o[0] = w[1] >> 24;               // options = D3D12 instance flags (the bit values agree)\n"
+"  o[1] = w[0] >> 24;               // mask\n"
+"  o[2] = w[1] & 0xffffffu;         // intersection function table offset = hit group contribution\n"
+"  o[3] = w[0] & 0xffffffu;         // user id = InstanceID\n"
+"  ulong blas = *(device const ulong *)(s + 56);\n"
+"  *(device ulong *)(d + 64) = blas ? *(device const ulong *)blas : 0ul;\n"
+"}\n"
 "// ResolveQueryData (occlusion): copy the visibility counts, then zero them (the passes accumulate).\n"
 "struct ResolveQ { ulong src, dst; uint n, binary; };\n"
 "kernel void resolve_queries(device const ResolveQ &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
@@ -3145,6 +3506,8 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!(Q->ei_mesh = ei_prepare_pipeline(d, @"ei_mesh"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
   if (!(Q->resolve_queries = ei_prepare_pipeline(d, @"resolve_queries"))) return D3DMTL_E_FAIL;
+  if (!(Q->rt_write_header = ei_prepare_pipeline(d, @"rt_write_header"))) return D3DMTL_E_FAIL;
+  if (!(Q->rt_convert_instances = ei_prepare_pipeline(d, @"rt_convert_instances"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
@@ -3431,6 +3794,51 @@ std::atomic<uint64_t> g_gap_encode_us{0};
 std::atomic<uint64_t> g_gap_wait_us{0}, g_gap_present_us{0}, g_gap_other_us{0};
 std::atomic<uint64_t> g_waits_met{0}, g_waits_pending{0}; // GPU event waits: value already reached when queued, or not
 
+// GPU flight recorder: the last 64 submits' summaries; on a Metal commit error they are written to
+// ~/Library/Logs/d3d12mtl/<process>.flight so a crash report has context.
+struct FlightEntry {
+  uint64_t submit = 0;
+  void *queue = nullptr;
+  double ts = 0;
+  uint32_t draws = 0, dispatches = 0, barriers = 0, encoders = 0;
+  std::string summary;
+};
+std::mutex &g_flight_lock = *new std::mutex;
+FlightEntry g_flight[64];
+uint64_t g_flight_n = 0;
+void flight_record(Queue *q, uint64_t submit, const SubmitSummary *sum) {
+  std::lock_guard<std::mutex> g(g_flight_lock);
+  FlightEntry &e = g_flight[g_flight_n++ % 64];
+  e.submit = submit; e.queue = q; e.ts = CACurrentMediaTime();
+  e.draws = sum ? sum->draws : 0; e.dispatches = sum ? sum->dispatches : 0;
+  e.barriers = sum ? sum->barriers : 0; e.encoders = sum ? sum->encoders : 0;
+  e.summary = sum ? sum->str().substr(0, 400) : "(present)";
+}
+void flight_dump(Queue *q, uint64_t submit, NSError *err, double gpu_start, double gpu_end) {
+  static std::atomic<int> dumped{0};
+  if (dumped++ >= 3) return;
+  const char *home = getenv("HOME");
+  if (!home) return;
+  std::string dir = std::string(home) + "/Library/Logs/d3d12mtl";
+  mkdir(dir.c_str(), 0755);
+  std::string path = dir + "/" + getprogname() + ".flight";
+  FILE *f = fopen(path.c_str(), "a");
+  if (!f) return;
+  fprintf(f, "device: %s\nfailing submit %llu on queue %p: %s (%s %ld), GPU %.6f..%.6f\nlast submits (oldest first):\n",
+          q->device->mtl.name.UTF8String, (unsigned long long)submit, (void *)q, err.localizedDescription.UTF8String,
+          err.domain.UTF8String, (long)err.code, gpu_start, gpu_end);
+  std::lock_guard<std::mutex> g(g_flight_lock);
+  const uint64_t n = std::min<uint64_t>(g_flight_n, 64);
+  for (uint64_t i = 0; i < n; i++) {
+    const FlightEntry &e = g_flight[(g_flight_n - n + i) % 64];
+    fprintf(f, "  #%llu queue %p t=%.6f draws %u dispatches %u barriers %u encoders %u: %s\n", (unsigned long long)e.submit, e.queue,
+            e.ts, e.draws, e.dispatches, e.barriers, e.encoders, e.summary.c_str());
+  }
+  fprintf(f, "\n");
+  fclose(f);
+  BERR("GPU flight recorder written to %s", path.c_str());
+}
+
 MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = nullptr, bool present = false) {
   const double encode_start = t_encode_start;
   const bool after_wait = q->waited_since_commit.exchange(false);
@@ -3442,6 +3850,7 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     summaries[{q, submit}] = sum->str();
     if (submit > 300) summaries.erase(summaries.begin(), summaries.lower_bound({q, submit - 300}));
   }
+  flight_record(q, submit, sum);
   SubmitSummary copy = sum ? *sum : SubmitSummary{};
   if (sum) { // HUD: work per frame
     g_hud_draws += sum->draws;
@@ -3495,6 +3904,7 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
            fb.GPUEndTime - fb.GPUStartTime, what.c_str());
       dump_ei(q, submit, submit);
     }
+    if (fb.error) flight_dump(q, submit, fb.error, fb.GPUStartTime, fb.GPUEndTime);
     if (!fb.error || errors++ >= 20) return;
     std::string what;
     {
@@ -3535,7 +3945,8 @@ void zero_new_textures(Device *d, Queue *q) {
     // clear races with this queue's one-time initialization draws (wiping UE4's SubsurfaceProfile skin
     // LUT / colour-grading LUT to black).
     if (q && d->zero_event && q->zero_waited < d->zero_serial) {
-      [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+      if (q->deferred.empty()) [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+      else q->pending_waits.push_back({d->zero_event, d->zero_serial});
       q->zero_waited = d->zero_serial;
     }
     return;
@@ -3594,8 +4005,10 @@ void zero_new_textures(Device *d, Queue *q) {
   id<MTL4CommandBuffer> cbs[] = {cb};
   [d->zero_queue commit:cbs count:1];
   [d->zero_queue signalEvent:d->zero_event value:++d->zero_serial];
+  note_mtl_signal(d->zero_event, d->zero_serial);
   if (q) {
-    [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+    if (q->deferred.empty()) [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
+    else q->pending_waits.push_back({d->zero_event, d->zero_serial});
     q->zero_waited = d->zero_serial;
   } else {
     if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
@@ -4045,6 +4458,12 @@ uint32_t heap_create(d3dmtl_heap_create *a) {
   hd.size = a->size + 65536;
   hd.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  // Private heaps can back tiles of reserved resources (UpdateTileMappings): 64 KiB sparse pages.
+  if (@available(macOS 26.4, *))
+    if (d->mtl.supportsPlacementSparse && hd.storageMode == MTLStorageModePrivate) {
+      hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+      hd.size = (hd.size + 65535) & ~(NSUInteger)65535;
+    }
   id<MTLHeap> h = [d->mtl newHeapWithDescriptor:hd];
   if (!h) return D3DMTL_E_OUTOFMEMORY;
   uint64_t pad = 0;
@@ -4079,6 +4498,19 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
   // fell outside: no post-process tile ran and every frame was black.
   const uint64_t padded = a->size + kTypedViewTail;
   const bool host_shared = g_host_hooks && a->storage == D3DMTL_STORAGE_SHARED;
+  if (a->sparse) { // a reserved buffer: 64 KiB tiles, mapped by UpdateTileMappings
+    if (@available(macOS 26.4, *)) {
+      const uint64_t len = (std::max<uint64_t>(a->size, 65536) + 65535) & ~65535ull;
+      b = [d->mtl newBufferWithLength:len options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked
+                  placementSparsePageSize:MTLSparsePageSize64];
+    }
+    if (!b) return D3DMTL_E_OUTOFMEMORY;
+    d->add(b);
+    a->gpu_address = b.gpuAddress;
+    a->cpu_address = 0;
+    a->buffer = retain(b);
+    return D3DMTL_OK;
+  }
   if (a->heap && !host_shared) { // a placed resource: in the heap at its offset (its memory may alias other resources')
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
     const uint64_t at = a->heap_offset + heap_pad(heap);
@@ -4184,6 +4616,25 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   td.usage = usage;
   td.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  if (a->usage & D3DMTL_TEX_USAGE_SPARSE) { // a reserved texture: placement sparse, tiles mapped by UpdateTileMappings
+    if (@available(macOS 26.4, *)) {
+      td.placementSparsePageSize = MTLSparsePageSize64;
+      td.storageMode = MTLStorageModePrivate;
+      id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+      if (!t) return D3DMTL_E_OUTOFMEMORY;
+      d->add(t);
+      MTLSize ts = [d->mtl sparseTileSizeWithTextureType:td.textureType pixelFormat:td.pixelFormat sampleCount:td.sampleCount
+                                          sparsePageSize:MTLSparsePageSize64];
+      a->sparse_tile_w = (uint32_t)ts.width; a->sparse_tile_h = (uint32_t)ts.height; a->sparse_tile_d = (uint32_t)ts.depth;
+      a->first_mip_in_tail = (uint32_t)t.firstMipmapInTail;
+      a->tail_size_bytes = (uint32_t)t.tailSizeInBytes;
+      a->placed = 0;
+      a->resource_id = t.gpuResourceID._impl;
+      a->texture = retain(t);
+      return D3DMTL_OK;
+    }
+    return D3DMTL_E_FAIL;
+  }
   // Shader-writable textures without lossless compression: a UAV-written texture read back
   // through a descriptor returned stale contents (a constant colour) while a blit of it saw the
   // written data — UE's TSR output was a flat colour and the frame black.
@@ -4243,9 +4694,101 @@ void reap_graves(Device *d) {
   }
 }
 
+uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a) {
+  Queue *q = que(a->queue);
+  std::lock_guard<QueueMutex> g(q->lock);
+  if (@available(macOS 26.4, *)) {
+    flush_queue_deferred_locked(q, true);
+    q->device->commit_residency();
+    id<MTLHeap> heap = a->heap ? borrow<id<MTLHeap>>(a->heap) : nil;
+    const auto *ops = reinterpret_cast<const d3dmtl_tile_op *>((uintptr_t)a->ops);
+    auto mode = [](uint32_t map) { return map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap; };
+    if (a->is_buffer) {
+      id<MTLBuffer> buf = borrow<id<MTLBuffer>>(a->resource);
+      std::vector<MTL4UpdateSparseBufferMappingOperation> m(a->count);
+      for (uint32_t i = 0; i < a->count; i++)
+        m[i] = {mode(ops[i].map), NSMakeRange(ops[i].buf_offset, ops[i].buf_count), (NSUInteger)ops[i].heap_offset};
+      if (!m.empty()) [q->mtl updateBufferMappings:buf heap:heap operations:m.data() count:m.size()];
+    } else {
+      id<MTLTexture> tex = borrow<id<MTLTexture>>(a->resource);
+      std::vector<MTL4UpdateSparseTextureMappingOperation> m(a->count);
+      for (uint32_t i = 0; i < a->count; i++) {
+        const bool tail = ops[i].level == tex.firstMipmapInTail;
+        m[i] = {mode(ops[i].map), MTLRegionMake3D(ops[i].x, tail ? 0 : ops[i].y, ops[i].z, ops[i].w, tail ? 1 : ops[i].h, ops[i].d),
+                (NSUInteger)ops[i].level, (NSUInteger)ops[i].slice, (NSUInteger)ops[i].heap_offset};
+      }
+      if (!m.empty()) [q->mtl updateTextureMappings:tex heap:heap operations:m.data() count:m.size()];
+    }
+    q->sparse_dirty.store(true, std::memory_order_release);
+    return D3DMTL_OK;
+  }
+  return D3DMTL_E_FAIL;
+}
+
+uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a) {
+  Queue *q = que(a->queue);
+  std::lock_guard<QueueMutex> g(q->lock);
+  if (@available(macOS 26.4, *)) {
+    flush_queue_deferred_locked(q, true);
+    q->device->commit_residency();
+    const auto *ops = reinterpret_cast<const d3dmtl_tile_copy_op *>((uintptr_t)a->ops);
+    if (a->is_buffer) {
+      id<MTLBuffer> src = borrow<id<MTLBuffer>>(a->src), dst = borrow<id<MTLBuffer>>(a->dst);
+      std::vector<MTL4CopySparseBufferMappingOperation> m(a->count);
+      for (uint32_t i = 0; i < a->count; i++) m[i] = {NSMakeRange(ops[i].src_offset, ops[i].count), (NSUInteger)ops[i].dst_offset};
+      if (!m.empty()) [q->mtl copyBufferMappingsFromBuffer:src toBuffer:dst operations:m.data() count:m.size()];
+    } else {
+      id<MTLTexture> src = borrow<id<MTLTexture>>(a->src), dst = borrow<id<MTLTexture>>(a->dst);
+      std::vector<MTL4CopySparseTextureMappingOperation> m(a->count);
+      for (uint32_t i = 0; i < a->count; i++) {
+        const bool stail = ops[i].src_level == src.firstMipmapInTail, dtail = ops[i].dst_level == dst.firstMipmapInTail;
+        m[i] = {MTLRegionMake3D(ops[i].src_x, stail ? 0 : ops[i].src_y, ops[i].src_z, ops[i].w, stail ? 1 : ops[i].h, ops[i].d),
+                (NSUInteger)ops[i].src_level, (NSUInteger)ops[i].src_slice,
+                MTLOriginMake(ops[i].dst_x, dtail ? 0 : ops[i].dst_y, ops[i].dst_z), (NSUInteger)ops[i].dst_level,
+                (NSUInteger)ops[i].dst_slice};
+      }
+      if (!m.empty()) [q->mtl copyTextureMappingsFromTexture:src toTexture:dst operations:m.data() count:m.size()];
+    }
+    q->sparse_dirty.store(true, std::memory_order_release);
+    return D3DMTL_OK;
+  }
+  return D3DMTL_E_FAIL;
+}
+
+uint32_t rt_prebuild_info(d3dmtl_rt_prebuild_info *a) {
+  Device *d = dev(a->device);
+  a->result_bytes = a->scratch_bytes = a->update_scratch_bytes = 0;
+  if (!d->mtl.supportsRaytracing) return D3DMTL_E_FAIL;
+  const auto *geoms = a->geoms ? reinterpret_cast<const d3dmtl_rt_geom_desc *>((uintptr_t)a->geoms) : nullptr;
+  if (!a->count) { a->result_bytes = 256; return D3DMTL_OK; }
+  MTL4AccelerationStructureDescriptor *desc = make_as_descriptor(a->is_tlas, a->build_flags, a->count, geoms, 0, true);
+  const MTLAccelerationStructureSizes sz = [d->mtl accelerationStructureSizesWithDescriptor:desc];
+  auto align = [](uint64_t v) { return (v + 255) & ~255ull; };
+  a->result_bytes = std::max<uint64_t>(256, align(sz.accelerationStructureSize));
+  a->scratch_bytes = align(sz.buildScratchBufferSize);
+  a->update_scratch_bytes = align(sz.refitScratchBufferSize);
+  return D3DMTL_OK;
+}
+
 uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
   if (!a->resource) return D3DMTL_OK;
   Device *d = dev(a->device);
+  if (d->mtl.supportsRaytracing) { // acceleration structures built at addresses inside this buffer
+    id obj = borrow<id>(a->resource);
+    if ([obj conformsToProtocol:@protocol(MTLBuffer)]) {
+      id<MTLBuffer> b = (id<MTLBuffer>)obj;
+      const uint64_t lo = b.gpuAddress, hi = lo + b.length;
+      std::vector<id<MTLAccelerationStructure>> dead;
+      {
+        std::lock_guard<std::mutex> g(d->as_lock);
+        for (auto it = d->as_by_va.begin(); it != d->as_by_va.end();) {
+          if (it->first >= lo && it->first < hi) { dead.push_back(it->second); it = d->as_by_va.erase(it); }
+          else ++it;
+        }
+      }
+      for (auto as : dead) as_bury(d, as);
+    }
+  }
   {
     std::lock_guard<std::mutex> g(d->grave_lock);
     Device::Grave gr{a->resource, {}};
@@ -4667,6 +5210,9 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_BUFFER_VIEW_CREATE: return buffer_view_create((d3dmtl_buffer_view_create *)params);
     case D3DMTL_CALL_OBJECT_RELEASE: release(((d3dmtl_handle_arg *)params)->handle); return D3DMTL_OK;
     case D3DMTL_CALL_PSO_CREATE_COMPUTE: return pso_create_compute((d3dmtl_compute_pso_create *)params);
+    case D3DMTL_CALL_UPDATE_TILE_MAPPINGS: return update_tile_mappings((d3dmtl_tile_mapping_update *)params);
+    case D3DMTL_CALL_COPY_TILE_MAPPINGS: return copy_tile_mappings((d3dmtl_tile_mapping_copy *)params);
+    case D3DMTL_CALL_RT_PREBUILD_INFO: return rt_prebuild_info((d3dmtl_rt_prebuild_info *)params);
     case D3DMTL_CALL_LOG:
       fprintf(stderr, "%.*s\n", (int)sizeof(((d3dmtl_log *)params)->text), ((d3dmtl_log *)params)->text);
       return D3DMTL_OK;

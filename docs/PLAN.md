@@ -1,8 +1,8 @@
 # Plan after 2026-12-07
 
 ## 0. Close what is open (days, do first)
-1. Expedition 33 on the DLSS path: **fixed (2026-12-07)** (`nvngx.cpp`: pixel-space `DLSSG.MvecScale = (1, 1)` kept instead of `(-501.5, +324.0)`, `MultiFrameIndex = 2` accepts `OutputReal == nullptr` in 3x MFG, `g_fg_real_seq` ping-pongs copy buffers per real frame; awaits user in-game confirmation).
-2. Cyberpunk: re-check x3 in play after the 2026-12-07 `MultiFrameIndex = 2` + copy-set ping-pong + deferred startup fence-wait fixes; the menu starting on 3X remains cosmetic (see CLAUDE.md).
+1. Expedition 33 on the DLSS path: **fixed & verified (2026-12-07)** (`nvngx.cpp`: pixel-space `DLSSG.MvecScale = (1, 1)` kept instead of `(-501.5, +324.0)`, `MultiFrameIndex = 2` accepts `OutputReal == nullptr` in 3x MFG, `g_fg_real_seq` ping-pongs copy buffers per real frame; verified in-game with `0` GPU errors, symmetric interpolation `PSNR(prev,gen) ≈ PSNR(gen,real) ≈ +2 dB` over `PSNR(prev,real)`, crisp frames).
+2. Cyberpunk: **hardware dual-source blending fixed (2026-12-07)** (`shader.mm` MSC `ForceEnabled`, `124 -> 0` warnings, `m4_dualsrc` passing) and startup `zero_new_textures` deferred-wait ordering fixed (`0` startup GPU errors across 7 launches); re-check x3 in play; the menu starting on 3X remains cosmetic (see CLAUDE.md).
 3. Smoothness on the 120 Hz screen: **fixed self-throttle trap & uneven gen0/real pacing (2026-12-07)** (`framegen.mm` subtracts `fg_prev_backlog` from `fg_period`, paces `gen0` equally with `real`, and subtracts a 2.8 ms vblank margin so 60/120 fps land cleanly without 51.4/80.0 fps hysteresis locks).
 4. Lies of P, Elden Ring: nothing ships `nvngx_dlss.dll`, they keep FSR / `-dxm-fg` (now with linear sRGB/PQ decoding in Spatial `DXM-SR` and real `kDispatchReactiveMask`). Confirm no regression.
 
