@@ -64,19 +64,33 @@ NSString *const kPresentSource = @
 "fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
 "  return src.read(uint2(in.pos.xy));\n"
 "}\n"
-"fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
+"struct PqEdrParams { float headroom; float ref_nits; float tonemap; float pad; };\n"
+"fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+"                                  constant PqEdrParams &P [[buffer(0)]]) {\n"
 "  float4 s = src.read(uint2(in.pos.xy));\n"
 "  float3 pq = clamp(s.rgb, 0.0f, 1.0f);\n"
 "  float3 p = pow(pq, float3(32.0f / 2523.0f));\n"
 "  float3 num = max(p - (3424.0f / 4096.0f), 0.0f);\n"
 "  float3 den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);\n"
 "  float3 nits = 10000.0f * pow(num / den, float3(16384.0f / 2610.0f));\n"
-"  float3 c2020 = nits * (1.0f / 203.0f);\n"
+"  float3 c2020 = nits * (1.0f / max(P.ref_nits, 1.0f));\n"
 "  float3 c709 = float3(\n"
 "       1.6604910f * c2020.r - 0.5876411f * c2020.g - 0.0728499f * c2020.b,\n"
 "      -0.1245505f * c2020.r + 1.1328999f * c2020.g - 0.0083494f * c2020.b,\n"
 "      -0.0181508f * c2020.r - 0.1005789f * c2020.g + 1.1187297f * c2020.b);\n"
 "  c709 = select(c709, float3(0.0f), !isfinite(c709));\n"
+"  float H = clamp(P.headroom, 1.0f, 16.0f);\n"
+"  if (P.tonemap > 0.5f) {\n"
+"    float m = max(c709.r, max(c709.g, c709.b));\n"
+"    float K = (H <= 1.25f ? 0.55f : 0.70f) * H;\n"
+"    if (m > K) {\n"
+"      float span = max(H - K, 1e-4f);\n"
+"      float t = m - K;\n"
+"      float m_out = K + span * (t / (t + span));\n"
+"      c709 *= (m_out / m);\n"
+"    }\n"
+"    return float4(clamp(c709, -H, H), 1.0f);\n"
+"  }\n"
 "  return float4(clamp(c709, -2.0f, 16.0f), 1.0f);\n"
 "}\n"
 "struct OsdV { float4 pos [[position]]; float2 uv; };\n"
@@ -290,6 +304,52 @@ static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
   BLOG("swap chain: colour space %u (%s)", cs, cs == 12 ? "HDR10 PQ -> Extended Linear EDR" : cs == 1 ? "scRGB, EDR" : "SDR sRGB");
 }
 
+static void refresh_edr_headroom(SwapChain *S, bool force = false) {
+  if (!S || !S->layer) return;
+  const double now = CACurrentMediaTime();
+  if (!force && now - S->edr_poll_t < 0.15) return;
+  if (S->edr_busy->exchange(true, std::memory_order_acq_rel)) return;
+  S->edr_poll_t = now;
+  CAMetalLayer *layer = S->layer;
+  auto hr = S->edr_headroom;
+  auto busy = S->edr_busy;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      @try {
+        id scr = nil;
+        id view = (id)layer.delegate;
+        if (view && [view respondsToSelector:sel_registerName("window")]) {
+          id win = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("window"));
+          if (win && [win respondsToSelector:sel_registerName("screen")])
+            scr = ((id (*)(id, SEL))objc_msgSend)(win, sel_registerName("screen"));
+        }
+        if (!scr) {
+          if (Class screenCls = NSClassFromString(@"NSScreen"))
+            scr = [screenCls valueForKey:@"mainScreen"];
+        }
+        NSNumber *v = scr ? [scr valueForKey:@"maximumExtendedDynamicRangeColorComponentValue"] : nil;
+        const float h = (v && v.doubleValue > 1.0) ? (float)std::clamp(v.doubleValue, 1.0, 16.0) : 1.0f;
+        const float prev = hr->exchange(h, std::memory_order_relaxed);
+        if (std::fabs(h - prev) >= 0.25f)
+          BLOG("swap chain: live EDR headroom %.2fx -> %.2fx", prev, h);
+      } @catch (id) {}
+    }
+    busy->store(false, std::memory_order_release);
+  });
+}
+
+void update_hdr_params(SwapChain *S) {
+  if (!S || !S->hdr_params) return;
+  if (S->hdr10_active) refresh_edr_headroom(S);
+  const float p[4] = {
+      S->edr_headroom->load(std::memory_order_relaxed),
+      (float)live_value("D3D12MTL_HDR_REF_NITS", 203.0),
+      (float)live_value("D3D12MTL_HDR_TONEMAP", 1.0),
+      0.0f,
+  };
+  memcpy(S->hdr_params.contents, p, sizeof(p));
+}
+
 static void sync_swapchain_hdr10_mode(SwapChain *S, id<MTLTexture> src) {
   const bool want_hdr10 = swapchain_is_hdr10_pq(S, src);
   if (want_hdr10 == S->hdr10_active) return;
@@ -348,6 +408,7 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   }
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
   atd.maxTextureBindCount = 1;
+  atd.maxBufferBindCount = 1;
   NSError *err = nil;
   id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
 
@@ -376,6 +437,15 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   S->color_space = init_cs;
   S->edr_capable = screen_supports_edr();
   S->hdr10_active = false;
+  S->hdr_params = [d->mtl newBufferWithLength:16 options:MTLResourceStorageModeShared];
+  if (S->hdr_params) {
+    const float init_hdr[4] = {1.0f, 203.0f, 1.0f, 0.0f};
+    memcpy(S->hdr_params.contents, init_hdr, sizeof(init_hdr));
+    d->add(S->hdr_params);
+    d->commit_residency();
+    [S->args setAddress:S->hdr_params.gpuAddress atIndex:0];
+  }
+  refresh_edr_headroom(S, true);
   if (probing) {
     S->probe = [d->mtl newBufferWithLength:16 options:MTLResourceStorageModeShared];
     d->add(S->probe);
@@ -517,6 +587,7 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   }
   fg_queue_idle(S); // frame generation work still reads our textures and presents drawables
   fg_destroy(S);
+  if (S->hdr_params) { S->device->remove(S->hdr_params); S->hdr_params = nil; }
   const MacdrvFunctions *m = macdrv();
   if (m && m->view_release_metal_view && S->metal_view) m->view_release_metal_view(S->metal_view);
   delete S;
@@ -575,6 +646,7 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   if (a->color_space) {
     apply_layer_colorspace(S->layer, S->color_space);
   }
+  if (want_hdr10) refresh_edr_headroom(S, true);
   if (a->width) {
     S->width = a->width;
     S->height = a->height;
@@ -668,6 +740,7 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
   [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
   [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
   [S->args setTexture:tex.gpuResourceID atIndex:0];
+  if (S->hdr_params) [S->args setAddress:S->hdr_params.gpuAddress atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -790,6 +863,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   }
 
   sync_swapchain_hdr10_mode(S, src);
+  update_hdr_params(S);
   S->layer.displaySyncEnabled = pacing_display_sync(a->sync_interval);
 
   // ANR 2x / 3x frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
@@ -866,6 +940,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (upscale) [enc waitForFence:S->up_fence beforeEncoderStages:MTLStageFragment];
   [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
   [S->args setTexture:shown.gpuResourceID atIndex:0];
+  if (S->hdr_params) [S->args setAddress:S->hdr_params.gpuAddress atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
   [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

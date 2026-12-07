@@ -6,6 +6,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include "backend.hpp"
 #include <atomic>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,10 @@ struct SwapChain {
   uint32_t color_space = 0; // DXGI_COLOR_SPACE_TYPE (0 = SDR G22_P709, 1 = scRGB, 12 = HDR10 PQ)
   bool edr_capable = false;
   bool hdr10_active = false;
+  id<MTLBuffer> hdr_params = nil; // { headroom, ref_nits, tonemap, pad } for present_pq_edr_fs
+  std::shared_ptr<std::atomic<float>> edr_headroom = std::make_shared<std::atomic<float>>(1.0f);
+  std::shared_ptr<std::atomic<bool>> edr_busy = std::make_shared<std::atomic<bool>>(false);
+  double edr_poll_t = 0.0;
   // D3D12MTL_PRESENT_PROBE=1: copy drawable pixel (4,4) of every present into `probe` and print
   // the last one when the swap chain goes away. Proves what reached the window (tests only).
   id<MTLBuffer> probe;
@@ -72,6 +77,7 @@ uint32_t bytes_per_pixel(MTLPixelFormat f);
 void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFormat f, uint32_t w, uint32_t h, uint32_t bpr,
                       uint32_t scale = 4);
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable);
+void update_hdr_params(SwapChain *S);
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 bool present_fg_allowed();
 bool present_app_active();

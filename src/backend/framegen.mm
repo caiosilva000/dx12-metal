@@ -667,6 +667,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     }
     MTL4ArgumentTableDescriptor *patd = [MTL4ArgumentTableDescriptor new];
     patd.maxTextureBindCount = 1;
+    patd.maxBufferBindCount = 1;
     for (int s = 0; s < 2; s++) {
       for (int k = 0; k < 4; k++) {
         A->present_args[s][k] = [d->mtl newArgumentTableWithDescriptor:patd error:&merr];
@@ -1023,6 +1024,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         [renc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
         [renc setRenderPipelineState:rpso];
         [arg_tbl setTexture:tex.gpuResourceID atIndex:0];
+        if (S->hdr_params) [arg_tbl setAddress:S->hdr_params.gpuAddress atIndex:0];
         [renc setArgumentTable:arg_tbl atStages:MTLRenderStageFragment];
         [renc setViewport:(MTLViewport){0, 0, (double)drw.texture.width, (double)drw.texture.height, 0, 1}];
         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

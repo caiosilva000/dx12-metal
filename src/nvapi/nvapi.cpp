@@ -218,6 +218,18 @@ NvAPI_Status __cdecl D3D_GetLatency(void *dev, void *p) {
 }
 NvAPI_Status __cdecl D3D12_SetAsyncFrameMarker(void *queue, void *p) { return queue && p ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
 NvAPI_Status __cdecl D3D12_NotifyOutOfBandCommandQueue(void *queue, NvU32) { return queue ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
+// Streamline sl.dlss_g flipMetering.cpp (v2 = 0x20018): required for sl::DLSSGState::bDynamicFrameGenerationSupported.
+// Without it, Cyberpunk 2077 omits "Dynamic" (index 0) from its MFG dropdown while still indexing the menu by
+// numFramesToGenerate (1 = 2x), causing Graphics Settings to open on 3X and switch to 3x upon exiting the menu.
+NvAPI_Status __cdecl D3D12_SetFlipConfig(void *queue, NvU32, void *params) {
+  return queue && params ? NVAPI_OK : NVAPI_INVALID_ARGUMENT;
+}
+struct FlipMeteringCaps { NvU32 version, count, query_id, flags; };
+NvAPI_Status __cdecl D3D12_QueryFlipMeteringCaps(FlipMeteringCaps *p) {
+  if (!struct_ok(p, sizeof(FlipMeteringCaps))) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  p->flags |= 1u;
+  return NVAPI_OK;
+}
 NvAPI_Status __cdecl D3D12_IsNvShaderExtnOpCodeSupported(void *dev, NvU32 opcode, bool *supported) {
   if (!dev || !supported) return NVAPI_INVALID_ARGUMENT;
   *supported = false;
@@ -254,6 +266,8 @@ const Entry kTable[] = {
     F(NvAPI_D3D_GetLatency, 0x1a587f9c, D3D_GetLatency),
     F(NvAPI_D3D12_SetAsyncFrameMarker, 0x13c98f73, D3D12_SetAsyncFrameMarker),
     F(NvAPI_D3D12_NotifyOutOfBandCommandQueue, 0x03d6e8cb, D3D12_NotifyOutOfBandCommandQueue),
+    F(NvAPI_D3D12_SetFlipConfig, 0xf3148c42, D3D12_SetFlipConfig),
+    F(NvAPI_D3D12_QueryFlipMeteringCaps, 0x6194b19d, D3D12_QueryFlipMeteringCaps),
     F(NvAPI_D3D12_IsNvShaderExtnOpCodeSupported, 0x3dfacec8, D3D12_IsNvShaderExtnOpCodeSupported),
     F(NvAPI_D3D12_SetNvShaderExtnSlotSpace, 0xac2dfeb5, NotSupported),
     F(NvAPI_D3D12_GetRaytracingCaps, 0x85a6c2a0, NotSupported),

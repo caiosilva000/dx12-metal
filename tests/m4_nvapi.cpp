@@ -30,6 +30,9 @@ typedef int(__cdecl *PFN_SetSleep)(IUnknown *, SleepMode *);
 typedef int(__cdecl *PFN_GetSleep)(IUnknown *, SleepStatus *);
 typedef int(__cdecl *PFN_Sleep)(IUnknown *);
 typedef int(__cdecl *PFN_ExtnOp)(IUnknown *, unsigned, bool *);
+typedef int(__cdecl *PFN_SetFlipConfig)(void *, unsigned, void *);
+struct FlipMeteringCaps { unsigned version, count, query_id, flags; unsigned char pad[0x110]; };
+typedef int(__cdecl *PFN_QueryFlipCaps)(FlipMeteringCaps *);
 struct KmtAdapterInfo { UINT hAdapter; LUID AdapterLuid; ULONG NumOfSources; BOOL bPrecise; };
 struct KmtEnumAdapters2 { ULONG NumAdapters; KmtAdapterInfo *pAdapters; };
 struct KmtQuery { UINT hAdapter; UINT Type; void *pData; UINT size; };
@@ -90,6 +93,15 @@ int main() {
         "Reflex: sleep mode set, read back, sleep");
   bool sup = true;
   CHECK(((PFN_ExtnOp)qi(0x3dfacec8))(dev, 20, &sup) == 0 && !sup, "NVIDIA shader extension opcodes: not supported");
+  auto set_flip = (PFN_SetFlipConfig)qi(0xf3148c42);
+  auto query_flip = (PFN_QueryFlipCaps)qi(0x6194b19d);
+  unsigned flip_cfg[6] = {0x20018, 0, 0, 0, 0, 0};
+  FlipMeteringCaps fc = {};
+  fc.version = 0x10120;
+  fc.count = 1;
+  fc.query_id = 0x343dcf;
+  CHECK(set_flip && set_flip(dev, 0, flip_cfg) == 0 && query_flip && query_flip(&fc) == 0 && (fc.flags & 1) == 1,
+        "Flip Metering V2 caps supported (flags %#x)", fc.flags);
   CHECK(qi(0x12345678) == nullptr, "unknown function: null");
 
   // 3.
