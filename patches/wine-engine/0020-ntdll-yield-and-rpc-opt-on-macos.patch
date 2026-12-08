@@ -1,0 +1,1151 @@
+From: Tessera <tessera@local>
+Subject: [PATCH] ntdll/server: set_thread_info cache & Mach policy cooldown, fsync_info precache, and NtYieldExecution coalescing on macOS
+
+1. set_thread_info (WINE_THREAD_INFO_CACHE=1, WINE_THREAD_PRIO_COALESCE_US=2000):
+   - Client-side TLS + 64-slot real-handle + ThreadNameInformation cache in ntdll
+     with NtClose/NtDuplicateObject and process-class generation invalidation.
+   - Server-side cached mach_thread_port, per-policy diffing, no-op elision, and
+     2 ms non-realtime Mach policy cooldown in apply_thread_priority().
+2. fsync_info precaching (WINE_FSYNC_PRECACHE=1):
+   - Packs (type << 24) | shm_idx into existing __pad_12[4] of create/open sync
+     and same-process dup_handle replies (zero server protocol ABI change).
+3. NtYieldExecution spin-burst coalescing (WINE_YIELD_COALESCE=1):
+   - Coalesces tight 2 us yield bursts (streaks 1..3) into 16x ARM64 isb,
+     performing real sched_yield() on streak 0 and every 4th call.
+
+---
+diff --git a/dlls/ntdll/unix/fsync.c b/dlls/ntdll/unix/fsync.c
+index 28128da..0fe2cde 100644
+--- a/dlls/ntdll/unix/fsync.c
++++ b/dlls/ntdll/unix/fsync.c
+@@ -2576,6 +2576,47 @@ void fsync_init( DWORD pid )
+     assert( current_pid );
+ }
+ 
++static int fsync_precache_enabled = -1;
++
++static inline int use_fsync_precache(void)
++{
++    int v = __atomic_load_n( &fsync_precache_enabled, __ATOMIC_RELAXED );
++    if (__builtin_expect( v < 0, 0 ))
++    {
++        const char *env = getenv( "WINE_FSYNC_PRECACHE" );
++        v = (!env || atoi( env ) != 0) ? 1 : 0;
++        __atomic_store_n( &fsync_precache_enabled, v, __ATOMIC_RELAXED );
++    }
++    return v;
++}
++
++void fsync_cache_handle_locked( HANDLE handle, unsigned int fsync_info )
++{
++    unsigned int type = fsync_info >> 24;
++    unsigned int shm_idx = fsync_info & 0x00FFFFFFu;
++
++    if (!do_fsync() || !handle || !type || !shm_idx || !use_fsync_precache()) return;
++#ifdef __APPLE__
++    if (dxm_enabled && shm_idx >= dxm_cli.max_objects) return;
++#endif
++    add_to_list( handle, (enum fsync_type)type, shm_idx );
++}
++
++void fsync_cache_handle( HANDLE handle, unsigned int fsync_info )
++{
++    sigset_t sigset;
++    unsigned int type = fsync_info >> 24;
++    unsigned int shm_idx = fsync_info & 0x00FFFFFFu;
++
++    if (!do_fsync() || !handle || !type || !shm_idx || !use_fsync_precache()) return;
++#ifdef __APPLE__
++    if (dxm_enabled && shm_idx >= dxm_cli.max_objects) return;
++#endif
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    add_to_list( handle, (enum fsync_type)type, shm_idx );
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++}
++
+ NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
+ {
+     struct fsync obj;
+diff --git a/dlls/ntdll/unix/fsync.h b/dlls/ntdll/unix/fsync.h
+index 7c80494..b611efd 100644
+--- a/dlls/ntdll/unix/fsync.h
++++ b/dlls/ntdll/unix/fsync.h
+@@ -21,6 +21,8 @@
+ extern void fsync_init( DWORD pid );
+ extern void fsync_thread_exit(void);
+ extern NTSTATUS fsync_close( HANDLE handle );
++extern void fsync_cache_handle( HANDLE handle, unsigned int fsync_info );
++extern void fsync_cache_handle_locked( HANDLE handle, unsigned int fsync_info );
+ 
+ extern NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev );
+ extern NTSTATUS fsync_query_semaphore( HANDLE handle, void *info );
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 73d3b16..1e67eab 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1881,6 +1881,7 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class,
+             ret = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (!ret) ntdll_invalidate_thread_info_cache( FALSE, TRUE );
+         break;
+     }
+     case ProcessPriorityClass:
+@@ -1898,6 +1899,7 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class,
+                 ret = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++            if (!ret) ntdll_invalidate_thread_info_cache( TRUE, FALSE );
+         }
+         break;
+ 
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 589536c..6a0a613 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -2350,6 +2350,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+     {
+         fd = remove_fd_from_cache( source );
+         close_inproc_sync( source );
++        ntdll_invalidate_thread_handle_cache( source );
+     }
+ 
+     SERVER_START_REQ( dup_handle )
+@@ -2362,7 +2363,14 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+         req->options     = options;
+         if (!(ret = wine_server_call( req )))
+         {
+-            if (dest) *dest = wine_server_ptr_handle( reply->handle );
++            if (dest)
++            {
++                unsigned int finfo = 0;
++                *dest = wine_server_ptr_handle( reply->handle );
++                memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
++                if (*dest && finfo)
++                    fsync_cache_handle_locked( *dest, finfo );
++            }
+         }
+     }
+     SERVER_END_REQ;
+@@ -2428,6 +2436,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+      * retrieve it again */
+     fd = remove_fd_from_cache( handle );
+     close_inproc_sync( handle );
++    ntdll_invalidate_thread_handle_cache( handle );
+ 
+     SERVER_START_REQ( close_handle )
+     {
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 6cd738b..1518185 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -998,7 +998,8 @@ done:
+ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                    LONG initial, LONG max )
+ {
+-    unsigned int ret;
++    unsigned int ret, finfo = 0;
++    HANDLE h = 0;
+     data_size_t len;
+     struct object_attributes *objattr;
+ 
+@@ -1016,10 +1017,15 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
+         req->max     = max;
+         wine_server_add_data( req, objattr, len );
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        h = wine_server_ptr_handle( reply->handle );
++        memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
+     }
+     SERVER_END_REQ;
+ 
++    if ((!ret || ret == STATUS_OBJECT_NAME_EXISTS) && h && finfo)
++        fsync_cache_handle( h, finfo );
++    *handle = h;
++
+     free( objattr );
+     return ret;
+ }
+@@ -1030,7 +1036,8 @@ NTSTATUS WINAPI NtCreateSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJ
+  */
+ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+ {
+-    unsigned int ret;
++    unsigned int ret, finfo = 0;
++    HANDLE h = 0;
+ 
+     TRACE( "access %#x, name %s\n", access, attr ? debugstr_us(attr->ObjectName) : "(null)" );
+ 
+@@ -1045,9 +1052,13 @@ NTSTATUS WINAPI NtOpenSemaphore( HANDLE *handle, ACCESS_MASK access, const OBJEC
+         if (attr->ObjectName)
+             wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        h = wine_server_ptr_handle( reply->handle );
++        memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
+     }
+     SERVER_END_REQ;
++    if (!ret && h && finfo)
++        fsync_cache_handle( h, finfo );
++    *handle = h;
+     return ret;
+ }
+ 
+@@ -1124,7 +1135,8 @@ NTSTATUS WINAPI NtReleaseSemaphore( HANDLE handle, ULONG count, ULONG *previous
+ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                EVENT_TYPE type, BOOLEAN state )
+ {
+-    unsigned int ret;
++    unsigned int ret, finfo = 0;
++    HANDLE h = 0;
+     data_size_t len;
+     struct object_attributes *objattr;
+ 
+@@ -1142,10 +1154,15 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
+         req->initial_state = state;
+         wine_server_add_data( req, objattr, len );
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        h = wine_server_ptr_handle( reply->handle );
++        memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
+     }
+     SERVER_END_REQ;
+ 
++    if ((!ret || ret == STATUS_OBJECT_NAME_EXISTS) && h && finfo)
++        fsync_cache_handle( h, finfo );
++    *handle = h;
++
+     free( objattr );
+     return ret;
+ }
+@@ -1156,7 +1173,8 @@ NTSTATUS WINAPI NtCreateEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_
+  */
+ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+ {
+-    unsigned int ret;
++    unsigned int ret, finfo = 0;
++    HANDLE h = 0;
+ 
+     TRACE( "access %#x, name %s\n", access, attr ? debugstr_us(attr->ObjectName) : "(null)" );
+ 
+@@ -1171,9 +1189,13 @@ NTSTATUS WINAPI NtOpenEvent( HANDLE *handle, ACCESS_MASK access, const OBJECT_AT
+         if (attr->ObjectName)
+             wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        h = wine_server_ptr_handle( reply->handle );
++        memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
+     }
+     SERVER_END_REQ;
++    if (!ret && h && finfo)
++        fsync_cache_handle( h, finfo );
++    *handle = h;
+     return ret;
+ }
+ 
+@@ -1315,7 +1337,8 @@ NTSTATUS WINAPI NtQueryEvent( HANDLE handle, EVENT_INFORMATION_CLASS class,
+ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr,
+                                 BOOLEAN owned )
+ {
+-    unsigned int ret;
++    unsigned int ret, finfo = 0;
++    HANDLE h = 0;
+     data_size_t len;
+     struct object_attributes *objattr;
+ 
+@@ -1331,10 +1354,15 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
+         req->owned   = owned;
+         wine_server_add_data( req, objattr, len );
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        h = wine_server_ptr_handle( reply->handle );
++        memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
+     }
+     SERVER_END_REQ;
+ 
++    if ((!ret || ret == STATUS_OBJECT_NAME_EXISTS) && h && finfo)
++        fsync_cache_handle( h, finfo );
++    *handle = h;
++
+     free( objattr );
+     return ret;
+ }
+@@ -1345,7 +1373,8 @@ NTSTATUS WINAPI NtCreateMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT
+  */
+ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_ATTRIBUTES *attr )
+ {
+-    unsigned int ret;
++    unsigned int ret, finfo = 0;
++    HANDLE h = 0;
+ 
+     TRACE( "access %#x, name %s\n", access, attr ? debugstr_us(attr->ObjectName) : "(null)" );
+ 
+@@ -1360,9 +1389,13 @@ NTSTATUS WINAPI NtOpenMutant( HANDLE *handle, ACCESS_MASK access, const OBJECT_A
+         if (attr->ObjectName)
+             wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         ret = wine_server_call( req );
+-        *handle = wine_server_ptr_handle( reply->handle );
++        h = wine_server_ptr_handle( reply->handle );
++        memcpy( &finfo, reply->__pad_12, sizeof(finfo) );
+     }
+     SERVER_END_REQ;
++    if (!ret && h && finfo)
++        fsync_cache_handle( h, finfo );
++    *handle = h;
+     return ret;
+ }
+ 
+@@ -2433,6 +2466,34 @@ NTSTATUS WINAPI NtSignalAndWaitForSingleObject( HANDLE signal, HANDLE wait,
+ }
+ 
+ 
++#ifdef __APPLE__
++static int yield_coalesce_enabled = -1;
++static uint64_t yield_window_ticks = 48;
++static __thread uint64_t tls_last_yield_tick;
++static __thread uint32_t tls_yield_streak;
++
++static inline int use_yield_coalesce(void)
++{
++    int v = __atomic_load_n( &yield_coalesce_enabled, __ATOMIC_RELAXED );
++    if (__builtin_expect( v < 0, 0 ))
++    {
++        const char *env = getenv( "WINE_YIELD_COALESCE" );
++        mach_timebase_info_data_t tb;
++        uint64_t ticks = 48;
++
++        if (mach_timebase_info( &tb ) == KERN_SUCCESS && tb.numer)
++        {
++            ticks = (2000ull * tb.denom) / tb.numer;
++            if (!ticks) ticks = 1;
++        }
++        __atomic_store_n( &yield_window_ticks, ticks, __ATOMIC_RELAXED );
++        v = (!env || atoi( env ) != 0) ? 1 : 0;
++        __atomic_store_n( &yield_coalesce_enabled, v, __ATOMIC_RELEASE );
++    }
++    return v;
++}
++#endif
++
+ /******************************************************************
+  *		NtYieldExecution (NTDLL.@)
+  */
+@@ -2446,10 +2507,33 @@ NTSTATUS WINAPI NtYieldExecution(void)
+     ret = getrusage( RUSAGE_THREAD, &u1 );
+ #endif
+ #ifdef __APPLE__
++    if (use_yield_coalesce())
++    {
++        uint64_t now = mach_approximate_time();
++        uint64_t win = __atomic_load_n( &yield_window_ticks, __ATOMIC_RELAXED );
++
++        if (tls_last_yield_tick && (now - tls_last_yield_tick) < win && tls_yield_streak < 3)
++        {
++            int i;
++            tls_yield_streak++;
++            for (i = 0; i < 16; i++)
++            {
++#if defined(__aarch64__)
++                __asm__ volatile( "isb" ::: "memory" );
++#elif defined(__x86_64__)
++                __asm__ volatile( "pause" );
++#endif
++            }
++            tls_last_yield_tick = mach_approximate_time();
++            return STATUS_NO_YIELD_PERFORMED;
++        }
++        tls_yield_streak = 0;
++    }
+     {
+         UINT64 start = process_stats_clock();
+         sched_yield();
+         process_stats_note( PROCESS_STATS_YIELD, start );
++        if (use_yield_coalesce()) tls_last_yield_tick = mach_approximate_time();
+     }
+ #else
+     sched_yield();
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index eec4bf0..60525ff 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -89,6 +89,107 @@ pthread_key_t teb_key = 0;
+ 
+ static LONG nb_threads = 1;
+ 
++static LONG thread_prio_gen = 1;
++static LONG thread_aff_gen = 1;
++static LONG thread_hcache_prio_gen = 1;
++static LONG thread_hcache_aff_gen = 1;
++static int thread_info_cache_enabled = -1;
++static __thread LONG tls_prio_gen;
++static __thread int tls_has_base_prio, tls_base_prio;
++static __thread int tls_has_prio, tls_prio;
++static __thread int tls_has_boost, tls_disable_boost;
++static __thread LONG tls_aff_gen;
++static __thread ULONG_PTR tls_affinity;
++static __thread WCHAR tls_thread_name[64];
++static __thread USHORT tls_thread_name_len;
++static __thread int tls_has_thread_name;
++
++#define THREAD_HANDLE_CACHE_SIZE 64
++struct thread_handle_cache_entry
++{
++    HANDLE handle;
++    LONG prio_gen;
++    LONG aff_gen;
++    int has_prio, prio;
++    int has_base_prio, base_prio;
++    int has_boost, disable_boost;
++    int has_aff;
++    ULONG_PTR affinity;
++};
++static struct thread_handle_cache_entry thcache[THREAD_HANDLE_CACHE_SIZE];
++static int thcache_lock;
++
++static inline unsigned int thcache_slot( HANDLE handle )
++{
++    return (unsigned int)(((uintptr_t)handle >> 2) & (THREAD_HANDLE_CACHE_SIZE - 1));
++}
++
++static inline int thcache_acquire(void)
++{
++    int spins = 0;
++    while (__atomic_exchange_n( &thcache_lock, 1, __ATOMIC_ACQUIRE ))
++    {
++        if (++spins > 1000) return 0;
++#if defined(__aarch64__)
++        __asm__ __volatile__( "yield" ::: "memory" );
++#endif
++    }
++    return 1;
++}
++
++static inline void thcache_release(void)
++{
++    __atomic_store_n( &thcache_lock, 0, __ATOMIC_RELEASE );
++}
++
++static inline int use_thread_info_cache(void)
++{
++    int v = __atomic_load_n( &thread_info_cache_enabled, __ATOMIC_RELAXED );
++    if (__builtin_expect( v < 0, 0 ))
++    {
++        const char *env = getenv( "WINE_THREAD_INFO_CACHE" );
++        v = (!env || atoi( env ) != 0) ? 1 : 0;
++        __atomic_store_n( &thread_info_cache_enabled, v, __ATOMIC_RELAXED );
++    }
++    return v;
++}
++
++void ntdll_invalidate_thread_info_cache( BOOL prio, BOOL aff )
++{
++    if (prio)
++    {
++        __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
++        __atomic_fetch_add( &thread_hcache_prio_gen, 1, __ATOMIC_RELEASE );
++    }
++    if (aff)
++    {
++        __atomic_fetch_add( &thread_aff_gen, 1, __ATOMIC_RELEASE );
++        __atomic_fetch_add( &thread_hcache_aff_gen, 1, __ATOMIC_RELEASE );
++    }
++}
++
++void ntdll_invalidate_thread_handle_cache( HANDLE handle )
++{
++    unsigned int idx = thcache_slot( handle );
++    if (thcache_acquire())
++    {
++        if (thcache[idx].handle == handle)
++        {
++            thcache[idx].handle = 0;
++            thcache[idx].has_prio = 0;
++            thcache[idx].has_base_prio = 0;
++            thcache[idx].has_boost = 0;
++            thcache[idx].has_aff = 0;
++        }
++        thcache_release();
++    }
++    else
++    {
++        __atomic_fetch_add( &thread_hcache_prio_gen, 1, __ATOMIC_RELEASE );
++        __atomic_fetch_add( &thread_hcache_aff_gen, 1, __ATOMIC_RELEASE );
++    }
++}
++
+ static inline int get_unix_exit_code( NTSTATUS status )
+ {
+     /* prevent a nonzero exit code to end up truncated to zero in unix */
+@@ -2584,6 +2685,23 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+     {
+         const DWORD *priority = data;
+         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
++        if (use_thread_info_cache())
++        {
++            if (handle == GetCurrentThread())
++            {
++                LONG gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
++                if (tls_prio_gen == gen && tls_has_prio && tls_prio == (int)*priority)
++                    return STATUS_SUCCESS;
++            }
++            else if (handle && thcache_acquire())
++            {
++                struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
++                int hit = (e->handle == handle && e->prio_gen == hgen && e->has_prio && e->prio == (int)*priority);
++                thcache_release();
++                if (hit) return STATUS_SUCCESS;
++            }
++        }
+         SERVER_START_REQ( set_thread_info )
+         {
+             req->handle    = wine_server_obj_handle( handle );
+@@ -2592,6 +2710,37 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (!status)
++        {
++            if (handle == GetCurrentThread())
++            {
++                __atomic_fetch_add( &thread_hcache_prio_gen, 1, __ATOMIC_RELEASE );
++                tls_prio_gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
++                tls_has_prio = 1;
++                tls_prio = (int)*priority;
++                tls_has_base_prio = 0;
++            }
++            else
++            {
++                LONG hgen = __atomic_add_fetch( &thread_hcache_prio_gen, 1, __ATOMIC_ACQ_REL );
++                __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
++                if (handle && thcache_acquire())
++                {
++                    struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                    if (e->handle != handle)
++                    {
++                        e->handle = handle;
++                        e->has_boost = 0;
++                        e->has_aff = 0;
++                    }
++                    e->prio_gen = hgen;
++                    e->has_prio = 1;
++                    e->prio = (int)*priority;
++                    e->has_base_prio = 0;
++                    thcache_release();
++                }
++            }
++        }
+         return status;
+     }
+ 
+@@ -2599,6 +2748,23 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+     {
+         const DWORD *base_priority = data;
+         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
++        if (use_thread_info_cache())
++        {
++            if (handle == GetCurrentThread())
++            {
++                LONG gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
++                if (tls_prio_gen == gen && tls_has_base_prio && tls_base_prio == (int)*base_priority)
++                    return STATUS_SUCCESS;
++            }
++            else if (handle && thcache_acquire())
++            {
++                struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
++                int hit = (e->handle == handle && e->prio_gen == hgen && e->has_base_prio && e->base_prio == (int)*base_priority);
++                thcache_release();
++                if (hit) return STATUS_SUCCESS;
++            }
++        }
+         SERVER_START_REQ( set_thread_info )
+         {
+             req->handle         = wine_server_obj_handle( handle );
+@@ -2607,6 +2773,37 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (!status)
++        {
++            if (handle == GetCurrentThread())
++            {
++                __atomic_fetch_add( &thread_hcache_prio_gen, 1, __ATOMIC_RELEASE );
++                tls_prio_gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
++                tls_has_base_prio = 1;
++                tls_base_prio = (int)*base_priority;
++                tls_has_prio = 0;
++            }
++            else
++            {
++                LONG hgen = __atomic_add_fetch( &thread_hcache_prio_gen, 1, __ATOMIC_ACQ_REL );
++                __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
++                if (handle && thcache_acquire())
++                {
++                    struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                    if (e->handle != handle)
++                    {
++                        e->handle = handle;
++                        e->has_boost = 0;
++                        e->has_aff = 0;
++                    }
++                    e->prio_gen = hgen;
++                    e->has_base_prio = 1;
++                    e->base_prio = (int)*base_priority;
++                    e->has_prio = 0;
++                    thcache_release();
++                }
++            }
++        }
+         return status;
+     }
+ 
+@@ -2618,6 +2815,23 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         if (length != sizeof(ULONG_PTR)) return STATUS_INVALID_PARAMETER;
+         req_aff = *(const ULONG_PTR *)data & affinity_mask;
+         if (!req_aff) return STATUS_INVALID_PARAMETER;
++        if (use_thread_info_cache())
++        {
++            if (handle == GetCurrentThread())
++            {
++                LONG gen = __atomic_load_n( &thread_aff_gen, __ATOMIC_ACQUIRE );
++                if (tls_aff_gen == gen && tls_affinity == req_aff)
++                    return STATUS_SUCCESS;
++            }
++            else if (handle && thcache_acquire())
++            {
++                struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                LONG hgen = __atomic_load_n( &thread_hcache_aff_gen, __ATOMIC_ACQUIRE );
++                int hit = (e->handle == handle && e->aff_gen == hgen && e->has_aff && e->affinity == req_aff);
++                thcache_release();
++                if (hit) return STATUS_SUCCESS;
++            }
++        }
+ 
+         SERVER_START_REQ( set_thread_info )
+         {
+@@ -2627,6 +2841,35 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (!status)
++        {
++            if (handle == GetCurrentThread())
++            {
++                __atomic_fetch_add( &thread_hcache_aff_gen, 1, __ATOMIC_RELEASE );
++                tls_aff_gen = __atomic_load_n( &thread_aff_gen, __ATOMIC_ACQUIRE );
++                tls_affinity = req_aff;
++            }
++            else
++            {
++                LONG hgen = __atomic_add_fetch( &thread_hcache_aff_gen, 1, __ATOMIC_ACQ_REL );
++                __atomic_fetch_add( &thread_aff_gen, 1, __ATOMIC_RELEASE );
++                if (handle && thcache_acquire())
++                {
++                    struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                    if (e->handle != handle)
++                    {
++                        e->handle = handle;
++                        e->has_prio = 0;
++                        e->has_base_prio = 0;
++                        e->has_boost = 0;
++                    }
++                    e->aff_gen = hgen;
++                    e->has_aff = 1;
++                    e->affinity = req_aff;
++                    thcache_release();
++                }
++            }
++        }
+         return status;
+     }
+ 
+@@ -2673,6 +2916,23 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         if (req_aff->Group) return STATUS_INVALID_PARAMETER;
+         if (req_aff->Mask & ~affinity_mask) return STATUS_INVALID_PARAMETER;
+         if (!req_aff->Mask) return STATUS_INVALID_PARAMETER;
++        if (use_thread_info_cache())
++        {
++            if (handle == GetCurrentThread())
++            {
++                LONG gen = __atomic_load_n( &thread_aff_gen, __ATOMIC_ACQUIRE );
++                if (tls_aff_gen == gen && tls_affinity == req_aff->Mask)
++                    return STATUS_SUCCESS;
++            }
++            else if (handle && thcache_acquire())
++            {
++                struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                LONG hgen = __atomic_load_n( &thread_hcache_aff_gen, __ATOMIC_ACQUIRE );
++                int hit = (e->handle == handle && e->aff_gen == hgen && e->has_aff && e->affinity == req_aff->Mask);
++                thcache_release();
++                if (hit) return STATUS_SUCCESS;
++            }
++        }
+         SERVER_START_REQ( set_thread_info )
+         {
+             req->handle   = wine_server_obj_handle( handle );
+@@ -2681,6 +2941,35 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (!status)
++        {
++            if (handle == GetCurrentThread())
++            {
++                __atomic_fetch_add( &thread_hcache_aff_gen, 1, __ATOMIC_RELEASE );
++                tls_aff_gen = __atomic_load_n( &thread_aff_gen, __ATOMIC_ACQUIRE );
++                tls_affinity = req_aff->Mask;
++            }
++            else
++            {
++                LONG hgen = __atomic_add_fetch( &thread_hcache_aff_gen, 1, __ATOMIC_ACQ_REL );
++                __atomic_fetch_add( &thread_aff_gen, 1, __ATOMIC_RELEASE );
++                if (handle && thcache_acquire())
++                {
++                    struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                    if (e->handle != handle)
++                    {
++                        e->handle = handle;
++                        e->has_prio = 0;
++                        e->has_base_prio = 0;
++                        e->has_boost = 0;
++                    }
++                    e->aff_gen = hgen;
++                    e->has_aff = 1;
++                    e->affinity = req_aff->Mask;
++                    thcache_release();
++                }
++            }
++        }
+         return status;
+     }
+ 
+@@ -2693,6 +2982,12 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         if (!info) return STATUS_ACCESS_VIOLATION;
+         if (info->ThreadName.Length && !info->ThreadName.Buffer) return STATUS_ACCESS_VIOLATION;
+ 
++        if (handle == GetCurrentThread() && use_thread_info_cache() &&
++            info->ThreadName.Length <= sizeof(tls_thread_name) &&
++            tls_has_thread_name && tls_thread_name_len == info->ThreadName.Length &&
++            (!tls_thread_name_len || !memcmp( tls_thread_name, info->ThreadName.Buffer, tls_thread_name_len )))
++            return STATUS_SUCCESS;
++
+         status = NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL );
+         if (handle == GetCurrentThread() || (!status && (HandleToULong(tbi.ClientId.UniqueThread) == GetCurrentThreadId())))
+             WARN_(threadname)( "Thread renamed to %s\n", debugstr_us(&info->ThreadName) );
+@@ -2710,6 +3005,18 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+         }
+         SERVER_END_REQ;
+ 
++        if (!status && handle == GetCurrentThread())
++        {
++            if (info->ThreadName.Length <= sizeof(tls_thread_name))
++            {
++                if (info->ThreadName.Length)
++                    memcpy( tls_thread_name, info->ThreadName.Buffer, info->ThreadName.Length );
++                tls_thread_name_len = info->ThreadName.Length;
++                tls_has_thread_name = 1;
++            }
++            else tls_has_thread_name = 0;
++        }
++
+         set_native_thread_name( handle, &info->ThreadName );
+ 
+         return status;
+@@ -2754,6 +3061,23 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+     {
+         const DWORD *disable_boost = data;
+         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
++        if (use_thread_info_cache())
++        {
++            if (handle == GetCurrentThread())
++            {
++                LONG gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
++                if (tls_prio_gen == gen && tls_has_boost && tls_disable_boost == (int)*disable_boost)
++                    return STATUS_SUCCESS;
++            }
++            else if (handle && thcache_acquire())
++            {
++                struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
++                int hit = (e->handle == handle && e->prio_gen == hgen && e->has_boost && e->disable_boost == (int)*disable_boost);
++                thcache_release();
++                if (hit) return STATUS_SUCCESS;
++            }
++        }
+         SERVER_START_REQ( set_thread_info )
+         {
+             req->handle         = wine_server_obj_handle( handle );
+@@ -2762,6 +3086,36 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
++        if (!status)
++        {
++            if (handle == GetCurrentThread())
++            {
++                __atomic_fetch_add( &thread_hcache_prio_gen, 1, __ATOMIC_RELEASE );
++                tls_prio_gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
++                tls_has_boost = 1;
++                tls_disable_boost = (int)*disable_boost;
++            }
++            else
++            {
++                LONG hgen = __atomic_add_fetch( &thread_hcache_prio_gen, 1, __ATOMIC_ACQ_REL );
++                __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
++                if (handle && thcache_acquire())
++                {
++                    struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++                    if (e->handle != handle)
++                    {
++                        e->handle = handle;
++                        e->has_prio = 0;
++                        e->has_base_prio = 0;
++                        e->has_aff = 0;
++                    }
++                    e->prio_gen = hgen;
++                    e->has_boost = 1;
++                    e->disable_boost = (int)*disable_boost;
++                    thcache_release();
++                }
++            }
++        }
+         return status;
+     }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 6f1f26e..c6f113f 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -632,6 +632,8 @@ enum loadorder
+ 
+ extern void set_load_order_app_name( const WCHAR *app_name );
+ extern enum loadorder get_load_order( const UNICODE_STRING *nt_name );
++extern void ntdll_invalidate_thread_info_cache( BOOL prio, BOOL aff );
++extern void ntdll_invalidate_thread_handle_cache( HANDLE handle );
+ 
+ static inline WCHAR ntdll_towupper( WCHAR ch )
+ {
+diff --git a/server/event.c b/server/event.c
+index b70e9e0..92a3077 100644
+--- a/server/event.c
++++ b/server/event.c
+@@ -393,6 +393,7 @@ DECL_HANDLER(create_event)
+         else
+             reply->handle = alloc_handle_no_access_check( current->process, event,
+                                                           req->access, objattr->attributes );
++        if (reply->handle) set_reply_fsync_info( reply->__pad_12, current->process, reply->handle );
+         release_object( event );
+     }
+ 
+@@ -406,6 +407,7 @@ DECL_HANDLER(open_event)
+ 
+     reply->handle = open_object( current->process, req->rootdir, req->access,
+                                  &event_ops, &name, req->attributes );
++    if (reply->handle) set_reply_fsync_info( reply->__pad_12, current->process, reply->handle );
+ }
+ 
+ /* do an event operation */
+diff --git a/server/handle.c b/server/handle.c
+index a88f94a..75e4316 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -697,6 +697,8 @@ DECL_HANDLER(dup_handle)
+         {
+             reply->handle = duplicate_handle( src, req->src_handle, dst,
+                                               req->access, req->attributes, req->options );
++            if (reply->handle && dst == current->process)
++                set_reply_fsync_info( reply->__pad_12, dst, reply->handle );
+             release_object( dst );
+         }
+         /* close the handle no matter what happened */
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 6d6b316..6bb5cd3 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -369,6 +369,29 @@ static int get_obj_inproc_sync( struct object *obj, int *type )
+ 
+ #endif /* NTSYNC_IOC_EVENT_READ */
+ 
++unsigned int get_handle_fsync_info( struct process *process, obj_handle_t handle )
++{
++    struct object *obj;
++    int fd, type = 0;
++    unsigned int info = 0;
++
++    if (!do_fsync() || !handle) return 0;
++    if (!(obj = get_handle_obj( process, handle, 0, NULL ))) return 0;
++    if ((fd = get_obj_inproc_sync( obj, &type )) > 0 &&
++        (unsigned int)fd <= 0x00FFFFFFu && type > 0 && type <= 0xFF)
++    {
++        info = ((unsigned int)type << 24) | ((unsigned int)fd & 0x00FFFFFFu);
++    }
++    release_object( obj );
++    return info;
++}
++
++void set_reply_fsync_info( void *pad12, struct process *process, obj_handle_t handle )
++{
++    unsigned int info = get_handle_fsync_info( process, handle );
++    memcpy( pad12, &info, sizeof(info) );
++}
++
+ DECL_HANDLER(get_inproc_sync_fd)
+ {
+     struct object *obj;
+diff --git a/server/mutex.c b/server/mutex.c
+index a168453..03f3679 100644
+--- a/server/mutex.c
++++ b/server/mutex.c
+@@ -296,6 +296,7 @@ DECL_HANDLER(create_mutex)
+         else
+             reply->handle = alloc_handle_no_access_check( current->process, mutex,
+                                                           req->access, objattr->attributes );
++        if (reply->handle) set_reply_fsync_info( reply->__pad_12, current->process, reply->handle );
+         release_object( mutex );
+     }
+ 
+@@ -309,6 +310,7 @@ DECL_HANDLER(open_mutex)
+ 
+     reply->handle = open_object( current->process, req->rootdir, req->access,
+                                  &mutex_ops, &name, req->attributes );
++    if (reply->handle) set_reply_fsync_info( reply->__pad_12, current->process, reply->handle );
+ }
+ 
+ /* release a mutex */
+diff --git a/server/object.h b/server/object.h
+index 21f5ea8..429336b 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -257,6 +257,8 @@ extern struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned
+ extern void abandon_inproc_mutexes( thread_id_t owner );
+ extern void signal_inproc_sync( struct inproc_sync *sync );
+ extern void reset_inproc_sync( struct inproc_sync *sync );
++extern unsigned int get_handle_fsync_info( struct process *process, obj_handle_t handle );
++extern void set_reply_fsync_info( void *pad12, struct process *process, obj_handle_t handle );
+ 
+ /* serial functions */
+ 
+diff --git a/server/semaphore.c b/server/semaphore.c
+index 69e4cef..6de8462 100644
+--- a/server/semaphore.c
++++ b/server/semaphore.c
+@@ -261,6 +261,7 @@ DECL_HANDLER(create_semaphore)
+         else
+             reply->handle = alloc_handle_no_access_check( current->process, sem,
+                                                           req->access, objattr->attributes );
++        if (reply->handle) set_reply_fsync_info( reply->__pad_12, current->process, reply->handle );
+         release_object( sem );
+     }
+ 
+@@ -274,6 +275,7 @@ DECL_HANDLER(open_semaphore)
+ 
+     reply->handle = open_object( current->process, req->rootdir, req->access,
+                                  &semaphore_ops, &name, req->attributes );
++    if (reply->handle) set_reply_fsync_info( reply->__pad_12, current->process, reply->handle );
+ }
+ 
+ /* release a semaphore */
+diff --git a/server/thread.c b/server/thread.c
+index 6b020e4..1cf731d 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -338,18 +338,32 @@ static int get_mach_importance( int effective_priority )
+ 
+ static void apply_thread_priority( struct thread *thread )
+ {
++    static timeout_t prio_coalesce_ticks = -1;
+     kern_return_t kr;
+     mach_msg_type_name_t type;
+-    int throughput_qos, latency_qos;
++    int throughput_qos, latency_qos, retry;
+     struct thread_extended_policy thread_extended_policy;
+     struct thread_precedence_policy thread_precedence_policy;
+     mach_port_t thread_port, process_port = thread->process->trace_data;
+     int effective_priority = get_effective_thread_priority( thread );
+ 
+     if (!process_port) return;
+-    kr = mach_port_extract_right( process_port, thread->unix_tid,
+-                                  MACH_MSG_TYPE_COPY_SEND, &thread_port, &type );
+-    if (kr != KERN_SUCCESS) return;
++    if (thread->priority_applied &&
++        thread->applied_priority == effective_priority &&
++        thread->applied_base_priority == thread->base_priority &&
++        thread->applied_disable_boost == thread->disable_boost)
++        return;
++    if (prio_coalesce_ticks < 0)
++    {
++        const char *env = getenv( "WINE_THREAD_PRIO_COALESCE_US" );
++        long us = env ? atol( env ) : 2000;
++        prio_coalesce_ticks = (us > 0) ? (timeout_t)us * 10 : 0;
++    }
++    if (prio_coalesce_ticks > 0 && thread->priority_applied &&
++        effective_priority < LOW_REALTIME_PRIORITY &&
++        thread->applied_priority < LOW_REALTIME_PRIORITY &&
++        monotonic_time - thread->last_prio_apply_time < prio_coalesce_ticks)
++        return;
+     /* effective priority 15 is for time-critical threads, so not compute-bound */
+     thread_extended_policy.timeshare = effective_priority > 14 ? 0 : 1;
+     thread_precedence_policy.importance = get_mach_importance( effective_priority );
+@@ -387,42 +401,63 @@ static void apply_thread_priority( struct thread *thread )
+         latency_qos = LATENCY_QOS_TIER_UNSPECIFIED;
+     }
+ 
+-    thread_policy_set( thread_port, THREAD_LATENCY_QOS_POLICY, (thread_policy_t)&latency_qos,
+-                       THREAD_LATENCY_QOS_POLICY_COUNT );
+-    thread_policy_set( thread_port, THREAD_THROUGHPUT_QOS_POLICY, (thread_policy_t)&throughput_qos,
+-                       THREAD_THROUGHPUT_QOS_POLICY_COUNT );
+-    thread_policy_set( thread_port, THREAD_EXTENDED_POLICY, (thread_policy_t)&thread_extended_policy,
+-                       THREAD_EXTENDED_POLICY_COUNT );
+-    thread_policy_set( thread_port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&thread_precedence_policy,
+-                       THREAD_PRECEDENCE_POLICY_COUNT );
+-    if (effective_priority >= LOW_REALTIME_PRIORITY)
+-    {
+-        /* For realtime threads we are requesting from the scheduler to be moved
+-         * into the Mach realtime band (96-127) above the kernel.
+-         * The scheduler will bump us back into the application band though if we
+-         * lie too much about our computation constraints...
+-         * The maximum available amount of resources granted in that band is using
+-         * half of the available bus cycles, and computation (nominally 1/10 of
+-         * the time constraint) is a hint to the scheduler where to place our
+-         * realtime threads relative to each other.
+-         * If someone is violating the time contraint policy, they will be moved
+-         * back where they were (non-timeshare application band with very high
+-         * importance), which is on XNU equivalent to setting SCHED_RR with the
+-         * pthread API. */
+-        struct thread_time_constraint_policy thread_time_constraint_policy;
+-        int realtime_priority = effective_priority - LOW_REALTIME_PRIORITY + 1;
+-        unsigned int max_constraint = mach_ticks_per_second / 2;
+-        unsigned int max_computation = max_constraint / 10;
+-        /* unfortunately we can't give a hint for the periodicity of calculations */
+-        thread_time_constraint_policy.period = 0;
+-        thread_time_constraint_policy.constraint = max_constraint;
+-        thread_time_constraint_policy.computation = realtime_priority * max_computation / 16;
+-        thread_time_constraint_policy.preemptible = effective_priority == HIGH_PRIORITY ? 0 : 1;
+-        thread_policy_set( thread_port, THREAD_TIME_CONSTRAINT_POLICY,
+-                           (thread_policy_t)&thread_time_constraint_policy,
+-                           THREAD_TIME_CONSTRAINT_POLICY_COUNT );
+-    }
+-    mach_port_deallocate( mach_task_self(), thread_port );
++    for (retry = 0; retry < 2; retry++)
++    {
++        thread_port = (mach_port_t)thread->mach_thread_port;
++        if (!thread_port)
++        {
++            kr = mach_port_extract_right( process_port, thread->unix_tid,
++                                          MACH_MSG_TYPE_COPY_SEND, &thread_port, &type );
++            if (kr != KERN_SUCCESS) return;
++            thread->mach_thread_port = (unsigned int)thread_port;
++        }
++
++        kr = KERN_SUCCESS;
++        if (!thread->priority_applied || latency_qos != thread->applied_latency_qos)
++            kr = thread_policy_set( thread_port, THREAD_LATENCY_QOS_POLICY, (thread_policy_t)&latency_qos,
++                                    THREAD_LATENCY_QOS_POLICY_COUNT );
++        if (kr == KERN_SUCCESS && (!thread->priority_applied || throughput_qos != thread->applied_throughput_qos))
++            kr = thread_policy_set( thread_port, THREAD_THROUGHPUT_QOS_POLICY, (thread_policy_t)&throughput_qos,
++                                    THREAD_THROUGHPUT_QOS_POLICY_COUNT );
++        if (kr == KERN_SUCCESS && (!thread->priority_applied || thread_extended_policy.timeshare != thread->applied_timeshare))
++            kr = thread_policy_set( thread_port, THREAD_EXTENDED_POLICY, (thread_policy_t)&thread_extended_policy,
++                                    THREAD_EXTENDED_POLICY_COUNT );
++        if (kr == KERN_SUCCESS && (!thread->priority_applied || thread_precedence_policy.importance != thread->applied_importance))
++            kr = thread_policy_set( thread_port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&thread_precedence_policy,
++                                    THREAD_PRECEDENCE_POLICY_COUNT );
++        if (kr == KERN_SUCCESS && effective_priority >= LOW_REALTIME_PRIORITY)
++        {
++            struct thread_time_constraint_policy thread_time_constraint_policy;
++            int realtime_priority = effective_priority - LOW_REALTIME_PRIORITY + 1;
++            unsigned int max_constraint = mach_ticks_per_second / 2;
++            unsigned int max_computation = max_constraint / 10;
++            thread_time_constraint_policy.period = 0;
++            thread_time_constraint_policy.constraint = max_constraint;
++            thread_time_constraint_policy.computation = realtime_priority * max_computation / 16;
++            thread_time_constraint_policy.preemptible = effective_priority == HIGH_PRIORITY ? 0 : 1;
++            kr = thread_policy_set( thread_port, THREAD_TIME_CONSTRAINT_POLICY,
++                                    (thread_policy_t)&thread_time_constraint_policy,
++                                    THREAD_TIME_CONSTRAINT_POLICY_COUNT );
++        }
++        if (kr == MACH_SEND_INVALID_DEST || kr == KERN_INVALID_NAME)
++        {
++            mach_port_deallocate( mach_task_self(), thread_port );
++            thread->mach_thread_port = 0;
++            thread->priority_applied = 0;
++            continue;
++        }
++        break;
++    }
++
++    thread->applied_priority = effective_priority;
++    thread->applied_base_priority = thread->base_priority;
++    thread->applied_disable_boost = thread->disable_boost;
++    thread->applied_latency_qos = latency_qos;
++    thread->applied_throughput_qos = throughput_qos;
++    thread->applied_timeshare = thread_extended_policy.timeshare;
++    thread->applied_importance = thread_precedence_policy.importance;
++    thread->last_prio_apply_time = monotonic_time;
++    thread->priority_applied = 1;
+ }
+ 
+ #else
+@@ -465,6 +500,16 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->priority        = 0;
+     thread->base_priority   = 0;
+     thread->disable_boost   = 0;
++    thread->applied_priority      = 0;
++    thread->applied_base_priority = 0;
++    thread->applied_disable_boost = 0;
++    thread->priority_applied      = 0;
++    thread->mach_thread_port      = 0;
++    thread->applied_latency_qos   = 0;
++    thread->applied_throughput_qos = 0;
++    thread->applied_timeshare     = 0;
++    thread->applied_importance    = 0;
++    thread->last_prio_apply_time  = 0;
+     thread->suspend         = 0;
+     thread->dbg_hidden      = 0;
+     thread->bypass_proc_suspend = 0;
+@@ -684,6 +729,13 @@ static void cleanup_thread( struct thread *thread )
+         }
+     }
+     free( thread->desc );
++#ifdef __APPLE__
++    if (thread->mach_thread_port)
++    {
++        mach_port_deallocate( mach_task_self(), (mach_port_t)thread->mach_thread_port );
++        thread->mach_thread_port = 0;
++    }
++#endif
+     thread->req_data = NULL;
+     thread->reply_data = NULL;
+     thread->request_fd = NULL;
+@@ -1002,6 +1054,9 @@ static void set_thread_info( struct thread *thread,
+         WCHAR *desc;
+         data_size_t desc_len = get_req_data_size();
+ 
++        if (thread->desc_len == desc_len &&
++            (!desc_len || !memcmp( thread->desc, get_req_data(), desc_len )))
++            return;
+         if (desc_len)
+         {
+             if ((desc = mem_alloc( desc_len )))
+diff --git a/server/thread.h b/server/thread.h
+index 77ea355..c2d4b68 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -87,6 +87,16 @@ struct thread
+     int                    priority;      /* current thread priority */
+     int                    base_priority; /* base priority level (relative to process base priority class) */
+     int                    disable_boost; /* disable thread priority boost */
++    int                    applied_priority;
++    int                    applied_base_priority;
++    int                    applied_disable_boost;
++    int                    priority_applied;
++    unsigned int           mach_thread_port;
++    int                    applied_latency_qos;
++    int                    applied_throughput_qos;
++    int                    applied_timeshare;
++    int                    applied_importance;
++    timeout_t              last_prio_apply_time;
+     int                    suspend;       /* suspend count */
+     int                    dbg_hidden;    /* hidden from debugger */
+     int                    bypass_proc_suspend; /* will still run if the process is suspended */

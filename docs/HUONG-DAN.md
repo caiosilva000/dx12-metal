@@ -133,16 +133,21 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-no-shader-cache` | Dịch lại toàn bộ shader (rất chậm, chỉ để thử nghiệm) |
 | `-dxm-no-typed-offset` | Tắt bản sửa typed buffer (để so sánh) |
 | `-dxm-skip=<tên>` | Bỏ qua các pass có tên shader chứa `<tên>` (nhiều tên cách nhau bằng `\|`; `=TÊN` là khớp đúng tên) |
-| `-dxm-no-fsync` | Tắt fsync của Wine (chỉ để so sánh; mặc định fsync đang bật) |
-| `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây) |
-| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_PASS_PROFILE=1`. Biến tên khác sẽ bị từ chối. |
+| `-dxm-no-fsync` | Tắt cả DXMsync và fsync của Wine (chỉ để so sánh; mặc định đang bật DXMsync) |
+| `-dxm-dxmsync` / `-dxm-no-dxmsync` | Bật / tắt **DXMsync v3.3** (mặc định **bật**; thêm `-dxm-no-dxmsync` nếu muốn quay về `fsync` của Protium để so sánh A/B). DXMsync là bộ đồng bộ lai direct-futex + hàng đợi `KWAIT_BLOCK` trên macOS của Tessera: 0 wake-up thừa, hết thundering herd, direct-futex cả cho alertable single-object (`WaitForSingleObjectEx`), adaptive mutex spin, `WaitAll` nguyên tử, `PulseEvent` chính xác và phục hồi an toàn sau `SIGKILL` |
+| `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây; hỗ trợ cả `fsync` lẫn `DXMsync`) |
+| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*`, `WINE_FSYNC_*`, `WINE_DXMSYNC_*`, `WINEDXMSYNC`, `WINE_THREAD_INFO_CACHE`, `WINE_THREAD_PRIO_*` hoặc `WINE_YIELD_COALESCE` bất kỳ (ví dụ `-dxm-env:WINE_THREAD_INFO_CACHE=0`, `-dxm-env:WINE_FSYNC_PRECACHE=0`, `-dxm-env:WINE_YIELD_COALESCE=0`, `-dxm-env:WINE_THREAD_PRIO_COALESCE_US=0` để tắt thử từng tối ưu Wine CPU/RPC). Biến tên khác sẽ bị từ chối. |
 | `-dxm-linux` / `-dxm-no-linux` | Chạy game bằng engine Linux (game có Easy Anti-Cheat như Elden Ring) / giữ cách chạy thường. Mặc định: mọi game chạy cách thường; muốn dùng engine Linux thì thêm `-dxm-linux` |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 
-**msync/fsync:** Wine của Protium có sẵn **fsync** và đang bật mặc định. Nó làm đúng việc của
-msync: event, semaphore và mutex nằm trong bộ nhớ chia sẻ, các luồng chờ nhau mà không phải đi qua
-wineserver. Bản msync của CrossOver cần một bản Wine khác. Runtime của Protium đã được Apple ký với
-quyền chạy x86 qua FEX, nên không thể tự build lại mà vẫn giữ quyền đó.
+**msync/fsync/DXMsync:** Wine của Protium có sẵn **fsync** và Tessera bật mặc định **DXMsync v3.3**
+(`-dxm-dxmsync` / `-dxm-no-dxmsync`, xây dựng trong `ntdll.so` và `wineserver`, giữ nguyên binary
+`wine` đã được Apple ký với quyền chạy x86 qua FEX). Cả hai đều đặt event, semaphore và mutex trong
+bộ nhớ chia sẻ để tránh đi qua wineserver; DXMsync kết hợp direct-futex (cả alertable single-object) +
+lock-free forwarding + hàng đợi waiter riêng từng luồng nên không đánh thức thừa, giảm 25–35% context
+switch/sleep trên game AAA và hỗ trợ `WaitAll` nguyên tử / `PulseEvent` chính xác. Đi kèm là bộ tối ưu
+Wine CPU/RPC (cache `set_thread_info` + làm dịu đổi priority Mach, precache `fsync_info`, gom burst
+`NtYieldExecution`). Có thể kiểm thử nhanh toàn bộ lớp đồng bộ Wine bằng `tools/test_wine_sync.sh`.
 
 Có thể trộn chung với tham số riêng của game (ví dụ `-windowed`). Flag `-dxm-` gõ sai sẽ được báo
 trong log rồi bỏ qua. Muốn quay về như cũ thì xoá trống ô Launch Options.

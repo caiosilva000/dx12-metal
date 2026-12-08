@@ -113,11 +113,12 @@ while IFS= read -r rel; do
     [ -f "$WINE_SRC/$rel" ] || continue
     mkdir -p "$BUILD_SRC/$(dirname "$rel")"
     cp -f "$WINE_SRC/$rel" "$BUILD_SRC/$rel"
-done < <(git -C "$WINE_SRC" status --porcelain | awk '{print $NF}')
+done < <(git -C "$WINE_SRC" status --porcelain -uall | awk '{print $NF}')
 
 # Build targets
 UNIX_TARGETS=()
 PE_TARGETS=()
+BIN_TARGETS=()
 if [ "$DO_DUALSENSE" = 1 ]; then
     UNIX_TARGETS+=(
         dlls/winemac.drv/winemac.so
@@ -143,6 +144,9 @@ if [ "$DO_ENGINE" = 1 ]; then
         dlls/ntdll/ntdll.so
         dlls/winemac.drv/winemac.so
     )
+    BIN_TARGETS+=(
+        server/wineserver
+    )
     PE_TARGETS+=(
         dlls/kernelbase/aarch64-windows/kernelbase.dll
         dlls/kernel32/aarch64-windows/kernel32.dll
@@ -152,7 +156,7 @@ if [ "$DO_ENGINE" = 1 ]; then
 fi
 
 # Deduplicate target list
-ALL_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" "${PE_TARGETS[@]}" | awk '!seen[$0]++'))
+ALL_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" "${PE_TARGETS[@]}" ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"} | awk '!seen[$0]++'))
 
 export PATH="$TOOLCHAIN/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
 say "Building ${#ALL_TARGETS[@]} Wine modules in $BUILD_DIR (-j$JOBS)"
@@ -170,7 +174,7 @@ install_mod() {
     [ -f "$dst.protium" ] || [ ! -f "$dst" ] || cp -p "$dst" "$dst.protium"
     rm -f "$dst"
     cp "$src" "$dst"
-    if [[ "$dst" == *.so ]]; then
+    if [[ "$dst" == *.so ]] || [[ "$dst" == */bin/* ]]; then
         codesign -f -s - "$dst" >/dev/null 2>&1
     fi
     printf '  INSTALLED  %s\n' "${dst#$RUNTIME/}"
@@ -185,6 +189,10 @@ for t in "${PE_TARGETS[@]}"; do
     base=$(basename "$t")
     install_mod "$t" "$LIB/aarch64-windows/$base"
 done
+for t in ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"}; do
+    base=$(basename "$t")
+    install_mod "$t" "$RUNTIME/bin/$base"
+done
 
 # Refresh runtime-stock if sibling exists (keep stock d3d12/dxgi, share patched Wine modules)
 STOCK="$(dirname "$RUNTIME")/runtime-stock"
@@ -197,6 +205,10 @@ if [ -d "$STOCK/lib/wine/aarch64-unix" ]; then
     for t in "${PE_TARGETS[@]}"; do
         base=$(basename "$t")
         install_mod "$t" "$STOCK/lib/wine/aarch64-windows/$base"
+    done
+    for t in ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"}; do
+        base=$(basename "$t")
+        [ -d "$STOCK/bin" ] && install_mod "$t" "$STOCK/bin/$base"
     done
 fi
 

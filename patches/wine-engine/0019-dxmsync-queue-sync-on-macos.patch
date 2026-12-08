@@ -1,0 +1,3910 @@
+diff --git a/dlls/ntdll/unix/fsync.c b/dlls/ntdll/unix/fsync.c
+index d183173..28128da 100644
+--- a/dlls/ntdll/unix/fsync.c
++++ b/dlls/ntdll/unix/fsync.c
+@@ -196,6 +196,11 @@ static inline unsigned int fsync_channel(void)
+ }
+ 
+ #endif  /* __APPLE__ */
++#ifdef __APPLE__
++#include <pthread.h>
++#include "wine/dxmsync_shm.h"
++#endif
++
+ #define u64_to_ptr(x) (void *)(uintptr_t)(x)
+ 
+ struct timespec64
+@@ -612,163 +617,1903 @@ static unsigned int shm_index_from_shm( char *shm )
+     {
+         if (shm >= (char *)shm_addrs[i] && shm < (char *)shm_addrs[i] + FSYNC_SHM_PAGE_SIZE)
+         {
+-            idx_offset = (shm - (char *)shm_addrs[i]) / 16;
+-            return i * (FSYNC_SHM_PAGE_SIZE / 16) + idx_offset;
++            idx_offset = (shm - (char *)shm_addrs[i]) / 16;
++            return i * (FSYNC_SHM_PAGE_SIZE / 16) + idx_offset;
++        }
++    }
++
++    ERR( "Index for shm %p not found.\n", shm );
++    return ~0u;
++}
++
++static void put_object( struct fsync *obj )
++{
++    int *shm = obj->shm;
++
++    if (__atomic_load_n( &shm[2], __ATOMIC_SEQ_CST ) == 1)
++    {
++        /* We are holding the last reference, it should be released on server so shm idx get freed. */
++        SERVER_START_REQ( fsync_free_shm_idx )
++        {
++            req->shm_idx = shm_index_from_shm( obj->shm );
++            wine_server_call( req );
++        }
++        SERVER_END_REQ;
++        shm_index_from_shm( obj->shm );
++    }
++    else
++    {
++        __atomic_sub_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
++    }
++}
++
++static void put_object_from_wait( struct fsync *obj )
++{
++    int *shm = obj->shm;
++
++    __sync_val_compare_and_swap( &shm[3], current_pid, 0 );
++    put_object( obj );
++}
++
++static BOOL get_cached_object( HANDLE handle, struct fsync *obj )
++{
++    UINT_PTR entry, idx = handle_to_index( handle, &entry );
++    struct fsync_cache cache;
++
++    if (entry >= FSYNC_LIST_ENTRIES || !fsync_list[entry]) return FALSE;
++
++again:
++    *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST );
++
++    if (!cache.type || !cache.shm_idx) return FALSE;
++
++    obj->type = cache.type;
++    obj->shm = get_shm( cache.shm_idx );
++    grab_object( obj );
++    if (((int *)obj->shm)[2] < 2 ||
++        *(UINT64 *)&cache != __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ))
++    {
++        /* This check does not strictly guarantee that we avoid the potential race but is supposed to greatly
++         * reduce the probability of that. */
++        FIXME( "Cache changed while getting object, handle %p, shm_idx %d, refcount %d.\n",
++               handle, cache.shm_idx, ((int *)obj->shm)[2] );
++        put_object( obj );
++        goto again;
++    }
++    return TRUE;
++}
++
++/* Gets an object. This is either a proper fsync object (i.e. an event,
++ * semaphore, etc.) or a generic synchronizable
++ * server-side object which the server will signal (e.g. a process, thread,
++ * message queue, etc.) */
++static NTSTATUS get_object( HANDLE handle, struct fsync *obj )
++{
++    NTSTATUS ret = STATUS_SUCCESS;
++    unsigned int shm_idx = 0;
++    enum fsync_type type = -1;
++    sigset_t sigset;
++
++    if (get_cached_object( handle, obj )) return STATUS_SUCCESS;
++
++    if (!handle) return STATUS_INVALID_HANDLE;
++
++    /* We need to try grabbing it from the server. Uninterrupted section
++     * is needed to avoid race with NtClose() which first calls fsync_close()
++     * and then closes handle on server. Without the section we might cache
++     * already closed handle back. */
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    if (get_cached_object( handle, obj ))
++    {
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++        return STATUS_SUCCESS;
++    }
++
++    SERVER_START_REQ( get_inproc_sync_fd )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        if (!(ret = wine_server_call( req )))
++        {
++            shm_idx = reply->fsync_shm_idx;
++            type = reply->type;
++        }
++    }
++    SERVER_END_REQ;
++
++    if (!ret) add_to_list( handle, type, shm_idx );
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++
++    if (ret)
++    {
++        WARN("Failed to retrieve shm index for handle %p, status %#x.\n", handle, (unsigned int)ret);
++        return ret;
++    }
++
++    TRACE("Got shm index %d for handle %p.\n", shm_idx, handle);
++
++    obj->type = type;
++    obj->shm = get_shm( shm_idx );
++    /* get_fsync_idx server request increments shared mem refcount, so not grabbing object here. */
++    return ret;
++}
++
++static NTSTATUS get_object_for_wait( HANDLE handle, struct fsync *obj, int *prev_pid )
++{
++    NTSTATUS ret;
++    int *shm;
++
++    if ((ret = get_object( handle, obj ))) return ret;
++
++    shm = obj->shm;
++    /* Give wineserver a chance to cleanup shm index if the process
++     * is killed while we are waiting on the object. */
++    if (fsync_yield_to_waiters)
++        *prev_pid = __atomic_exchange_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
++    else
++        __atomic_store_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS fsync_close( HANDLE handle )
++{
++    UINT_PTR entry, idx = handle_to_index( handle, &entry );
++
++    TRACE( "%p.\n", handle );
++
++    if (entry < FSYNC_LIST_ENTRIES && fsync_list[entry])
++    {
++        struct fsync_cache cache;
++
++        cache.type = 0;
++        cache.shm_idx = 0;
++        *(UINT64 *)&cache = __atomic_exchange_n( (UINT64 *)&fsync_list[entry][idx],
++                                                   *(UINT64 *)&cache, __ATOMIC_SEQ_CST );
++        if (cache.type) return STATUS_SUCCESS;
++    }
++
++    return STATUS_INVALID_HANDLE;
++}
++
++#ifdef __APPLE__
++
++/* ---- DXMsync v3 client (hybrid direct-futex + queue shared-memory NT sync) ---- */
++
++static int dxm_enabled;
++static struct dxm_layout dxm_cli;
++static pid_t dxm_cur_pid;
++static pthread_key_t dxm_tls_key;
++static int dxm_tls_key_ready;
++struct dxm_tls_fwd_entry
++{
++    uint32_t sec_idx;
++    uint32_t sec_gen;
++    uint32_t pri_idx;
++};
++static __thread uint32_t dxm_tls_waiter_idx;
++static __thread pid_t dxm_tls_pid;
++static __thread uint32_t dxm_tls_fast_hits;
++static __thread struct dxm_tls_fwd_entry dxm_tls_fwd[4];
++static __thread uint32_t dxm_tls_fwd_pos;
++
++/* Per-process stats (WINE_FSYNC_STATS / WINE_DXMSYNC_STATS) — zero overhead when disabled. */
++static int dxm_stats_interval;
++static uint64_t dxm_stats_reported;
++static uint64_t dxm_stat_fast;
++static uint64_t dxm_stat_direct;
++static uint64_t dxm_stat_queue;
++static uint64_t dxm_stat_spurious;
++static uint64_t dxm_stat_wakes;
++static uint64_t dxm_stat_wait_all;
++static uint64_t dxm_stat_pulse;
++
++static void dxm_atfork_child(void)
++{
++    dxm_cur_pid = getpid();
++    dxm_tls_waiter_idx = 0;
++    dxm_tls_pid = 0;
++    dxm_tls_fast_hits = 0;
++    memset( dxm_tls_fwd, 0, sizeof(dxm_tls_fwd) );
++    dxm_tls_fwd_pos = 0;
++    dxm_stats_reported = 0;
++    dxm_stat_fast = 0;
++    dxm_stat_direct = 0;
++    dxm_stat_queue = 0;
++    dxm_stat_spurious = 0;
++    dxm_stat_wakes = 0;
++    dxm_stat_wait_all = 0;
++    dxm_stat_pulse = 0;
++}
++
++static void dxm_release_waiter_slot( uint32_t widx )
++{
++    if (widx && widx < dxm_cli.max_waiters)
++    {
++        struct dxm_waiter *w = &dxm_cli.waiters[widx];
++        __atomic_store_n( &w->in_use, 0, __ATOMIC_RELEASE );
++        dxm_bm_free( dxm_cli.waiter_bm, widx );
++    }
++}
++
++static void dxm_tls_destructor( void *val )
++{
++    uint32_t widx = (uint32_t)(uintptr_t)val;
++    if (!dxm_enabled || !widx) return;
++    if (dxm_tls_fast_hits)
++    {
++        if (dxm_stats_interval > 0)
++            __atomic_fetch_add( &dxm_stat_fast, dxm_tls_fast_hits, __ATOMIC_RELAXED );
++        dxm_tls_fast_hits = 0;
++    }
++    if (dxm_tls_waiter_idx == widx && dxm_tls_pid == dxm_cur_pid)
++    {
++        dxm_tls_waiter_idx = 0;
++        dxm_release_waiter_slot( widx );
++    }
++}
++
++static void dxm_client_init_tls(void)
++{
++    const char *env = getenv( "WINE_DXMSYNC_STATS" );
++    if (!env) env = getenv( "WINE_FSYNC_STATS" );
++    dxm_stats_interval = env ? max( atoi( env ), 0 ) : 0;
++    dxm_cur_pid = getpid();
++    pthread_atfork( NULL, NULL, dxm_atfork_child );
++    if (!pthread_key_create( &dxm_tls_key, dxm_tls_destructor ))
++        dxm_tls_key_ready = 1;
++}
++
++void fsync_thread_exit(void)
++{
++    uint32_t widx;
++
++    if (!dxm_enabled) return;
++    if (dxm_tls_fast_hits)
++    {
++        if (dxm_stats_interval > 0)
++            __atomic_fetch_add( &dxm_stat_fast, dxm_tls_fast_hits, __ATOMIC_RELAXED );
++        dxm_tls_fast_hits = 0;
++    }
++    widx = dxm_tls_waiter_idx;
++    if (widx && dxm_tls_pid == dxm_cur_pid)
++    {
++        dxm_tls_waiter_idx = 0;
++        if (dxm_tls_key_ready) pthread_setspecific( dxm_tls_key, NULL );
++        dxm_release_waiter_slot( widx );
++    }
++}
++
++static inline void dxm_count_fast(void)
++{
++    if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++    {
++        if (++dxm_tls_fast_hits >= 256)
++        {
++            __atomic_fetch_add( &dxm_stat_fast, dxm_tls_fast_hits, __ATOMIC_RELAXED );
++            dxm_tls_fast_hits = 0;
++        }
++    }
++}
++
++static uint32_t dxm_get_waiter( uint32_t tid )
++{
++    struct dxm_waiter *w;
++    uint32_t widx;
++
++    if (dxm_tls_waiter_idx && dxm_tls_pid == dxm_cur_pid)
++    {
++        w = &dxm_cli.waiters[dxm_tls_waiter_idx];
++        __atomic_store_n( &w->tid, tid, __ATOMIC_RELAXED );
++        return dxm_tls_waiter_idx;
++    }
++    widx = dxm_bm_alloc( dxm_cli.waiter_bm, dxm_cli.max_waiters );
++    if (!widx)
++    {
++        ERR( "dxmsync: waiter pool exhausted (max %u)\n", dxm_cli.max_waiters );
++        return 0;
++    }
++    w = &dxm_cli.waiters[widx];
++    __atomic_store_n( &w->state, DXM_W_IDLE, __ATOMIC_RELAXED );
++    w->unix_pid = (uint32_t)dxm_cur_pid;
++    w->wine_pid = (uint32_t)current_pid;
++    w->sleep_obj_idx = 0;
++    __atomic_store_n( &w->tid, tid, __ATOMIC_RELAXED );
++    __atomic_store_n( &w->in_use, 1, __ATOMIC_RELEASE );
++    dxm_tls_waiter_idx = widx;
++    dxm_tls_pid = dxm_cur_pid;
++    if (dxm_tls_key_ready) pthread_setspecific( dxm_tls_key, (void *)(uintptr_t)widx );
++    return widx;
++}
++
++static void dxm_stats_maybe_report(void)
++{
++    uint64_t now, last;
++
++    if (__builtin_expect( !dxm_stats_interval, 1 )) return;
++    now = dxm_now_ns();
++    last = __atomic_load_n( &dxm_stats_reported, __ATOMIC_RELAXED );
++    if (last && now - last < (uint64_t)dxm_stats_interval * 1000000000ull) return;
++    if (!__atomic_compare_exchange_n( &dxm_stats_reported, &last, now, 0,
++                                      __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++        return;
++    if (!last) return;
++    fprintf( stderr, "dxmsync: pid %u, %.1f s: %llu fast, %llu direct + %llu queue sleeps (%llu spurious), %llu wakes, %llu waitall, %llu pulse, %llu recovered\n",
++             (unsigned int)getpid(), (now - last) / 1e9,
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_fast, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_direct, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_queue, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_spurious, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_wakes, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_wait_all, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_exchange_n( &dxm_stat_pulse, 0, __ATOMIC_RELAXED ),
++             (unsigned long long)__atomic_load_n( &dxm_cli.hdr->stat_locks_recovered, __ATOMIC_RELAXED ) );
++}
++
++struct dxm_ref
++{
++    enum fsync_type type;
++    uint32_t        idx;
++};
++
++static inline void dxm_put_ref( uint32_t idx )
++{
++    struct dxm_object *o;
++
++    if (!idx) return;
++    o = &dxm_cli.objs[idx];
++    if (__builtin_expect( __atomic_load_n( &o->refcount, __ATOMIC_ACQUIRE ) == 1, 0 ))
++    {
++        SERVER_START_REQ( fsync_free_shm_idx )
++        {
++            req->shm_idx = idx;
++            wine_server_call( req );
++        }
++        SERVER_END_REQ;
++    }
++    else
++    {
++        __atomic_sub_fetch( &o->refcount, 1, __ATOMIC_RELEASE );
++    }
++}
++
++static inline void dxm_put_ref_from_wait( uint32_t idx )
++{
++    uint32_t exp = (uint32_t)current_pid;
++
++    if (!idx) return;
++    if (__atomic_load_n( &dxm_cli.objs[idx].last_pid, __ATOMIC_RELAXED ) == exp)
++        __atomic_compare_exchange_n( &dxm_cli.objs[idx].last_pid, &exp, 0, 0,
++                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED );
++    dxm_put_ref( idx );
++}
++
++static void dxm_put_refs( const struct dxm_ref *refs, unsigned int count, int clear_pid )
++{
++    unsigned int i;
++    if (clear_pid)
++    {
++        for (i = 0; i < count; ++i)
++            if (refs[i].type) dxm_put_ref_from_wait( refs[i].idx );
++    }
++    else
++    {
++        for (i = 0; i < count; ++i)
++            if (refs[i].type) dxm_put_ref( refs[i].idx );
++    }
++}
++
++static inline BOOL dxm_get_cached_object( HANDLE handle, struct dxm_ref *ref )
++{
++    UINT_PTR entry, idx = handle_to_index( handle, &entry );
++    struct fsync_cache cache;
++
++    if (entry >= FSYNC_LIST_ENTRIES || !fsync_list[entry]) return FALSE;
++
++again:
++    *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_ACQUIRE );
++    if (!cache.type || !cache.shm_idx || cache.shm_idx >= dxm_cli.max_objects) return FALSE;
++
++    ref->type = cache.type;
++    ref->idx = cache.shm_idx;
++    if (__builtin_expect( __atomic_add_fetch( &dxm_cli.objs[ref->idx].refcount, 1, __ATOMIC_ACQUIRE ) < 2 ||
++                          *(UINT64 *)&cache != __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ), 0 ))
++    {
++        dxm_put_ref( ref->idx );
++        goto again;
++    }
++    return TRUE;
++}
++
++static NTSTATUS dxm_get_object( HANDLE handle, struct dxm_ref *ref )
++{
++    NTSTATUS ret = STATUS_SUCCESS;
++    unsigned int shm_idx = 0;
++    enum fsync_type type = -1;
++    sigset_t sigset;
++
++    if (dxm_get_cached_object( handle, ref )) return STATUS_SUCCESS;
++    if (!handle) return STATUS_INVALID_HANDLE;
++
++    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
++    if (dxm_get_cached_object( handle, ref ))
++    {
++        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++        return STATUS_SUCCESS;
++    }
++
++    SERVER_START_REQ( get_inproc_sync_fd )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        if (!(ret = wine_server_call( req )))
++        {
++            shm_idx = reply->fsync_shm_idx;
++            type = reply->type;
++        }
++    }
++    SERVER_END_REQ;
++
++    if (!ret && shm_idx && shm_idx < dxm_cli.max_objects)
++        add_to_list( handle, type, shm_idx );
++    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++
++    if (ret) return ret;
++    if (!shm_idx || shm_idx >= dxm_cli.max_objects) return STATUS_INVALID_HANDLE;
++
++    ref->type = type;
++    ref->idx = shm_idx;
++    return STATUS_SUCCESS;
++}
++
++/* Zero-write optimistic read-only check for single-handle non-alertable waits (eliminates cache-line bouncing on polls). */
++static inline int dxm_try_optimistic_wait1( HANDLE handle, BOOL zero_timeout, NTSTATUS *out_status )
++{
++    UINT_PTR entry, idx;
++    struct fsync_cache cache;
++    struct dxm_object *o;
++    uint32_t otype, v;
++    uint64_t s;
++    NTSTATUS st;
++
++    if (!handle || is_pseudo_handle( handle )) return 0;
++    idx = handle_to_index( handle, &entry );
++    if (entry >= FSYNC_LIST_ENTRIES || !fsync_list[entry]) return 0;
++
++    *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_ACQUIRE );
++    if (!cache.type || !cache.shm_idx || cache.shm_idx >= dxm_cli.max_objects) return 0;
++
++    o = &dxm_cli.objs[cache.shm_idx];
++    otype = __atomic_load_n( &o->type, __ATOMIC_ACQUIRE );
++    if (otype != dxm_type_from_fsync( cache.type )) return 0;
++    s = __atomic_load_n( &o->state_word, __ATOMIC_ACQUIRE );
++    v = dxm_st_val( s );
++
++    switch (otype)
++    {
++    case DXM_OBJ_MANUAL_EVENT:
++        if (v) st = STATUS_SUCCESS;
++        else if (zero_timeout) st = STATUS_TIMEOUT;
++        else return 0;
++        break;
++    case DXM_OBJ_AUTO_EVENT:
++    case DXM_OBJ_SEMAPHORE:
++        if (!v && zero_timeout) st = STATUS_TIMEOUT;
++        else return 0;
++        break;
++    case DXM_OBJ_MUTEX:
++        if (zero_timeout && v != 0 && v != DXM_MUTEX_ABANDONED && v != GetCurrentThreadId())
++            st = STATUS_TIMEOUT;
++        else return 0;
++        break;
++    default:
++        return 0;
++    }
++
++    __atomic_thread_fence( __ATOMIC_ACQUIRE );
++    if (*(UINT64 *)&cache != __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ))
++        return 0;
++    dxm_count_fast();
++    *out_status = st;
++    return 1;
++}
++
++static NTSTATUS dxm_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    struct dxm_wake_batch wb;
++    uint64_t s, mine;
++    uint32_t cur, max_cnt, qw, nw;
++    int wa_done = 0;
++    NTSTATUS ret;
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_SEMAPHORE)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    max_cnt = __atomic_load_n( &o->val1, __ATOMIC_RELAXED );
++    s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++    while (!(s & DXM_STATE_LOCKED_OR_Q))
++    {
++        cur = dxm_st_val( s );
++        if (count > max_cnt || cur > max_cnt - count)
++        {
++            dxm_put_ref( ref.idx );
++            return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++        }
++        if (__atomic_compare_exchange_n( &o->state_word, &s, (s & ~0xFFFFFFFFull) | (uint64_t)(cur + count), 1,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++        {
++            uint32_t dw = dxm_st_direct( s );
++            nw = dw ? dxm_wake_direct_after_signal( o, DXM_OBJ_SEMAPHORE, (uint32_t)count, dw ) : 0;
++            nw += dxm_wake_fwd_targets( &dxm_cli, o );
++            if (nw && __builtin_expect( dxm_stats_interval > 0, 0 ))
++                __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++            if (prev) *prev = cur;
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++    }
++
++    mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
++    dxm_wb_init( &wb );
++    dxm_lock_obj( &dxm_cli, o, mine );
++    cur = dxm_o_val_locked( o );
++    if (count > max_cnt || cur > max_cnt - count)
++    {
++        dxm_unlock_obj( o, mine );
++        dxm_put_ref( ref.idx );
++        return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
++    }
++    qw = dxm_st_queue( __atomic_load_n( &o->state_word, __ATOMIC_RELAXED ) );
++    if (qw)
++    {
++        if (count >= 6 && qw <= count * 2)
++            __atomic_store_n( &o->wave_mode, 1, __ATOMIC_RELAXED );
++        else if (count < 4 && qw > count * 3)
++            __atomic_store_n( &o->wave_mode, 0, __ATOMIC_RELAXED );
++    }
++    dxm_o_set_val( o, cur + (uint32_t)count );
++    dxm_dispatch( &dxm_cli, mine, ref.idx, 0, &wb, &wa_done );
++    dxm_unlock_obj( o, mine );
++    nw = dxm_flush_wakes( &dxm_cli, &wb );
++    if (dxm_o_val_peek( o ) > 0) nw += dxm_wake_fwd_targets( &dxm_cli, o );
++    if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++    {
++        if (nw) __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++        if (wa_done) __atomic_fetch_add( &dxm_stat_wait_all, (uint64_t)wa_done, __ATOMIC_RELAXED );
++    }
++    if (prev) *prev = cur;
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dxm_query_semaphore( HANDLE handle, void *info )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    SEMAPHORE_BASIC_INFORMATION *out = info;
++    NTSTATUS ret;
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_SEMAPHORE)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    out->CurrentCount = dxm_o_val_peek( o );
++    out->MaximumCount = __atomic_load_n( &o->val1, __ATOMIC_RELAXED );
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dxm_set_event( HANDLE handle, LONG *prev )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    struct dxm_wake_batch wb;
++    uint64_t s, mine;
++    uint32_t old, nw;
++    int wa_done = 0;
++    NTSTATUS ret;
++
++    /* Optimistic zero-write fast-path when event is already signaled. */
++    if (handle && !is_pseudo_handle( handle ))
++    {
++        UINT_PTR entry, idx = handle_to_index( handle, &entry );
++        if (entry < FSYNC_LIST_ENTRIES && fsync_list[entry])
++        {
++            struct fsync_cache cache;
++            *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_ACQUIRE );
++            if ((cache.type == FSYNC_MANUAL_EVENT || cache.type == FSYNC_AUTO_EVENT) &&
++                cache.shm_idx && cache.shm_idx < dxm_cli.max_objects)
++            {
++                o = &dxm_cli.objs[cache.shm_idx];
++                s = __atomic_load_n( &o->state_word, __ATOMIC_ACQUIRE );
++                if (!(s & DXM_STATE_LOCKED_OR_Q) && dxm_st_val( s ))
++                {
++                    __atomic_thread_fence( __ATOMIC_ACQUIRE );
++                    if (*(UINT64 *)&cache == __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ))
++                    {
++                        if (prev) *prev = 1;
++                        return STATUS_SUCCESS;
++                    }
++                }
++            }
++        }
++    }
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_MANUAL_EVENT && ref.type != FSYNC_AUTO_EVENT)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++    while (!(s & DXM_STATE_LOCKED_OR_Q))
++    {
++        if (dxm_st_val( s ))
++        {
++            if (prev) *prev = 1;
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++        if (__atomic_compare_exchange_n( &o->state_word, &s, s | 1ull, 1,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++        {
++            uint32_t dw = dxm_st_direct( s );
++            nw = dw ? dxm_wake_direct_after_signal( o, __atomic_load_n( &o->type, __ATOMIC_RELAXED ), 1, dw ) : 0;
++            nw += dxm_wake_fwd_targets( &dxm_cli, o );
++            if (nw && __builtin_expect( dxm_stats_interval > 0, 0 ))
++                __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++            if (prev) *prev = 0;
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++    }
++
++    mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
++    dxm_wb_init( &wb );
++    dxm_lock_obj( &dxm_cli, o, mine );
++    old = dxm_o_val_locked( o );
++    dxm_o_set_val( o, 1 );
++    if (!old) dxm_dispatch( &dxm_cli, mine, ref.idx, 0, &wb, &wa_done );
++    dxm_unlock_obj( o, mine );
++    nw = dxm_flush_wakes( &dxm_cli, &wb );
++    if (!old && dxm_o_val_peek( o )) nw += dxm_wake_fwd_targets( &dxm_cli, o );
++    if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++    {
++        if (nw) __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++        if (wa_done) __atomic_fetch_add( &dxm_stat_wait_all, (uint64_t)wa_done, __ATOMIC_RELAXED );
++    }
++    if (prev) *prev = (LONG)old;
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dxm_reset_event( HANDLE handle, LONG *prev )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    uint64_t s, mine;
++    uint32_t old;
++    NTSTATUS ret;
++
++    /* Optimistic zero-write fast-path when event is already unsignaled. */
++    if (handle && !is_pseudo_handle( handle ))
++    {
++        UINT_PTR entry, idx = handle_to_index( handle, &entry );
++        if (entry < FSYNC_LIST_ENTRIES && fsync_list[entry])
++        {
++            struct fsync_cache cache;
++            *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_ACQUIRE );
++            if ((cache.type == FSYNC_MANUAL_EVENT || cache.type == FSYNC_AUTO_EVENT) &&
++                cache.shm_idx && cache.shm_idx < dxm_cli.max_objects)
++            {
++                o = &dxm_cli.objs[cache.shm_idx];
++                s = __atomic_load_n( &o->state_word, __ATOMIC_ACQUIRE );
++                if (!(s & DXM_STATE_LOCKED_OR_Q) && !dxm_st_val( s ))
++                {
++                    __atomic_thread_fence( __ATOMIC_ACQUIRE );
++                    if (*(UINT64 *)&cache == __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ))
++                    {
++                        if (prev) *prev = 0;
++                        return STATUS_SUCCESS;
++                    }
++                }
++            }
++        }
++    }
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_MANUAL_EVENT && ref.type != FSYNC_AUTO_EVENT)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++    while (!(s & DXM_STATE_LOCKED_OR_Q))
++    {
++        if (!dxm_st_val( s ))
++        {
++            if (prev) *prev = 0;
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++        if (__atomic_compare_exchange_n( &o->state_word, &s, s & ~0xFFFFFFFFull, 1,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++        {
++            if (prev) *prev = 1;
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++    }
++
++    mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
++    dxm_lock_obj( &dxm_cli, o, mine );
++    old = dxm_o_val_locked( o );
++    dxm_o_set_val( o, 0 );
++    dxm_unlock_obj( o, mine );
++    if (prev) *prev = (LONG)old;
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dxm_pulse_event( HANDLE handle, LONG *prev )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    struct dxm_wake_batch wb;
++    uint64_t mine;
++    uint32_t old, otype, dw, nw;
++    int woken, wa_done = 0;
++    NTSTATUS ret;
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_MANUAL_EVENT && ref.type != FSYNC_AUTO_EVENT)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    otype = __atomic_load_n( &o->type, __ATOMIC_RELAXED );
++    mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
++    dxm_wb_init( &wb );
++    dxm_lock_obj( &dxm_cli, o, mine );
++    old = dxm_o_val_locked( o );
++    dxm_o_set_val( o, 0 );
++    woken = dxm_dispatch( &dxm_cli, mine, ref.idx, 1, &wb, &wa_done );
++    dw = dxm_st_direct( __atomic_load_n( &o->state_word, __ATOMIC_RELAXED ) );
++    if (dw || __atomic_load_n( &o->fwd_count, __ATOMIC_RELAXED ))
++    {
++        if (otype == DXM_OBJ_MANUAL_EVENT)
++        {
++            __atomic_fetch_add( &o->val1, 1, __ATOMIC_SEQ_CST );
++            if (dw) dxm_wb_add_shared( &dxm_cli, &wb, ref.idx );
++            woken += (int)dw;
++        }
++        else if (otype == DXM_OBJ_AUTO_EVENT && !woken)
++        {
++            uint32_t pv = __atomic_load_n( &o->val1, __ATOMIC_RELAXED );
++            uint32_t next_gen = ((pv >> 16) + 1u) & 0xFFFFu;
++            __atomic_store_n( &o->val1, (next_gen << 16) | 1u, __ATOMIC_SEQ_CST );
++            if (dw)
++            {
++                __atomic_fetch_add( &o->wake_seq, 1, __ATOMIC_SEQ_CST );
++                wb.direct_obj = ref.idx;
++                wb.direct_type = DXM_OBJ_AUTO_EVENT;
++                wb.direct_count = 1;
++                wb.direct_waiters = dw;
++            }
++            woken += 1;
++        }
++    }
++    dxm_unlock_obj( o, mine );
++    nw = dxm_flush_wakes( &dxm_cli, &wb );
++    nw += dxm_wake_fwd_targets( &dxm_cli, o );
++    if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++    {
++        if (woken) __atomic_fetch_add( &dxm_stat_pulse, (uint64_t)woken, __ATOMIC_RELAXED );
++        if (nw) __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++        if (wa_done) __atomic_fetch_add( &dxm_stat_wait_all, (uint64_t)wa_done, __ATOMIC_RELAXED );
++    }
++    if (prev) *prev = (LONG)old;
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dxm_query_event( HANDLE handle, void *info )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    EVENT_BASIC_INFORMATION *out = info;
++    NTSTATUS ret;
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_MANUAL_EVENT && ref.type != FSYNC_AUTO_EVENT)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    out->EventState = dxm_o_val_peek( o ) != 0;
++    out->EventType = (ref.type == FSYNC_AUTO_EVENT) ? SynchronizationEvent : NotificationEvent;
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS dxm_release_mutex( HANDLE handle, LONG *prev )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    struct dxm_wake_batch wb;
++    uint32_t tid = GetCurrentThreadId(), c, nw;
++    uint64_t s, mine;
++    int wa_done = 0;
++    NTSTATUS ret;
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_MUTEX)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++    while (!(s & DXM_STATE_LOCKED_OR_Q))
++    {
++        if (dxm_st_val( s ) != tid)
++        {
++            dxm_put_ref( ref.idx );
++            return STATUS_MUTANT_NOT_OWNED;
++        }
++        c = __atomic_load_n( &o->val1, __ATOMIC_RELAXED );
++        if (c > 1)
++        {
++            __atomic_store_n( &o->val1, c - 1, __ATOMIC_RELAXED );
++            if (prev) *prev = 1 - (LONG)c;
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++        __atomic_store_n( &o->val1, 0, __ATOMIC_RELAXED );
++        if (__atomic_compare_exchange_n( &o->state_word, &s, s & ~0xFFFFFFFFull, 1,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++        {
++            uint32_t dw = dxm_st_direct( s );
++            nw = dw ? dxm_wake_direct_after_signal( o, DXM_OBJ_MUTEX, 1, dw ) : 0;
++            nw += dxm_wake_fwd_targets( &dxm_cli, o );
++            if (nw && __builtin_expect( dxm_stats_interval > 0, 0 ))
++                __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++            if (prev) *prev = 0; /* 1 - 1 */
++            dxm_put_ref( ref.idx );
++            return STATUS_SUCCESS;
++        }
++        __atomic_store_n( &o->val1, 1, __ATOMIC_RELAXED );
++    }
++
++    mine = dxm_make_mine( (uint32_t)dxm_cur_pid, tid );
++    dxm_wb_init( &wb );
++    dxm_lock_obj( &dxm_cli, o, mine );
++    if (dxm_o_val_locked( o ) != tid)
++    {
++        ret = STATUS_MUTANT_NOT_OWNED;
++    }
++    else
++    {
++        c = __atomic_load_n( &o->val1, __ATOMIC_RELAXED );
++        if (prev) *prev = 1 - (LONG)c;
++        if (c > 1)
++        {
++            __atomic_store_n( &o->val1, c - 1, __ATOMIC_RELAXED );
++        }
++        else
++        {
++            __atomic_store_n( &o->val1, 0, __ATOMIC_RELAXED );
++            dxm_o_set_val( o, 0 );
++            dxm_dispatch( &dxm_cli, mine, ref.idx, 0, &wb, &wa_done );
++        }
++        ret = STATUS_SUCCESS;
++    }
++    dxm_unlock_obj( o, mine );
++    nw = dxm_flush_wakes( &dxm_cli, &wb );
++    if (ret == STATUS_SUCCESS && dxm_o_val_peek( o ) == 0) nw += dxm_wake_fwd_targets( &dxm_cli, o );
++    if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++    {
++        if (nw) __atomic_fetch_add( &dxm_stat_wakes, nw, __ATOMIC_RELAXED );
++        if (wa_done) __atomic_fetch_add( &dxm_stat_wait_all, (uint64_t)wa_done, __ATOMIC_RELAXED );
++    }
++    dxm_put_ref( ref.idx );
++    return ret;
++}
++
++static NTSTATUS dxm_query_mutex( HANDLE handle, void *info )
++{
++    struct dxm_ref ref;
++    struct dxm_object *o;
++    MUTANT_BASIC_INFORMATION *out = info;
++    uint32_t v, c;
++    NTSTATUS ret;
++
++    if ((ret = dxm_get_object( handle, &ref ))) return ret;
++    if (ref.type != FSYNC_MUTEX)
++    {
++        dxm_put_ref( ref.idx );
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++    o = &dxm_cli.objs[ref.idx];
++    v = dxm_o_val_peek( o );
++    c = __atomic_load_n( &o->val1, __ATOMIC_RELAXED );
++    out->CurrentCount = 1 - (LONG)c;
++    out->OwnedByCaller = (v == GetCurrentThreadId());
++    out->AbandonedState = (v == DXM_MUTEX_ABANDONED);
++    dxm_put_ref( ref.idx );
++    return STATUS_SUCCESS;
++}
++
++static LONGLONG dxm_remaining_ns( const struct timespec64 *end, clockid_t clock_id )
++{
++    struct timespec now;
++    clock_gettime( clock_id, &now );
++    return (end->tv_sec - now.tv_sec) * (LONGLONG)1000000000 + (end->tv_nsec - now.tv_nsec);
++}
++
++static NTSTATUS dxm_wait_objects( DWORD count, const HANDLE *handles,
++    BOOLEAN wait_any, BOOLEAN alertable, const LARGE_INTEGER *timeout )
++{
++    static const LARGE_INTEGER zero = {0};
++    struct dxm_ref refs[MAXIMUM_WAIT_OBJECTS];
++    uint32_t slots[DXM_MAX_SLOTS], set[DXM_MAX_SLOTS], total = 0, n = 0, alert_idx = 0, widx;
++    int has_fsync = 0, has_server = 0, ab = 0, wrote_last_pid = 0;
++    int res = -1000;
++    clockid_t clock_id = 0;
++    struct timespec64 end;
++    BOOL zero_timeout;
++    uint32_t tid = 0, i, sleep_obj = 0;
++    uint64_t mine;
++    struct dxm_waiter *w;
++    NTSTATUS ret;
++
++    if (count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER;
++    if (__builtin_expect( dxm_stats_interval > 0, 0 )) dxm_stats_maybe_report();
++
++    zero_timeout = (timeout && !timeout->QuadPart);
++
++    /* Zero-write optimistic fast-path for single-handle non-alertable reads/polls. */
++    if (count == 1 && !alertable && handles[0])
++    {
++        NTSTATUS fast_ret;
++        if (dxm_try_optimistic_wait1( handles[0], zero_timeout, &fast_ret ))
++            return fast_ret;
++    }
++
++    if (alertable)
++    {
++        alert_idx = (uint32_t)(uintptr_t)ntdll_get_thread_data()->fsync_apc_futex;
++        if (!alert_idx)
++        {
++            alert_idx = get_inproc_alert_fd();
++            if (alert_idx && alert_idx < dxm_cli.max_objects)
++                ntdll_get_thread_data()->fsync_apc_futex = (int *)(uintptr_t)alert_idx;
++            else
++                alert_idx = 0;
++        }
++        if (!alert_idx && !count) return STATUS_NOT_IMPLEMENTED;
++    }
++    else if (!count)
++    {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    if (!zero_timeout)
++        get_wait_end_time( &timeout, &end, &clock_id );
++
++    for (i = 0; i < count; i++)
++    {
++        ret = dxm_get_object( handles[i], &refs[i] );
++        if (ret == STATUS_SUCCESS)
++        {
++            has_fsync = 1;
++        }
++        else if (ret == STATUS_NOT_IMPLEMENTED)
++        {
++            refs[i].type = 0;
++            refs[i].idx = 0;
++            has_server = 1;
++        }
++        else
++        {
++            dxm_put_refs( refs, i, 0 );
++            return ret;
++        }
++    }
++
++    if (has_fsync && has_server)
++        FIXME( "Can't wait on dxmsync and server objects at the same time!\n" );
++    else if (has_server)
++    {
++        dxm_put_refs( refs, count, 0 );
++        return STATUS_NOT_IMPLEMENTED;
++    }
++
++    if (alert_idx && dxm_o_val_peek( &dxm_cli.objs[alert_idx] ))
++        goto userapc;
++
++    /* Hybrid Direct-Futex path for single-object waits (also alertable via thread-private alert_idx forwarding). */
++    if (count == 1 && refs[0].idx)
++    {
++        struct dxm_object *o = &dxm_cli.objs[refs[0].idx];
++        struct dxm_object *alert_o = alert_idx ? &dxm_cli.objs[alert_idx] : NULL;
++        uint32_t otype = __atomic_load_n( &o->type, __ATOMIC_RELAXED );
++
++        for (;;)
++        {
++            uint64_t s;
++            uint32_t v;
++
++            if (alert_o && dxm_o_val_peek( alert_o ))
++                goto userapc;
++
++            s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++            v = dxm_st_val( s );
++
++            if (s & DXM_STATE_LOCKED_OR_Q)
++                break; /* Queued WFMO/WaitAll present or object locked -> transition cleanly to queue path */
++
++            switch (otype)
++            {
++            case DXM_OBJ_MANUAL_EVENT:
++                if (v)
++                {
++                    dxm_count_fast();
++                    if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                    else dxm_put_ref( refs[0].idx );
++                    return STATUS_SUCCESS;
++                }
++                break;
++            case DXM_OBJ_AUTO_EVENT:
++                if (v)
++                {
++                    if (__atomic_compare_exchange_n( &o->state_word, &s, s & ~0xFFFFFFFFull, 0,
++                                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                    {
++                        dxm_count_fast();
++                        if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                        else dxm_put_ref( refs[0].idx );
++                        return STATUS_SUCCESS;
++                    }
++                    continue;
++                }
++                break;
++            case DXM_OBJ_SEMAPHORE:
++                if (v > 0)
++                {
++                    if (__atomic_compare_exchange_n( &o->state_word, &s, s - 1, 0,
++                                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                    {
++                        dxm_count_fast();
++                        if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                        else dxm_put_ref( refs[0].idx );
++                        return STATUS_SUCCESS;
++                    }
++                    continue;
++                }
++                break;
++            case DXM_OBJ_MUTEX:
++                if (!tid) tid = GetCurrentThreadId();
++                if (v == tid)
++                {
++                    __atomic_fetch_add( &o->val1, 1, __ATOMIC_RELAXED );
++                    dxm_count_fast();
++                    if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                    else dxm_put_ref( refs[0].idx );
++                    return STATUS_SUCCESS;
++                }
++                if (v == 0 || v == DXM_MUTEX_ABANDONED)
++                {
++                    uint64_t ns = (s & ~0xFFFFFFFFull) | (uint64_t)tid;
++                    if (__atomic_compare_exchange_n( &o->state_word, &s, ns, 0,
++                                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                    {
++                        __atomic_store_n( &o->val1, 1, __ATOMIC_RELEASE );
++                        dxm_count_fast();
++                        if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                        else dxm_put_ref( refs[0].idx );
++                        return (v == DXM_MUTEX_ABANDONED) ? STATUS_ABANDONED_WAIT_0 : STATUS_SUCCESS;
++                    }
++                    continue;
++                }
++                break;
++            default:
++                goto queue_path;
++            }
++
++            if (zero_timeout)
++            {
++                dxm_count_fast();
++                if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                else dxm_put_ref( refs[0].idx );
++                return STATUS_TIMEOUT;
++            }
++
++            /* Brief user-space spin on low-contention Mutex (disabled when >2 waiters already sleeping). */
++            if (otype == DXM_OBJ_MUTEX && dxm_st_direct( s ) <= 2)
++            {
++                int spin, retry = 0;
++                for (spin = 0; spin < DXM_MUTEX_SPIN_ITERS; spin++)
++                {
++                    uint64_t ss;
++                    uint32_t sv;
++                    if (alert_o && dxm_o_val_peek( alert_o ))
++                        goto userapc;
++                    ss = __atomic_load_n( &o->state_word, __ATOMIC_RELAXED );
++                    sv = dxm_st_val( ss );
++                    if (ss & DXM_STATE_LOCKED_OR_Q) { retry = 1; break; }
++                    if (sv == 0 || sv == DXM_MUTEX_ABANDONED)
++                    {
++                        uint64_t ns = (ss & ~0xFFFFFFFFull) | (uint64_t)tid;
++                        if (__atomic_compare_exchange_n( &o->state_word, &ss, ns, 0,
++                                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                        {
++                            __atomic_store_n( &o->val1, 1, __ATOMIC_RELEASE );
++                            dxm_count_fast();
++                            if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                            else dxm_put_ref( refs[0].idx );
++                            return (sv == DXM_MUTEX_ABANDONED) ? STATUS_ABANDONED_WAIT_0 : STATUS_SUCCESS;
++                        }
++                        retry = 1;
++                        break;
++                    }
++                    dxm_spin_pause();
++                }
++                if (retry) continue;
++            }
++
++            {
++                uint64_t rem = 0, pstart, s2;
++                uint32_t p0, seq0;
++                int wret, werr;
++
++                if (timeout)
++                {
++                    LONGLONG left = dxm_remaining_ns( &end, clock_id );
++                    if (left <= 0)
++                    {
++                        if (wrote_last_pid) dxm_put_ref_from_wait( refs[0].idx );
++                        else dxm_put_ref( refs[0].idx );
++                        return STATUS_TIMEOUT;
++                    }
++                    rem = (uint64_t)left;
++                }
++
++                if (!wrote_last_pid)
++                {
++                    __atomic_store_n( &o->last_pid, (uint32_t)current_pid, __ATOMIC_RELAXED );
++                    wrote_last_pid = 1;
++                }
++
++                p0 = (otype == DXM_OBJ_MANUAL_EVENT) ? __atomic_load_n( &o->val1, __ATOMIC_ACQUIRE )
++                   : (otype == DXM_OBJ_AUTO_EVENT)   ? (__atomic_load_n( &o->val1, __ATOMIC_ACQUIRE ) >> 16)
++                   : 0;
++                seq0 = __atomic_load_n( &o->wake_seq, __ATOMIC_SEQ_CST );
++
++                if (alert_o)
++                {
++                    __atomic_store_n( &alert_o->fwd_objs[0], refs[0].idx, __ATOMIC_RELEASE );
++                    __atomic_store_n( &alert_o->fwd_count, 1, __ATOMIC_SEQ_CST );
++                }
++                if (dxm_add_direct_if_unlocked( o ) < 0)
++                {
++                    if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                    break;
++                }
++
++                /* Wait out a transient FROZEN lock (e.g. concurrent PulseEvent) before checking state/pulse. */
++                s2 = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++                while (s2 & DXM_STATE_FROZEN)
++                {
++                    dxm_cpu_relax();
++                    s2 = __atomic_load_n( &o->state_word, __ATOMIC_ACQUIRE );
++                }
++                if (alert_o && dxm_o_val_peek( alert_o ))
++                {
++                    __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                    dxm_sub_direct( o );
++                    goto userapc;
++                }
++                if (otype == DXM_OBJ_MANUAL_EVENT && __atomic_load_n( &o->val1, __ATOMIC_ACQUIRE ) != p0)
++                {
++                    if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                    dxm_sub_direct( o );
++                    dxm_put_ref_from_wait( refs[0].idx );
++                    return STATUS_SUCCESS;
++                }
++                if (otype == DXM_OBJ_AUTO_EVENT)
++                {
++                    uint32_t pv = __atomic_load_n( &o->val1, __ATOMIC_ACQUIRE );
++                    while ((pv >> 16) != p0 && (pv & 0xFFFFu) > 0)
++                    {
++                        if (__atomic_compare_exchange_n( &o->val1, &pv, pv - 1, 1,
++                                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++                        {
++                            if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                            dxm_sub_direct( o );
++                            dxm_put_ref_from_wait( refs[0].idx );
++                            return STATUS_SUCCESS;
++                        }
++                    }
++                }
++                if (s2 & DXM_STATE_QUEUE_MASK)
++                {
++                    if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                    dxm_sub_direct( o );
++                    break;
++                }
++                if (dxm_obj_ready_v( o, dxm_st_val( s2 ), tid ))
++                {
++                    if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                    dxm_sub_direct( o );
++                    continue;
++                }
++
++                pstart = process_stats_clock();
++                wret = dxm_fx_wait( &o->wake_seq, seq0, 4, rem );
++                werr = errno;
++                process_stats_note( PROCESS_STATS_FSYNC, pstart );
++                if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++                    __atomic_fetch_add( &dxm_stat_direct, 1, __ATOMIC_RELAXED );
++
++                /* Check PulseEvent before releasing direct_waiters slot */
++                if (otype == DXM_OBJ_MANUAL_EVENT && __atomic_load_n( &o->val1, __ATOMIC_ACQUIRE ) != p0)
++                {
++                    if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                    dxm_sub_direct( o );
++                    dxm_put_ref_from_wait( refs[0].idx );
++                    return STATUS_SUCCESS;
++                }
++                if (otype == DXM_OBJ_AUTO_EVENT)
++                {
++                    uint32_t pv = __atomic_load_n( &o->val1, __ATOMIC_ACQUIRE );
++                    while ((pv >> 16) != p0 && (pv & 0xFFFFu) > 0)
++                    {
++                        if (__atomic_compare_exchange_n( &o->val1, &pv, pv - 1, 1,
++                                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++                        {
++                            if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                            dxm_sub_direct( o );
++                            dxm_put_ref_from_wait( refs[0].idx );
++                            return STATUS_SUCCESS;
++                        }
++                    }
++                }
++
++                if (alert_o) __atomic_store_n( &alert_o->fwd_count, 0, __ATOMIC_RELEASE );
++                dxm_sub_direct( o );
++
++                if (alert_o && dxm_o_val_peek( alert_o ))
++                    goto userapc;
++
++                if (wret < 0 && werr == ETIMEDOUT)
++                {
++                    /* Forward wake_one if object became ready right as we timed out and others still sleep. */
++                    uint64_t sf = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++                    if (dxm_st_direct( sf ) > 0 &&
++                        (dxm_obj_ready_v( o, dxm_st_val( sf ), 0 ) ||
++                         (otype == DXM_OBJ_AUTO_EVENT && (__atomic_load_n( &o->val1, __ATOMIC_RELAXED ) & 0xFFFFu))))
++                    {
++                        __atomic_fetch_add( &o->wake_seq, 1, __ATOMIC_SEQ_CST );
++                        dxm_fx_wake_one( &o->wake_seq, 4 );
++                    }
++                    dxm_put_ref_from_wait( refs[0].idx );
++                    return STATUS_TIMEOUT;
++                }
++            }
++        }
++    }
++
++    /* Lock-free WFMO(ANY) direct-subscription path for 2..4 objects via fwd_objs (0 locks on stop_ev / hot object!). */
++    if (wait_any && count >= 2 && count <= 4 && !alert_idx && refs[0].idx)
++    {
++        struct dxm_object *o0 = &dxm_cli.objs[refs[0].idx];
++        uint32_t types[4];
++        int fwd_ok = 1;
++
++        for (i = 0; i < count; i++)
++        {
++            if (!refs[i].idx) { fwd_ok = 0; break; }
++            types[i] = __atomic_load_n( &dxm_cli.objs[refs[i].idx].type, __ATOMIC_RELAXED );
++            if (types[i] == DXM_OBJ_NONE) { fwd_ok = 0; break; }
++        }
++        if (fwd_ok)
++        {
++            for (i = 1; i < count; i++)
++            {
++                struct dxm_object *sec;
++                uint32_t sgen, k;
++                int hit = 0;
++
++                if (refs[i].idx == refs[0].idx) continue;
++                sec = &dxm_cli.objs[refs[i].idx];
++                sgen = __atomic_load_n( &sec->alloc_gen, __ATOMIC_ACQUIRE );
++                for (k = 0; k < 4; k++)
++                {
++                    if (dxm_tls_fwd[k].sec_idx == refs[i].idx &&
++                        dxm_tls_fwd[k].pri_idx == refs[0].idx &&
++                        dxm_tls_fwd[k].sec_gen == sgen)
++                    {
++                        hit = 1;
++                        break;
++                    }
++                }
++                if (!hit)
++                {
++                    if (!dxm_register_fwd( &dxm_cli, sec, refs[0].idx, (uint32_t)dxm_cur_pid ))
++                    {
++                        fwd_ok = 0;
++                        break;
++                    }
++                    k = dxm_tls_fwd_pos++ & 3u;
++                    dxm_tls_fwd[k].sec_idx = refs[i].idx;
++                    dxm_tls_fwd[k].sec_gen = sgen;
++                    dxm_tls_fwd[k].pri_idx = refs[0].idx;
++                }
++            }
++        }
++        while (fwd_ok)
++        {
++            int any_locked_or_q = 0;
++
++            /* 1. Try lock-free acquire across all handles in priority order */
++            for (i = 0; i < count; i++)
++            {
++                struct dxm_object *oi = &dxm_cli.objs[refs[i].idx];
++                uint64_t s = __atomic_load_n( &oi->state_word, __ATOMIC_SEQ_CST );
++                uint32_t v = dxm_st_val( s );
++                uint64_t blk_mask = (i > 0 && types[i] == DXM_OBJ_MANUAL_EVENT) ? DXM_STATE_FROZEN : DXM_STATE_LOCKED_OR_Q;
++
++                if (s & blk_mask) { any_locked_or_q = 1; break; }
++                switch (types[i])
++                {
++                case DXM_OBJ_MANUAL_EVENT:
++                    if (v)
++                    {
++                        dxm_count_fast();
++                        dxm_put_refs( refs, count, wrote_last_pid );
++                        return (NTSTATUS)i;
++                    }
++                    break;
++                case DXM_OBJ_AUTO_EVENT:
++                    while (v && !(s & DXM_STATE_LOCKED_OR_Q))
++                    {
++                        if (__atomic_compare_exchange_n( &oi->state_word, &s, s & ~0xFFFFFFFFull, 1,
++                                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                        {
++                            dxm_count_fast();
++                            dxm_put_refs( refs, count, wrote_last_pid );
++                            return (NTSTATUS)i;
++                        }
++                        v = dxm_st_val( s );
++                    }
++                    if (s & DXM_STATE_LOCKED_OR_Q) any_locked_or_q = 1;
++                    break;
++                case DXM_OBJ_SEMAPHORE:
++                    while (v > 0 && !(s & DXM_STATE_LOCKED_OR_Q))
++                    {
++                        if (__atomic_compare_exchange_n( &oi->state_word, &s, s - 1, 1,
++                                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                        {
++                            dxm_count_fast();
++                            dxm_put_refs( refs, count, wrote_last_pid );
++                            return (NTSTATUS)i;
++                        }
++                        v = dxm_st_val( s );
++                    }
++                    if (s & DXM_STATE_LOCKED_OR_Q) any_locked_or_q = 1;
++                    break;
++                case DXM_OBJ_MUTEX:
++                    if (!tid) tid = GetCurrentThreadId();
++                    if (v == tid)
++                    {
++                        __atomic_fetch_add( &oi->val1, 1, __ATOMIC_RELAXED );
++                        dxm_count_fast();
++                        dxm_put_refs( refs, count, wrote_last_pid );
++                        return (NTSTATUS)i;
++                    }
++                    while ((v == 0 || v == DXM_MUTEX_ABANDONED) && !(s & DXM_STATE_LOCKED_OR_Q))
++                    {
++                        uint64_t ns = (s & ~0xFFFFFFFFull) | (uint64_t)tid;
++                        if (__atomic_compare_exchange_n( &oi->state_word, &s, ns, 1,
++                                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++                        {
++                            __atomic_store_n( &oi->val1, 1, __ATOMIC_RELEASE );
++                            dxm_count_fast();
++                            dxm_put_refs( refs, count, wrote_last_pid );
++                            return (v == DXM_MUTEX_ABANDONED) ? (STATUS_ABANDONED_WAIT_0 + (NTSTATUS)i) : (NTSTATUS)i;
++                        }
++                        v = dxm_st_val( s );
++                    }
++                    if (s & DXM_STATE_LOCKED_OR_Q) any_locked_or_q = 1;
++                    break;
++                }
++                if (any_locked_or_q) break;
++            }
++            if (any_locked_or_q) break;
++            if (zero_timeout)
++            {
++                dxm_count_fast();
++                dxm_put_refs( refs, count, wrote_last_pid );
++                return STATUS_TIMEOUT;
++            }
++
++            /* 2. Sleep directly on o0->wake_seq with Dekker SEQ_CST across all objects */
++            {
++                uint64_t rem = 0, pstart, s2;
++                uint32_t p0[4], seq0;
++                int wret, werr, ready_now = 0, fall_q = 0;
++
++                if (timeout)
++                {
++                    LONGLONG left = dxm_remaining_ns( &end, clock_id );
++                    if (left <= 0)
++                    {
++                        dxm_put_refs( refs, count, wrote_last_pid );
++                        return STATUS_TIMEOUT;
++                    }
++                    rem = (uint64_t)left;
++                }
++                if (!wrote_last_pid)
++                {
++                    for (i = 0; i < count; i++)
++                        __atomic_store_n( &dxm_cli.objs[refs[i].idx].last_pid, (uint32_t)current_pid, __ATOMIC_RELAXED );
++                    wrote_last_pid = 1;
++                }
++                for (i = 0; i < count; i++)
++                {
++                    struct dxm_object *oi = &dxm_cli.objs[refs[i].idx];
++                    p0[i] = (types[i] == DXM_OBJ_MANUAL_EVENT) ? __atomic_load_n( &oi->val1, __ATOMIC_ACQUIRE )
++                          : (types[i] == DXM_OBJ_AUTO_EVENT)   ? (__atomic_load_n( &oi->val1, __ATOMIC_ACQUIRE ) >> 16)
++                          : 0;
++                }
++                seq0 = __atomic_load_n( &o0->wake_seq, __ATOMIC_SEQ_CST );
++                if (dxm_add_direct_if_unlocked( o0 ) < 0) break;
++
++                /* Re-check all objects + pulse_gen after direct_waiters++ */
++                for (i = 0; i < count; i++)
++                {
++                    struct dxm_object *oi = &dxm_cli.objs[refs[i].idx];
++                    s2 = __atomic_load_n( &oi->state_word, __ATOMIC_SEQ_CST );
++                    while (s2 & DXM_STATE_FROZEN)
++                    {
++                        dxm_cpu_relax();
++                        s2 = __atomic_load_n( &oi->state_word, __ATOMIC_ACQUIRE );
++                    }
++                    if (types[i] == DXM_OBJ_MANUAL_EVENT && __atomic_load_n( &oi->val1, __ATOMIC_ACQUIRE ) != p0[i])
++                    {
++                        dxm_sub_direct( o0 );
++                        dxm_put_refs( refs, count, wrote_last_pid );
++                        return (NTSTATUS)i;
++                    }
++                    if (types[i] == DXM_OBJ_AUTO_EVENT)
++                    {
++                        uint32_t pv = __atomic_load_n( &oi->val1, __ATOMIC_ACQUIRE );
++                        while ((pv >> 16) != p0[i] && (pv & 0xFFFFu) > 0)
++                        {
++                            if (__atomic_compare_exchange_n( &oi->val1, &pv, pv - 1, 1,
++                                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++                            {
++                                dxm_sub_direct( o0 );
++                                dxm_put_refs( refs, count, wrote_last_pid );
++                                return (NTSTATUS)i;
++                            }
++                        }
++                    }
++                    if ((i == 0 || types[i] != DXM_OBJ_MANUAL_EVENT) && (s2 & DXM_STATE_QUEUE_MASK)) { fall_q = 1; break; }
++                    if (dxm_obj_ready_v( oi, dxm_st_val( s2 ), tid )) { ready_now = 1; break; }
++                }
++                if (fall_q) { dxm_sub_direct( o0 ); break; }
++                if (ready_now) { dxm_sub_direct( o0 ); continue; }
++
++                pstart = process_stats_clock();
++                wret = dxm_fx_wait( &o0->wake_seq, seq0, 4, rem );
++                werr = errno;
++                process_stats_note( PROCESS_STATS_FSYNC, pstart );
++                if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++                    __atomic_fetch_add( &dxm_stat_direct, 1, __ATOMIC_RELAXED );
++
++                /* Check PulseEvent on all watched objects before dropping direct_waiters */
++                for (i = 0; i < count; i++)
++                {
++                    struct dxm_object *oi = &dxm_cli.objs[refs[i].idx];
++                    if (types[i] == DXM_OBJ_MANUAL_EVENT && __atomic_load_n( &oi->val1, __ATOMIC_ACQUIRE ) != p0[i])
++                    {
++                        dxm_sub_direct( o0 );
++                        dxm_put_refs( refs, count, wrote_last_pid );
++                        return (NTSTATUS)i;
++                    }
++                    if (types[i] == DXM_OBJ_AUTO_EVENT)
++                    {
++                        uint32_t pv = __atomic_load_n( &oi->val1, __ATOMIC_ACQUIRE );
++                        while ((pv >> 16) != p0[i] && (pv & 0xFFFFu) > 0)
++                        {
++                            if (__atomic_compare_exchange_n( &oi->val1, &pv, pv - 1, 1,
++                                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ))
++                            {
++                                dxm_sub_direct( o0 );
++                                dxm_put_refs( refs, count, wrote_last_pid );
++                                return (NTSTATUS)i;
++                            }
++                        }
++                    }
++                }
++                dxm_sub_direct( o0 );
++
++                if (wret < 0 && werr == ETIMEDOUT)
++                {
++                    uint64_t sf = __atomic_load_n( &o0->state_word, __ATOMIC_SEQ_CST );
++                    if (dxm_st_direct( sf ) > 0 &&
++                        (dxm_obj_ready_v( o0, dxm_st_val( sf ), 0 ) ||
++                         (types[0] == DXM_OBJ_AUTO_EVENT && (__atomic_load_n( &o0->val1, __ATOMIC_RELAXED ) & 0xFFFFu))))
++                    {
++                        __atomic_fetch_add( &o0->wake_seq, 1, __ATOMIC_SEQ_CST );
++                        dxm_fx_wake_one( &o0->wake_seq, 4 );
++                    }
++                    dxm_put_refs( refs, count, wrote_last_pid );
++                    return STATUS_TIMEOUT;
++                }
++            }
++        }
++    }
++
++queue_path:
++    if (!tid) tid = GetCurrentThreadId();
++
++    /* count == 0 && alertable && zero_timeout already checked alert_idx above. */
++    if (!count && zero_timeout)
++        return STATUS_TIMEOUT;
++
++    if (!wait_any && count > 1)
++    {
++        /* Reject duplicate underlying objects in WaitAll (NT semantics). */
++        for (i = 0; i < count; i++)
++        {
++            uint32_t j;
++            if (!refs[i].idx) continue;
++            for (j = 0; j < i; j++)
++            {
++                if (refs[j].idx == refs[i].idx)
++                {
++                    dxm_put_refs( refs, count, wrote_last_pid );
++                    return STATUS_INVALID_PARAMETER;
++                }
++            }
++        }
++        if (zero_timeout && !alert_idx)
++        {
++            for (i = 0; i < count; i++)
++            {
++                if (refs[i].idx && !dxm_obj_ready_peek( &dxm_cli.objs[refs[i].idx], tid ))
++                {
++                    dxm_count_fast();
++                    dxm_put_refs( refs, count, wrote_last_pid );
++                    return STATUS_TIMEOUT;
++                }
++            }
+         }
+     }
+ 
+-    ERR( "Index for shm %p not found.\n", shm );
+-    return ~0u;
+-}
+-
+-static void put_object( struct fsync *obj )
+-{
+-    int *shm = obj->shm;
+-
+-    if (__atomic_load_n( &shm[2], __ATOMIC_SEQ_CST ) == 1)
++    for (i = 0; i < count; i++)
+     {
+-        /* We are holding the last reference, it should be released on server so shm idx get freed. */
+-        SERVER_START_REQ( fsync_free_shm_idx )
++        if (refs[i].idx)
+         {
+-            req->shm_idx = shm_index_from_shm( obj->shm );
+-            wine_server_call( req );
++            slots[i] = refs[i].idx;
++            set[n++] = refs[i].idx;
++        }
++        else
++        {
++            slots[i] = 0;
+         }
+-        SERVER_END_REQ;
+-        shm_index_from_shm( obj->shm );
+     }
+-    else
++    total = count;
++    if (alert_idx)
+     {
+-        __atomic_sub_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
++        slots[total++] = alert_idx;
++        set[n++] = alert_idx;
+     }
+-}
+-
+-static void put_object_from_wait( struct fsync *obj )
+-{
+-    int *shm = obj->shm;
+-
+-    __sync_val_compare_and_swap( &shm[3], current_pid, 0 );
+-    put_object( obj );
+-}
+-
+-static BOOL get_cached_object( HANDLE handle, struct fsync *obj )
+-{
+-    UINT_PTR entry, idx = handle_to_index( handle, &entry );
+-    struct fsync_cache cache;
++    dxm_sort_unique( set, &n );
+ 
+-    if (entry >= FSYNC_LIST_ENTRIES || !fsync_list[entry]) return FALSE;
++    mine = dxm_make_mine( (uint32_t)dxm_cur_pid, tid );
+ 
+-again:
+-    *(UINT64 *)&cache = __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST );
++    /* Optimistic WaitAll peek+trylock window (4 us) to avoid polluting queue_waiters on short waits. */
++    if (!wait_any && count > 1 && !zero_timeout)
++    {
++        uint64_t spin_dur = DXM_WAITALL_SPIN_NS;
++        if (timeout)
++        {
++            LONGLONG left = dxm_remaining_ns( &end, clock_id );
++            if (left <= 0)
++            {
++                dxm_put_refs( refs, count, wrote_last_pid );
++                return STATUS_TIMEOUT;
++            }
++            if ((uint64_t)left < spin_dur) spin_dur = (uint64_t)left;
++        }
++        {
++            uint64_t spin_end = dxm_now_ns() + spin_dur;
++            unsigned int iter;
+ 
+-    if (!cache.type || !cache.shm_idx) return FALSE;
++            for (iter = 0;; iter++)
++            {
++                int ready = 1;
++                if (alert_idx && dxm_o_val_peek( &dxm_cli.objs[alert_idx] ))
++                    goto userapc;
++                for (i = 0; i < count; i++)
++                {
++                    if (slots[i] && !dxm_obj_ready_peek( &dxm_cli.objs[slots[i]], tid ))
++                    {
++                        ready = 0;
++                        break;
++                    }
++                }
++                if (ready)
++                {
++                    uint32_t k, got = 0;
++                    for (k = 0; k < n; k++)
++                    {
++                        if (!dxm_trylock_obj( &dxm_cli.objs[set[k]], mine )) break;
++                        got++;
++                    }
++                    if (got == n)
++                    {
++                        int all_ok = 1;
++                        if (alert_idx && dxm_obj_ready_locked( &dxm_cli.objs[alert_idx], tid ))
++                        {
++                            dxm_unlock_set( &dxm_cli, mine, set, n );
++                            goto userapc;
++                        }
++                        for (i = 0; i < count; i++)
++                        {
++                            if (slots[i] && !dxm_obj_ready_locked( &dxm_cli.objs[slots[i]], tid ))
++                            {
++                                all_ok = 0;
++                                break;
++                            }
++                        }
++                        if (all_ok)
++                        {
++                            for (i = 0; i < count; i++)
++                                if (slots[i]) dxm_obj_consume( &dxm_cli.objs[slots[i]], tid, &ab );
++                            dxm_unlock_set( &dxm_cli, mine, set, n );
++                            dxm_count_fast();
++                            dxm_put_refs( refs, count, wrote_last_pid );
++                            return ab ? STATUS_ABANDONED : STATUS_SUCCESS;
++                        }
++                    }
++                    dxm_unlock_set( &dxm_cli, mine, set, got );
++                }
++                if ((iter & 7) == 7 && dxm_now_ns() >= spin_end) break;
++                dxm_cpu_relax();
++            }
++        }
++    }
+ 
+-    obj->type = cache.type;
+-    obj->shm = get_shm( cache.shm_idx );
+-    grab_object( obj );
+-    if (((int *)obj->shm)[2] < 2 ||
+-        *(UINT64 *)&cache != __atomic_load_n( (UINT64 *)&fsync_list[entry][idx], __ATOMIC_SEQ_CST ))
++    widx = dxm_get_waiter( tid );
++    if (!widx)
+     {
+-        /* This check does not strictly guarantee that we avoid the potential race but is supposed to greatly
+-         * reduce the probability of that. */
+-        FIXME( "Cache changed while getting object, handle %p, shm_idx %d, refcount %d.\n",
+-               handle, cache.shm_idx, ((int *)obj->shm)[2] );
+-        put_object( obj );
+-        goto again;
++        dxm_put_refs( refs, count, wrote_last_pid );
++        return STATUS_NO_MEMORY;
+     }
+-    return TRUE;
+-}
++    w = &dxm_cli.waiters[widx];
+ 
+-/* Gets an object. This is either a proper fsync object (i.e. an event,
+- * semaphore, etc.) or a generic synchronizable
+- * server-side object which the server will signal (e.g. a process, thread,
+- * message queue, etc.) */
+-static NTSTATUS get_object( HANDLE handle, struct fsync *obj )
+-{
+-    NTSTATUS ret = STATUS_SUCCESS;
+-    unsigned int shm_idx = 0;
+-    enum fsync_type type = -1;
+-    sigset_t sigset;
+-
+-    if (get_cached_object( handle, obj )) return STATUS_SUCCESS;
+-
+-    if (!handle) return STATUS_INVALID_HANDLE;
++    /* Use shared wake_seq broadcast futex for ManualEvent or adaptive wave_mode Semaphore in WFMO(ANY). */
++    if ((wait_any || count == 1) && count >= 1 && !alert_idx && slots[0])
++    {
++        struct dxm_object *o0 = &dxm_cli.objs[slots[0]];
++        uint32_t t0 = __atomic_load_n( &o0->type, __ATOMIC_RELAXED );
++        if (t0 == DXM_OBJ_MANUAL_EVENT ||
++            (t0 == DXM_OBJ_SEMAPHORE && __atomic_load_n( &o0->wave_mode, __ATOMIC_RELAXED )))
++            sleep_obj = slots[0];
++    }
+ 
+-    /* We need to try grabbing it from the server. Uninterrupted section
+-     * is needed to avoid race with NtClose() which first calls fsync_close()
+-     * and then closes handle on server. Without the section we might cache
+-     * already closed handle back. */
+-    server_enter_uninterrupted_section( &fd_cache_mutex, &sigset );
+-    if (get_cached_object( handle, obj ))
++    dxm_lock_set( &dxm_cli, mine, set, n );
++    if (alert_idx && dxm_obj_ready_locked( &dxm_cli.objs[alert_idx], tid ))
+     {
+-        server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+-        return STATUS_SUCCESS;
++        dxm_unlock_set( &dxm_cli, mine, set, n );
++        goto userapc;
++    }
++    if (count > 0)
++    {
++        if (wait_any || count == 1)
++        {
++            for (i = 0; i < count; i++)
++            {
++                if (slots[i] && dxm_obj_ready_locked( &dxm_cli.objs[slots[i]], tid ))
++                {
++                    dxm_obj_consume( &dxm_cli.objs[slots[i]], tid, &ab );
++                    res = (int)i;
++                    break;
++                }
++            }
++        }
++        else
++        {
++            int all = 1;
++            for (i = 0; i < count; i++)
++                if (slots[i] && !dxm_obj_ready_locked( &dxm_cli.objs[slots[i]], tid )) { all = 0; break; }
++            if (all)
++            {
++                for (i = 0; i < count; i++)
++                    if (slots[i]) dxm_obj_consume( &dxm_cli.objs[slots[i]], tid, &ab );
++                res = 0;
++            }
++        }
++    }
++    if (res != -1000 || zero_timeout)
++    {
++        dxm_unlock_set( &dxm_cli, mine, set, n );
++        dxm_put_refs( refs, count, wrote_last_pid );
++        if (res == -1000) return STATUS_TIMEOUT;
++        return ab ? (STATUS_ABANDONED_WAIT_0 + res) : (NTSTATUS)res;
+     }
+ 
+-    SERVER_START_REQ( get_inproc_sync_fd )
++    for (i = 0; i < count; i++)
++        if (refs[i].idx) __atomic_store_n( &dxm_cli.objs[refs[i].idx].last_pid, (uint32_t)current_pid, __ATOMIC_RELAXED );
++    wrote_last_pid = 1;
++
++    w->wait_all = (!wait_any && count > 1) ? 1 : 0;
++    w->count = count;
++    w->total_slots = total;
++    w->alert = alert_idx;
++    w->wake_index = 0;
++    w->wake_abandoned = 0;
++    w->sleep_obj_idx = sleep_obj;
++    __atomic_fetch_add( &w->epoch, 1, __ATOMIC_RELAXED );
++    __atomic_store_n( &w->state, DXM_W_WAITING, __ATOMIC_RELEASE );
++    for (i = 0; i < total; i++)
+     {
+-        req->handle = wine_server_obj_handle( handle );
+-        if (!(ret = wine_server_call( req )))
++        if (slots[i])
+         {
+-            shm_idx = reply->fsync_shm_idx;
+-            type = reply->type;
++            uint32_t j, dup = 0;
++            for (j = 0; j < i; j++)
++                if (slots[j] == slots[i]) { dup = 1; break; }
++            if (!dup)
++                dxm_link_block( &dxm_cli, &dxm_cli.objs[slots[i]], (widx << 7) | i, slots[i] );
++            else
++                __atomic_store_n( &w->blocks[i].linked, 0, __ATOMIC_RELAXED );
++        }
++        else
++        {
++            __atomic_store_n( &w->blocks[i].linked, 0, __ATOMIC_RELAXED );
+         }
+     }
+-    SERVER_END_REQ;
++    dxm_unlock_set( &dxm_cli, mine, set, n );
+ 
+-    if (!ret) add_to_list( handle, type, shm_idx );
+-    server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++    for (;;)
++    {
++        uint32_t *saddr = sleep_obj ? &dxm_cli.objs[sleep_obj].wake_seq : &w->state;
++        uint32_t expected = sleep_obj ? __atomic_load_n( saddr, __ATOMIC_SEQ_CST ) : DXM_W_WAITING;
++        uint32_t st = __atomic_load_n( &w->state, __ATOMIC_SEQ_CST );
++        uint64_t rem = 0, pstart;
++
++        if (st == DXM_W_SATISFIED) break;
++        if (st == DXM_W_CLAIMING) { dxm_cpu_relax(); sched_yield(); continue; }
++        if (timeout)
++        {
++            LONGLONG left = dxm_remaining_ns( &end, clock_id );
++            if (left <= 0)
++            {
++                uint32_t exp = DXM_W_WAITING;
++                if (__atomic_compare_exchange_n( &w->state, &exp, DXM_W_CANCELLED, 0,
++                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
++                {
++                    uint32_t uset[DXM_MAX_SLOTS], un = 0;
++                    for (i = 0; i < total; i++)
++                        if (slots[i] && __atomic_load_n( &w->blocks[i].linked, __ATOMIC_ACQUIRE ))
++                            uset[un++] = slots[i];
++                    if (un)
++                    {
++                        dxm_sort_unique( uset, &un );
++                        dxm_lock_set( &dxm_cli, mine, uset, un );
++                        for (i = 0; i < total; i++)
++                            if (slots[i] && __atomic_load_n( &w->blocks[i].linked, __ATOMIC_RELAXED ))
++                                dxm_unlink_block( &dxm_cli, &dxm_cli.objs[slots[i]], (widx << 7) | i );
++                        dxm_unlock_set( &dxm_cli, mine, uset, un );
++                    }
++                    __atomic_store_n( &w->state, DXM_W_IDLE, __ATOMIC_RELEASE );
++                    dxm_put_refs( refs, count, wrote_last_pid );
++                    return STATUS_TIMEOUT;
++                }
++                continue;
++            }
++            rem = (uint64_t)left;
++        }
++        pstart = process_stats_clock();
++        {
++            int wret = dxm_fx_wait( saddr, expected, 4, rem );
++            process_stats_note( PROCESS_STATS_FSYNC, pstart );
++            if (__builtin_expect( dxm_stats_interval > 0, 0 ))
++            {
++                __atomic_fetch_add( &dxm_stat_queue, 1, __ATOMIC_RELAXED );
++                if (wret == 0 && __atomic_load_n( &w->state, __ATOMIC_ACQUIRE ) == DXM_W_WAITING)
++                    __atomic_fetch_add( &dxm_stat_spurious, 1, __ATOMIC_RELAXED );
++            }
++        }
++    }
+ 
+-    if (ret)
++    /* Unlink ONLY still-linked blocks (avoids locking already-unlinked signaling object). */
+     {
+-        WARN("Failed to retrieve shm index for handle %p, status %#x.\n", handle, (unsigned int)ret);
+-        return ret;
++        uint32_t uset[DXM_MAX_SLOTS], un = 0;
++        for (i = 0; i < total; i++)
++            if (slots[i] && __atomic_load_n( &w->blocks[i].linked, __ATOMIC_ACQUIRE ))
++                uset[un++] = slots[i];
++        if (un)
++        {
++            dxm_sort_unique( uset, &un );
++            dxm_lock_set( &dxm_cli, mine, uset, un );
++            for (i = 0; i < total; i++)
++                if (slots[i] && __atomic_load_n( &w->blocks[i].linked, __ATOMIC_RELAXED ))
++                    dxm_unlink_block( &dxm_cli, &dxm_cli.objs[slots[i]], (widx << 7) | i );
++            dxm_unlock_set( &dxm_cli, mine, uset, un );
++        }
+     }
+ 
+-    TRACE("Got shm index %d for handle %p.\n", shm_idx, handle);
++    res = (int)w->wake_index;
++    ab = (int)w->wake_abandoned;
++    __atomic_store_n( &w->state, DXM_W_IDLE, __ATOMIC_RELEASE );
++    if (res == (int)DXM_WAKE_ALERT) goto userapc;
+ 
+-    obj->type = type;
+-    obj->shm = get_shm( shm_idx );
+-    /* get_fsync_idx server request increments shared mem refcount, so not grabbing object here. */
++    dxm_put_refs( refs, count, wrote_last_pid );
++    return ab ? (STATUS_ABANDONED_WAIT_0 + res) : (NTSTATUS)res;
++
++userapc:
++    dxm_put_refs( refs, count, wrote_last_pid );
++    ret = server_wait( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_ALERTABLE, &zero );
++    if (ret == STATUS_TIMEOUT) ret = STATUS_USER_APC;
+     return ret;
+ }
+ 
+-static NTSTATUS get_object_for_wait( HANDLE handle, struct fsync *obj, int *prev_pid )
++static NTSTATUS dxm_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
++    const LARGE_INTEGER *timeout )
+ {
++    struct dxm_ref sig_ref, wait_ref;
+     NTSTATUS ret;
+-    int *shm;
+-
+-    if ((ret = get_object( handle, obj ))) return ret;
+-
+-    shm = obj->shm;
+-    /* Give wineserver a chance to cleanup shm index if the process
+-     * is killed while we are waiting on the object. */
+-    if (fsync_yield_to_waiters)
+-        *prev_pid = __atomic_exchange_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
+-    else
+-        __atomic_store_n( &shm[3], current_pid, __ATOMIC_SEQ_CST );
+-    return STATUS_SUCCESS;
+-}
+-
+-NTSTATUS fsync_close( HANDLE handle )
+-{
+-    UINT_PTR entry, idx = handle_to_index( handle, &entry );
+-
+-    TRACE( "%p.\n", handle );
+ 
+-    if (entry < FSYNC_LIST_ENTRIES && fsync_list[entry])
++    if ((ret = dxm_get_object( signal, &sig_ref ))) return ret;
++    if ((ret = dxm_get_object( wait, &wait_ref )))
+     {
+-        struct fsync_cache cache;
++        dxm_put_ref( sig_ref.idx );
++        return ret;
++    }
++    dxm_put_ref( wait_ref.idx );
+ 
+-        cache.type = 0;
+-        cache.shm_idx = 0;
+-        *(UINT64 *)&cache = __atomic_exchange_n( (UINT64 *)&fsync_list[entry][idx],
+-                                                   *(UINT64 *)&cache, __ATOMIC_SEQ_CST );
+-        if (cache.type) return STATUS_SUCCESS;
++    switch (sig_ref.type)
++    {
++    case FSYNC_SEMAPHORE:
++        ret = dxm_release_semaphore( signal, 1, NULL );
++        break;
++    case FSYNC_AUTO_EVENT:
++    case FSYNC_MANUAL_EVENT:
++        ret = dxm_set_event( signal, NULL );
++        break;
++    case FSYNC_MUTEX:
++        ret = dxm_release_mutex( signal, NULL );
++        break;
++    default:
++        ret = STATUS_OBJECT_TYPE_MISMATCH;
++        break;
+     }
++    dxm_put_ref( sig_ref.idx );
++    if (ret) return ret;
+ 
+-    return STATUS_INVALID_HANDLE;
++    return dxm_wait_objects( 1, &wait, TRUE, alertable, timeout );
+ }
+ 
++#else
++void fsync_thread_exit(void) {}
++#endif /* __APPLE__ */
++
+ void fsync_init( DWORD pid )
+ {
+     struct stat st;
+@@ -804,6 +2549,29 @@ void fsync_init( DWORD pid )
+         exit(1);
+     }
+ 
++#ifdef __APPLE__
++    {
++        void *probe = mmap( NULL, 4096, PROT_READ, MAP_SHARED, shm_fd, 0 );
++        if (probe != MAP_FAILED)
++        {
++            struct dxm_shm_header hdr = *(const struct dxm_shm_header *)probe;
++            munmap( probe, 4096 );
++            if (hdr.magic == DXM_MAGIC && hdr.version == DXM_VERSION)
++            {
++                void *base = mmap( NULL, (size_t)hdr.total_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0 );
++                if (base == MAP_FAILED)
++                {
++                    ERR( "dxmsync: failed to map shared memory (%s)\n", strerror( errno ) );
++                    exit( 1 );
++                }
++                dxm_bind_layout( &dxm_cli, base );
++                dxm_client_init_tls();
++                dxm_enabled = 1;
++            }
++        }
++    }
++#endif
++
+     current_pid = pid;
+     assert( current_pid );
+ }
+@@ -815,6 +2583,9 @@ NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
+     ULONG current;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_release_semaphore( handle, count, prev );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     semaphore = obj.shm;
+ 
+@@ -843,6 +2614,9 @@ NTSTATUS fsync_query_semaphore( HANDLE handle, void *info )
+     SEMAPHORE_BASIC_INFORMATION *out = info;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_query_semaphore( handle, info );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     semaphore = obj.shm;
+ 
+@@ -860,6 +2634,9 @@ NTSTATUS fsync_set_event( HANDLE handle, LONG *prev )
+     LONG current;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_set_event( handle, prev );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     event = obj.shm;
+ 
+@@ -885,6 +2662,9 @@ NTSTATUS fsync_reset_event( HANDLE handle, LONG *prev )
+     LONG current;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_reset_event( handle, prev );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     event = obj.shm;
+ 
+@@ -916,6 +2696,9 @@ NTSTATUS fsync_pulse_event( HANDLE handle, LONG *prev )
+     LONG current;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_pulse_event( handle, prev );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     event = obj.shm;
+ 
+@@ -950,6 +2733,9 @@ NTSTATUS fsync_query_event( HANDLE handle, void *info )
+     EVENT_BASIC_INFORMATION *out = info;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_query_event( handle, info );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     event = obj.shm;
+ 
+@@ -966,6 +2752,9 @@ NTSTATUS fsync_release_mutex( HANDLE handle, LONG *prev )
+     struct fsync obj;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_release_mutex( handle, prev );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     mutex = obj.shm;
+ 
+@@ -994,6 +2783,9 @@ NTSTATUS fsync_query_mutex( HANDLE handle, void *info )
+     MUTANT_BASIC_INFORMATION *out = info;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_query_mutex( handle, info );
++#endif
+     if ((ret = get_object( handle, &obj ))) return ret;
+     mutex = obj.shm;
+ 
+@@ -1085,6 +2877,10 @@ NTSTATUS fsync_wait_objects( DWORD count, const HANDLE *handles,
+     DWORD waitcount;
+     int i, ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_wait_objects( count, handles, wait_any, alertable, timeout );
++#endif
++
+     /* Grab the APC futex if we don't already have it. */
+     if (alertable && !ntdll_get_thread_data()->fsync_apc_futex)
+     {
+@@ -1539,6 +3335,9 @@ NTSTATUS fsync_signal_and_wait( HANDLE signal, HANDLE wait, BOOLEAN alertable,
+     struct fsync obj;
+     NTSTATUS ret;
+ 
++#ifdef __APPLE__
++    if (dxm_enabled) return dxm_signal_and_wait( signal, wait, alertable, timeout );
++#endif
+     if ((ret = get_object( signal, &obj ))) return ret;
+ 
+     switch (obj.type)
+diff --git a/dlls/ntdll/unix/fsync.h b/dlls/ntdll/unix/fsync.h
+index 3dfdd91..7c80494 100644
+--- a/dlls/ntdll/unix/fsync.h
++++ b/dlls/ntdll/unix/fsync.h
+@@ -19,6 +19,7 @@
+  */
+ 
+ extern void fsync_init( DWORD pid );
++extern void fsync_thread_exit(void);
+ extern NTSTATUS fsync_close( HANDLE handle );
+ 
+ extern NTSTATUS fsync_release_semaphore( HANDLE handle, ULONG count, ULONG *prev );
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index abd8dc9..eec4bf0 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1110,7 +1110,8 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
+ #ifdef __APPLE__
+     /* with fsync it is the thread's place in the shared memory, not a file descriptor */
+-    if (!do_fsync()) close( ntdll_get_thread_data()->alert_fd );
++    if (do_fsync()) fsync_thread_exit();
++    else close( ntdll_get_thread_data()->alert_fd );
+ #else
+     close( ntdll_get_thread_data()->alert_fd );
+ #endif
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 4351581..41bcdc4 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -966,6 +966,7 @@ SOURCES = \
+ 	wine/dcetypes.idl \
+ 	wine/debug.h \
+ 	wine/dplaysp.h \
++	wine/dxmsync_shm.h \
+ 	wine/epm.idl \
+ 	wine/exception.h \
+ 	wine/fil_data.idl \
+diff --git a/include/wine/dxmsync_shm.h b/include/wine/dxmsync_shm.h
+new file mode 100644
+index 0000000..0c0f808
+--- /dev/null
++++ b/include/wine/dxmsync_shm.h
+@@ -0,0 +1,1144 @@
++/*
++ * DXMsync v3 hybrid direct-futex + queue-based shared-memory sync for Wine on macOS
++ *
++ * Copyright (C) 2026 Tessera-macos contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#ifndef __WINE_DXMSYNC_SHM_H
++#define __WINE_DXMSYNC_SHM_H
++
++#ifdef __APPLE__
++
++#include <errno.h>
++#include <sched.h>
++#include <signal.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <time.h>
++#include <unistd.h>
++#include <AvailabilityMacros.h>
++#ifdef MAC_OS_VERSION_14_4
++#include <os/os_sync_wait_on_address.h>
++#endif
++
++extern int __ulock_wait2( uint32_t operation, void *addr, uint64_t value, uint64_t timeout_ns, uint64_t value2 );
++extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value );
++
++#define DXM_MAGIC               0x44584D53u   /* "DXMS" */
++#define DXM_VERSION             3u
++#define DXM_WINE_MAX_OBJECTS    1048576u      /* 128 MB virtual, demand-paged on XNU */
++#define DXM_WINE_MAX_WAITERS    8192u         /* ~9.4 MB virtual, demand-paged on XNU */
++#define DXM_WINE_MAX_FWD_BLKS   1024u         /* 256 KB virtual, demand-paged on XNU */
++#define DXM_FWD_BLK_CAP         62u
++#define DXM_MAX_WAIT_OBJECTS    64u
++#define DXM_MAX_SLOTS           65u           /* +1 for alertable APC object */
++
++#define DXM_LOCK_CONTENDED      (1ull << 63)
++#define DXM_LOCK_SLICE_NS       5000000ull    /* 5 ms slice before dead-owner check */
++
++/*
++ * 64-bit state_word layout:
++ *   [31:0]  val0           (event 0/1, sem count, mutex owner tid / DXM_MUTEX_ABANDONED)
++ *   [47:32] queue_waiters  (count of KWAIT_BLOCK waiters linked on wait_head/wait_tail)
++ *   [62:48] direct_waiters (count of single-object direct sleepers on wake_seq)
++ *   [63]    FROZEN         (set while object lock_word is held)
++ */
++#define DXM_STATE_FROZEN        (1ull << 63)
++#define DXM_STATE_DIRECT_SHIFT  48
++#define DXM_STATE_DIRECT_ONE    (1ull << 48)
++#define DXM_STATE_DIRECT_MASK   (0x7FFFull << 48)
++#define DXM_STATE_QUEUE_SHIFT   32
++#define DXM_STATE_QUEUE_ONE     (1ull << 32)
++#define DXM_STATE_QUEUE_MASK    (0xFFFFull << 32)
++#define DXM_STATE_LOCKED_OR_Q   (DXM_STATE_FROZEN | DXM_STATE_QUEUE_MASK)
++#define DXM_STATE_BUSY_MASK     0xFFFFFFFF00000000ull
++
++#define DXM_MUTEX_ABANDONED     0xFFFFFFFFu
++#define DXM_WAKE_ALERT          0xFFFFu
++#define DXM_WAITALL_SPIN_NS     4000ull
++#define DXM_MUTEX_SPIN_ITERS    64
++
++static inline void dxm_spin_pause(void)
++{
++#if defined(__aarch64__)
++    __asm__ volatile( "isb" ::: "memory" );
++#elif defined(__x86_64__)
++    __asm__ volatile( "pause" );
++#endif
++}
++
++#define DXM_UL_COMPARE_AND_WAIT_SHARED    3u
++#define DXM_UL_COMPARE_AND_WAIT64_SHARED  6u
++#define DXM_ULF_WAKE_ALL                  0x00000100u
++
++#define DXM_WAKE_BATCH_IND_MAX  64u
++#define DXM_WAKE_BATCH_SH_MAX   16u
++
++enum dxm_obj_type
++{
++    DXM_OBJ_NONE         = 0,
++    DXM_OBJ_SEMAPHORE    = 1,
++    DXM_OBJ_MUTEX        = 2,
++    DXM_OBJ_AUTO_EVENT   = 3,
++    DXM_OBJ_MANUAL_EVENT = 4,
++};
++
++enum dxm_wait_state
++{
++    DXM_W_IDLE      = 0,
++    DXM_W_WAITING   = 1,
++    DXM_W_SATISFIED = 2,
++    DXM_W_CANCELLED = 3,
++    DXM_W_CLAIMING  = 4,
++};
++
++struct dxm_wait_block
++{
++    uint32_t obj_idx;
++    uint32_t prev_id;    /* encoded: (waiter_idx << 7) | slot; 0 = none */
++    uint32_t next_id;
++    uint32_t linked;     /* atomic */
++};
++
++/* 128-byte aligned (Apple Silicon cache line) to eliminate false sharing across handles. */
++struct dxm_object
++{
++    uint64_t state_word;  /* [31:0] val0 | [47:32] queue_waiters | [62:48] direct_waiters | [63] FROZEN */
++    uint32_t wake_seq;    /* shared futex word for direct sleepers + ManualEvent/wave_mode WFMO */
++    uint32_t type;        /* enum dxm_obj_type */
++    uint32_t val1;        /* sem: max; mutex: recursion; manual_ev: pulse_gen; auto_ev: (gen<<16)|credits */
++    uint32_t wave_mode;   /* adaptive semaphore wave-broadcast flag for WFMO(ANY) */
++    uint64_t lock_word;   /* [31:0] unix_pid, [62:32] tid_low, [63] CONTENDED */
++    uint32_t wait_head;
++    uint32_t wait_tail;
++    uint32_t fwd_count;   /* active entries in fwd_objs + fwd_ext_blk for lock-free WFMO(ANY) */
++    uint32_t fwd_lock;    /* owner unix_pid spinlock (0 = unlocked) for first-time fwd insertion */
++    uint32_t fwd_ext_blk; /* overflow chain head in fwd_blks (0 = none) */
++    uint32_t alloc_gen;   /* incremented on every object slot allocation (TLS cache invalidation) */
++    uint32_t pad0[2];
++    int32_t  refcount;    /* reference count (matches fsync shm[2]) */
++    uint32_t last_pid;    /* Wine process_id_t (matches fsync shm[3]) */
++    uint32_t fwd_objs[8]; /* inline first 8 primary obj_idx whose wake_seq watches this object */
++    uint32_t pad1[6];
++} __attribute__((aligned(128)));
++
++typedef char dxm_object_size_check[(sizeof(struct dxm_object) == 128) ? 1 : -1];
++
++struct dxm_fwd_block
++{
++    uint32_t next_blk;
++    uint32_t count;
++    uint32_t objs[DXM_FWD_BLK_CAP];
++} __attribute__((aligned(64)));
++
++typedef char dxm_fwd_block_size_check[(sizeof(struct dxm_fwd_block) == 256) ? 1 : -1];
++
++struct dxm_waiter
++{
++    uint32_t state;         /* enum dxm_wait_state (atomic) */
++    uint32_t wait_all;
++    uint32_t count;         /* non-alert wait slots */
++    uint32_t total_slots;
++    uint32_t alert;         /* alert obj_idx, or 0 */
++    uint32_t wake_index;
++    uint32_t wake_abandoned;
++    uint32_t epoch;
++    uint32_t unix_pid;
++    uint32_t wine_pid;
++    uint32_t tid;           /* Wine thread id */
++    uint32_t in_use;
++    uint32_t sleep_obj_idx; /* 0 = sleep on &w->state; >0 = sleep on &objs[sleep_obj_idx].wake_seq */
++    uint32_t pad_w;
++    struct dxm_wait_block blocks[DXM_MAX_SLOTS];
++} __attribute__((aligned(64)));
++
++struct dxm_shm_header
++{
++    uint32_t magic;
++    uint32_t version;
++    uint32_t max_objects;
++    uint32_t max_waiters;
++    uint32_t max_fwd_blks;
++    uint32_t pad_h;
++    uint64_t waiter_bitmap_off;
++    uint64_t objects_off;
++    uint64_t waiters_off;
++    uint64_t fwd_blks_off;
++    uint64_t total_size;
++    uint64_t stat_locks_recovered;
++    uint64_t fwd_bm[DXM_WINE_MAX_FWD_BLKS / 64];
++} __attribute__((aligned(64)));
++
++struct dxm_layout
++{
++    struct dxm_shm_header *hdr;
++    void                  *base;
++    size_t                 size;
++    struct dxm_object     *objs;
++    struct dxm_waiter     *waiters;
++    struct dxm_fwd_block  *fwd_blks;
++    uint64_t              *waiter_bm;
++    uint32_t               max_objects;
++    uint32_t               max_waiters;
++    uint32_t               max_fwd_blks;
++};
++
++struct dxm_wake_batch
++{
++    uint32_t *ind_addrs[DXM_WAKE_BATCH_IND_MAX];
++    uint32_t  n_ind;
++    uint32_t  shared_objs[DXM_WAKE_BATCH_SH_MAX];
++    uint32_t  n_shared;
++    uint32_t  direct_obj;
++    uint32_t  direct_type;
++    uint32_t  direct_count;
++    uint32_t  direct_waiters;
++    uint32_t  total_woken;
++};
++
++static inline void dxm_wb_init( struct dxm_wake_batch *wb )
++{
++    wb->n_ind = 0;
++    wb->n_shared = 0;
++    wb->direct_obj = 0;
++    wb->direct_type = 0;
++    wb->direct_count = 0;
++    wb->direct_waiters = 0;
++    wb->total_woken = 0;
++}
++
++static inline size_t dxm_round_up( size_t v, size_t a )
++{
++    return (v + a - 1) & ~(a - 1);
++}
++
++static inline size_t dxm_total_shm_size( uint32_t max_objects, uint32_t max_waiters )
++{
++    size_t bm_off  = dxm_round_up( sizeof(struct dxm_shm_header), 64 );
++    size_t bm_sz   = dxm_round_up( max_waiters / 8, 64 );
++    size_t obj_off = dxm_round_up( bm_off + bm_sz, 128 );
++    size_t w_off   = obj_off + (size_t)max_objects * sizeof(struct dxm_object);
++    size_t f_off   = dxm_round_up( w_off + (size_t)max_waiters * sizeof(struct dxm_waiter), 64 );
++    return dxm_round_up( f_off + (size_t)DXM_WINE_MAX_FWD_BLKS * sizeof(struct dxm_fwd_block), 65536 );
++}
++
++static inline void dxm_init_header( struct dxm_shm_header *h, uint32_t max_objects, uint32_t max_waiters )
++{
++    size_t bm_off  = dxm_round_up( sizeof(*h), 64 );
++    size_t bm_sz   = dxm_round_up( max_waiters / 8, 64 );
++    size_t obj_off = dxm_round_up( bm_off + bm_sz, 128 );
++    size_t w_off   = obj_off + (size_t)max_objects * sizeof(struct dxm_object);
++    size_t f_off   = dxm_round_up( w_off + (size_t)max_waiters * sizeof(struct dxm_waiter), 64 );
++    size_t total   = dxm_round_up( f_off + (size_t)DXM_WINE_MAX_FWD_BLKS * sizeof(struct dxm_fwd_block), 65536 );
++
++    h->max_objects = max_objects;
++    h->max_waiters = max_waiters;
++    h->max_fwd_blks = DXM_WINE_MAX_FWD_BLKS;
++    h->waiter_bitmap_off = bm_off;
++    h->objects_off = obj_off;
++    h->waiters_off = w_off;
++    h->fwd_blks_off = f_off;
++    h->total_size = total;
++    h->fwd_bm[0] = 1; /* block 0 reserved */
++    h->version = DXM_VERSION;
++    __atomic_store_n( &h->magic, DXM_MAGIC, __ATOMIC_RELEASE );
++}
++
++static inline void dxm_bind_layout( struct dxm_layout *l, void *base )
++{
++    struct dxm_shm_header *h = (struct dxm_shm_header *)base;
++
++    l->hdr = h;
++    l->base = base;
++    l->size = (size_t)h->total_size;
++    l->max_objects = h->max_objects;
++    l->max_waiters = h->max_waiters;
++    l->max_fwd_blks = h->max_fwd_blks;
++    l->waiter_bm = (uint64_t *)((char *)base + h->waiter_bitmap_off);
++    l->objs = (struct dxm_object *)((char *)base + h->objects_off);
++    l->waiters = (struct dxm_waiter *)((char *)base + h->waiters_off);
++    l->fwd_blks = (struct dxm_fwd_block *)((char *)base + h->fwd_blks_off);
++}
++
++static inline uint32_t dxm_st_val( uint64_t s )    { return (uint32_t)s; }
++static inline uint32_t dxm_st_queue( uint64_t s )  { return (uint32_t)((s >> DXM_STATE_QUEUE_SHIFT) & 0xFFFFu); }
++static inline uint32_t dxm_st_direct( uint64_t s ) { return (uint32_t)((s >> DXM_STATE_DIRECT_SHIFT) & 0x7FFFu); }
++
++static inline uint64_t dxm_now_ns(void)
++{
++    return clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
++}
++
++static inline void dxm_cpu_relax(void)
++{
++#if defined(__aarch64__)
++    __asm__ volatile( "yield" );
++#elif defined(__x86_64__)
++    __asm__ volatile( "pause" );
++#endif
++}
++
++static inline uint32_t dxm_type_from_fsync( int fsync_type )
++{
++    switch (fsync_type)
++    {
++    case FSYNC_SEMAPHORE:     return DXM_OBJ_SEMAPHORE;
++    case FSYNC_MUTEX:         return DXM_OBJ_MUTEX;
++    case FSYNC_AUTO_EVENT:
++    case FSYNC_AUTO_SERVER:   return DXM_OBJ_AUTO_EVENT;
++    case FSYNC_MANUAL_EVENT:
++    case FSYNC_MANUAL_SERVER:
++    case FSYNC_QUEUE:         return DXM_OBJ_MANUAL_EVENT;
++    default:                  return DXM_OBJ_NONE;
++    }
++}
++
++/* ---- OS shared futex ---- */
++
++static inline int dxm_fx_wait( void *addr, uint64_t expected, size_t size, uint64_t timeout_ns )
++{
++    int tries = 0;
++
++    for (;;)
++    {
++        int ret;
++#ifdef MAC_OS_VERSION_14_4
++        if (__builtin_available( macOS 14.4, * ))
++        {
++            if (timeout_ns)
++                ret = os_sync_wait_on_address_with_timeout( addr, expected, size,
++                                                            OS_SYNC_WAIT_ON_ADDRESS_SHARED,
++                                                            OS_CLOCK_MACH_ABSOLUTE_TIME, timeout_ns );
++            else
++                ret = os_sync_wait_on_address( addr, expected, size, OS_SYNC_WAIT_ON_ADDRESS_SHARED );
++        }
++        else
++#endif
++        {
++            uint32_t op = (size == 8) ? DXM_UL_COMPARE_AND_WAIT64_SHARED : DXM_UL_COMPARE_AND_WAIT_SHARED;
++            ret = __ulock_wait2( op, addr, expected, timeout_ns, 0 );
++        }
++        if (ret >= 0) return 0;
++        if (errno != EFAULT) return -1;
++        if (size == 8)
++        {
++            if (__atomic_load_n( (uint64_t *)addr, __ATOMIC_RELAXED ) != expected) return 0;
++        }
++        else if (__atomic_load_n( (uint32_t *)addr, __ATOMIC_RELAXED ) != (uint32_t)expected)
++        {
++            return 0;
++        }
++        if (++tries >= 16)
++        {
++            errno = EAGAIN;
++            return -1;
++        }
++    }
++}
++
++static inline void dxm_fx_wake_one( void *addr, size_t size )
++{
++#ifdef MAC_OS_VERSION_14_4
++    if (__builtin_available( macOS 14.4, * ))
++    {
++        os_sync_wake_by_address_any( addr, size, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++        return;
++    }
++#endif
++    __ulock_wake( (size == 8) ? DXM_UL_COMPARE_AND_WAIT64_SHARED : DXM_UL_COMPARE_AND_WAIT_SHARED, addr, 0 );
++}
++
++static inline void dxm_fx_wake_all( void *addr, size_t size )
++{
++#ifdef MAC_OS_VERSION_14_4
++    if (__builtin_available( macOS 14.4, * ))
++    {
++        os_sync_wake_by_address_all( addr, size, OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++        return;
++    }
++#endif
++    __ulock_wake( ((size == 8) ? DXM_UL_COMPARE_AND_WAIT64_SHARED : DXM_UL_COMPARE_AND_WAIT_SHARED) | DXM_ULF_WAKE_ALL,
++                  addr, 0 );
++}
++
++static inline uint32_t dxm_wake_direct_after_signal( struct dxm_object *o, uint32_t type,
++                                                     uint32_t count, uint32_t direct_cnt )
++{
++    if (!direct_cnt) return 0;
++    __atomic_fetch_add( &o->wake_seq, 1, __ATOMIC_SEQ_CST );
++    if (type == DXM_OBJ_MANUAL_EVENT)
++    {
++        dxm_fx_wake_all( &o->wake_seq, 4 );
++        return direct_cnt;
++    }
++    if (type == DXM_OBJ_SEMAPHORE && count > 1)
++    {
++        if (count >= direct_cnt || (count >= 4 && direct_cnt <= count * 2))
++        {
++            dxm_fx_wake_all( &o->wake_seq, 4 );
++            return direct_cnt;
++        }
++        else
++        {
++            uint32_t k;
++            for (k = 0; k < count; k++) dxm_fx_wake_one( &o->wake_seq, 4 );
++            return count;
++        }
++    }
++    dxm_fx_wake_one( &o->wake_seq, 4 );
++    return 1;
++}
++
++/* ---- bitmap allocation for waiter nodes & fwd overflow blocks ---- */
++
++static inline uint32_t dxm_bm_alloc( uint64_t *bm, uint32_t nbits )
++{
++    uint32_t words = (nbits + 63) / 64, w;
++
++    for (w = 0; w < words; w++)
++    {
++        uint64_t v = __atomic_load_n( &bm[w], __ATOMIC_RELAXED );
++        while (~v)
++        {
++            uint32_t b = (uint32_t)__builtin_ctzll( ~v );
++            uint32_t idx = w * 64 + b;
++            if (idx >= nbits) break;
++            if (__atomic_compare_exchange_n( &bm[w], &v, v | (1ull << b), 1,
++                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++                return idx;
++        }
++    }
++    return 0;
++}
++
++static inline void dxm_bm_free( uint64_t *bm, uint32_t idx )
++{
++    __atomic_fetch_and( &bm[idx / 64], ~(1ull << (idx % 64)), __ATOMIC_RELEASE );
++}
++
++static inline void dxm_unlock_fwd( struct dxm_object *sec, uint32_t my_pid )
++{
++    uint32_t exp = my_pid;
++    __atomic_compare_exchange_n( &sec->fwd_lock, &exp, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED );
++}
++
++/* Lock-free WFMO(ANY) secondary subscription: inline 8 entries + unlimited overflow blocks. */
++static inline int dxm_register_fwd( struct dxm_layout *l, struct dxm_object *sec,
++                                    uint32_t primary_idx, uint32_t my_pid )
++{
++    uint32_t fc = __atomic_load_n( &sec->fwd_count, __ATOMIC_ACQUIRE );
++    uint32_t i, inline_n = fc < 8 ? fc : 8, bid;
++    int tries;
++
++    if (!my_pid) my_pid = 1;
++
++    for (i = 0; i < inline_n; i++)
++        if (__atomic_load_n( &sec->fwd_objs[i], __ATOMIC_RELAXED ) == primary_idx) return 1;
++    if (fc > 8)
++    {
++        bid = __atomic_load_n( &sec->fwd_ext_blk, __ATOMIC_ACQUIRE );
++        while (bid && bid < l->max_fwd_blks)
++        {
++            struct dxm_fwd_block *b = &l->fwd_blks[bid];
++            uint32_t bc = __atomic_load_n( &b->count, __ATOMIC_ACQUIRE );
++            if (bc > DXM_FWD_BLK_CAP) bc = DXM_FWD_BLK_CAP;
++            for (i = 0; i < bc; i++)
++                if (__atomic_load_n( &b->objs[i], __ATOMIC_RELAXED ) == primary_idx) return 1;
++            bid = __atomic_load_n( &b->next_blk, __ATOMIC_ACQUIRE );
++        }
++    }
++
++    for (tries = 0; tries < 1024; tries++)
++    {
++        uint32_t exp = 0;
++        if (__atomic_compare_exchange_n( &sec->fwd_lock, &exp, my_pid, 0,
++                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++            break;
++        if (tries == 512 && exp && exp != my_pid &&
++            kill( (pid_t)exp, 0 ) == -1 && errno == ESRCH)
++        {
++            if (__atomic_compare_exchange_n( &sec->fwd_lock, &exp, my_pid, 0,
++                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++            {
++                __atomic_fetch_add( &l->hdr->stat_locks_recovered, 1, __ATOMIC_RELAXED );
++                break;
++            }
++        }
++        dxm_cpu_relax();
++    }
++    if (tries >= 1024) return 0;
++
++    fc = __atomic_load_n( &sec->fwd_count, __ATOMIC_RELAXED );
++    inline_n = fc < 8 ? fc : 8;
++    for (i = 0; i < inline_n; i++)
++    {
++        if (sec->fwd_objs[i] == primary_idx)
++        {
++            dxm_unlock_fwd( sec, my_pid );
++            return 1;
++        }
++    }
++    if (fc < 8)
++    {
++        __atomic_store_n( &sec->fwd_objs[fc], primary_idx, __ATOMIC_RELAXED );
++        __atomic_store_n( &sec->fwd_count, fc + 1, __ATOMIC_SEQ_CST );
++        dxm_unlock_fwd( sec, my_pid );
++        return 1;
++    }
++
++    /* Search & append in overflow block chain */
++    {
++        uint32_t tail_id = 0;
++        bid = __atomic_load_n( &sec->fwd_ext_blk, __ATOMIC_RELAXED );
++        while (bid && bid < l->max_fwd_blks)
++        {
++            struct dxm_fwd_block *b = &l->fwd_blks[bid];
++            uint32_t bc = b->count;
++            for (i = 0; i < bc && i < DXM_FWD_BLK_CAP; i++)
++            {
++                if (b->objs[i] == primary_idx)
++                {
++                    dxm_unlock_fwd( sec, my_pid );
++                    return 1;
++                }
++            }
++            tail_id = bid;
++            bid = b->next_blk;
++        }
++        if (tail_id && l->fwd_blks[tail_id].count < DXM_FWD_BLK_CAP)
++        {
++            struct dxm_fwd_block *b = &l->fwd_blks[tail_id];
++            uint32_t pos = b->count;
++            __atomic_store_n( &b->objs[pos], primary_idx, __ATOMIC_RELAXED );
++            __atomic_store_n( &b->count, pos + 1, __ATOMIC_RELEASE );
++            __atomic_store_n( &sec->fwd_count, fc + 1, __ATOMIC_SEQ_CST );
++            dxm_unlock_fwd( sec, my_pid );
++            return 1;
++        }
++        bid = dxm_bm_alloc( l->hdr->fwd_bm, l->max_fwd_blks );
++        if (!bid)
++        {
++            dxm_unlock_fwd( sec, my_pid );
++            return 0;
++        }
++        {
++            struct dxm_fwd_block *nb = &l->fwd_blks[bid];
++            nb->next_blk = 0;
++            nb->objs[0] = primary_idx;
++            __atomic_store_n( &nb->count, 1, __ATOMIC_RELEASE );
++            if (tail_id)
++                __atomic_store_n( &l->fwd_blks[tail_id].next_blk, bid, __ATOMIC_RELEASE );
++            else
++                __atomic_store_n( &sec->fwd_ext_blk, bid, __ATOMIC_RELEASE );
++            __atomic_store_n( &sec->fwd_count, fc + 1, __ATOMIC_SEQ_CST );
++        }
++        dxm_unlock_fwd( sec, my_pid );
++        return 1;
++    }
++}
++
++static inline void dxm_free_fwd_chain( struct dxm_layout *l, struct dxm_object *o )
++{
++    uint32_t bid = __atomic_load_n( &o->fwd_ext_blk, __ATOMIC_RELAXED );
++
++    __atomic_store_n( &o->fwd_count, 0, __ATOMIC_RELAXED );
++    __atomic_store_n( &o->fwd_ext_blk, 0, __ATOMIC_RELAXED );
++    __atomic_store_n( &o->fwd_lock, 0, __ATOMIC_RELAXED );
++    while (bid && bid < l->max_fwd_blks)
++    {
++        uint32_t next = l->fwd_blks[bid].next_blk;
++        l->fwd_blks[bid].next_blk = 0;
++        l->fwd_blks[bid].count = 0;
++        dxm_bm_free( l->hdr->fwd_bm, bid );
++        bid = next;
++    }
++}
++
++static inline uint32_t dxm_wake_fwd_targets( struct dxm_layout *l, struct dxm_object *o )
++{
++    uint32_t fc = __atomic_load_n( &o->fwd_count, __ATOMIC_SEQ_CST );
++    uint32_t i, inline_n, bid, woken = 0;
++
++    if (__builtin_expect( !fc, 1 )) return 0;
++    inline_n = fc < 8 ? fc : 8;
++    for (i = 0; i < inline_n; i++)
++    {
++        uint32_t fidx = __atomic_load_n( &o->fwd_objs[i], __ATOMIC_RELAXED );
++        if (fidx && fidx < l->max_objects)
++        {
++            struct dxm_object *fo = &l->objs[fidx];
++            uint32_t dw = dxm_st_direct( __atomic_load_n( &fo->state_word, __ATOMIC_SEQ_CST ) );
++            if (dw)
++            {
++                __atomic_fetch_add( &fo->wake_seq, 1, __ATOMIC_SEQ_CST );
++                dxm_fx_wake_all( &fo->wake_seq, 4 );
++                woken += dw;
++            }
++        }
++    }
++    if (fc > 8)
++    {
++        bid = __atomic_load_n( &o->fwd_ext_blk, __ATOMIC_ACQUIRE );
++        while (bid && bid < l->max_fwd_blks)
++        {
++            struct dxm_fwd_block *b = &l->fwd_blks[bid];
++            uint32_t bc = __atomic_load_n( &b->count, __ATOMIC_ACQUIRE );
++            if (bc > DXM_FWD_BLK_CAP) bc = DXM_FWD_BLK_CAP;
++            for (i = 0; i < bc; i++)
++            {
++                uint32_t fidx = __atomic_load_n( &b->objs[i], __ATOMIC_RELAXED );
++                if (fidx && fidx < l->max_objects)
++                {
++                    struct dxm_object *fo = &l->objs[fidx];
++                    uint32_t dw = dxm_st_direct( __atomic_load_n( &fo->state_word, __ATOMIC_SEQ_CST ) );
++                    if (dw)
++                    {
++                        __atomic_fetch_add( &fo->wake_seq, 1, __ATOMIC_SEQ_CST );
++                        dxm_fx_wake_all( &fo->wake_seq, 4 );
++                        woken += dw;
++                    }
++                }
++            }
++            bid = __atomic_load_n( &b->next_blk, __ATOMIC_ACQUIRE );
++        }
++    }
++    return woken;
++}
++
++/* ---- robust object locks ---- */
++
++static inline uint64_t dxm_make_mine( uint32_t unix_pid, uint32_t tid )
++{
++    return (uint64_t)unix_pid | ((uint64_t)(tid & 0x7FFFFFFFu) << 32);
++}
++
++static inline void dxm_lockw( struct dxm_layout *l, uint64_t *lw, uint64_t mine )
++{
++    uint64_t exp = 0, cur;
++    uint32_t my_pid = (uint32_t)mine;
++    int spin;
++
++    if (__atomic_compare_exchange_n( lw, &exp, mine, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED )) return;
++    for (spin = 0; spin < 128; spin++)
++    {
++        dxm_cpu_relax();
++        if (__atomic_load_n( lw, __ATOMIC_RELAXED ) != 0) continue;
++        exp = 0;
++        if (__atomic_compare_exchange_n( lw, &exp, mine, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED )) return;
++    }
++    for (;;)
++    {
++        cur = __atomic_load_n( lw, __ATOMIC_RELAXED );
++        if (!cur)
++        {
++            exp = 0;
++            if (__atomic_compare_exchange_n( lw, &exp, mine | DXM_LOCK_CONTENDED, 0,
++                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++                return;
++            continue;
++        }
++        if (!(cur & DXM_LOCK_CONTENDED))
++        {
++            if (!__atomic_compare_exchange_n( lw, &cur, cur | DXM_LOCK_CONTENDED, 0,
++                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++                continue;
++            cur |= DXM_LOCK_CONTENDED;
++        }
++        if (dxm_fx_wait( lw, cur, 8, DXM_LOCK_SLICE_NS ) < 0 && errno == ETIMEDOUT)
++        {
++            uint32_t opid;
++            cur = __atomic_load_n( lw, __ATOMIC_RELAXED );
++            opid = (uint32_t)cur;
++            if (cur && opid && opid != my_pid && kill( (pid_t)opid, 0 ) == -1 && errno == ESRCH)
++            {
++                if (__atomic_compare_exchange_n( lw, &cur, mine | DXM_LOCK_CONTENDED, 0,
++                                                 __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++                {
++                    __atomic_fetch_add( &l->hdr->stat_locks_recovered, 1, __ATOMIC_RELAXED );
++                    return;
++                }
++            }
++        }
++    }
++}
++
++static inline void dxm_unlockw( uint64_t *lw, uint64_t mine )
++{
++    uint64_t exp = mine;
++
++    if (__atomic_compare_exchange_n( lw, &exp, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED )) return;
++    __atomic_exchange_n( lw, 0, __ATOMIC_RELEASE );
++    dxm_fx_wake_one( lw, 8 );
++}
++
++static inline void dxm_lock_obj( struct dxm_layout *l, struct dxm_object *o, uint64_t mine )
++{
++    dxm_lockw( l, &o->lock_word, mine );
++    __atomic_fetch_or( &o->state_word, DXM_STATE_FROZEN, __ATOMIC_ACQ_REL );
++}
++
++static inline int dxm_trylock_obj( struct dxm_object *o, uint64_t mine )
++{
++    uint64_t exp = 0;
++
++    if (!__atomic_compare_exchange_n( &o->lock_word, &exp, mine, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
++        return 0;
++    __atomic_fetch_or( &o->state_word, DXM_STATE_FROZEN, __ATOMIC_ACQ_REL );
++    return 1;
++}
++
++static inline void dxm_unlock_obj( struct dxm_object *o, uint64_t mine )
++{
++    __atomic_fetch_and( &o->state_word, ~DXM_STATE_FROZEN, __ATOMIC_RELEASE );
++    dxm_unlockw( &o->lock_word, mine );
++}
++
++static inline int dxm_add_direct_if_unlocked( struct dxm_object *o )
++{
++    uint64_t s = __atomic_load_n( &o->state_word, __ATOMIC_RELAXED );
++
++    while (!(s & DXM_STATE_LOCKED_OR_Q))
++    {
++        if (dxm_st_direct( s ) >= 0x7FFEu) return -1;
++        if (__atomic_compare_exchange_n( &o->state_word, &s, s + DXM_STATE_DIRECT_ONE, 1,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
++            return 0;
++    }
++    return -1;
++}
++
++static inline void dxm_sub_direct( struct dxm_object *o )
++{
++    __atomic_fetch_sub( &o->state_word, DXM_STATE_DIRECT_ONE, __ATOMIC_RELEASE );
++}
++
++static inline uint32_t dxm_o_val_peek( struct dxm_object *o )
++{
++    return dxm_st_val( __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST ) );
++}
++
++static inline uint32_t dxm_o_val_locked( struct dxm_object *o )
++{
++    return dxm_st_val( __atomic_load_n( &o->state_word, __ATOMIC_RELAXED ) );
++}
++
++/* Atomic low-32 update preserving concurrent direct_waiters decrements and SEQ_CST ordering for WaitAll. */
++static inline void dxm_o_set_val( struct dxm_object *o, uint32_t v )
++{
++    uint64_t s = __atomic_load_n( &o->state_word, __ATOMIC_RELAXED );
++
++    while (!__atomic_compare_exchange_n( &o->state_word, &s, (s & ~0xFFFFFFFFull) | (uint64_t)v, 1,
++                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED )) {}
++}
++
++static inline void dxm_o_add_waiters( struct dxm_object *o, int d )
++{
++    if (d > 0)
++        __atomic_fetch_add( &o->state_word, DXM_STATE_QUEUE_ONE, __ATOMIC_RELAXED );
++    else
++        __atomic_fetch_sub( &o->state_word, DXM_STATE_QUEUE_ONE, __ATOMIC_RELAXED );
++}
++
++/* ---- wait queues (object locked) ---- */
++
++static inline struct dxm_wait_block *dxm_blk( struct dxm_layout *l, uint32_t id )
++{
++    return &l->waiters[id >> 7].blocks[id & 127];
++}
++
++static inline void dxm_link_block( struct dxm_layout *l, struct dxm_object *o, uint32_t id, uint32_t obj_idx )
++{
++    struct dxm_wait_block *b = dxm_blk( l, id );
++
++    b->obj_idx = obj_idx;
++    b->next_id = 0;
++    b->prev_id = o->wait_tail;
++    if (o->wait_tail) dxm_blk( l, o->wait_tail )->next_id = id;
++    else o->wait_head = id;
++    o->wait_tail = id;
++    dxm_o_add_waiters( o, 1 );
++    __atomic_store_n( &b->linked, 1, __ATOMIC_RELEASE );
++}
++
++static inline void dxm_unlink_block( struct dxm_layout *l, struct dxm_object *o, uint32_t id )
++{
++    struct dxm_wait_block *b = dxm_blk( l, id );
++
++    if (!__atomic_load_n( &b->linked, __ATOMIC_RELAXED )) return;
++    if (b->prev_id) dxm_blk( l, b->prev_id )->next_id = b->next_id;
++    else o->wait_head = b->next_id;
++    if (b->next_id) dxm_blk( l, b->next_id )->prev_id = b->prev_id;
++    else o->wait_tail = b->prev_id;
++    dxm_o_add_waiters( o, -1 );
++    __atomic_store_n( &b->linked, 0, __ATOMIC_RELEASE );
++}
++
++/* ---- object readiness & consumption ---- */
++
++static inline int dxm_obj_ready_v( struct dxm_object *o, uint32_t v, uint32_t tid )
++{
++    switch (__atomic_load_n( &o->type, __ATOMIC_RELAXED ))
++    {
++    case DXM_OBJ_MANUAL_EVENT:
++    case DXM_OBJ_AUTO_EVENT: return v != 0;
++    case DXM_OBJ_SEMAPHORE:  return v > 0;
++    case DXM_OBJ_MUTEX:      return v == 0 || v == DXM_MUTEX_ABANDONED || (tid && v == tid);
++    default:                 return 0;
++    }
++}
++
++static inline int dxm_obj_ready_peek( struct dxm_object *o, uint32_t tid )
++{
++    return dxm_obj_ready_v( o, dxm_o_val_peek( o ), tid );
++}
++
++static inline int dxm_obj_ready_locked( struct dxm_object *o, uint32_t tid )
++{
++    return dxm_obj_ready_v( o, dxm_o_val_locked( o ), tid );
++}
++
++static inline void dxm_obj_consume( struct dxm_object *o, uint32_t tid, int *abandoned )
++{
++    uint32_t v = dxm_o_val_locked( o );
++
++    switch (__atomic_load_n( &o->type, __ATOMIC_RELAXED ))
++    {
++    case DXM_OBJ_AUTO_EVENT:
++        dxm_o_set_val( o, 0 );
++        break;
++    case DXM_OBJ_SEMAPHORE:
++        dxm_o_set_val( o, v - 1 );
++        break;
++    case DXM_OBJ_MUTEX:
++        if (v == tid)
++            __atomic_fetch_add( &o->val1, 1, __ATOMIC_RELAXED );
++        else
++        {
++            if (v == DXM_MUTEX_ABANDONED) *abandoned = 1;
++            __atomic_store_n( &o->val1, 1, __ATOMIC_RELAXED );
++            dxm_o_set_val( o, tid );
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static inline void dxm_sort_unique( uint32_t *a, uint32_t *n )
++{
++    uint32_t i, j, m = 0;
++
++    for (i = 1; i < *n; i++)
++    {
++        uint32_t v = a[i];
++        for (j = i; j > 0 && a[j - 1] > v; j--) a[j] = a[j - 1];
++        a[j] = v;
++    }
++    for (i = 0; i < *n; i++)
++        if (!m || a[m - 1] != a[i]) a[m++] = a[i];
++    *n = m;
++}
++
++static inline void dxm_lock_set( struct dxm_layout *l, uint64_t mine, const uint32_t *set, uint32_t n )
++{
++    uint32_t i;
++    for (i = 0; i < n; i++) dxm_lock_obj( l, &l->objs[set[i]], mine );
++}
++
++static inline void dxm_unlock_set( struct dxm_layout *l, uint64_t mine, const uint32_t *set, uint32_t n )
++{
++    uint32_t i;
++    for (i = n; i > 0; i--) dxm_unlock_obj( &l->objs[set[i - 1]], mine );
++}
++
++/* ---- deferred wake batch (flushed AFTER unlocking object) ---- */
++
++static inline void dxm_wb_add_shared( struct dxm_layout *l, struct dxm_wake_batch *wb, uint32_t obj_idx )
++{
++    uint32_t i;
++
++    for (i = 0; i < wb->n_shared; i++)
++        if (wb->shared_objs[i] == obj_idx) return;
++    __atomic_fetch_add( &l->objs[obj_idx].wake_seq, 1, __ATOMIC_SEQ_CST );
++    if (wb->n_shared < DXM_WAKE_BATCH_SH_MAX)
++        wb->shared_objs[wb->n_shared++] = obj_idx;
++    else
++        dxm_fx_wake_all( &l->objs[obj_idx].wake_seq, 4 );
++}
++
++static inline void dxm_wb_add_waiter( struct dxm_layout *l, struct dxm_wake_batch *wb, struct dxm_waiter *w )
++{
++    uint32_t so = __atomic_load_n( &w->sleep_obj_idx, __ATOMIC_RELAXED );
++
++    /* SEQ_CST pairs with sleeper's load(wake_seq) -> load(w->state) Dekker sequence. */
++    __atomic_store_n( &w->state, DXM_W_SATISFIED, __ATOMIC_SEQ_CST );
++    wb->total_woken++;
++    if (so && so < l->max_objects)
++    {
++        dxm_wb_add_shared( l, wb, so );
++    }
++    else if (wb->n_ind < DXM_WAKE_BATCH_IND_MAX)
++    {
++        wb->ind_addrs[wb->n_ind++] = &w->state;
++    }
++    else
++    {
++        dxm_fx_wake_one( &w->state, 4 );
++    }
++}
++
++static inline uint32_t dxm_flush_wakes( struct dxm_layout *l, struct dxm_wake_batch *wb )
++{
++    uint32_t i, woken = wb->total_woken;
++    int direct_already_woken = 0;
++
++    for (i = 0; i < wb->n_shared; i++)
++    {
++        uint32_t so = wb->shared_objs[i];
++        if (so == wb->direct_obj) direct_already_woken = 1;
++        dxm_fx_wake_all( &l->objs[so].wake_seq, 4 );
++    }
++    for (i = 0; i < wb->n_ind; i++)
++    {
++        dxm_fx_wake_one( wb->ind_addrs[i], 4 );
++    }
++    if (wb->direct_obj && !direct_already_woken)
++    {
++        struct dxm_object *o = &l->objs[wb->direct_obj];
++        if (wb->direct_type == DXM_OBJ_MANUAL_EVENT)
++        {
++            dxm_fx_wake_all( &o->wake_seq, 4 );
++            woken += wb->direct_waiters;
++        }
++        else if (wb->direct_type == DXM_OBJ_SEMAPHORE && wb->direct_count > 1)
++        {
++            if (wb->direct_count >= wb->direct_waiters ||
++                (wb->direct_count >= 4 && wb->direct_waiters <= wb->direct_count * 2))
++            {
++                dxm_fx_wake_all( &o->wake_seq, 4 );
++                woken += wb->direct_waiters;
++            }
++            else
++            {
++                uint32_t k;
++                for (k = 0; k < wb->direct_count; k++) dxm_fx_wake_one( &o->wake_seq, 4 );
++                woken += wb->direct_count;
++            }
++        }
++        else
++        {
++            dxm_fx_wake_one( &o->wake_seq, 4 );
++            woken += 1;
++        }
++    }
++    return woken;
++}
++
++/* ---- signaling & WaitAll dispatch ---- */
++
++static inline int dxm_try_satisfy_wait_all( struct dxm_layout *l, uint64_t mine, struct dxm_waiter *w,
++                                            uint32_t idx, uint32_t slot, int pulse, int *dropped,
++                                            struct dxm_wake_batch *wb, int *wait_all_done )
++{
++    uint32_t set[DXM_MAX_SLOTS], n = 0, held[DXM_MAX_SLOTS], nheld = 0;
++    uint32_t objs[DXM_MAX_SLOTS], s, k, epoch, count, total, tid;
++    int ok = 0, all_locked = 1;
++
++    *dropped = 0;
++    epoch = __atomic_load_n( &w->epoch, __ATOMIC_RELAXED );
++    count = w->count;
++    total = w->total_slots;
++    tid = __atomic_load_n( &w->tid, __ATOMIC_RELAXED );
++    if (total > DXM_MAX_SLOTS || count > total) return 0;
++    for (s = 0; s < total; s++)
++    {
++        objs[s] = w->blocks[s].obj_idx;
++        if (!objs[s] || objs[s] >= l->max_objects) return 0;
++        set[n++] = objs[s];
++    }
++    dxm_sort_unique( set, &n );
++
++    for (k = 0; k < n; k++)
++    {
++        if (set[k] == idx) continue;
++        if (!dxm_trylock_obj( &l->objs[set[k]], mine )) { all_locked = 0; break; }
++        held[nheld++] = set[k];
++    }
++    if (!all_locked)
++    {
++        while (nheld) dxm_unlock_obj( &l->objs[held[--nheld]], mine );
++        dxm_unlock_obj( &l->objs[idx], mine );
++        dxm_lock_set( l, mine, set, n );
++        *dropped = 1;
++        ok = __atomic_load_n( &w->state, __ATOMIC_ACQUIRE ) == DXM_W_WAITING &&
++             __atomic_load_n( &w->epoch, __ATOMIC_RELAXED ) == epoch &&
++             __atomic_load_n( &w->blocks[slot].linked, __ATOMIC_ACQUIRE );
++    }
++    else
++    {
++        ok = __atomic_load_n( &w->state, __ATOMIC_ACQUIRE ) == DXM_W_WAITING;
++    }
++
++    for (s = 0; ok && s < count; s++)
++    {
++        if (pulse && objs[s] == idx) continue;
++        if (!dxm_obj_ready_locked( &l->objs[objs[s]], tid )) ok = 0;
++    }
++    if (ok)
++    {
++        uint32_t st = DXM_W_WAITING;
++        ok = __atomic_compare_exchange_n( &w->state, &st, DXM_W_CLAIMING, 0,
++                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
++    }
++    if (ok)
++    {
++        int ab = 0;
++        uint32_t widx = (uint32_t)(w - l->waiters);
++
++        for (s = 0; s < count; s++)
++            if (!(pulse && objs[s] == idx)) dxm_obj_consume( &l->objs[objs[s]], tid, &ab );
++        for (s = 0; s < total; s++)
++            dxm_unlink_block( l, &l->objs[objs[s]], (widx << 7) | s );
++        w->wake_index = 0;
++        w->wake_abandoned = (uint32_t)ab;
++        if (wait_all_done) (*wait_all_done)++;
++        dxm_wb_add_waiter( l, wb, w );
++    }
++
++    if (*dropped)
++    {
++        for (k = n; k > 0; k--)
++            if (set[k - 1] != idx) dxm_unlock_obj( &l->objs[set[k - 1]], mine );
++    }
++    else
++    {
++        while (nheld) dxm_unlock_obj( &l->objs[held[--nheld]], mine );
++    }
++    return ok;
++}
++
++static inline int dxm_dispatch( struct dxm_layout *l, uint64_t mine, uint32_t idx, int pulse,
++                                struct dxm_wake_batch *wb, int *wait_all_done )
++{
++    struct dxm_object *o = &l->objs[idx];
++    uint32_t skipped[64], nskip = 0, id, i;
++    int woken = 0;
++
++restart:
++    id = o->wait_head;
++    while (id)
++    {
++        struct dxm_wait_block *b = dxm_blk( l, id );
++        struct dxm_waiter *w = &l->waiters[id >> 7];
++        uint32_t slot = id & 127, next = b->next_id;
++        uint32_t st = __atomic_load_n( &w->state, __ATOMIC_ACQUIRE );
++        uint32_t wtid = __atomic_load_n( &w->tid, __ATOMIC_RELAXED );
++        int is_alert;
++
++        if (st != DXM_W_WAITING)
++        {
++            dxm_unlink_block( l, o, id );
++            id = next;
++            continue;
++        }
++        is_alert = w->alert && slot == w->count;
++        if (!pulse && !dxm_obj_ready_locked( o, wtid )) break;
++
++        if (!is_alert && w->wait_all)
++        {
++            int dropped = 0, skip = 0, others = 1;
++
++            for (i = 0; i < nskip; i++)
++                if (skipped[i] == (id >> 7)) { skip = 1; break; }
++            if (skip) { id = next; continue; }
++            for (i = 0; i < w->count; i++)
++            {
++                uint32_t oidx = w->blocks[i].obj_idx;
++                if (oidx != idx && (!oidx || oidx >= l->max_objects ||
++                                    !dxm_obj_ready_peek( &l->objs[oidx], wtid )))
++                {
++                    others = 0;
++                    break;
++                }
++            }
++            if (!others) { id = next; continue; }
++            if (dxm_try_satisfy_wait_all( l, mine, w, idx, slot, pulse, &dropped, wb, wait_all_done ))
++            {
++                woken++;
++                if (pulse && __atomic_load_n( &o->type, __ATOMIC_RELAXED ) == DXM_OBJ_AUTO_EVENT) break;
++                if (!dropped) { id = next; continue; }
++            }
++            else if (!dropped)
++            {
++                id = next;
++                continue;
++            }
++            else if (nskip < 64)
++            {
++                skipped[nskip++] = id >> 7;
++            }
++            else
++            {
++                break;
++            }
++            goto restart;
++        }
++
++        if (!__atomic_compare_exchange_n( &w->state, &st, DXM_W_CLAIMING, 0,
++                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
++        {
++            dxm_unlink_block( l, o, id );
++            id = next;
++            continue;
++        }
++        {
++            int ab = 0;
++            if (!is_alert && !pulse) dxm_obj_consume( o, wtid, &ab );
++            w->wake_index = is_alert ? DXM_WAKE_ALERT : slot;
++            w->wake_abandoned = (uint32_t)ab;
++            dxm_unlink_block( l, o, id );
++            dxm_wb_add_waiter( l, wb, w );
++            woken++;
++        }
++        if (pulse && !is_alert && __atomic_load_n( &o->type, __ATOMIC_RELAXED ) == DXM_OBJ_AUTO_EVENT) break;
++        id = next;
++    }
++
++    /* If direct single-object sleepers are present and the object is still signaled, schedule waking them. */
++    if (!pulse)
++    {
++        uint64_t s = __atomic_load_n( &o->state_word, __ATOMIC_RELAXED );
++        uint32_t dw = dxm_st_direct( s );
++        uint32_t v = dxm_st_val( s );
++        if (dw && dxm_obj_ready_v( o, v, 0 ))
++        {
++            uint32_t otype = __atomic_load_n( &o->type, __ATOMIC_RELAXED );
++            uint32_t j, in_shared = 0;
++            for (j = 0; j < wb->n_shared; j++)
++                if (wb->shared_objs[j] == idx) { in_shared = 1; break; }
++            if (!in_shared)
++                __atomic_fetch_add( &o->wake_seq, 1, __ATOMIC_SEQ_CST );
++            wb->direct_obj = idx;
++            wb->direct_type = otype;
++            wb->direct_count = (otype == DXM_OBJ_SEMAPHORE) ? v : 1;
++            wb->direct_waiters = dw;
++        }
++    }
++    return woken;
++}
++
++#endif /* __APPLE__ */
++#endif /* __WINE_DXMSYNC_SHM_H */
+diff --git a/server/fsync.c b/server/fsync.c
+index d7eb87b..3503cfc 100644
+--- a/server/fsync.c
++++ b/server/fsync.c
+@@ -74,6 +74,16 @@ int do_fsync_cached = -1;
+ 
+ extern int __ulock_wake( uint32_t operation, void *addr, uint64_t wake_value );
+ 
++#include "wine/dxmsync_shm.h"
++
++static int use_dxmsync;
++static struct dxm_layout dxm_srv;
++
++static uint64_t dxm_srv_mine(void)
++{
++    return dxm_make_mine( (uint32_t)getpid(), 1 );
++}
++
+ static void fsync_shared_wake( void *addr, size_t size )
+ {
+ #ifdef MAC_OS_VERSION_14_4
+@@ -95,7 +105,8 @@ int fsync_check_support(void)
+     return getenv( "WINEFSYNC" ) && atoi(getenv( "WINEFSYNC" )) && errno != ENOSYS && errno != EPERM;
+ #else
+ #ifdef __APPLE__
+-    return getenv( "WINEFSYNC" ) && atoi(getenv( "WINEFSYNC" ));
++    return (getenv( "WINEFSYNC" ) && atoi(getenv( "WINEFSYNC" ))) ||
++           (getenv( "WINEDXMSYNC" ) && atoi(getenv( "WINEDXMSYNC" )));
+ #else
+     return 0;
+ #endif
+@@ -118,6 +129,13 @@ static uint32_t shm_idx_free_search_start_hint;
+ 
+ static void shm_cleanup(void)
+ {
++#ifdef __APPLE__
++    if (use_dxmsync && dxm_srv.base)
++    {
++        munmap( dxm_srv.base, dxm_srv.size );
++        dxm_srv.base = NULL;
++    }
++#endif
+     close( shm_fd );
+     if (shm_unlink( shm_name ) == -1)
+         perror( "shm_unlink" );
+@@ -146,24 +164,58 @@ void fsync_init(void)
+     shm_addrs_size = 128;
+ 
+ #ifdef __APPLE__
+-    shm_size = (off_t)FSYNC_MAC_PAGES * 2 * FSYNC_SHM_PAGE_SIZE;
++    use_dxmsync = getenv( "WINEDXMSYNC" ) && atoi( getenv( "WINEDXMSYNC" ) );
++    if (use_dxmsync)
++        shm_size = (off_t)dxm_total_shm_size( DXM_WINE_MAX_OBJECTS, DXM_WINE_MAX_WAITERS );
++    else
++        shm_size = (off_t)FSYNC_MAC_PAGES * 2 * FSYNC_SHM_PAGE_SIZE;
+ #else
+     shm_size = FSYNC_SHM_PAGE_SIZE;
+ #endif
+     if (ftruncate( shm_fd, shm_size ) == -1)
+         perror( "ftruncate" );
+ 
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        void *base = mmap( NULL, (size_t)shm_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0 );
++        if (base == MAP_FAILED)
++        {
++            perror( "dxmsync: mmap" );
++            use_dxmsync = 0;
++        }
++        else
++        {
++            dxm_init_header( (struct dxm_shm_header *)base, DXM_WINE_MAX_OBJECTS, DXM_WINE_MAX_WAITERS );
++            dxm_bind_layout( &dxm_srv, base );
++            dxm_srv.waiter_bm[0] = 1; /* waiter 0 is reserved */
++        }
++    }
++#endif
++
+     is_fsync_initialized = 1;
+ 
+-    fprintf( stderr, "fsync: up and running.\n" );
++#ifdef __APPLE__
++    if (use_dxmsync)
++        fprintf( stderr, "dxmsync: up and running.\n" );
++    else
++#endif
++        fprintf( stderr, "fsync: up and running.\n" );
+ 
+     shm_idx_free_map_size = 256;
+     shm_idx_free_map = malloc( shm_idx_free_map_size * sizeof(*shm_idx_free_map) );
+     memset( shm_idx_free_map, 0xff, shm_idx_free_map_size * sizeof(*shm_idx_free_map) );
+ #ifdef __APPLE__
+-    /* Nor 1 to 64: the wake channels' counters are where their sleepers would be noted. */
+-    shm_idx_free_map[0] = 0;
+-    shm_idx_free_map[1] &= ~(uint64_t)1;
++    if (use_dxmsync)
++    {
++        shm_idx_free_map[0] &= ~(uint64_t)1; /* Avoid allocating shm_index 0. */
++    }
++    else
++    {
++        /* Nor 1 to 64: the wake channels' counters are where their sleepers would be noted. */
++        shm_idx_free_map[0] = 0;
++        shm_idx_free_map[1] &= ~(uint64_t)1;
++    }
+ #else
+     shm_idx_free_map[0] &= ~(uint64_t)1; /* Avoid allocating shm_index 0. */
+ #endif
+@@ -357,6 +409,62 @@ unsigned int fsync_alloc_shm( int low, int high )
+ #endif
+ }
+ 
++unsigned int fsync_alloc_shm_typed( int type, int low, int high )
++{
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        static int warned;
++        unsigned int i;
++        int shm_idx;
++        struct dxm_object *o;
++
++        if (!is_fsync_initialized)
++            return 0;
++
++        for (i = shm_idx_free_search_start_hint; i < shm_idx_free_map_size; ++i)
++            if ((shm_idx = alloc_shm_idx_from_word( i ))) break;
++
++        if (!shm_idx)
++        {
++            uint32_t old_size = shm_idx_free_map_size;
++            uint32_t new_size = old_size + 256;
++            uint64_t *new_alloc;
++
++            if ((uint64_t)new_size * BITS_IN_FREE_MAP_WORD > dxm_srv.max_objects
++                || !(new_alloc = realloc( shm_idx_free_map, new_size * sizeof(*new_alloc) )))
++            {
++                if (!warned++) fprintf( stderr, "dxmsync: no room for more objects in shared memory.\n" );
++                return 0;
++            }
++            memset( new_alloc + old_size, 0xff, (new_size - old_size) * sizeof(*new_alloc) );
++            shm_idx_free_map = new_alloc;
++            shm_idx_free_map_size = new_size;
++            shm_idx = alloc_shm_idx_from_word( old_size );
++        }
++
++        o = &dxm_srv.objs[shm_idx];
++        __atomic_store_n( &o->lock_word, 0, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->state_word, (uint32_t)low, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->wake_seq, 0, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->wave_mode, 0, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->val1, (uint32_t)high, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->fwd_count, 0, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->fwd_lock, 0, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->fwd_ext_blk, 0, __ATOMIC_RELAXED );
++        __atomic_fetch_add( &o->alloc_gen, 1, __ATOMIC_RELAXED );
++        memset( o->fwd_objs, 0, sizeof(o->fwd_objs) );
++        __atomic_store_n( &o->refcount, 1, __ATOMIC_RELAXED );
++        __atomic_store_n( &o->last_pid, 0, __ATOMIC_RELAXED );
++        o->wait_head = 0;
++        o->wait_tail = 0;
++        __atomic_store_n( &o->type, dxm_type_from_fsync( type ), __ATOMIC_RELEASE );
++        return (unsigned int)shm_idx;
++    }
++#endif
++    return fsync_alloc_shm( low, high );
++}
++
+ void fsync_free_shm_idx( int shm_idx )
+ {
+     unsigned int idx;
+@@ -366,6 +474,30 @@ void fsync_free_shm_idx( int shm_idx )
+     if (!shm_idx) return;
+     assert( shm_idx > 0 && shm_idx < shm_idx_free_map_size * BITS_IN_FREE_MAP_WORD );
+ 
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        struct dxm_object *o = &dxm_srv.objs[shm_idx];
++        int32_t ref = __atomic_load_n( &o->refcount, __ATOMIC_SEQ_CST );
++        if (ref <= 0)
++        {
++            fprintf( stderr, "wineserver: dxmsync err: shm refcount is %d.\n", ref );
++            return;
++        }
++        if (__atomic_sub_fetch( &o->refcount, 1, __ATOMIC_SEQ_CST ))
++            return;
++        __atomic_store_n( &o->type, DXM_OBJ_NONE, __ATOMIC_RELEASE );
++        dxm_free_fwd_chain( &dxm_srv, o );
++        idx = shm_idx / BITS_IN_FREE_MAP_WORD;
++        mask = (uint64_t)1 << (shm_idx % BITS_IN_FREE_MAP_WORD);
++        assert( !(shm_idx_free_map[idx] & mask) );
++        shm_idx_free_map[idx] |= mask;
++        if (idx < shm_idx_free_search_start_hint)
++            shm_idx_free_search_start_hint = idx;
++        return;
++    }
++#endif
++
+     shm = get_shm( shm_idx );
+     if (shm[2] <= 0)
+     {
+@@ -390,13 +522,123 @@ void fsync_free_shm_idx( int shm_idx )
+ /* Try to cleanup the shared mem indices locked by the wait on the killed processes.
+  * This is not fully reliable but should avoid leaking the majority of indices on
+  * process kill. */
+-void fsync_cleanup_process_shm_indices( process_id_t id )
++void fsync_cleanup_process_shm_indices( process_id_t id, int unix_pid )
+ {
+     uint64_t free_word;
+     unsigned int i, j;
+     void *shmbase;
+     int *shm;
+ 
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        uint64_t mine = dxm_srv_mine();
++        uint32_t wwords = (dxm_srv.max_waiters + 63) / 64, w;
++
++        /* 1. Clear any object lock left behind by a SIGKILLed process. */
++        if (unix_pid > 0)
++        {
++            for (i = 0; i < shm_idx_free_map_size; ++i)
++            {
++                free_word = shm_idx_free_map[i];
++                if (free_word == ~(uint64_t)0) continue;
++                for (j = !i; j < BITS_IN_FREE_MAP_WORD; ++j)
++                {
++                    unsigned int shm_idx = i * BITS_IN_FREE_MAP_WORD + j;
++                    struct dxm_object *o;
++                    uint64_t lw;
++
++                    if (free_word & ((uint64_t)1 << j)) continue;
++                    if (shm_idx >= dxm_srv.max_objects) break;
++                    o = &dxm_srv.objs[shm_idx];
++                    lw = __atomic_load_n( &o->lock_word, __ATOMIC_RELAXED );
++                    if (lw && (uint32_t)lw == (uint32_t)unix_pid)
++                    {
++                        __atomic_fetch_and( &o->state_word, ~DXM_STATE_FROZEN, __ATOMIC_RELEASE );
++                        __atomic_store_n( &o->lock_word, 0, __ATOMIC_RELEASE );
++                        if (lw & DXM_LOCK_CONTENDED) dxm_fx_wake_one( &o->lock_word, 8 );
++                        __atomic_fetch_add( &dxm_srv.hdr->stat_locks_recovered, 1, __ATOMIC_RELAXED );
++                    }
++                    {
++                        uint32_t fl = __atomic_load_n( &o->fwd_lock, __ATOMIC_RELAXED );
++                        if (fl == (uint32_t)unix_pid &&
++                            __atomic_compare_exchange_n( &o->fwd_lock, &fl, 0, 0,
++                                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED ))
++                        {
++                            __atomic_fetch_add( &dxm_srv.hdr->stat_locks_recovered, 1, __ATOMIC_RELAXED );
++                        }
++                    }
++                }
++            }
++        }
++
++        /* 2. Unlink and free waiter nodes belonging to the dead process. */
++        for (w = 0; w < wwords; ++w)
++        {
++            uint64_t used = __atomic_load_n( &dxm_srv.waiter_bm[w], __ATOMIC_ACQUIRE );
++            if (w == 0) used &= ~(uint64_t)1;
++            while (used)
++            {
++                uint32_t b = (uint32_t)__builtin_ctzll( used );
++                uint32_t widx = w * 64 + b;
++                struct dxm_waiter *wn;
++
++                used &= used - 1;
++                if (widx >= dxm_srv.max_waiters) break;
++                wn = &dxm_srv.waiters[widx];
++                if (!__atomic_load_n( &wn->in_use, __ATOMIC_ACQUIRE )) continue;
++                if (wn->wine_pid != id && !(unix_pid > 0 && wn->unix_pid == (uint32_t)unix_pid)) continue;
++
++                __atomic_store_n( &wn->state, DXM_W_CANCELLED, __ATOMIC_SEQ_CST );
++                {
++                    uint32_t set[DXM_MAX_SLOTS], n = 0, s, total = wn->total_slots;
++                    if (total > DXM_MAX_SLOTS) total = DXM_MAX_SLOTS;
++                    for (s = 0; s < total; ++s)
++                    {
++                        uint32_t oidx = wn->blocks[s].obj_idx;
++                        if (__atomic_load_n( &wn->blocks[s].linked, __ATOMIC_ACQUIRE ) &&
++                            oidx && oidx < dxm_srv.max_objects)
++                            set[n++] = oidx;
++                    }
++                    dxm_sort_unique( set, &n );
++                    dxm_lock_set( &dxm_srv, mine, set, n );
++                    for (s = 0; s < total; ++s)
++                    {
++                        uint32_t oidx = wn->blocks[s].obj_idx;
++                        if (__atomic_load_n( &wn->blocks[s].linked, __ATOMIC_ACQUIRE ) &&
++                            oidx && oidx < dxm_srv.max_objects)
++                            dxm_unlink_block( &dxm_srv, &dxm_srv.objs[oidx], (widx << 7) | s );
++                    }
++                    dxm_unlock_set( &dxm_srv, mine, set, n );
++                }
++                __atomic_store_n( &wn->state, DXM_W_IDLE, __ATOMIC_RELEASE );
++                __atomic_store_n( &wn->in_use, 0, __ATOMIC_RELEASE );
++                dxm_bm_free( dxm_srv.waiter_bm, widx );
++            }
++        }
++
++        /* 3. Reclaim unreferenced shm indices whose last waiter was this process. */
++        for (i = 0; i < shm_idx_free_map_size; ++i)
++        {
++            free_word = shm_idx_free_map[i];
++            if (free_word == ~(uint64_t)0) continue;
++            for (j = !i; j < BITS_IN_FREE_MAP_WORD; ++j)
++            {
++                unsigned int shm_idx = i * BITS_IN_FREE_MAP_WORD + j;
++                struct dxm_object *o;
++
++                if (free_word & ((uint64_t)1 << j)) continue;
++                if (shm_idx >= dxm_srv.max_objects) break;
++                o = &dxm_srv.objs[shm_idx];
++                if (__atomic_load_n( &o->last_pid, __ATOMIC_RELAXED ) == id &&
++                    __atomic_load_n( &o->refcount, __ATOMIC_SEQ_CST ) == 1)
++                    fsync_free_shm_idx( shm_idx );
++            }
++        }
++        return;
++    }
++#endif
++
+     for (i = 0; i < shm_idx_free_map_size; ++i)
+     {
+         free_word = shm_idx_free_map[i];
+@@ -416,6 +658,15 @@ int fsync_grab_shm_idx( unsigned int shm_idx )
+ {
+     int *shm;
+ 
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        if (shm_idx && shm_idx < dxm_srv.max_objects)
++            __atomic_add_fetch( &dxm_srv.objs[shm_idx].refcount, 1, __ATOMIC_SEQ_CST );
++        return shm_idx;
++    }
++#endif
++
+     shm = get_shm( shm_idx );
+     __atomic_add_fetch( &shm[2], 1, __ATOMIC_SEQ_CST );
+     return shm_idx;
+@@ -471,17 +722,79 @@ struct fsync_event
+ 
+ void fsync_set_event( unsigned int shm_idx )
+ {
+-    struct fsync_event *event = get_shm( shm_idx );
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        struct dxm_object *o;
++        struct dxm_wake_batch wb;
++        uint64_t s, mine;
++        uint32_t old;
++
++        if (!shm_idx || shm_idx >= dxm_srv.max_objects) return;
++        o = &dxm_srv.objs[shm_idx];
++        s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++        while (!(s & DXM_STATE_LOCKED_OR_Q))
++        {
++            if (dxm_st_val( s )) return;
++            if (__atomic_compare_exchange_n( &o->state_word, &s, s | 1ull, 1,
++                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++            {
++                uint32_t dw = dxm_st_direct( s );
++                if (dw) dxm_wake_direct_after_signal( o, __atomic_load_n( &o->type, __ATOMIC_RELAXED ), 1, dw );
++                dxm_wake_fwd_targets( &dxm_srv, o );
++                return;
++            }
++        }
++        mine = dxm_srv_mine();
++        dxm_wb_init( &wb );
++        dxm_lock_obj( &dxm_srv, o, mine );
++        old = dxm_o_val_locked( o );
++        dxm_o_set_val( o, 1 );
++        if (!old) dxm_dispatch( &dxm_srv, mine, shm_idx, 0, &wb, NULL );
++        dxm_unlock_obj( o, mine );
++        dxm_flush_wakes( &dxm_srv, &wb );
++        if (!old && dxm_o_val_peek( o )) dxm_wake_fwd_targets( &dxm_srv, o );
++        return;
++    }
++#endif
++    {
++        struct fsync_event *event = get_shm( shm_idx );
+ 
+-    if (!__atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST ))
+-        futex_wake( &event->signaled, INT_MAX );
++        if (!__atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST ))
++            futex_wake( &event->signaled, INT_MAX );
++    }
+ }
+ 
+ void fsync_reset_event( unsigned int shm_idx )
+ {
+-    struct fsync_event *event = get_shm( shm_idx );
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        struct dxm_object *o;
++        uint64_t s, mine;
++
++        if (!shm_idx || shm_idx >= dxm_srv.max_objects) return;
++        o = &dxm_srv.objs[shm_idx];
++        s = __atomic_load_n( &o->state_word, __ATOMIC_SEQ_CST );
++        while (!(s & DXM_STATE_LOCKED_OR_Q))
++        {
++            if (!dxm_st_val( s )) return;
++            if (__atomic_compare_exchange_n( &o->state_word, &s, s & ~0xFFFFFFFFull, 1,
++                                             __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
++                return;
++        }
++        mine = dxm_srv_mine();
++        dxm_lock_obj( &dxm_srv, o, mine );
++        dxm_o_set_val( o, 0 );
++        dxm_unlock_obj( o, mine );
++        return;
++    }
++#endif
++    {
++        struct fsync_event *event = get_shm( shm_idx );
+ 
+-    __atomic_store_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
++        __atomic_store_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
++    }
+ }
+ 
+ struct mutex
+@@ -492,16 +805,45 @@ struct mutex
+ 
+ void fsync_abandon_mutex( unsigned int shm_idx, thread_id_t tid )
+ {
+-    struct mutex *mutex = get_shm( shm_idx );
++#ifdef __APPLE__
++    if (use_dxmsync)
++    {
++        struct dxm_object *o;
++        struct dxm_wake_batch wb;
++        uint64_t mine;
++
++        if (!shm_idx || shm_idx >= dxm_srv.max_objects) return;
++        o = &dxm_srv.objs[shm_idx];
++        if (dxm_o_val_peek( o ) != tid) return;
++        mine = dxm_srv_mine();
++        dxm_wb_init( &wb );
++        dxm_lock_obj( &dxm_srv, o, mine );
++        if (dxm_o_val_locked( o ) == tid)
++        {
++            if (debug_level)
++                fprintf( stderr, "dxmsync_abandon_mutex() idx=%u\n", shm_idx );
++            __atomic_store_n( &o->val1, 0, __ATOMIC_RELAXED );
++            dxm_o_set_val( o, DXM_MUTEX_ABANDONED );
++            dxm_dispatch( &dxm_srv, mine, shm_idx, 0, &wb, NULL );
++        }
++        dxm_unlock_obj( o, mine );
++        dxm_flush_wakes( &dxm_srv, &wb );
++        if (dxm_o_val_peek( o ) == DXM_MUTEX_ABANDONED) dxm_wake_fwd_targets( &dxm_srv, o );
++        return;
++    }
++#endif
++    {
++        struct mutex *mutex = get_shm( shm_idx );
+ 
+-    if (mutex->tid != tid) return;
++        if (mutex->tid != tid) return;
+ 
+-    if (debug_level)
+-        fprintf( stderr, "fsync_abandon_mutexes() idx=%d\n", shm_idx );
++        if (debug_level)
++            fprintf( stderr, "fsync_abandon_mutexes() idx=%d\n", shm_idx );
+ 
+-    mutex->tid = ~0;
+-    mutex->count = 0;
+-    futex_wake( &mutex->tid, INT_MAX );
++        mutex->tid = ~0;
++        mutex->count = 0;
++        futex_wake( &mutex->tid, INT_MAX );
++    }
+ }
+ 
+ DECL_HANDLER(fsync_free_shm_idx)
+diff --git a/server/fsync.h b/server/fsync.h
+index c24e23b..01142c2 100644
+--- a/server/fsync.h
++++ b/server/fsync.h
+@@ -20,6 +20,7 @@
+ 
+ extern void fsync_init(void);
+ extern unsigned int fsync_alloc_shm( int low, int high );
++extern unsigned int fsync_alloc_shm_typed( int type, int low, int high );
+ extern void fsync_free_shm_idx( int shm_idx );
+ int fsync_grab_shm_idx( unsigned int shm_idx );
+ 
+@@ -27,7 +28,7 @@ extern const struct object_ops fsync_ops;
+ extern void fsync_set_event( unsigned int shm_idx );
+ extern void fsync_reset_event( unsigned int shm_idx );
+ extern void fsync_abandon_mutex( unsigned int shm_idx, thread_id_t tid );
+-extern void fsync_cleanup_process_shm_indices( process_id_t id );
++extern void fsync_cleanup_process_shm_indices( process_id_t id, int unix_pid );
+ 
+ extern int fsync_check_support(void);
+ extern int do_fsync_cached;
+diff --git a/server/inproc_sync.c b/server/inproc_sync.c
+index 5517049..6d6b316 100644
+--- a/server/inproc_sync.c
++++ b/server/inproc_sync.c
+@@ -140,7 +140,7 @@ struct inproc_sync *create_inproc_internal_sync( int manual, int signaled )
+     if (do_fsync())
+     {
+         event->type = manual ? FSYNC_MANUAL_SERVER : FSYNC_AUTO_SERVER;
+-        event->fd = fsync_alloc_shm( signaled, 0xdeadbeef );
++        event->fd = fsync_alloc_shm_typed( event->type, signaled, 0xdeadbeef );
+     }
+     else
+     {
+@@ -167,7 +167,7 @@ struct inproc_sync *create_inproc_event_sync( int manual, int signaled )
+     if (do_fsync())
+     {
+         event->type = manual ? FSYNC_MANUAL_EVENT : FSYNC_AUTO_EVENT;
+-        event->fd = fsync_alloc_shm( signaled, 0xdeadbeef );
++        event->fd = fsync_alloc_shm_typed( event->type, signaled, 0xdeadbeef );
+     }
+     else
+     {
+@@ -194,7 +194,7 @@ struct inproc_sync *create_inproc_mutex_sync( thread_id_t owner, unsigned int co
+     if (do_fsync())
+     {
+         mutex->type = FSYNC_MUTEX;
+-        mutex->fd = fsync_alloc_shm( owner, count );
++        mutex->fd = fsync_alloc_shm_typed( mutex->type, owner, count );
+     }
+     else
+     {
+@@ -222,7 +222,7 @@ struct inproc_sync *create_inproc_semaphore_sync( unsigned int initial, unsigned
+     if (do_fsync())
+     {
+         sem->type = FSYNC_SEMAPHORE;
+-        sem->fd = fsync_alloc_shm( initial, max );
++        sem->fd = fsync_alloc_shm_typed( sem->type, initial, max );
+     }
+     else
+     {
+diff --git a/server/process.c b/server/process.c
+index 287718a..c3c1f30 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -821,7 +821,7 @@ static void process_destroy( struct object *obj )
+     if (process->id) free_ptid( process->id );
+     if (process->token) release_object( process->token );
+     if (process->sync) release_object( process->sync );
+-    if (do_fsync()) fsync_cleanup_process_shm_indices( process->id );
++    if (do_fsync()) fsync_cleanup_process_shm_indices( process->id, process->unix_pid );
+     list_remove( &process->rawinput_entry );
+     free( process->rawinput_devices );
+     free( process->dir_cache );

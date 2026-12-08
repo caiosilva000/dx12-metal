@@ -90,8 +90,11 @@ verb=${1:-}; shift || true
 #   -dxm-skip=<names>                    skip passes by shader entry name (D3D12MTL_SKIP)
 #   -dxm-no-fsync                        Wine's fsync off (Protium turns it on: shared-memory
 #                                        events/semaphores/mutexes, the macOS counterpart of msync)
+#   -dxm-dxmsync / -dxm-no-dxmsync       DXMsync hybrid macOS sync (default on; -dxm-no-dxmsync falls
+#                                        back to Protium fsync; hybrid direct-futex + KWAIT_BLOCK queue,
+#                                        0 spurious wakeups, atomic WaitAll & exact PulseEvent; requires patched ntdll.so + wineserver)
 #   -dxm-fsync-stats[=<s>]               log how threads sleep and wake every <s> seconds (10)
-#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, DXMT_*, MTL_*, WINE_FSYNC_* or FEX_* variable
+#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, DXMT_*, MTL_*, WINE_FSYNC_*, WINE_DXMSYNC_* or FEX_* variable
 #   -dxm-print                           print the result in steam-tool.log and do not start the game
 dxm_print=0
 args=()
@@ -176,13 +179,15 @@ for a in "$@"; do
         -dxm-no-shader-cache) export D3D12MTL_NO_SHADER_CACHE=1 ;;
         -dxm-no-typed-offset) export D3D12MTL_TYPED_OFFSET=0 ;;
         -dxm-skip=*) export D3D12MTL_SKIP=${a#*=} ;;
-        -dxm-no-fsync) export PROTON_NO_FSYNC=1 ;;
+        -dxm-no-fsync) export PROTON_NO_FSYNC=1 WINEDXMSYNC=0; D3D12METAL_DXMSYNC=0 ;;
+        -dxm-dxmsync) D3D12METAL_DXMSYNC=1 ;;
+        -dxm-no-dxmsync) D3D12METAL_DXMSYNC=0; export WINEDXMSYNC=0 ;;
         -dxm-fsync-stats) export WINE_FSYNC_STATS=10 ;;
         -dxm-fsync-stats=*) export WINE_FSYNC_STATS=${a#*=} ;;
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, DXMT_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_PAD_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
@@ -385,6 +390,11 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
         # the real pixels instead (Protium's own default on HiDPI screens).
         export WINE_MAC_RETINA=${WINE_MAC_RETINA:-${D3D12METAL_RETINA:-0}}
+        if [ "${PROTON_NO_FSYNC:-0}" = 1 ]; then
+            export WINEDXMSYNC=0
+        elif [ "${D3D12METAL_DXMSYNC:-1}" = 1 ]; then
+            export WINEDXMSYNC=1
+        fi
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
         export D3D12MTL_LOG=${D3D12MTL_LOG:-1}
         # Unreal Engine 5 needs 64-bit atomics for Direct3D 12 and has no other working path
@@ -398,7 +408,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINEMAC|FSR4)_|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
