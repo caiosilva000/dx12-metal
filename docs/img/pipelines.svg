@@ -1,115 +1,94 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="840" height="456" viewBox="0 0 840 456" role="img" aria-label="Tessera-macos Frame and Shader Pipelines">
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="390" viewBox="0 0 780 390" role="img" aria-label="Tessera-macos Frame and Shader Pipelines">
   <defs>
-    <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#60a5fa"/>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7681"/>
     </marker>
-    <marker id="arr-g" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#4ade80"/>
-    </marker>
-    <marker id="arr-o" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#fb923c"/>
-    </marker>
-    <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 1 1 L 9 5 L 1 9 z" fill="#c084fc"/>
+    <marker id="arr-acc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#58a6ff"/>
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="840" height="456" rx="14" fill="#0b1120"/>
-  <rect x="1" y="1" width="838" height="454" rx="13" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <rect x="0" y="0" width="780" height="390" rx="12" fill="#0d1117"/>
+  <rect x="0.75" y="0.75" width="778.5" height="388.5" rx="11.25" fill="none" stroke="#30363d" stroke-width="1.5"/>
 
-  <!-- ==================== PANEL A ==================== -->
-  <rect x="20" y="20" width="800" height="200" rx="10" fill="#101a2f" stroke="#334155" stroke-width="1.5"/>
-  <text x="36" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#93c5fd">A. Per-Frame Execution, DXM-SR Next &amp; ANR 2x / 3x Async Presentation</text>
+  <!-- PANEL A: FRAME + DXM-SR + ANR -->
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8b949e" letter-spacing="0.6">A. PER-FRAME EXECUTION, DXM-SR NEXT &amp; ANR 2× / 3×</text>
+  <rect x="24" y="44" width="732" height="154" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 
-  <rect x="36" y="56" width="170" height="60" rx="8" fill="#172f56" stroke="#3b82f6" stroke-width="1.2"/>
-  <text x="121" y="76" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">1. Record &amp; Submit</text>
-  <text x="121" y="92" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#bfdbfe">D3D12 + nvngx stream</text>
-  <text x="121" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#bfdbfe">1 unix call / Execute</text>
+  <rect x="38" y="58" width="154" height="52" rx="7" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="115" y="80" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">1. Submit</text>
+  <text x="115" y="97" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">D3D12 + nvngx stream</text>
 
-  <line x1="206" y1="86" x2="232" y2="86" stroke="#60a5fa" stroke-width="2" marker-end="url(#arr-b)"/>
+  <line x1="192" y1="84" x2="216" y2="84" stroke="#6e7681" stroke-width="1.6" marker-end="url(#arr)"/>
 
-  <rect x="238" y="56" width="170" height="60" rx="8" fill="#103d29" stroke="#34d399" stroke-width="1.2"/>
-  <text x="323" y="76" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">2. Metal 4 Replay</text>
-  <text x="323" y="92" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#a7f3d0">Batched EI pre-pass</text>
-  <text x="323" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#a7f3d0">Render / Compute passes</text>
+  <rect x="222" y="58" width="154" height="52" rx="7" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="299" y="80" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">2. Metal 4 Replay</text>
+  <text x="299" y="97" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#8b949e">Batched EI &amp; passes</text>
 
-  <line x1="408" y1="86" x2="434" y2="86" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-g)"/>
+  <line x1="376" y1="84" x2="400" y2="84" stroke="#6e7681" stroke-width="1.6" marker-end="url(#arr)"/>
 
-  <rect x="440" y="56" width="172" height="60" rx="8" fill="#2e164d" stroke="#a855f7" stroke-width="1.2"/>
-  <text x="526" y="76" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">3. DXM-SR Next</text>
-  <text x="526" y="92" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#e9d5ff">MTL4FX Temporal Scaler</text>
-  <text x="526" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#e9d5ff">+ V2 DeepReuse 1:2 CNN</text>
+  <rect x="406" y="58" width="154" height="52" rx="7" fill="#13233a" stroke="#388bfd" stroke-width="1.2"/>
+  <text x="483" y="80" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">3. DXM-SR Next</text>
+  <text x="483" y="97" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#58a6ff">MTL4FX + V2 CNN</text>
 
-  <line x1="612" y1="86" x2="638" y2="86" stroke="#c084fc" stroke-width="2" marker-end="url(#arr-p)"/>
+  <line x1="560" y1="84" x2="584" y2="84" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#arr-acc)"/>
 
-  <rect x="644" y="56" width="160" height="60" rx="8" fill="#431d0c" stroke="#f97316" stroke-width="1.2"/>
-  <text x="724" y="76" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">4. ANR FG-V.B20</text>
-  <text x="724" y="92" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#fed7aa">In-order optical flow</text>
-  <text x="724" y="106" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#fed7aa">1 (2×) or 2 (3×) gen</text>
+  <rect x="590" y="58" width="152" height="52" rx="7" fill="#13233a" stroke="#388bfd" stroke-width="1.2"/>
+  <text x="666" y="80" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">4. ANR 2× / 3×</text>
+  <text x="666" y="97" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.8" fill="#58a6ff">In-order flow + HUD</text>
 
-  <!-- Handoff arrow -->
-  <path d="M 724 116 L 724 136 L 420 136 L 420 148" fill="none" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-o)"/>
-  <rect x="478" y="126" width="206" height="19" rx="9" fill="#2c1206" stroke="#f97316" stroke-width="1"/>
-  <text x="581" y="139" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" font-weight="600" fill="#fdba74">Timeline event handoff (0.0 ms stall)</text>
+  <!-- Handoff to Async Presenter -->
+  <path d="M 666 110 L 666 126 L 390 126 L 390 138" fill="none" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#arr-acc)"/>
+  <text x="530" y="122" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#8b949e">timeline event handoff (0.0 ms stall)</text>
 
-  <!-- Bottom strip -->
-  <rect x="36" y="154" width="768" height="50" rx="8" fill="#172033" stroke="#64748b" stroke-width="1.2"/>
-  <text x="54" y="175" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">5. Async Presenter Thread</text>
-  <text x="54" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#cbd5e1">USER_INTERACTIVE · 3-drawable ring</text>
+  <rect x="38" y="144" width="704" height="40" rx="7" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="56" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">5. Async Presenter <tspan font-weight="400" fill="#8b949e">(3-drawable ring)</tspan></text>
 
-  <rect x="342" y="164" width="134" height="30" rx="6" fill="#7c2d12" stroke="#fb923c" stroke-width="1"/>
-  <text x="409" y="183" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#ffedd5">Gen 1 (immediate)</text>
+  <rect x="356" y="151" width="112" height="26" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="412" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#e6edf3">Gen 1</text>
+  <line x1="468" y1="164" x2="486" y2="164" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arr)"/>
 
-  <line x1="476" y1="179" x2="496" y2="179" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arr-o)"/>
+  <rect x="492" y="151" width="112" height="26" rx="5" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="548" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#e6edf3">Gen 2 (3×)</text>
+  <line x1="604" y1="164" x2="622" y2="164" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arr)"/>
 
-  <rect x="502" y="164" width="134" height="30" rx="6" fill="#7c2d12" stroke="#fb923c" stroke-width="1"/>
-  <text x="569" y="183" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#ffedd5">Gen 2 (+1/3 in 3×)</text>
+  <rect x="628" y="151" width="102" height="26" rx="5" fill="#13233a" stroke="#388bfd" stroke-width="1"/>
+  <text x="679" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#e6edf3">Real (XDR)</text>
 
-  <line x1="636" y1="179" x2="656" y2="179" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-g)"/>
+  <!-- PANEL B: SHADER PIPELINE -->
+  <text x="28" y="226" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#8b949e" letter-spacing="0.6">B. SHADER TRANSLATION &amp; APPLE7 (M1 / M2) PATCHING</text>
+  <rect x="24" y="236" width="732" height="132" rx="9" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 
-  <rect x="662" y="164" width="128" height="30" rx="6" fill="#14532d" stroke="#4ade80" stroke-width="1"/>
-  <text x="726" y="183" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#dcfce7">Real Frame (XDR)</text>
+  <rect x="38" y="252" width="126" height="38" rx="6" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="101" y="275" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">SM5 <tspan font-weight="400" fill="#8b949e">→ dxilconv</tspan></text>
 
-  <!-- ==================== PANEL B ==================== -->
-  <rect x="20" y="236" width="800" height="200" rx="10" fill="#101a2f" stroke="#334155" stroke-width="1.5"/>
-  <text x="36" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#86efac">B. Multi-Stage Shader Translation &amp; Apple7 (M1 / M2) Patching</text>
+  <rect x="38" y="298" width="126" height="38" rx="6" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="101" y="321" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">SM6 <tspan font-weight="400" fill="#8b949e">(DXIL)</tspan></text>
 
-  <rect x="36" y="276" width="132" height="44" rx="8" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
-  <text x="102" y="295" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">SM 5.x (DXBC)</text>
-  <text x="102" y="310" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#cbd5e1">via macOS dxilconv</text>
+  <path d="M 164 271 L 184 271 L 184 294 L 200 294" fill="none" stroke="#6e7681" stroke-width="1.6" marker-end="url(#arr)"/>
+  <path d="M 164 317 L 184 317 L 184 294" fill="none" stroke="#6e7681" stroke-width="1.6"/>
 
-  <rect x="36" y="334" width="132" height="44" rx="8" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
-  <text x="102" y="353" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">SM 6.x (DXIL)</text>
-  <text x="102" y="368" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#cbd5e1">Direct bytecode</text>
+  <rect x="206" y="252" width="174" height="84" rx="7" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="293" y="274" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">DXC DXIL Patcher</text>
+  <text x="293" y="294" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">M1/M2 64-bit atomics</text>
+  <text x="293" y="311" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">Unaligned Buffer&lt;T&gt;</text>
 
-  <path d="M 168 298 L 192 298 L 192 327 L 212 327" fill="none" stroke="#fb923c" stroke-width="2" marker-end="url(#arr-o)"/>
-  <path d="M 168 356 L 192 356 L 192 327" fill="none" stroke="#fb923c" stroke-width="2"/>
+  <line x1="380" y1="294" x2="404" y2="294" stroke="#58a6ff" stroke-width="1.6" marker-end="url(#arr-acc)"/>
 
-  <rect x="218" y="276" width="204" height="102" rx="8" fill="#431d0c" stroke="#f97316" stroke-width="1.4"/>
-  <text x="320" y="297" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#ffedd5">DXC DXIL Patcher</text>
-  <text x="320" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#fed7aa">• M1/M2 64-bit UMax emulation</text>
-  <text x="320" y="335" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#fed7aa">  (compact buffer + 3× 32-bit atomic)</text>
-  <text x="320" y="357" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#fed7aa">• Unaligned Buffer&lt;T&gt; offset patch</text>
+  <rect x="410" y="252" width="154" height="84" rx="7" fill="#13233a" stroke="#388bfd" stroke-width="1.2"/>
+  <text x="487" y="274" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3">Apple MSC</text>
+  <text x="487" y="294" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#58a6ff">DXIL → Metal IR</text>
+  <text x="487" y="311" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8b949e">GS / Tess → Mesh</text>
 
-  <line x1="422" y1="327" x2="450" y2="327" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-g)"/>
+  <line x1="564" y1="294" x2="588" y2="294" stroke="#6e7681" stroke-width="1.6" marker-end="url(#arr)"/>
 
-  <rect x="456" y="276" width="164" height="102" rx="8" fill="#103d29" stroke="#34d399" stroke-width="1.4"/>
-  <text x="538" y="297" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#ecfdf5">Apple MSC</text>
-  <text x="538" y="318" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#a7f3d0">DXIL → Metal IR</text>
-  <text x="538" y="336" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#a7f3d0">Root Signature ABI</text>
-  <text x="538" y="354" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#a7f3d0">GS / Tess → Mesh</text>
+  <rect x="594" y="252" width="148" height="35" rx="6" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="668" y="274" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Disk Cache</text>
 
-  <line x1="620" y1="327" x2="646" y2="327" stroke="#4ade80" stroke-width="2" marker-end="url(#arr-g)"/>
+  <line x1="668" y1="287" x2="668" y2="299" stroke="#6e7681" stroke-width="1.5" marker-end="url(#arr)"/>
 
-  <rect x="652" y="276" width="152" height="44" rx="8" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/>
-  <text x="728" y="295" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f8fafc">Disk Shader Cache</text>
-  <text x="728" y="310" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#94a3b8">Caches/d3d12mtl/msc</text>
+  <rect x="594" y="301" width="148" height="35" rx="6" fill="#1c2128" stroke="#30363d" stroke-width="1"/>
+  <text x="668" y="323" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#e6edf3">Async MTL4 PSO</text>
 
-  <line x1="728" y1="320" x2="728" y2="330" stroke="#4ade80" stroke-width="1.8" marker-end="url(#arr-g)"/>
-
-  <rect x="652" y="334" width="152" height="44" rx="8" fill="#14532d" stroke="#4ade80" stroke-width="1.3"/>
-  <text x="728" y="353" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#f0fdf4">Async MTL4Compiler</text>
-  <text x="728" y="368" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2" fill="#bbf7d0">8 ms grace → Native PSO</text>
-
-  <text x="420" y="413" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#94a3b8">Clean DXIL bypasses the patcher directly into Apple MSC · M3+ (Apple9+) uses native hardware 64-bit texture atomics</text>
+  <text x="390" y="356" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#8b949e">Clean DXIL skips the patcher · Apple9+ (M3+) uses native hardware 64-bit texture atomics</text>
 </svg>

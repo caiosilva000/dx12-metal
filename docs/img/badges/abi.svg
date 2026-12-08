@@ -1,11 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="147" height="22" viewBox="0 0 147 22" role="img" aria-label="ABI: ARM64X + FEX">
   <clipPath id="r"><rect width="147" height="22" rx="4" fill="#fff"/></clipPath>
   <g clip-path="url(#r)">
-    <rect width="38" height="22" fill="#334155"/>
-    <rect x="38" width="109" height="22" fill="#16a34a"/>
+    <rect width="38" height="22" fill="#21262d"/>
+    <rect x="38" width="109" height="22" fill="#30363d"/>
   </g>
-  <g fill="#f8fafc" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">
-    <text x="19.0" y="14.8" fill="#e2e8f0">ABI</text>
-    <text x="92.5" y="14.8" font-weight="600" fill="#ffffff">ARM64X + FEX</text>
+  <rect x="0.5" y="0.5" width="146" height="21" rx="3.5" fill="none" stroke="#30363d" stroke-width="1"/>
+  <g text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">
+    <text x="19.0" y="14.8" fill="#8b949e">ABI</text>
+    <text x="92.5" y="14.8" font-weight="600" fill="#f0f6fc">ARM64X + FEX</text>
   </g>
 </svg>

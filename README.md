@@ -46,7 +46,7 @@ Select **`Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)`** once in Steam. At l
 Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `ARM64X` Windows DLLs execute natively alongside `x86-64` game code running under FEX, crossing into macOS `arm64` Metal 4 unix libraries (`d3d12.so` and `winemetal.so`) with minimal per-submit overhead.
 
 <p align="center">
-  <img src="docs/img/architecture.svg" alt="Tessera-macos System Architecture" width="840">
+  <img src="docs/img/architecture.svg" alt="Tessera-macos System Architecture" width="780">
 </p>
 
 ---
@@ -93,7 +93,7 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `ARM64X` Windo
 <summary><b>🔬 Click to expand Frame Execution, Shader Translation &amp; HDR10 EDR pipelines</b></summary>
 
 <p align="center">
-  <img src="docs/img/pipelines.svg" alt="Frame Execution, DXM-SR Next, ANR 2x/3x, and Shader Pipelines" width="840">
+  <img src="docs/img/pipelines.svg" alt="Frame Execution, DXM-SR Next, ANR 2x/3x, and Shader Pipelines" width="780">
 </p>
 
 ### Color Management & HDR10 → macOS Extended Linear EDR
