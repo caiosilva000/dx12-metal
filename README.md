@@ -4,13 +4,14 @@
 
 **Native Direct3D 12 & Direct3D 11/10 → Metal 4 translation stack for Windows games on Apple Silicon.**
 
-[![D3D12](https://img.shields.io/badge/Direct3D_12-Metal_4-0A84FF?style=flat-square)](#2-core-subsystems)
-[![D3D11/10](https://img.shields.io/badge/Direct3D_11%2F10-Metal_4-32ADE6?style=flat-square)](#2-core-subsystems)
-[![ABI](https://img.shields.io/badge/ABI-ARM64X_%2B_FEX_JIT-30D158?style=flat-square)](#1-system-architecture)
-[![Upscaler](https://img.shields.io/badge/Upscaler-DXM--SR_Next_%28MetalFX_%2B_CNN%29-BF5AF2?style=flat-square)](#2-core-subsystems)
-[![FrameGen](https://img.shields.io/badge/Frame_Gen-ANR_2x_%2F_3x-FF9F0A?style=flat-square)](#2-core-subsystems)
-[![Platform](https://img.shields.io/badge/macOS_26%2B-Apple_Silicon-5E5CE6?style=flat-square)](#5-quick-start-and-build)
-[![License](https://img.shields.io/badge/License-LGPL--2.1%2B-64D2FF?style=flat-square)](LICENSE)
+<p align="center">
+  <a href="#2-core-subsystems"><img src="docs/img/badges/d3d12.svg" alt="Direct3D 12: Metal 4" height="22"></a>
+  <a href="#2-core-subsystems"><img src="docs/img/badges/d3d11.svg" alt="Direct3D 11/10: Metal 4" height="22"></a>
+  <a href="#1-system-architecture"><img src="docs/img/badges/abi.svg" alt="ABI: ARM64X + FEX" height="22"></a>
+  <a href="#2-core-subsystems"><img src="docs/img/badges/upscaler.svg" alt="Upscaler: DXM-SR Next" height="22"></a>
+  <a href="#2-core-subsystems"><img src="docs/img/badges/framegen.svg" alt="Frame Gen: ANR 2x / 3x" height="22"></a>
+  <a href="LICENSE"><img src="docs/img/badges/license.svg" alt="License: LGPL-2.1+" height="22"></a>
+</p>
 
 [Architecture](#1-system-architecture) · [Core Subsystems](#2-core-subsystems) · [Benchmarks](#4-compatibility-and-benchmarks) · [Quick Start](#5-quick-start-and-build) · [Launch Flags](#6-controls-and-launch-flags) · [Layout & Tests](#7-repository-layout-and-tests)
 
@@ -44,78 +45,9 @@ Select **`Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)`** once in Steam. At l
 
 Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `ARM64X` Windows DLLs execute natively alongside `x86-64` game code running under FEX, crossing into macOS `arm64` Metal 4 unix libraries (`d3d12.so` and `winemetal.so`) with minimal per-submit overhead.
 
-```mermaid
-flowchart TB
-  subgraph Host["1. Launcher & Patched Wine Host (macOS arm64)"]
-    direction LR
-    Steam["Steam for macOS"] --> Tool["Steam Play Tool (run + ue/pad/mods modules)"]
-    Tool --> Launch["steamplay-launch (bundled launcher)"]
-    Launch --> Wine["Wine 11 Runtime (ARM64EC + fsync + 34 Wine/DualSense patches)"]
-  end
-
-  subgraph Guest["2. Windows Process Space (PE / ARM64X)"]
-    direction TB
-    Game["Windows Game (.exe, x86-64)"]
-    FEX["FEX-Emu JIT (x86-64 -> ARM64 + Hardware TSO)"]
-    Shims["Drop-in Shims (nvngx.dll + nvapi64.dll + amd_ags_x64.dll)"]
-    FE12["D3D12 Frontend (d3d12.dll + dxgi.dll: COM & Compact Stream)"]
-    FE11["D3D11 / D3D10 Frontend (d3d11.dll + d3d10*.dll + winemetal.dll)"]
-
-    Game -->|"CPU Instructions"| FEX
-    Game -->|"DLSS SR / RR / FG & AGS HDR"| Shims
-    Game -->|"ID3D12* / IDXGI*"| FE12
-    Game -->|"ID3D11* / ID3D10*"| FE11
-    Shims -->|"Private GUID Commands"| FE12
-  end
-
-  subgraph Back12["3A. Native D3D12 -> Metal 4 Backend (d3d12.so)"]
-    direction TB
-    Replay["Stream Replay (MTL4CommandQueue, Enhanced Barriers, Sparse Tiles, RayQuery)"]
-    Shaders["Shader Engine (dxilconv -> DXC Patcher -> Apple MSC -> Async MTL4Compiler)"]
-    SR["DXM-SR Next (MTL4FXTemporalScaler + V2 DeepReuse CNN + MTL4FX Denoiser)"]
-    FG["ANR Neural Frame Gen (2x / 3x Optical Flow + Async Presenter)"]
-    Pres["Present & Telemetry (HDR10 PQ->EDR, Cmd+Tab Guard, Unprivileged MHz/W HUD)"]
-
-    Replay --> Shaders
-    Replay --> SR
-    SR --> FG
-    FG --> Pres
-  end
-
-  subgraph Back11["3B. Native D3D11 / D3D10 -> Metal 4 Backend (d3d11-d3d10 / winemetal.so)"]
-    direction TB
-    WM4["MTL4 Backend (MTL4CommandQueue, ArgumentTables, Stage-Scoped Barriers, MTL4FX)"]
-    Airconv["SM50 Airconv Forwarder (airconv_dlopen -> winemetal.so.protium)"]
-    WM4 --> Airconv
-  end
-
-  subgraph Silicon["4. Apple Silicon Hardware (Apple7 - Apple12 SoC)"]
-    direction LR
-    Pcore["Firestorm / Avalanche P-Cores (2-Tier QoS Pinned)"]
-    TBDR["Apple TBDR GPU (Unified Memory)"]
-    XDR["Liquid Retina XDR Display (Direct-to-Display / EDR)"]
-  end
-
-  Wine --> Guest
-  FE12 ==>|"__wine_unix_call (1 call / submit)"| Replay
-  FE11 ==>|"146 __wine_unix_call thunks"| WM4
-  FEX --> Pcore
-  Shaders --> TBDR
-  Replay --> TBDR
-  WM4 --> TBDR
-  Pres --> XDR
-
-  classDef host fill:#1e293b,stroke:#64748b,color:#f8fafc
-  classDef guest fill:#1e3a5f,stroke:#60a5fa,color:#f8fafc
-  classDef back12 fill:#14532d,stroke:#4ade80,color:#f8fafc
-  classDef back11 fill:#164e63,stroke:#22d3ee,color:#f8fafc
-  classDef hw fill:#3b0764,stroke:#c084fc,color:#f8fafc
-  class Steam,Tool,Launch,Wine host
-  class Game,FEX,Shims,FE12,FE11 guest
-  class Replay,Shaders,SR,FG,Pres back12
-  class WM4,Airconv back11
-  class Pcore,TBDR,XDR hw
-```
+<p align="center">
+  <img src="docs/img/architecture.svg" alt="Tessera-macos System Architecture" width="840">
+</p>
 
 ---
 
@@ -158,88 +90,20 @@ flowchart TB
 ## 3. Deep-Dive Pipelines
 
 <details>
-<summary><b>🔬 Click to expand architecture sequence & pipeline diagrams (Frame Gen, Shaders, HDR10 EDR)</b></summary>
+<summary><b>🔬 Click to expand Frame Execution, Shader Translation &amp; HDR10 EDR pipelines</b></summary>
 
-### 3.1 Frame Execution, `DXM-SR Next` & `ANR 2x/3x` Async Presentation
+<p align="center">
+  <img src="docs/img/pipelines.svg" alt="Frame Execution, DXM-SR Next, ANR 2x/3x, and Shader Pipelines" width="840">
+</p>
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant Game as Game Thread (x86-64 / FEX)
-  participant FE as Frontend (d3d12.dll + nvngx.dll)
-  participant GPUQ as Backend Replay (d3d12.so / q->mtl)
-  participant ANRW as Async Presenter (A->worker / A->pq)
-  participant Disp as CAMetalLayer (XDR Display)
+### Color Management & HDR10 → macOS Extended Linear EDR
 
-  Game->>FE: Record CommandLists + DLSS Evaluate (Color, Depth, MV, Reactive)
-  FE->>FE: Serialize D3D12 + private MetalFX commands into stream
-  Game->>FE: ExecuteCommandLists()
-  FE->>GPUQ: __wine_unix_call (single batch submit)
-  GPUQ->>GPUQ: Sync zero_event -> Batched EI pre-pass -> Render/Compute passes
-  GPUQ->>GPUQ: MTL4FXTemporalScaler -> DXM-SR Next V2 (16-ch ctx 1:2 + MS2L-C8 TNR)
-  Game->>FE: DLSS-G Evaluate (Depth, Motion, HUDLess) + Present()
-  FE->>GPUQ: swapchain_present()
-  GPUQ->>GPUQ: Encode ANR V.B20 in-order (1 phase for 2x, 2 phases for 3x) + HUD blend
-  GPUQ-->>ANRW: Signal timeline event & hand off ping-pong output set (0.0 ms stall)
-  ANRW->>Disp: Drawable 1: Gen Frame 1 (immediate)
-  ANRW->>Disp: Drawable 2: Gen Frame 2 (paced +1/3 period in 3x mode)
-  ANRW->>Disp: Drawable 3: Real Frame (paced +1/2 or +2/3 period)
-```
-
-### 3.2 Multi-Stage Shader Translation & Apple7 Patching
-
-```mermaid
-flowchart LR
-  In["Game Bytecode"] --> CheckSM{"Shader Model?"}
-  CheckSM -->|"SM 5.x (DXBC)"| Conv["dxilconv (macOS port)"]
-  CheckSM -->|"SM 6.x (DXIL)"| PatchCheck{"Needs Apple7 / Metal Patch?"}
-  Conv --> PatchCheck
-
-  PatchCheck -->|"Unaligned Buffer<T>"| Typed["Encode width = 16k + off & add (dim & 15) in DXIL"]
-  PatchCheck -->|"64-bit UMax on M1/M2"| A64["Rewrite to Compact Buffer + Early-Z Load + 3x 32-bit Atomics"]
-  PatchCheck -->|"Clean DXIL"| MSC["Apple Metal Shader Converter (RootSig + GS/Tess -> Mesh)"]
-
-  Typed --> MSC
-  A64 --> MSC
-  MSC --> Cache["Disk Cache (~/Library/Caches/d3d12mtl/msc)"]
-  Cache --> Async["Async MTL4Compiler Pool (8 ms grace -> Proxy PSO)"]
-  Async --> PSO["Native Apple GPU Pipeline State"]
-
-  classDef st fill:#1e293b,stroke:#94a3b8,color:#f8fafc
-  classDef patch fill:#7c2d12,stroke:#fb923c,color:#f8fafc
-  classDef msc fill:#14532d,stroke:#4ade80,color:#f8fafc
-  class In,CheckSM,Conv,PatchCheck,Cache,Async st
-  class Typed,A64 patch
-  class MSC,PSO msc
-```
-
-### 3.3 Color Management & HDR10 → macOS Extended Linear EDR
-
-```mermaid
-flowchart LR
-  subgraph Swap["Game Swapchain Output"]
-    SDR8["8-bit RGBA8 / BGRA8 (SDR)"]
-    SDR10["10-bit RGB10A2 (SDR G22_P709)"]
-    HDR10["10-bit RGB10A2 (HDR10 ST.2084 PQ + BT.2020)"]
-    SCRGB["16-bit RGBA16Float (scRGB Linear)"]
-  end
-
-  SDR8 -->|"present_fs (1:1)"| L_SDR["CAMetalLayer: BGRA8Unorm + kCGColorSpaceSRGB"]
-  SDR10 -->|"present_fs (1:1, no FP16 double-gamma)"| L_SDR10["CAMetalLayer: BGR10A2Unorm + kCGColorSpaceSRGB"]
-  HDR10 -->|"present_pq_edr_fs (PQ -> nits/203 + BT.2020->709)"| L_EDR["CAMetalLayer: RGBA16Float + ExtendedLinearSRGB (EDR)"]
-  SCRGB -->|"present_fs (Linear)"| L_EDR
-
-  L_SDR --> Panel["MacBook Pro XDR Panel (Pure 0-nit Black)"]
-  L_SDR10 --> Panel
-  L_EDR --> Panel
-
-  classDef sdr fill:#1e3a5f,stroke:#60a5fa,color:#f8fafc
-  classDef hdr fill:#581c87,stroke:#c084fc,color:#f8fafc
-  classDef out fill:#14532d,stroke:#4ade80,color:#f8fafc
-  class SDR8,SDR10,L_SDR,L_SDR10 sdr
-  class HDR10,SCRGB,L_EDR hdr
-  class Panel out
-```
+| Game Swapchain Input | Present Shader | `CAMetalLayer` Output | XDR Display Result |
+|---|---|---|---|
+| **8-bit SDR** (`RGBA8` / `BGRA8`) | `present_fs` (1:1) | `BGRA8Unorm` + `kCGColorSpaceSRGB` | Accurate sRGB SDR, pure `0-nit` blacks |
+| **10-bit SDR** (`RGB10A2`, `G22_P709`) | `present_fs` (1:1, no FP16 double-gamma) | `BGR10A2Unorm` + `kCGColorSpaceSRGB` | 10-bit SDR without washed-out gamma lift |
+| **10-bit HDR10** (`RGB10A2`, `ST.2084 PQ` + `BT.2020`) | `present_pq_edr_fs` (`PQ → nits/203`, `BT.2020 → 709`) | `RGBA16Float` + `ExtendedLinearSRGB` (EDR) | True `1000-nit` HDR10 highlights + `0-nit` mini-LED blacks |
+| **16-bit scRGB** (`RGBA16Float` Linear) | `present_fs` (Linear pass-through) | `RGBA16Float` + `ExtendedLinearSRGB` (EDR) | Native linear EDR output |
 
 </details>
 

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="145" height="22" viewBox="0 0 145 22" role="img" aria-label="License: LGPL-2.1+">
+  <clipPath id="r"><rect width="145" height="22" rx="4" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="63" height="22" fill="#334155"/>
+    <rect x="63" width="82" height="22" fill="#4f46e5"/>
+  </g>
+  <g fill="#f8fafc" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">
+    <text x="31.5" y="14.8" fill="#e2e8f0">License</text>
+    <text x="104.0" y="14.8" font-weight="600" fill="#ffffff">LGPL-2.1+</text>
+  </g>
+</svg>
