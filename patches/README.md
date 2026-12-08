@@ -1,0 +1,77 @@
+# Tessera Wine & Shader Compiler Patches
+
+All Wine patches target **Protium 0.7.0 (Wine 11.0, ARM64EC + FEX)** and are licensed **LGPL-2.1-or-later** unless noted otherwise.
+
+## Quick Build & Install
+
+```bash
+# Dry-run verify every patch against your Protium Wine checkout:
+tools/build_wine_patches.sh --check
+
+# Apply, build all modules, ad-hoc sign, and install into runtime-d3d12mtl (+ runtime-stock):
+tools/build_wine_patches.sh
+```
+
+---
+
+## 1. Core Tessera Patches (top-level `patches/`)
+
+| Patch | Source / License | What it fixes |
+|---|---|---|
+| `wine-winemac-mouselook-protium-0.6.1.patch` | Recall (Apache-2.0) | Freezes macOS cursor during mouselook and delivers raw `GCMouse` deltas (`WM_INPUT` + relative motion) at full polling rate without `CGWarpMouseCursorPosition` stalls. |
+| `wine-winebus-pad-relations-protium-0.6.1.patch` | Tessera | Serializes `IoInvalidateDeviceRelations` across SDL/IOHID threads and re-initializes unlinked `list_entry` so raw HID DualSense devices are never dropped. |
+| `wine-winebus-rumble-protium-0.6.1.patch` | Tessera | *(Superseded by `dualsense/0017` when building the full DualSense stack.)* Standalone `WINEBUS_RUMBLE_GAMMA` power curve (`in^0.6`) and firmware 2.24 improved rumble bit. |
+| `wine-winebus-pad-quiet-protium-0.6.1.patch` | Tessera | *(Superseded by `dualsense/0017` when building the full DualSense stack.)* Standalone worn-stick deadzone (`WINEBUS_PAD_DEADZONE=20`) + idle report deduplication (`WINEBUS_PAD_QUIET=1`). |
+| `dxc-dxilconv-macos.patch` | Tessera | Ports Microsoft DirectXShaderCompiler `dxilconv` (SM5 DXBC → DXIL) to macOS arm64. |
+
+---
+
+## 2. DualSense USB + Bluetooth Stack (`patches/dualsense/`)
+
+Ported from **[MathiasKowoll/MacGameFix](https://github.com/MathiasKowoll/MacGameFix)** (`engine/patches/wine-11.0/`, LGPL-2.1-or-later), with Tessera integration in `0017`:
+
+| Patch | Module(s) | What it does |
+|---|---|---|
+| `0001-winebus.patch` | `winebus.sys` | Derives deterministic USB `ContainerId` from macOS USB `LocationID` (`{<loc>-27F2-4948-9654-152804AF6378}`). |
+| `0002-winecoreaudio.patch` | `winecoreaudio.so` | Answers `DEVPKEY_Device_ContainerId` for `AppleUSBAudioEngine:` endpoints with the matching container (+ wow64 `VT_CLSID` thunk). Enables wired DualSense 4-channel haptics discovery. |
+| `0003-mmdevapi.patch` | `mmdevapi.dll` | Queries the audio driver live for active endpoints' `ContainerId` instead of stale registry keys. |
+| `0004-winebus-bluetooth.patch` | `winebus.so`, `mgf_pad.h` | Shows a Bluetooth DualSense / DualSense Edge as a wired USB pad (`bluetooth=wired`): translates input `0x31`→`0x01`, output `0x02`→`0x31` (sequence + CRC32), runs a real-time writer thread (~65 reports/s) and Unix socket for 3 kHz Bluetooth haptics (`0x32`/`0x33`). |
+| `0005-winecoreaudio-bluetooth.patch` | `winecoreaudio.so` | `dualsense_bt.h`: exposes a virtual 4-channel USB audio endpoint for each Bluetooth DualSense with matching UID/container, filters channels 3–4 through a 257-tap windowed-sinc filter to 3 kHz, and streams to `winebus.so`. Also applies `haptics_gain_cable` on wired pads. |
+| `0006-winebus-xinput-and-triggers.patch` | `winebus.so` | Adds XInput rumble collection (`xinput=rumble`) or full XInput pad keeping Sony VID/PID (`xinput=pad`), adaptive trigger presets (`resist`, `weapon`, `slope`, `vibrate`, `rumble`, `recoil`), firmware 2.24 improved rumble + SDL2 Edge 2× fix, and Bluetooth `rumble=haptics` (65 Hz / 160 Hz actuator synth). |
+| `0007-hidclass-xinput.patch` | `hidclass.sys` | Exposes haptics-bearing HID collections to XInput while hiding rumble-only twins from raw HID / `libScePad`. |
+| `0008-xinput-sony-order.patch` | `xinput*.dll` | Reads Sony raw HID descriptors in Sony's axis, button, and hat order (with inverted Y axes). |
+| `0009-mmdevapi-setupapi-endpoints.patch` | `mmdevapi.dll` | Registers active audio endpoints in SetupAPI (`SWD\MMDEVAPI\<id>`) with `ContainerId` and audio render interface (fixes Nioh 3 & SetupAPI haptics discovery). |
+| `0010-setupapi-base-containerid-wchar.patch` | `setupapi.dll` | Makes `SetupDiGetDeviceRegistryPropertyA` return `SPDRP_BASE_CONTAINERID` as WCHAR like Windows. |
+| `0011-xaudio2-mastering-voice-device.patch` | `xaudio2_9.dll` | Honors target audio device ID / SetupAPI interface path in `CreateMasteringVoice` so XAudio2 haptics route to the DualSense. |
+| `0012-winecoreaudio-edge-output-name.patch` | `winecoreaudio.so` | Matches wired DualSense Edge audio output name/PID to standard DualSense when `edge=dualsense` is set. |
+| `0013-winebus-dualshock4.patch` | `winebus.so` | `pad_as=dualshock4`: translates DualSense / Edge (wired or BT) into a USB DualShock 4 (`054C:05C4`) for older `libScePad` games (MK11, Crash 4, Persona 5 Strikers). |
+| `0014-winebus-trigger-replace-and-live-settings.patch` | `winebus.so` | Adds `trigger_*_replace=on` and 1 Hz live reload of `pad.conf` / `pad.d/<appid>.conf`. |
+| `0016-winebus-rumble-flag-0x02-keeps-the-motors.patch` | `winebus.so` | Over Bluetooth, keeps motors running when a game sends flag `0x02` alone (fixes GTA V Enhanced rumble cutoff). |
+| `0017-winebus-tessera-integration.patch` | `winebus.so`, `mgf_pad.h` | Reads `TESSERA_PAD_CONF` (written by `tools/steam-tool/run`) and `~/Library/Application Support/Tessera/pad.conf` before MacGameFix's path; preserves Tessera's `dualsense_quiet` deadzone/dedup and `WINEBUS_RUMBLE_GAMMA` curve on SDL + USB + BT. |
+
+---
+
+## 3. ARM64 Engine Fixes (`patches/wine-engine/`)
+
+Cherry-picked and ported from **[MathiasKowoll/MacGameFix](https://github.com/MathiasKowoll/MacGameFix)** and **[metalsharp/MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine)** (all LGPL-2.1-or-later):
+
+| Patch | Source | Module(s) | What it fixes |
+|---|---|---|---|
+| `0001-ntdll-timer-relative-overflow.patch` | MacGameFix `0021` | `ntdll.so` | Clamps relative timer expiry near `-MAXLONGLONG` to `2^62`, stopping threadpool timer thread 100% CPU spin (88k `set_timer`/s → 0). |
+| `0002-ntdll-aarch64-unaligned-iosb-status.patch` | MacGameFix `0022` + MetalSharp `0281` | `ntdll.so` | Avoids ARM64 `stlr` 16-byte alignment fault when x86 games under FEX place `OVERLAPPED`/`IO_STATUS_BLOCK` unaligned (fixes Phantom Blade Zero hang/crash) + handles syscall alignment fault cleanly. |
+| `0003-ntdll-dualstack-ipv4-options.patch` | MacGameFix `0026` | `ntdll.so` | Maps `IP_DONTFRAGMENT`/`IP_TTL`/`IP_MULTICAST_TTL`/`IP_MULTICAST_LOOP` to IPv6 counterparts when macOS refuses them with `EINVAL` on dual-stack `AF_INET6` sockets (fixes online matchmaking, e.g. FH6). |
+| `0004-ntdll-dualstack-ipv4-options-switch.patch` | MacGameFix `0027` | `ntdll.so` | Opt-out switch `WINE_DUALSTACK_IPV4_OPTIONS=0`. |
+| `0005-ntdll-tcp-noopt-on-request.patch` | MacGameFix `0037` | `ntdll.so` | Opt-in `WINE_TCP_NOOPT=1` (`-dxm-tcp-noopt` in `steam-tool/run`) for Red Dead Online. |
+| `0006-kernelbase-device-paths-from-GetMappedFileNameW.patch` | MacGameFix `0034` | `kernelbase.dll` | Returns Windows-style `\Device\HarddiskVolume1\...` paths from `GetMappedFileNameW`. |
+| `0007-dwrite-fontset-matching-fonts-by-family.patch` | MacGameFix `0039` | `dwrite.dll` | Implements `IDWriteFontSet::GetMatchingFonts` by family/weight/stretch/style (fixes GPUI launchers). |
+| `0008-directmanipulation-viewport-set-up.patch` | MacGameFix `0040` | `directmanipulation.dll` | Allows Direct Manipulation viewport setup to succeed for modern Windows UI frameworks. |
+| `0009-kernelbase-FindPackagesByPackageFamily.patch` | MacGameFix `0041` | `kernelbase.dll`, `kernel32.dll` | Implements `FindPackagesByPackageFamily` returning 0 packages / `ERROR_SUCCESS` (fixes EA SPORTS FC 27 & Store checks). |
+| `0010-winemac-release-modifiers-after-focus.patch` | MetalSharp `0029` | `winemac.so` | Syncs modifier state via `CGEventSourceFlagsState` on window focus, fixing stuck Alt/Command keys after `Cmd+Tab` or `Cmd+Space`. |
+| `0011-winemac-apple-silicon-display-modes.patch` | MetalSharp `0088` | `winemac.so` | Lists valid Apple Silicon display modes without requiring `kDisplayModeSafeFlag` (CrossOver Hack #18576). |
+| `0012-winemac-dialogs-over-fullscreen.patch` | MetalSharp `0202` | `winemac.so` | Keeps error/login dialogs opened over a DXGI fullscreen game visible above it. |
+| `0013-ntdll-posix-spawn-on-macos.patch` | MetalSharp `0214` | `ntdll.so` | Spawns child Windows processes with `posix_spawn` instead of double `fork()`, eliminating 4–14 s whole-game freezes in large games (e.g. Black Myth: Wukong). |
+| `0014-wine-inf-hwschmode-hags.patch` | MetalSharp `0215` | `wine.inf.in` | Sets `HKLM\System\CurrentControlSet\Control\GraphicsDrivers\HwSchMode = 2` (HAGS on; also auto-applied per prefix by `tools/steam-tool/run`). |
+| `0015-ntdll-skip-8dot3-dir-listing.patch` | MetalSharp `0236` | `ntdll.so` | Skips unnecessary full directory listing for 8.3 short names on case-insensitive APFS. |
+| `0016-ntdll-foreign-thread-signal.patch` | MetalSharp `0275` | `ntdll.so` | Ends the process with the original signal when a non-Wine thread (Metal, CoreAudio, GStreamer) faults/traps instead of crashing recursively on a NULL TEB. |
+| `0017-loader-notch-safe-area.patch` | MetalSharp `0280` | `wine_info.plist.in` | Adds `NSPrefersDisplaySafeAreaCompatibilityMode` so fullscreen games on notched MacBooks size cleanly below the camera housing. |
+| `0018-winebus-usb-vendor-hid-passthrough.patch` | MetalSharp `0205` | `winebus.so` | Passes non-Apple USB vendor-defined HID devices (`0xff00–0xffff`) without keyboard/mouse collections through `winebus`. |

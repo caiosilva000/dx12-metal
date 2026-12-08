@@ -1,0 +1,45 @@
+# Ported from MetalSharp-Wine 0088 / CrossOver Hack #18576 (LGPL-2.1-or-later)
+# List valid Apple Silicon display modes even when kDisplayModeSafeFlag is unset.
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index cf0dfc0..34b2308 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ 
+ #include "macdrv.h"
++#include <sys/sysctl.h>
+ #include "winuser.h"
+ #include "winreg.h"
+ #include "ddrawi.h"
+@@ -90,10 +91,29 @@ static int display_mode_bits_per_pixel(CGDisplayModeRef display_mode)
+ }
+ 
+ 
++/* CrossOver Hack #18576 / MetalSharp 0088: don't require kDisplayModeSafeFlag on Apple Silicon. */
++static int is_apple_silicon(void)
++{
++#ifdef __aarch64__
++    return 1;
++#else
++    static int translated = -1;
++    if (translated == -1)
++    {
++        int ret = 0;
++        size_t size = sizeof(ret);
++        if (sysctlbyname("sysctl.proc_translated", &ret, &size, NULL, 0) == -1) ret = 0;
++        translated = ret;
++    }
++    return translated;
++#endif
++}
++
+ static BOOL display_mode_is_supported(CGDisplayModeRef display_mode)
+ {
+     uint32_t io_flags = CGDisplayModeGetIOFlags(display_mode);
+-    return (io_flags & kDisplayModeValidFlag) && (io_flags & kDisplayModeSafeFlag);
++    return (io_flags & kDisplayModeValidFlag) &&
++            ((io_flags & kDisplayModeSafeFlag) || is_apple_silicon());
+ }
+ 
+ 

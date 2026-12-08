@@ -1,0 +1,188 @@
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+index c5959ac..cafafcc 100644
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -154,6 +154,8 @@ struct iohid_device
+     BYTE ds4_calibration[64], ds4_pairing[64];
+     CFIndex ds4_calibration_length, ds4_pairing_length;
+     BOOL told_ds4_output, told_ds4_blink;
++    BYTE ds_last[128];   /* Tessera: last DualSense input report passed on with a real change */
++    CFIndex ds_last_len;
+ };
+ 
+ /* MacGameFix: a DualSense or DualSense Edge on Bluetooth, shown to games as the
+@@ -928,6 +930,57 @@ static void pad_triggers_follow(struct iohid_device *impl, const BYTE *input, UI
+ static void pad_settings_follow(struct iohid_device *impl);
+ static BOOL trigger_chosen(const struct iohid_device *impl, unsigned int side);
+ 
++/* Tessera: snap worn-stick drift inside WINEBUS_PAD_DEADZONE (default 20 of 128) to centre and
++ * freeze idle DualSense input reports (WINEBUS_PAD_QUIET=0 disables) so games that switch prompts
++ * between pad and mouse/keyboard (e.g. Expedition 33) let the mouse take over when the pad rests. */
++static void tessera_dualsense_quiet(struct iohid_device *impl, uint8_t *report, CFIndex len)
++{
++    static int quiet = -1, deadzone = 20;
++    const BYTE *last = impl->ds_last;
++    BOOL snapped = FALSE;
++    int off, i;
++
++    if (quiet < 0)
++    {
++        const char *value = getenv("WINEBUS_PAD_QUIET");
++        quiet = !value || *value != '0';
++        if ((value = getenv("WINEBUS_PAD_DEADZONE"))) deadzone = atoi(value);
++    }
++    if (!quiet) return;
++    if (report[0] == 0x01 && len >= 64) off = 1;
++    else if (report[0] == 0x31 && len >= 78) off = 2;
++    else return;
++    for (i = 0; i < 4; i++)
++        if (report[off + i] != 0x80 && abs(report[off + i] - 0x80) <= deadzone)
++        {
++            report[off + i] = 0x80;
++            snapped = TRUE;
++        }
++    if (snapped && report[0] == 0x31)
++    {
++        UINT32 crc = bt_crc32(0xa1, report, len - 4);
++        report[len - 4] = crc;
++        report[len - 3] = crc >> 8;
++        report[len - 2] = crc >> 16;
++        report[len - 1] = crc >> 24;
++    }
++    if (impl->ds_last_len == len && last[0] == report[0])
++    {
++        BOOL change = memcmp(report + off + 7, last + off + 7, 3) || memcmp(report + off + 32, last + off + 32, 9);
++        for (i = 0; i < 6 && !change; i++) change = abs(report[off + i] - last[off + i]) > 3;
++        if (!change)
++        {
++            memcpy(report, last, len);
++            return;
++        }
++    }
++    if (len <= sizeof(impl->ds_last))
++    {
++        memcpy(impl->ds_last, report, len);
++        impl->ds_last_len = len;
++    }
++}
++
+ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+         IOReturn result, void *sender, IOHIDReportType type,
+         uint32_t reportID, uint8_t *report, CFIndex report_length)
+@@ -948,6 +1001,7 @@ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+             usb[0] = 0x01;
+             memcpy(usb + 1, report + 2, 63);
+             pad_triggers_follow(impl, usb, sizeof(usb));
++            tessera_dualsense_quiet(impl, usb, sizeof(usb));
+             if (impl->ds4)
+             {
+                 BYTE ds4[DS4_INPUT_SIZE];
+@@ -963,6 +1017,7 @@ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+     if (impl->sony && result == kIOReturnSuccess)
+     {
+         pad_triggers_follow(impl, report, report_length);
++        tessera_dualsense_quiet(impl, report, report_length);
+     }
+     /* Shown as a DualShock 4, the pad's full report becomes that pad's, after
+      * the triggers have read it in the pad's own layout; the DualShock 4's
+@@ -1744,6 +1799,14 @@ static void iohid_device_set_output_report(struct unix_device *iface, HID_XFER_P
+             length = sizeof(copy);
+         }
+         report = pad_rumble_improved(impl, report, length, copy, from_game);
++        /* Tessera: apply WINEBUS_RUMBLE_GAMMA curve (default 0.6; 1 = unchanged) to motor values. */
++        if (rumble_gamma() != 1.0 && ((report[1] & 0x01) || (report[39] & 0x04)) && (report[3] || report[4]))
++        {
++            if (report != copy) memcpy(copy, report, length);
++            copy[3] = rumble_boost(copy[3], 0xff);
++            copy[4] = rumble_boost(copy[4], 0xff);
++            report = copy;
++        }
+         /* The motor power (bit 0x40 of the second flag byte, byte 37) lowers the
+          * haptics and the rumble, and the pad keeps it until something else is
+          * written. Sony's library claims it at 0x00 in every report for a
+diff --git a/dlls/winebus.sys/bus_sdl.c b/dlls/winebus.sys/bus_sdl.c
+index f05a2fe..3a1dcc9 100644
+--- a/dlls/winebus.sys/bus_sdl.c
++++ b/dlls/winebus.sys/bus_sdl.c
+@@ -476,6 +476,11 @@ static NTSTATUS sdl_device_haptics_start(struct unix_device *iface, UINT duratio
+ 
+     if (!(impl->effect_support & EFFECT_SUPPORT_HAPTICS)) return STATUS_NOT_SUPPORTED;
+ 
++    rumble_intensity = rumble_boost(rumble_intensity, 0xffff);
++    buzz_intensity = rumble_boost(buzz_intensity, 0xffff);
++    left_intensity = rumble_boost(left_intensity, 0xffff);
++    right_intensity = rumble_boost(right_intensity, 0xffff);
++
+     if (impl->effect_support & WINE_SDL_JOYSTICK_RUMBLE)
+     {
+         pSDL_JoystickRumble(impl->sdl_joystick, rumble_intensity, buzz_intensity, duration_ms);
+diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
+index c4f146a..759a0e8 100644
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -31,6 +31,30 @@
+ #include "wine/list.h"
+ #include "wine/hid.h"
+ 
++#include <stdlib.h>
++#include <math.h>
++
++/* Rumble strength curve: out = in^gamma (WINEBUS_RUMBLE_GAMMA, default 0.6; 1 = unchanged). Pads such as the
++ * DualSense map XInput-style motor values almost linearly, so low and mid values a game asks for felt weak. */
++static inline double rumble_gamma(void)
++{
++    static double gamma = -1.0;
++    if (gamma < 0.0)
++    {
++        const char *env = getenv("WINEBUS_RUMBLE_GAMMA");
++        double g = env ? atof(env) : 0.6;
++        gamma = (g > 0.0 && g <= 1.0) ? g : 1.0;
++    }
++    return gamma;
++}
++
++static inline unsigned int rumble_boost(unsigned int value, unsigned int max)
++{
++    double g = rumble_gamma();
++    if (!value || g == 1.0) return value;
++    return (unsigned int)(pow((double)value / max, g) * max + 0.5);
++}
++
+ struct effect_periodic
+ {
+     UINT16 magnitude;
+diff --git a/include/wine/mgf_pad.h b/include/wine/mgf_pad.h
+index dc380c4..df6ae89 100644
+--- a/include/wine/mgf_pad.h
++++ b/include/wine/mgf_pad.h
+@@ -102,11 +102,28 @@ static MGF_UNUSED void mgf_pad_vlog(const char *game, const char *format, va_lis
+ static MGF_UNUSED BOOL mgf_pad_conf(const char *game, int pass, char *path, size_t size)
+ {
+     const char *home = getenv("HOME");
++    const char *env_conf = getenv("TESSERA_PAD_CONF");
++    struct stat st;
+ 
+     path[0] = 0;
++    if (pass == 0 && env_conf && *env_conf)
++    {
++        snprintf(path, size, "%s", env_conf);
++        return TRUE;
++    }
+     if (!home || (pass == 0 && !game[0])) return FALSE;
+-    if (pass == 0) snprintf(path, size, "%s/Library/Application Support/MacGameFix/pad.d/%s.conf", home, game);
+-    else snprintf(path, size, "%s/Library/Application Support/MacGameFix/pad.conf", home);
++    if (pass == 0)
++    {
++        snprintf(path, size, "%s/Library/Application Support/Tessera/pad.d/%s.conf", home, game);
++        if (!stat(path, &st)) return TRUE;
++        snprintf(path, size, "%s/Library/Application Support/MacGameFix/pad.d/%s.conf", home, game);
++    }
++    else
++    {
++        snprintf(path, size, "%s/Library/Application Support/Tessera/pad.conf", home);
++        if (!stat(path, &st)) return TRUE;
++        snprintf(path, size, "%s/Library/Application Support/MacGameFix/pad.conf", home);
++    }
+     return TRUE;
+ }
+ 

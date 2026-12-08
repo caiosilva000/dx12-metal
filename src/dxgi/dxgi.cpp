@@ -253,15 +253,30 @@ public:
   HRESULT STDMETHODCALLTYPE GetDesc3(DXGI_ADAPTER_DESC3 *d) override {
     if (!d) return E_INVALIDARG;
     memset(d, 0, sizeof(*d));
-    MultiByteToWideChar(CP_UTF8, 0, info_.name, -1, d->Description, (int)(sizeof(d->Description) / sizeof(WCHAR)));
-    // Apple. D3D12MTL_VENDOR_ID (e.g. 0x1002, AMD) for games that offer features by vendor:
+    // Optional custom display name (D3D12MTL_GPU_NAME, e.g. "Apple M1 Pro (16-Core GPU)") while
+    // keeping VendorId untouched so DLSS (0x10DE) / FSR FG (0x1002) vendor hooks keep working.
+    static const std::string custom_name = [] {
+      char buf[256] = {};
+      DWORD n = GetEnvironmentVariableA("D3D12MTL_GPU_NAME", buf, sizeof(buf));
+      return (n && n < sizeof(buf)) ? std::string(buf, n) : std::string();
+    }();
+    const char *desc_utf8 = custom_name.empty() ? info_.name : custom_name.c_str();
+    MultiByteToWideChar(CP_UTF8, 0, desc_utf8, -1, d->Description, (int)(sizeof(d->Description) / sizeof(WCHAR)));
+    d->Description[(sizeof(d->Description) / sizeof(WCHAR)) - 1] = 0;
+    // Apple. D3D12MTL_VENDOR_ID (e.g. 0x1002, AMD; 0x10DE, NVIDIA) for games that offer features by vendor:
     // Expedition 33 offers FSR frame generation only to AMD/NVIDIA/Intel adapters.
     static const UINT vendor = [] {
       char v[32];
       DWORD n = GetEnvironmentVariableA("D3D12MTL_VENDOR_ID", v, sizeof(v));
       return n && n < sizeof(v) ? (UINT)strtoul(v, nullptr, 0) : 0x106bu;
     }();
+    static const UINT dev_id = [] {
+      char v[32];
+      DWORD n = GetEnvironmentVariableA("D3D12MTL_DEVICE_ID", v, sizeof(v));
+      return n && n < sizeof(v) ? (UINT)strtoul(v, nullptr, 0) : 0u;
+    }();
     d->VendorId = vendor;
+    d->DeviceId = dev_id;
     // Unified memory: report the GPU working set as dedicated memory (games size budgets by it).
     d->DedicatedVideoMemory = budget();
     d->SharedSystemMemory = info_.recommended_working_set - budget();
@@ -278,6 +293,7 @@ public:
     memset(d, 0, sizeof(*d));
     memcpy(d->Description, d3.Description, sizeof(d->Description));
     d->VendorId = d3.VendorId;
+    d->DeviceId = d3.DeviceId;
     d->DedicatedVideoMemory = d3.DedicatedVideoMemory;
     d->SharedSystemMemory = d3.SharedSystemMemory;
     d->AdapterLuid = d3.AdapterLuid;
@@ -366,8 +382,13 @@ private:
 };
 
 class Factory final
+#ifdef __IDXGIFactory7_INTERFACE_DEFINED__
+    : public ComObject<DxgiObjectBase<Stub_IDXGIFactory7<IDXGIFactory7>>, IDXGIFactory7, IDXGIFactory6, IDXGIFactory5,
+                       IDXGIFactory4, IDXGIFactory3, IDXGIFactory2, IDXGIFactory1, IDXGIFactory, IDXGIObject> {
+#else
     : public ComObject<DxgiObjectBase<Stub_IDXGIFactory6<IDXGIFactory6>>, IDXGIFactory6, IDXGIFactory5, IDXGIFactory4,
                        IDXGIFactory3, IDXGIFactory2, IDXGIFactory1, IDXGIFactory, IDXGIObject> {
+#endif
 public:
   explicit Factory(UINT flags) : flags_(flags) {}
   HRESULT init() { return S_OK; }
@@ -449,10 +470,19 @@ public:
     }
     return DXGI_ERROR_UNSUPPORTED;
   }
+#ifdef __IDXGIFactory7_INTERFACE_DEFINED__
+  HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE event, DWORD *cookie) override {
+    if (!event || !cookie) return E_INVALIDARG;
+    *cookie = ++adapter_event_cookie_;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD) override { return S_OK; }
+#endif
 
 private:
   UINT flags_;
   HWND window_ = nullptr;
+  DWORD adapter_event_cookie_ = 0;
 };
 
 HRESULT create_factory(UINT flags, REFIID riid, void **out) {

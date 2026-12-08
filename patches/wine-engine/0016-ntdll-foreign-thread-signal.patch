@@ -1,0 +1,118 @@
+# Ported from MetalSharp-Wine 0275 (LGPL-2.1-or-later)
+# End process cleanly with original signal on non-Wine threads (Metal/CoreAudio/GStreamer).
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 9a56e18..a01a35e 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1396,6 +1396,39 @@ static BOOL handle_wx_store_fault( ucontext_t *context, EXCEPTION_RECORD *rec )
+ #endif
+ 
+ 
++#ifdef __APPLE__
++/* MetalSharp 0275: a fault or trap on a thread Wine didn't create (Metal, CoreAudio, GStreamer)
++ * has no TEB. Trying to raise a Windows exception faults on NULL TEB and hides the real crash.
++ * Restore the default signal action and let macOS terminate with the true signal/backtrace. */
++static void foreign_thread_signal( int signal, siginfo_t *siginfo, void *sigcontext )
++{
++    static const char head[] = "wine: signal ", at[] = " at 0x",
++                      tail[] = " in a thread Wine didn't create: ending the process with it\n";
++    char buf[sizeof(head) + sizeof(at) + sizeof(tail) + 24], *p = buf;
++    ULONG_PTR value = (ULONG_PTR)PC_sig((ucontext_t *)sigcontext);
++    struct sigaction sa;
++    const char *t;
++    int shift;
++
++    for (t = head; *t; t++) *p++ = *t;
++    if (signal >= 10) *p++ = '0' + signal / 10 % 10;
++    *p++ = '0' + signal % 10;
++    for (t = at; *t; t++) *p++ = *t;
++    for (shift = 60; shift && !(value >> shift); shift -= 4) ;
++    for (; shift >= 0; shift -= 4) *p++ = "0123456789abcdef"[(value >> shift) & 15];
++    for (t = tail; *t; t++) *p++ = *t;
++    write( 2, buf, p - buf );
++
++    sa.sa_handler = SIG_DFL;
++    sa.sa_flags = 0;
++    sigemptyset( &sa.sa_mask );
++    sigaction( signal, &sa, NULL );
++    if (signal == SIGTRAP || signal == SIGABRT || siginfo->si_code == SI_USER)
++        pthread_kill( pthread_self(), signal );
++}
++#endif
++
++
+ /**********************************************************************
+  *		segv_handler
+  *
+@@ -1416,6 +1449,13 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+     if (handle_wx_store_fault( context, &rec )) return;
+ #endif
+     if (!virtual_handle_fault( &rec, (void *)SP_sig(context) )) return;
++#ifdef __APPLE__
++    if (!pthread_getspecific( teb_key ))
++    {
++        foreign_thread_signal( signal, siginfo, sigcontext );
++        return;
++    }
++#endif
+     if (handle_syscall_fault( context, &rec )) return;
+     setup_exception( context, &rec );
+ }
+@@ -1445,6 +1485,13 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+         }
+     }
+ 
++#ifdef __APPLE__
++    if (!pthread_getspecific( teb_key ))
++    {
++        foreign_thread_signal( signal, siginfo, sigcontext );
++        return;
++    }
++#endif
+     setup_exception( sigcontext, &rec );
+ }
+ 
+@@ -1471,6 +1518,13 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+     }
+ #endif
+ 
++#ifdef __APPLE__
++    if (!pthread_getspecific( teb_key ))
++    {
++        foreign_thread_signal( signal, siginfo, sigcontext );
++        return;
++    }
++#endif
+     if (handle_syscall_fault( sigcontext, &rec )) return;
+     setup_exception( sigcontext, &rec );
+ }
+@@ -1485,6 +1539,14 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+     EXCEPTION_RECORD rec = { 0 };
+     ucontext_t *context = sigcontext;
++
++#ifdef __APPLE__
++    if (!pthread_getspecific( teb_key ))
++    {
++        foreign_thread_signal( signal, siginfo, sigcontext );
++        return;
++    }
++#endif
+     CONTEXT ctx;
+ 
+ #ifdef __APPLE__
+@@ -1553,6 +1615,14 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+     EXCEPTION_RECORD rec = { 0 };
+ 
++#ifdef __APPLE__
++    if (!pthread_getspecific( teb_key ))
++    {
++        foreign_thread_signal( signal, siginfo, sigcontext );
++        return;
++    }
++#endif
++
+     switch (siginfo->si_code & 0xffff )
+     {
+ #ifdef FPE_FLTSUB

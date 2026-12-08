@@ -1,0 +1,14 @@
+# Ported from MetalSharp-Wine 0280 (LGPL-2.1-or-later)
+# Ask macOS for a display mode below the camera housing notch for fullscreen games.
+diff --git a/loader/wine_info.plist.in b/loader/wine_info.plist.in
+index 6495b8f..8dfa0d9 100644
+--- a/loader/wine_info.plist.in
++++ b/loader/wine_info.plist.in
+@@ -26,5 +26,7 @@
+     <string>WineApplication</string>
+     <key>LSUIElement</key>
+     <string>1</string>
++    <key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
++    <true/>
+ </dict>
+ </plist>

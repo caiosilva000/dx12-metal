@@ -53,6 +53,13 @@ template <class T> struct Stub_IDXGIFactory6 : Stub_IDXGIFactory5<T> {
   HRESULT STDMETHODCALLTYPE EnumAdapterByGpuPreference(UINT adapter_idx, DXGI_GPU_PREFERENCE gpu_preference, REFIID iid, void **adapter) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
 
+#ifdef __IDXGIFactory7_INTERFACE_DEFINED__
+template <class T> struct Stub_IDXGIFactory7 : Stub_IDXGIFactory6<T> {
+  HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE event, DWORD *cookie) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE UnregisterAdaptersChangedEvent(DWORD cookie) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+#endif
+
 template <class T> struct Stub_IDXGIAdapter : Stub_IDXGIObject<T> {
   HRESULT STDMETHODCALLTYPE EnumOutputs(UINT output_idx, IDXGIOutput **output) override { D3D12MTL_STUB(); return E_NOTIMPL; }
   HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC *desc) override { D3D12MTL_STUB(); return E_NOTIMPL; }

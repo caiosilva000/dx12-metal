@@ -169,13 +169,23 @@ NvAPI_Status __cdecl GPU_GetArchInfo(void *physical, ArchInfo *a) {
 NvAPI_Status __cdecl GPU_GetFullName(void *physical, NvAPI_ShortString name) {
   if (physical != kPhysical) return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
   if (!name) return NVAPI_INVALID_ARGUMENT;
-  snprintf(name, sizeof(NvAPI_ShortString), "Apple GPU (dx12-metal)");
+  static const char *custom = [] {
+    static char buf[sizeof(NvAPI_ShortString)] = {};
+    DWORD n = GetEnvironmentVariableA("D3D12MTL_GPU_NAME", buf, sizeof(buf));
+    return (n && n < sizeof(buf)) ? buf : "Apple GPU (dx12-metal)";
+  }();
+  snprintf(name, sizeof(NvAPI_ShortString), "%s", custom);
   return NVAPI_OK;
 }
 NvAPI_Status __cdecl GPU_GetPCIIdentifiers(void *physical, NvU32 *device, NvU32 *subsystem, NvU32 *revision, NvU32 *ext_device) {
   if (physical != kPhysical) return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
   if (!device || !subsystem || !revision || !ext_device) return NVAPI_INVALID_ARGUMENT;
-  *device = 0x10de; // device id 0 (the DXGI adapter reports none), vendor NVIDIA
+  static const NvU32 dev_id = [] {
+    char v[32] = {};
+    DWORD n = GetEnvironmentVariableA("D3D12MTL_DEVICE_ID", v, sizeof(v));
+    return (n && n < sizeof(v)) ? (NvU32)strtoul(v, nullptr, 0) : 0u;
+  }();
+  *device = ((dev_id & 0xffffu) << 16) | 0x10deu; // keeps NVIDIA vendor 0x10de (and 0x10de when dev_id == 0)
   *subsystem = 0;
   *revision = 0xa1;
   *ext_device = 0;

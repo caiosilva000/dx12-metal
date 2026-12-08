@@ -1,0 +1,74 @@
+# Ported from MetalSharp-Wine 0202 (LGPL-2.1-or-later)
+# Show error/login dialogs opened over a DXGI fullscreen window above it.
+diff --git a/dlls/winemac.drv/cocoa_window.h b/dlls/winemac.drv/cocoa_window.h
+index f833490..4629a78 100644
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -31,6 +31,7 @@
+     BOOL noForeground;
+     BOOL preventsAppActivation;
+     BOOL floating;
++    BOOL aboveFullscreen;
+     BOOL resizable;
+     BOOL maximized;
+     BOOL fullscreen;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index e07d74f..2b4446c 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1238,6 +1238,25 @@ - (BOOL) isOrderedIn
+         return [self wouldBeVisible] || [self isMiniaturized];
+     }
+ 
++    /* MetalSharp 0202: keep dialogs opened while a fullscreen window of the program is active
++     * above that fullscreen window instead of hidden behind it. */
++    - (BOOL) floating
++    {
++        return floating || aboveFullscreen;
++    }
++
++    - (BOOL) shownOverFullscreenWindow
++    {
++        for (NSWindow* window in [NSApp windows])
++        {
++            WineWindow* other = (WineWindow*)window;
++            if (other == self || ![other isKindOfClass:[WineWindow class]]) continue;
++            if (other.fullscreen && [other isVisible] && [other isOnActiveSpace] && ![other isMiniaturized])
++                return YES;
++        }
++        return NO;
++    }
++
+     - (NSInteger) minimumLevelForActive:(BOOL)active
+     {
+         NSInteger level;
+@@ -1299,7 +1318,7 @@ - (void) setMacDrvState:(const struct macdrv_window_state*)state
+         self.disabled = state->disabled;
+         self.noForeground = state->no_foreground;
+ 
+-        if (self.floating != state->floating)
++        if (floating != state->floating)
+         {
+             self.floating = state->floating;
+             if (state->floating)
+@@ -1742,6 +1761,11 @@ - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)a
+                 [NSApp unhide:nil];
+             wasVisible = [self isVisible];
+ 
++            if (!wasVisible)
++                aboveFullscreen = !fullscreen && !self.noForeground && [self shownOverFullscreenWindow];
++            if (aboveFullscreen)
++                prev = next = nil;
++
+             if (activate)
+                 [controller tryToActivateIgnoringOtherApps:YES];
+ 
+@@ -1854,6 +1878,8 @@ - (void) doOrderOut
+         BOOL wasVisible = [self isVisible];
+         BOOL wasOnActiveSpace = [self isOnActiveSpace];
+ 
++        aboveFullscreen = FALSE;
++
+         [self endWindowDragging];
+         [controller windowWillOrderOut:self];
+ 

@@ -1,0 +1,54 @@
+# Ported from MacGameFix 0022 & MetalSharp-Wine 0281 (LGPL-2.1-or-later)
+# Avoid ARM64 stlr alignment fault on misaligned OVERLAPPED/IO_STATUS_BLOCK under FEX.
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 14dd30a..9a56e18 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1471,6 +1471,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+     }
+ #endif
+ 
++    if (handle_syscall_fault( sigcontext, &rec )) return;
+     setup_exception( sigcontext, &rec );
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 08e41c8..94fd1f6 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -542,16 +542,35 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
+      *                                   read Information
+      */
+ 
++    /* On aarch64, WriteRelease emits stlr which faults when its 4 bytes cross a 16-byte boundary.
++     * x86 games under FEX (e.g. Phantom Blade Zero) can place OVERLAPPED at unaligned addresses.
++     * Use a release fence + unaligned memcpy when misaligned, keeping identical acquire/release order. */
+     if (in_wow64_call())
+     {
+         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
+         io->Information = info;
++#ifdef __aarch64__
++        if ((ULONG_PTR)&io->Status & (sizeof(io->Status) - 1))
++        {
++            __atomic_thread_fence( __ATOMIC_RELEASE );
++            memcpy( &io->Status, &status, sizeof(status) );
++        }
++        else
++#endif
+         WriteRelease( &io->Status, status );
+     }
+     else
+     {
+         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
+         io->Information = info;
++#ifdef __aarch64__
++        if ((ULONG_PTR)&io->Status & (sizeof(io->Status) - 1))
++        {
++            __atomic_thread_fence( __ATOMIC_RELEASE );
++            memcpy( &io->Status, &status, sizeof(status) );
++        }
++        else
++#endif
+         WriteRelease( &io->Status, status );
+     }
+ }

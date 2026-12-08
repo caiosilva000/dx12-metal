@@ -4,4 +4,6 @@
 /refs/
 /third_party/DirectX-Headers/
 /third_party/dxc-src/
+# local R&D sandbox (kept locally, not pushed)
+/experiment/
 .DS_Store
