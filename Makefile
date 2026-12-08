@@ -21,7 +21,7 @@ FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pip
 BACKEND  := $(B)/obj/backend.o $(B)/obj/metalfx.o $(B)/obj/raytracing.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser d3d11
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -124,6 +124,9 @@ $(B)/m1a_clear_readback: tests/m1a_clear_readback.cpp $(B)/libd3d12mtl.dylib $(B
 $(B)/obj:
 	mkdir -p $@
 
+d3d11:
+	$(MAKE) -f d3d11.mk
+
 test: all
 	MTL_DEBUG_LAYER=1 $(B)/m1a_clear_readback
 	MTL_DEBUG_LAYER=1 $(B)/m1_triangle
@@ -176,11 +179,12 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m4_tiled_resources
 	MTL_DEBUG_LAYER=1 D3D12MTL_RAYTRACING=1 $(B)/m4_raytracing
 	MTL_DEBUG_LAYER=1 $(B)/m4_denoiser
+	$(MAKE) -f d3d11.mk test
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp
 
 clean:
-	rm -rf $(B)/obj $(B)/shaders $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
+	rm -rf $(B)/obj $(B)/shaders $(B)/d3d11-d3d10 $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
 
-.PHONY: all test stubs clean
+.PHONY: all d3d11 test stubs clean

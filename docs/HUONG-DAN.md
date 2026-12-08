@@ -5,7 +5,7 @@ Tessera-macos (tên cũ dx12-metal) là **một** Steam tool duy nhất, tự nh
 | Game dùng | Chạy bằng |
 |---|---|
 | Direct3D 12 | lớp D3D12 → Metal 4 của dự án (MetalFX + DXM-SR, frame gen ANR) |
-| Direct3D 10 / 11 | DXMT (có sẵn trong Protium) |
+| Direct3D 10 / 11 | lớp `d3d11-d3d10` → Metal 4 của dự án (chuyển từ DXMT; `-dxm-d3d11-metal3` để về Metal 3) |
 | Vulkan | KosmicKrisp (Vulkan → Metal, có sẵn trong Protium) |
 | Direct3D 8 / 9, OpenGL | wined3d của Wine |
 
@@ -126,7 +126,8 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |
 | `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của Tessera-macos: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
 | `-dxm-retina` | Độ phân giải Retina thật |
-| `-dxm-dx11` | Dùng runtime DXMT (Direct3D 11) của Protium thay cho Tessera-macos |
+| `-dxm-dx11` | Chạy game qua đường `d3d11-d3d10` (Direct3D 11 / 10 → Metal 4) thay cho D3D12 |
+| `-dxm-d3d11-metal3` | Với game D3D11/D3D10: chuyển về backend Metal 3 dự phòng (`DXMT_METAL4=0`) |
 | `-dxm-profile` | Ghi thống kê GPU vào log mỗi 2 giây |
 | `-dxm-profile-ms=<ms>` | Ghi thêm mọi lần submit chậm hơn `<ms>` mili giây, kèm tên shader |
 | `-dxm-no-shader-cache` | Dịch lại toàn bộ shader (rất chậm, chỉ để thử nghiệm) |
@@ -134,7 +135,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-skip=<tên>` | Bỏ qua các pass có tên shader chứa `<tên>` (nhiều tên cách nhau bằng `\|`; `=TÊN` là khớp đúng tên) |
 | `-dxm-no-fsync` | Tắt fsync của Wine (chỉ để so sánh; mặc định fsync đang bật) |
 | `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây) |
-| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_PASS_PROFILE=1`. Biến tên khác sẽ bị từ chối. |
+| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*` hoặc `WINE_FSYNC_*` bất kỳ, ví dụ `-dxm-env:D3D12MTL_PASS_PROFILE=1`. Biến tên khác sẽ bị từ chối. |
 | `-dxm-linux` / `-dxm-no-linux` | Chạy game bằng engine Linux (game có Easy Anti-Cheat như Elden Ring) / giữ cách chạy thường. Mặc định: mọi game chạy cách thường; muốn dùng engine Linux thì thêm `-dxm-linux` |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 

@@ -1,11 +1,11 @@
 # Tessera-macos
 
-**Windows games on Apple Silicon through Metal: our native Direct3D 12 → Metal 4 layer, plus DXMT (Direct3D 10/11), KosmicKrisp (Vulkan) and wined3d (Direct3D 8/9, OpenGL), behind one Steam Play tool that picks the path from the game.** (Formerly *Tessera-macos*.)
+**Windows games on Apple Silicon through Metal: our native Direct3D 12 → Metal 4 layer and `d3d11-d3d10` (Direct3D 10/11 → Metal 4, derived from DXMT), plus KosmicKrisp (Vulkan) and wined3d (Direct3D 8/9, OpenGL), behind one Steam Play tool that picks the path from the game.**
 
 | The game uses | Tessera-macos runs it with |
 |---|---|
 | Direct3D 12 | our D3D12 → Metal 4 layer (MetalFX + DXM-SR upscaling, ANR frame generation) |
-| Direct3D 10 / 11 | DXMT (D3D11 → Metal), in the bundled runtime |
+| Direct3D 10 / 11 | our `d3d11-d3d10` → Metal 4 layer (derived from DXMT; `-dxm-d3d11-metal3` / `DXMT_METAL4=0` falls back to Metal 3) |
 | Vulkan | KosmicKrisp (Vulkan → Metal), in the bundled runtime |
 | Direct3D 8 / 9, OpenGL | Wine's wined3d, in the bundled runtime |
 
@@ -316,10 +316,10 @@ cmake -S third_party/dxc-src -B build/dxc -G Ninja \
   -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DHLSL_BUILD_DXILCONV=ON
 ninja -C build/dxc dxc dxcompiler dxilconv
 
-# 3. Build & verify native macOS Metal 4 library (41 validation runs)
+# 3. Build & verify native macOS Metal 4 libraries (D3D12 + d3d11-d3d10 validation runs)
 make -j8 && make test
 
-# 4. Build ARM64X d3d12.dll/dxgi.dll + NGX/NVAPI/AGS shims + d3d12.so into the runtime & test under Wine/FEX
+# 4. Build ARM64X d3d12.dll/dxgi.dll + NGX/NVAPI/AGS shims + d3d12.so + d3d11-d3d10 winemetal.so into the runtime & test under Wine/FEX
 make -f x64.mk install && make -f x64.mk test
 
 # 5. Install into Steam; pack the runtime for other Macs
@@ -371,9 +371,10 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `-dxm-no-capture` | Keeps fullscreen windows composited by macOS WindowServer instead of Direct-to-Display capture. |
 | `-dxm-linux` / `-dxm-no-linux` | Forces the experimental Linux engine (Easy Anti-Cheat games, e.g. ELDEN RING) / keeps the usual Wine path. By default every game uses the usual Wine path; the Linux engine runs only with `-dxm-linux`. |
 | `-dxm-retina` | Exposes native 2× Retina pixel resolutions (e.g. `3456×2234`) to the game. |
-| `-dxm-dx11` | Runs the game on the stock runtime's DXMT (`Direct3D 11 → Metal`) path instead. |
+| `-dxm-dx11` | Runs the game on our `d3d11-d3d10` (`Direct3D 11 / 10 → Metal 4`) path instead. |
+| `-dxm-d3d11-metal3` | For D3D11/D3D10 games: falls back to the Metal 3 path inside `d3d11-d3d10` (`DXMT_METAL4=0`). |
 | `-dxm-profile[-ms=N]` | Logs GPU pass utilization every `2 s` (and submits slower than `N ms`). |
-| `-dxm-env:KEY=VALUE` | Passes any `D3D12MTL_*`, `D3D12METAL_*`, `FSR4_*`, `MTL_*`, `WINE_FSYNC_*`, or `FEX_*` variable. |
+| `-dxm-env:KEY=VALUE` | Passes any `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `FSR4_*`, `MTL_*`, `WINE_FSYNC_*`, or `FEX_*` variable. |
 
 <details>
 <summary><b>🔧 Developer & Profiling Environment Variables (click to expand)</b></summary>
@@ -406,6 +407,7 @@ tessera-macos/
 │   ├── nvapi/          # Drop-in nvapi64.dll for NVIDIA Streamline / Reflex / DLSS Frame Generation
 │   ├── ags_metal/      # Drop-in amd_ags_x64.dll (AGS 5.0.x HDR detection for Elden Ring)
 │   ├── wine/           # Wine PE entry points & __wine_unix_call dispatch tables
+│   ├── d3d11-d3d10/    # Direct3D 11 / 10 -> Metal 4 unix library (winemetal.so, derived from 3Shain/dxmt)
 │   ├── linux_engine/   # Linux engine bridge (x86-64 Linux Wine on voile-lkd/FEX): guest d3d12.so + host thunk plugin
 │   └── backend/        # Native macOS arm64 d3d12.so (Metal 4):
 │       ├── backend.mm          # Stream replay, barriers, batched ExecuteIndirect, resources, P-core QoS
@@ -418,15 +420,16 @@ tessera-macos/
 │       ├── hud.mm              # MTLHUDService overlay + unprivileged pmgr/IOReport/AppleSMC MHz & W telemetry
 │       ├── nanite.mm           # UE5 Nanite out-of-range streaming page filter
 │       └── peek.mm             # Per-pass intermediate render-target debugger
+├── d3d11.mk            # Build & test rules for src/d3d11-d3d10 (native lib + drop-in Wine winemetal.so)
 ├── patches/            # macOS port patch for Microsoft DXC's dxilconv (SM5 DXBC -> DXIL)
-├── tests/              # 28 D3D12/Metal validation tests (m1..m4_*) + draw-overhead microbenchmark
+├── tests/              # D3D12/Metal validation tests (m1..m4_*), d3d11-d3d10 test (m4_d3d11.c) + microbenchmark
 ├── tools/              # Steam Play launcher (steam-tool/run), installer, runner, keysend, scripts
 └── docs/               # HUONG-DAN.md (Vietnamese guide), NOTES.md (lab notebook), comparison captures
 ```
 
 | Test Suite | Command | Coverage |
 |---|---|---|
-| **Native Metal 4** | `make test` | 32 runs across 28 programs with `MTL_DEBUG_LAYER=1` (clears, bindless, `ExecuteIndirect`, GS→Mesh, M1 64-bit atomics, unaligned typed views, wave ops, heap aliasing, async PSOs, FP16, late-vertex fences). |
+| **Native Metal 4** | `make test` | Native D3D12 validation runs with `MTL_DEBUG_LAYER=1` (clears, bindless, `ExecuteIndirect`, GS→Mesh, M1 64-bit atomics, unaligned typed views, wave ops, heap aliasing, async PSOs, FP16, late-vertex fences) plus `d3d11-d3d10` (`m4_d3d11`) in both Metal 4 (`DXMT_METAL4=1`) and Metal 3 (`DXMT_METAL4=0`) modes. |
 | **Wine ARM64** | `make -f wine.mk test` | Full D3D12 + windowed swapchain presentation suite as `aarch64` Windows PE binaries under Wine. |
 | **Wine x86-64 + FEX** | `make -f x64.mk test` | Production game path (`x86-64` PE under FEX → `ARM64X` `d3d12.dll`/`dxgi.dll` → `d3d12.so`), including `m4_ngx` and `m4_nvapi` DLSS / Streamline tests. |
 | **Linux engine** (experimental) | `tools/linux-engine/run.sh -t 120 -- /home/user/tests/X.exe` | The same x64 tests in x86-64 Linux Wine on voile-lkd/FEX (for games with Linux Easy Anti-Cheat), backend as a FEX thunk plugin, presents through `wsd`, Steam through Proton's lsteamclient and Valve's Linux client talking to the Mac's Steam. ELDEN RING reaches its title screen with EAC on. Build: `tools/linux-engine/build-wine.sh`, `build-bridge.sh`, `build-steam.sh`. |
@@ -445,7 +448,7 @@ Tessera-macos stands on the shoulders of extraordinary open-source and platform 
 - **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)** — *Martin Storsjö (`mstorsjo`)*: Clang/LLD `ARM64EC` & `ARM64X` cross-compilation toolchain on macOS.
 
 ### Graphics Translation Layers & Architectural Inspiration
-- **[DXMT](https://github.com/3Shain/dxmt)** — *Zhenbo Li (`3Shain`)*: Direct3D 11 → Metal translation layer; inspired our PE/Unix bridge, `winemac.drv` drawable hookup, and hazard-tracking insights ([#51](https://github.com/3Shain/dxmt/pull/51), [#73](https://github.com/3Shain/dxmt/pull/73)), and powers the stable `-dxm-dx11` fallback tool.
+- **[DXMT](https://github.com/3Shain/dxmt)** — *Zhenbo Li (`3Shain`)*: Direct3D 11 / 10 → Metal translation layer (LGPL-2.1+); inspired our PE/Unix bridge, `winemac.drv` drawable hookup, and hazard-tracking insights ([#51](https://github.com/3Shain/dxmt/pull/51), [#73](https://github.com/3Shain/dxmt/pull/73)), and forms the foundation of our Metal 4 `src/d3d11-d3d10/` unix library.
 - **[Mullion](https://github.com/dttdrv/mullion)** — *`dttdrv`*: Direct3D → Metal research fork whose cross-pass vertex overlap design directly inspired our `D3D12MTL_LATE_VERTEX` fence optimization and fast-math investigation.
 - **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** — *Hans-Kristian Arntzen (`HansKristian-Work`) & contributors*: The gold-standard D3D12 specification reference for root signatures, bindless descriptor heaps, and `ExecuteIndirect` semantics.
 - **[DXVK](https://github.com/doitsujin/dxvk)** — *Philip Rebohle (`doitsujin`), Joshua Ashton & contributors*: Compact command-stream recording and state-cache patterns.

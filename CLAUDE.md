@@ -5,9 +5,9 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## What this is
 - **Tessera-macos** (renamed from dx12-metal on 2026-12-02; env names `D3D12MTL_*`/`D3D12METAL_*`, library names and the local checkout `~/Tessera-macos` keep the
-  old name): Direct3D 12 → **Metal 4** for Windows games on Apple Silicon, under Wine, plus one Steam tool
+  old name): Direct3D 12 → **Metal 4** and **`d3d11-d3d10`** (Direct3D 10/11 → **Metal 4**, derived from 3Shain/dxmt, `DXMT_METAL4=0` / `-dxm-d3d11-metal3` falls back to Metal 3) for Windows games on Apple Silicon, under Wine, plus one Steam tool
   (`tessera-macos`, mode `auto`) that detects each game's API (`tools/steam-tool/detect_api.py`) and runs D3D12 on our
-  layer, D3D10/11 on DXMT, Vulkan on KosmicKrisp, D3D8/9/OpenGL on wined3d (the last three from Protium's runtime).
+  D3D12 layer, D3D10/11 on our `d3d11-d3d10` Metal 4 layer, Vulkan on KosmicKrisp, D3D8/9/OpenGL on wined3d (the last two from Protium's runtime).
   `-dxm-api=…` forces; a D3D12 start failing within 30 s falls back to D3D11 (`<prefix>/tessera-api`). The old tools
   `d3d12-metal` (dx12) and `d3d12-metal-dx11` stay installed for games set to them.
 - GPU families: detected up to Apple12; 64-bit atomic emulation below Apple9 (M1, M2), native from M3 (untested).
@@ -55,6 +55,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
+- `src/d3d11-d3d10/` (+ `d3d11.mk`, `tests/m4_d3d11.c`): **Direct3D 11 / 10 → Metal 4** unix library (`winemetal.so`, Objective-C MRC, derived from 3Shain/dxmt LGPL-2.1+): `unix/winemetal_metal4.{h,m}` implements the Metal 4 backend (`DXMT_METAL4=1` default, `DXMT_METAL4=0` falls back to Metal 3 in `unix/winemetal_unix.c`); `airconv_dlopen.c` forwards `SM50*` shader conversion to `winemetal.so.protium` (or `DXMT_AIRCONV_PATH`). Installed into both `runtime-d3d12mtl` and `runtime-stock` by `make -f x64.mk install`.
 - `src/ags_metal/ags.cpp`: drop-in `amd_ags_x64.dll` (AMD AGS 5.0.x) → HDR10 display + `agsSetDisplayMode` → swap chain colour space
   (Elden Ring offers HDR only through AGS on an AMD GPU; the tool swaps it in and reports vendor AMD).
 - `src/ngx_metalfx/nvngx.cpp` (+ `src/dxgi/ngx_trust.hpp`, `src/nvapi`): NGX core (`nvngx.dll`) for every game that ships `nvngx_dlss.dll` (default on; `-dxm-no-dlss` to opt out): Super Resolution (including `DLSS.Input.Bias.Current.Color.Mask` reactive mask) through MetalFX's temporal scaler + `DXM-SR`, Ray Reconstruction via `MTL4FXTemporalDenoisedScaler`, and DLSS Frame Generation (`sl.dlss_g`, feature 11, 2x & 3x MFG) routed to ANR at present. Native AMD FSR and Intel XeSS DLLs run untouched. Tests `m4_ngx`, `m4_nvapi`, `m4_denoiser`.
@@ -78,9 +79,9 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS lib plus 44 test runs (`MTL_DEBUG_LAYER=1`). All must pass.
-- `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
-  `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.7.0** since
+- `make && make test`: native macOS D3D12 lib + tests plus `d3d11-d3d10` (`make -f d3d11.mk test`, both `DXMT_METAL4=1` and `DXMT_METAL4=0`) under `MTL_DEBUG_LAYER=1`. All must pass.
+- `make -f x64.mk install`: Windows DLLs plus `d3d12.so` and `d3d11-d3d10`'s `winemetal.so`, installed into
+  `~/projects/protium-release/runtime-d3d12mtl` (and `winemetal.so` into `runtime-stock` if present, preserving Protium's original once as `winemetal.so.protium`; **Protium 0.7.0** since
   2026-12-05; 0.6.1 kept as `Protium-0.6.1.app` / `runtime-d3d12mtl-0.6.1`).
   New Protium release: its Wine commit is in `SharedSupport/licenses/SOURCE.txt`; apply & build the unified Wine patch stack via `tools/build_wine_patches.sh` (`patches/README.md`).
 - `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx` and `m4_nvapi`.
@@ -138,7 +139,8 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-cvar:NAME=value` | an Unreal console variable written into Engine.ini (rewritten every launch) |
-| `-dxm-env:NAME=value` | any `D3D12MTL_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
+| `-dxm-d3d11-metal3` / `-dxm-d3d11-metal4` | D3D11/D3D10 (`d3d11-d3d10`): force Metal 3 fallback (`DXMT_METAL4=0`) / Metal 4 (`DXMT_METAL4=1`, default) |
+| `-dxm-env:NAME=value` | any `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
 | `-dxm-foliage=<0..1>` | UE5 grass/foliage density (default 1; 0.5: E33 +11 % at native) |
 | `-dxm-no-capture` | full-screen windows do not capture the displays (default on: else WindowServer composites, ~22 % GPU) |
 | `-dxm-linux` / `-dxm-no-linux` | force the Linux engine (EAC games) / keep the usual path (default: the usual path for every game) |

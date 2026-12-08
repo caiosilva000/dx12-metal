@@ -3,7 +3,7 @@
 # admin rights). Restart Steam afterwards, then pick it in a game's Properties -> Compatibility:
 #   tessera-macos    "Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)"  picks the path from the game
 # The two older tools stay installed for games already set to them (fixed paths):
-#   d3d12-metal      D3D12 -> Metal 4 only;  d3d12-metal-dx11  DXMT (D3D11) only
+#   d3d12-metal      D3D12 -> Metal 4 only;  d3d12-metal-dx11  d3d11-d3d10 (D3D11/D3D10 -> Metal 4) only
 set -euo pipefail
 src=$(cd "$(dirname "$0")/steam-tool" && pwd)
 base="${TESSERA_STEAM_ROOT:-$HOME/Library/Application Support/Steam}/compatibilitytools.d"
@@ -30,4 +30,4 @@ install_one() { # <folder> <display name> <mode>
 }
 install_one tessera-macos "Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)" auto
 install_one d3d12-metal "Tessera-macos: D3D12 only (old name d3d12-metal)" dx12
-install_one d3d12-metal-dx11 "Tessera-macos: D3D11 / DXMT only (old name)" dx11
+install_one d3d12-metal-dx11 "Tessera-macos: D3D11/D3D10 -> Metal 4 only (old name)" dx11

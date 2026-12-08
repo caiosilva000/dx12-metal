@@ -45,6 +45,7 @@ NGX_MFX := $(B)/ngx_metalfx/nvngx.dll
 NVAPI := $(B)/nvapi/nvapi64.dll
 DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
+D3D11_SO := build/d3d11-d3d10/winemetal.so
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe \
          $(B)/tests/m4_meshshader.exe $(B)/tests/m4_nvapi.exe $(B)/tests/m4_dualsrc.exe
@@ -55,7 +56,7 @@ SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/
                   build/shaders/meshshader_as.h build/shaders/meshshader_ms.h build/shaders/meshshader_ms1.h build/shaders/meshshader_ps.h \
                   build/shaders/dualsrc_vs.h build/shaders/dualsrc_ps.h build/shaders/dualsrc_ps1.h
 
-all: $(DLL) $(DXGI) $(TESTS) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(B)/tests/m4_ngx.exe
+all: $(DLL) $(DXGI) $(TESTS) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(D3D11_SO) $(B)/tests/m4_ngx.exe
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
@@ -67,9 +68,11 @@ $(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
 	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/dxgi/dxgi.cpp src/dxgi/dxgi.def
 	$(WINEBUILD) --builtin $@
 
-# The unix library comes from wine.mk; always ask it (it rebuilds only what changed).
+# The unix libraries come from wine.mk and d3d11.mk; always ask them (they rebuild only what changed).
 $(SO): FORCE
 	$(MAKE) -f wine.mk $@
+$(D3D11_SO): FORCE
+	$(MAKE) -f d3d11.mk $@
 FORCE:
 
 # x86-64 test programs: they link mingw's own d3d12/dxgi import libraries, like a game would.
@@ -80,7 +83,7 @@ $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(DXGI) $(SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
+install: $(DLL) $(DXGI) $(SO) $(D3D11_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
 	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
@@ -90,7 +93,19 @@ install: $(DLL) $(DXGI) $(SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
 	  rm -rf $$lib/ffx_metalfx $$lib/xess_metalfx; \
 	  mkdir -p $$lib/ags_metal && cp $(AGS_MTL) $$lib/ags_metal/ && echo "installed the AGS (HDR) DLL"; \
 	  mkdir -p $$lib/ngx_metalfx && cp $(NGX_MFX) $$lib/ngx_metalfx/ && echo "installed the MetalFX NGX core (DLSS -> MetalFX)"; \
-	  mkdir -p $$lib/nvapi && cp $(NVAPI) $$lib/nvapi/ && echo "installed nvapi64.dll (Streamline on the NVIDIA-reported GPU)"; \
+	  mkdir -p $$lib/nvapi && cp $(NVAPI) $$lib/nvapi/ && echo "installed nvapi64.dll (Streamline on the NVIDIA-reported GPU)"
+	@for rt in "$(RUNTIME)" "$(dir $(patsubst %/,%,$(RUNTIME)))runtime-stock"; do \
+	  unixdir="$$rt/lib/wine/aarch64-unix"; \
+	  if [ -f "$$unixdir/winemetal.so" ]; then \
+	    if [ ! -f "$$unixdir/winemetal.so.protium" ]; then \
+	      if LC_ALL=C grep -q -a -E "d3d11-d3d10:|dxmt-metal4:" "$$unixdir/winemetal.so"; then \
+	        echo "ERROR: $$unixdir/winemetal.so is already a forwarder and winemetal.so.protium is missing!" >&2; exit 1; \
+	      fi; \
+	      cp "$$unixdir/winemetal.so" "$$unixdir/winemetal.so.protium"; \
+	    fi; \
+	    rm -f "$$unixdir/winemetal.so" && cp $(D3D11_SO) "$$unixdir/winemetal.so" && echo "installed d3d11-d3d10 (Metal 4 winemetal.so) into $$unixdir"; \
+	  fi; \
+	done
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
 test: install $(TESTS) $(B)/tests/m4_ngx.exe

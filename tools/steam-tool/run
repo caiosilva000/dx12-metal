@@ -2,9 +2,9 @@
 # Steam Play compatibility tool "d3d12-metal": runs a Windows game with Protium's Wine and launcher,
 # but with d3d12.dll/dxgi.dll replaced by Tessera-macos (Direct3D 12 straight to Metal 4).
 # Steam calls "<this> <verb> <game.exe> [args...]". Installed by tools/install_steam_tool.sh.
-# D3D12METAL_MODE (from d3d12-metal.conf): "dx12" = our D3D12 (experimental), "dx11" = Protium's
-# own runtime with the game told to use Direct3D 11 (DXMT, D3D11 -> Metal), for games that crash
-# on our D3D12 still.
+# D3D12METAL_MODE (from d3d12-metal.conf): "dx12" = our D3D12 -> Metal 4 layer, "dx11" = our
+# d3d11-d3d10 Metal 4 layer (DXMT-based winemetal.so, DXMT_METAL4=1 default; -dxm-d3d11-metal3
+# / DXMT_METAL4=0 falls back to Metal 3), for D3D10/11 games or games that need D3D11 fallback.
 # Steam runs this tool as x86-64 (Rosetta), where /usr/bin/python3 (an xcrun shim with no x86-64 slice) fails:
 # use an arm64 Python by its own path.
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -73,7 +73,8 @@ verb=${1:-}; shift || true
 #   -dxm-tcp-noopt                       connect TCP sockets with macOS TCP_NOOPT (Red Dead Online)
 #   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
 #   -dxm-vendor-amd                      report an AMD GPU (the saved hardware profile is renamed to match)
-#   -dxm-dx11                            Protium's DXMT (Direct3D 11) runtime instead
+#   -dxm-dx11                            d3d11-d3d10 (Direct3D 11 / 10 -> Metal 4) runtime instead
+#   -dxm-d3d11-metal3 / -dxm-d3d11-metal4  D3D11/D3D10: force Metal 3 fallback (DXMT_METAL4=0) / Metal 4 (default)
 #   -dxm-rt / -dxm-no-rt                 opt-in DXR 1.1 inline RayQuery (D3D12MTL_RAYTRACING=1; default off)
 #   -dxm-dll=<name>=n,b                  add a Wine DLL override (repeatable; e.g. -dxm-dll=dwmapi=n,b)
 #   -dxm-no-mods                         disable automatic proxy-DLL mod/Vietnamese-patch loader
@@ -90,7 +91,7 @@ verb=${1:-}; shift || true
 #   -dxm-no-fsync                        Wine's fsync off (Protium turns it on: shared-memory
 #                                        events/semaphores/mutexes, the macOS counterpart of msync)
 #   -dxm-fsync-stats[=<s>]               log how threads sleep and wake every <s> seconds (10)
-#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, MTL_*, WINE_FSYNC_* or FEX_* variable
+#   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, DXMT_*, MTL_*, WINE_FSYNC_* or FEX_* variable
 #   -dxm-print                           print the result in steam-tool.log and do not start the game
 dxm_print=0
 args=()
@@ -159,6 +160,8 @@ for a in "$@"; do
         -dxm-foliage=*) D3D12METAL_FOLIAGE=${a#*=} ;;
         -dxm-no-capture) D3D12METAL_CAPTURE=0 ;;
         -dxm-dx11) D3D12METAL_MODE=dx11 ;;
+        -dxm-d3d11-metal3) export DXMT_METAL4=0 ;;
+        -dxm-d3d11-metal4) export DXMT_METAL4=1 ;;
         -dxm-rt) export D3D12MTL_RAYTRACING=1 ;;
         -dxm-no-rt) export D3D12MTL_RAYTRACING=0 ;;
         -dxm-no-mods) D3D12METAL_AUTO_MODS=0 ;;
@@ -179,8 +182,8 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
-                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_PAD_*, FEX_*)" >&2 ;;
+                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, DXMT_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_PAD_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
         -dxm-linux) D3D12METAL_ENGINE=linux ;;
@@ -240,7 +243,7 @@ case $verb in
         # Tessera-macos picks the path from the game itself (mode "auto", 2026-12-02): detect_api.py reads
         # the executables' imports and the DLL names they load (Unreal loads its RHI modules at run time).
         #   dx12         -> our D3D12 -> Metal 4 layer (runtime-d3d12mtl)
-        #   dx11 / dx10  -> DXMT, D3D11 -> Metal (Protium's runtime)
+        #   dx11 / dx10  -> our d3d11-d3d10 -> Metal 4 layer (DXMT-based winemetal.so, DXMT_METAL4=0 for Metal 3)
         #   vulkan       -> KosmicKrisp, Vulkan -> Metal (Protium's runtime)
         #   dx9 / OpenGL -> Wine's wined3d (Protium's runtime)
         # -dxm-api=dx12|dx11|vulkan|dx9 forces one; a D3D12 start that fails within 30 s makes the next start
