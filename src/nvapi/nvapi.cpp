@@ -200,30 +200,120 @@ NvAPI_Status __cdecl GPU_GetGPUType(void *physical, NvU32 *type) {
 NvAPI_Status __cdecl NotSupported() { return NVAPI_NOT_SUPPORTED; }
 
 // ---- D3D: Reflex and extension queries ----
-bool g_low_latency;
+static bool g_low_latency;
+static bool g_low_latency_boost;
+static NvU32 g_min_interval_us;
+static uint64_t g_last_sleep_us;
+
+static uint64_t qpc_us() {
+  static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  return freq.QuadPart ? (uint64_t)((double)now.QuadPart * 1e6 / (double)freq.QuadPart) : 0;
+}
+
+struct LatencyFrameReport {
+  uint64_t frameID;
+  uint64_t inputSampleTime;
+  uint64_t simStartTime;
+  uint64_t simEndTime;
+  uint64_t renderSubmitStartTime;
+  uint64_t renderSubmitEndTime;
+  uint64_t presentStartTime;
+  uint64_t presentEndTime;
+  uint64_t driverStartTime;
+  uint64_t driverEndTime;
+  uint64_t osRenderQueueStartTime;
+  uint64_t osRenderQueueEndTime;
+  uint64_t gpuRenderStartTime;
+  uint64_t gpuRenderEndTime;
+  uint32_t gpuActiveRenderTimeUs;
+  uint32_t gpuFrameTimeUs;
+  uint8_t rsvd[120];
+};
+static_assert(sizeof(LatencyFrameReport) == 240, "NV_LATENCY_RESULT_PARAMS frameReport ABI");
+struct LatencyMarkerParams { NvU32 version; uint64_t frameID; uint32_t markerType; uint8_t rsvd[32]; };
+static LatencyFrameReport g_reports[64];
+static uint32_t g_report_head;
+
 struct SleepModeParams { NvU32 version; uint8_t bLowLatencyMode, bLowLatencyBoost, bUseMarkersToOptimize; NvU32 minimumIntervalUs; };
 NvAPI_Status __cdecl D3D_SetSleepMode(void *dev, SleepModeParams *p) {
   if (!dev || !p) return NVAPI_INVALID_ARGUMENT;
-  if (g_low_latency != !!p->bLowLatencyMode) log("Reflex low latency %s", p->bLowLatencyMode ? "on" : "off");
-  g_low_latency = p->bLowLatencyMode;
+  const bool on = !!p->bLowLatencyMode;
+  if (g_low_latency != on || g_min_interval_us != p->minimumIntervalUs) {
+    log("Reflex low latency %s (boost=%u minIntervalUs=%u)", on ? "on" : "off",
+        (unsigned)p->bLowLatencyBoost, (unsigned)p->minimumIntervalUs);
+  }
+  g_low_latency = on;
+  g_low_latency_boost = !!p->bLowLatencyBoost;
+  g_min_interval_us = p->minimumIntervalUs;
+  SetEnvironmentVariableA("D3D12MTL_MAX_FRAME_LATENCY", on ? "1" : "0");
   return NVAPI_OK;
 }
 struct SleepStatusParams { NvU32 version; uint8_t bLowLatencyMode, bFsVrr, bCplVsyncOn, rsvd[126]; };
 NvAPI_Status __cdecl D3D_GetSleepStatus(void *dev, SleepStatusParams *p) {
   if (!dev || !p) return NVAPI_INVALID_ARGUMENT;
-  p->bLowLatencyMode = g_low_latency;
+  p->bLowLatencyMode = g_low_latency ? 1 : 0;
   p->bFsVrr = 0;
   p->bCplVsyncOn = 0;
   return NVAPI_OK;
 }
-NvAPI_Status __cdecl D3D_Sleep(void *dev) { return dev ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
-NvAPI_Status __cdecl D3D_SetLatencyMarker(void *dev, void *p) { return dev && p ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
+NvAPI_Status __cdecl D3D_Sleep(void *dev) {
+  if (!dev) return NVAPI_INVALID_ARGUMENT;
+  const uint64_t now = qpc_us();
+  if (g_low_latency && g_min_interval_us > 0 && g_last_sleep_us > 0) {
+    const uint64_t target = g_last_sleep_us + (uint64_t)g_min_interval_us;
+    if (now < target) {
+      const uint64_t rem = target - now;
+      if (rem > 1500) Sleep((DWORD)((rem - 1000) / 1000));
+      while (qpc_us() < target) SwitchToThread();
+    }
+  }
+  g_last_sleep_us = qpc_us();
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl D3D_SetLatencyMarker(void *dev, void *p) {
+  if (!dev || !p) return NVAPI_INVALID_ARGUMENT;
+  const auto *m = static_cast<const LatencyMarkerParams *>(p);
+  const uint64_t t = qpc_us();
+  LatencyFrameReport *rep = nullptr;
+  for (int i = 0; i < 64; i++) {
+    uint32_t idx = (g_report_head + 63u - (uint32_t)i) & 63u;
+    if (g_reports[idx].frameID == m->frameID && m->frameID != 0) { rep = &g_reports[idx]; break; }
+  }
+  if (!rep) {
+    rep = &g_reports[g_report_head & 63u];
+    g_report_head = (g_report_head + 1u) & 63u;
+    memset(rep, 0, sizeof(*rep));
+    rep->frameID = m->frameID;
+  }
+  switch (m->markerType) {
+  case 0: rep->simStartTime = t; break;          // SIMULATION_START
+  case 1: rep->simEndTime = t; break;            // SIMULATION_END
+  case 2: rep->renderSubmitStartTime = t; break; // RENDERSUBMIT_START
+  case 3: rep->renderSubmitEndTime = t; break;   // RENDERSUBMIT_END
+  case 4: rep->presentStartTime = t; break;      // PRESENT_START
+  case 5: rep->presentEndTime = t; break;        // PRESENT_END
+  case 6: rep->inputSampleTime = t; break;       // INPUT_SAMPLE
+  default: break;
+  }
+  return NVAPI_OK;
+}
 NvAPI_Status __cdecl D3D_SetReflexSync(void *dev, void *p) { return dev && p ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
 NvAPI_Status __cdecl D3D_GetLatency(void *dev, void *p) {
   if (!dev || !p) return NVAPI_INVALID_ARGUMENT;
-  NvU32 v;
+  NvU32 v = 0;
   memcpy(&v, p, 4);
-  memset((char *)p + 4, 0, (v & 0xffff) > 4 ? (v & 0xffff) - 4 : 0); // no frame reports yet
+  const size_t sz = v & 0xffffu;
+  if (sz > 4) memset((char *)p + 4, 0, sz - 4);
+  const size_t need = 8 + sizeof(g_reports);
+  if (sz >= need) {
+    // NV_LATENCY_RESULT_PARAMS: { NvU32 version; NvU32 pad; LatencyFrameReport frameReport[64]; }
+    auto *dst = reinterpret_cast<LatencyFrameReport *>((char *)p + 8);
+    for (uint32_t i = 0; i < 64; i++) {
+      dst[i] = g_reports[(g_report_head + i) & 63u];
+    }
+  }
   return NVAPI_OK;
 }
 NvAPI_Status __cdecl D3D12_SetAsyncFrameMarker(void *queue, void *p) { return queue && p ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }

@@ -113,9 +113,20 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   case D3D12_FEATURE_SHADER_MODEL: {
     auto *s = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(data);
     if (size != sizeof(*s)) return E_INVALIDARG;
-    // Metal Shader Converter 4.0 takes SM 6.0-6.6 (SV_ViewID and sampler feedback excepted; 64-bit
-    // atomics limited, reported unsupported in OPTIONS9/11). Unreal 5's DX12 renderer needs 6.6.
-    s->HighestShaderModel = std::min(s->HighestShaderModel, D3D_SHADER_MODEL_6_6);
+    // Metal Shader Converter 4.0.3 supports up to SM 6.8 (including ms_6_8/as_6_8/ps_6_8/cs_6_8;
+    // Work Graphs & Sampler Feedback remain reported unsupported in OPTIONS7/OPTIONS21).
+    // D3D12MTL_SHADER_MODEL=66|67|68 overrides the cap for A/B compatibility testing.
+    static const D3D_SHADER_MODEL max_sm = [] {
+      const char *e = getenv_any("D3D12MTL_SHADER_MODEL");
+      if (e) {
+        int v = atoi(e);
+        if (v == 66) return D3D_SHADER_MODEL_6_6;
+        if (v == 67) return D3D_SHADER_MODEL_6_7;
+        if (v == 68) return D3D_SHADER_MODEL_6_8;
+      }
+      return D3D_SHADER_MODEL_6_8;
+    }();
+    s->HighestShaderModel = std::min(s->HighestShaderModel, max_sm);
     return S_OK;
   }
   case D3D12_FEATURE_ROOT_SIGNATURE: {
@@ -249,7 +260,17 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     o->Native16BitShaderOpsSupported = native16();
     return S_OK;
   }
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6)
+  case D3D12_FEATURE_D3D12_OPTIONS6: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS6, o)
+    const char *vrs_env = getenv_any("D3D12MTL_VRS");
+    const bool vrs = !(vrs_env && vrs_env[0] == '0');
+    o->AdditionalShadingRatesSupported = vrs ? TRUE : FALSE;
+    o->PerPrimitiveShadingRateSupportedWithViewportIndexing = FALSE;
+    o->VariableShadingRateTier = vrs ? D3D12_VARIABLE_SHADING_RATE_TIER_1 : D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
+    o->ShadingRateImageTileSize = 0;
+    o->BackgroundProcessingSupported = FALSE;
+    return S_OK;
+  }
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS8, D3D12_FEATURE_DATA_D3D12_OPTIONS8)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS10, D3D12_FEATURE_DATA_D3D12_OPTIONS10)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS13, D3D12_FEATURE_DATA_D3D12_OPTIONS13)
@@ -258,9 +279,23 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS17, D3D12_FEATURE_DATA_D3D12_OPTIONS17)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS18, D3D12_FEATURE_DATA_D3D12_OPTIONS18)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS19)
+  case D3D12_FEATURE_D3D12_OPTIONS19: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS19, o)
+    o->MismatchingOutputDimensionsSupported = TRUE;
+    o->SupportedSampleCountsWithNoOutputs = (1u << 1) | (1u << 2) | (1u << 4);
+    o->MaxSamplerDescriptorHeapSize = 2048;
+    o->MaxSamplerDescriptorHeapSizeWithStaticSamplers = 2048;
+    o->MaxViewDescriptorHeapSize = 1000000;
+    return S_OK;
+  }
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS20, D3D12_FEATURE_DATA_D3D12_OPTIONS20)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS21, D3D12_FEATURE_DATA_D3D12_OPTIONS21)
+  case D3D12_FEATURE_D3D12_OPTIONS21: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS21, o)
+    o->WorkGraphsTier = D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED;
+    o->ExecuteIndirectTier = D3D12_EXECUTE_INDIRECT_TIER_1_0;
+    o->SampleCmpGradientAndBiasSupported = TRUE; // SM 6.8 expanded comparison sampling
+    return S_OK;
+  }
     NOT_SUPPORTED(D3D12_FEATURE_EXISTING_HEAPS, D3D12_FEATURE_DATA_EXISTING_HEAPS)
     NOT_SUPPORTED(D3D12_FEATURE_SERIALIZATION, D3D12_FEATURE_DATA_SERIALIZATION)
     NOT_SUPPORTED(D3D12_FEATURE_CROSS_NODE, D3D12_FEATURE_DATA_CROSS_NODE)

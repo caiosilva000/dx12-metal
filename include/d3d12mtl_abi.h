@@ -508,6 +508,8 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_EMIT_AS_POSTBUILD,    /* struct d3dmtl_cmd_emit_as_postbuild + source VAs */
   D3DMTL_CMD_METALFX_DENOISE,      /* struct d3dmtl_cmd_metalfx_denoise */
   D3DMTL_CMD_DISCARD,              /* struct d3dmtl_cmd_discard */
+  D3DMTL_CMD_SET_SHADING_RATE,     /* struct d3dmtl_cmd_set_shading_rate */
+  D3DMTL_CMD_SET_PREDICATION,      /* struct d3dmtl_cmd_set_predication */
 };
 
 
@@ -551,6 +553,7 @@ struct d3dmtl_cmd_emit_as_postbuild {
 struct d3dmtl_cmd_metalfx_denoise {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle color, depth, motion, diffuse_albedo, specular_albedo, normal, roughness, exposure, reactive, output;
+  d3dmtl_handle specular_hit_distance, denoise_strength_mask, transparency_overlay;
   uint32_t render_w, render_h, out_w, out_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
   uint32_t flags;                  /* D3DMTL_MFX_* */
@@ -614,6 +617,20 @@ struct d3dmtl_cmd_discard {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle texture;
   uint32_t pad;
+};
+
+struct d3dmtl_cmd_set_shading_rate {
+  struct d3dmtl_cmd_header h;
+  uint8_t rate_x, rate_y;
+  uint16_t pad;
+  uint32_t pad2;
+};
+
+struct d3dmtl_cmd_set_predication {
+  struct d3dmtl_cmd_header h;
+  uint64_t va;                     /* 0 when disabled */
+  uint32_t op;                     /* 0 = EQUAL_ZERO (skip if == 0), 1 = NOT_EQUAL_ZERO (skip if != 0) */
+  uint32_t enabled;
 };
 
 struct d3dmtl_cmd_clear_rtv {
@@ -789,6 +806,8 @@ struct d3dmtl_cmd_clear_dsv {
   float depth;
   uint32_t stencil;
   uint32_t has_stencil;
+  uint32_t num_rects;              /* 0 = whole view; otherwise num_rects int32 {l,t,r,b} follow */
+  uint32_t pad;
 };
 
 /* ExecuteIndirect. D3D12's indirect argument layouts equal Metal's (MTLDrawPrimitivesIndirect-
@@ -802,6 +821,7 @@ struct d3dmtl_cmd_clear_dsv {
 #define D3DMTL_EI_DISPATCH_MESH 3
 #define D3DMTL_EI_DISPATCH_RAYS 4
 #define D3DMTL_MAX_EI_PATCHES 16
+#define D3DMTL_MAX_EI_VBS 8
 
 struct d3dmtl_ei_patch {
   uint32_t src_offset;             /* in the command's argument bytes */
@@ -821,6 +841,12 @@ struct d3dmtl_cmd_execute_indirect {
   uint64_t args_va;                /* first command */
   uint64_t count_va;               /* 0 = always max_count */
   struct d3dmtl_ei_patch patches[D3DMTL_MAX_EI_PATCHES];
+  uint32_t num_vb_args;
+  uint32_t has_ib_arg;
+  uint32_t ib_offset;
+  uint32_t ei_pad;
+  uint32_t vb_slots[D3DMTL_MAX_EI_VBS];
+  uint32_t vb_offsets[D3DMTL_MAX_EI_VBS];
 };
 
 /* Write `count` records of `stride` bytes into a buffer, in GPU order: the first 8 bytes of

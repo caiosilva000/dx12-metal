@@ -1,6 +1,6 @@
 // Metal Performance HUD custom metrics (MTL_HUD_ENABLED=1, Steam tool's -dxm-hud).
 // Displays D3D12 -> Metal 4 shader tasks, FEX translation time, CPU/GPU usage + live MHz & Watts,
-// draws/dispatches, DXM-SR upscale mode/resolution, and ANR 2x/3x Frame Gen status.
+// draws/dispatches, DXM-SR upscale mode/resolution, and DXM-FG / ANR 2x/3x Frame Gen status.
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -548,8 +548,9 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
     snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
   lines.push_back({"io.github.tessera-macos.res", mode, b});
   const int fg_mode = fg_effective_mode();
-  const char *fg_label = fg_mode >= 3 ? "ANR 3x Frame Gen" : "ANR 2x Frame Gen";
-  lines.push_back({"io.github.tessera-macos.fg", fg_label, fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
+  char fg_label_buf[48];
+  snprintf(fg_label_buf, sizeof(fg_label_buf), "%s %dx Frame Gen", fg_engine_label(), fg_mode >= 3 ? 3 : 2);
+  lines.push_back({"io.github.tessera-macos.fg", fg_label_buf, fg_active ? "Active" : fg_paused ? "Paused" : "Inactive",
                    fg_active ? kHudGreen : kHudRed});
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);

@@ -53,8 +53,16 @@ HRESULT CommandSignature::init() {
       offset += 8;
       break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+      if (num_vb_args < D3DMTL_MAX_EI_VBS) {
+        vb_slots[num_vb_args] = a.VertexBuffer.Slot;
+        vb_offsets[num_vb_args] = offset;
+        num_vb_args++;
+      }
+      offset += 16;
+      break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
-      D3D12MTL_ERR("ExecuteIndirect: vertex/index buffer view arguments are not implemented yet (ignored)");
+      has_ib_arg = 1;
+      ib_offset = offset;
       offset += 16;
       break;
     default:

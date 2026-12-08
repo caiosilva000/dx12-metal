@@ -261,6 +261,9 @@ bool skipped(const Pipeline *p) {
 id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
+id<MTLRenderPipelineState> dsv_clear_pipeline(Device *d, NSUInteger samples);
+id<MTLDepthStencilState> dsv_clear_state(Device *d, uint32_t flags);
+id<MTLRasterizationRateMap> vrs_rate_map(Device *d, uint32_t w, uint32_t h, uint8_t rx, uint8_t ry);
 id<MTLRenderPipelineState> clear_pipeline_in_pass(Device *d, const MTLPixelFormat *fmts, uint32_t index, NSUInteger samples);
 id<MTLComputePipelineState> clear_uav_cs_pipeline(Device *d, int type_idx, int elem_idx);
 
@@ -527,7 +530,11 @@ private:
     float blend[4] = {0, 0, 0, 0};
     uint32_t stencil_ref = 0;
     bool dyn_dirty = true;      // blend factor + stencil reference
+    uint8_t vrs_x = 1, vrs_y = 1;
   };
+  uint64_t pred_va_ = 0;
+  uint32_t pred_op_ = 0;
+  bool pred_enabled_ = false;
   struct ComputeState {
     Pipeline *pso = nullptr;
     uint64_t root_args = 0;
@@ -542,7 +549,7 @@ private:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
-    case D3DMTL_CMD_DISCARD:
+    case D3DMTL_CMD_DISCARD: case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
       return true;
     default:
       return false;
@@ -798,6 +805,23 @@ private:
       gfx_.stencil_ref = reinterpret_cast<const d3dmtl_cmd_set_stencil_ref *>(h)->ref;
       gfx_.dyn_dirty = true;
       break;
+    case D3DMTL_CMD_SET_SHADING_RATE: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_shading_rate *>(h);
+      const uint8_t rx = std::max<uint8_t>(1, c->rate_x), ry = std::max<uint8_t>(1, c->rate_y);
+      if (rx != gfx_.vrs_x || ry != gfx_.vrs_y) {
+        gfx_.vrs_x = rx;
+        gfx_.vrs_y = ry;
+        if (live_value("D3D12MTL_VRS_VRR", 0) != 0 && kind_ == Kind::Render) gfx_.rts_dirty = true;
+      }
+      break;
+    }
+    case D3DMTL_CMD_SET_PREDICATION: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_predication *>(h);
+      pred_va_ = c->va;
+      pred_op_ = c->op;
+      pred_enabled_ = c->enabled != 0 && c->va != 0;
+      break;
+    }
     case D3DMTL_CMD_CLEAR_DSV: clear_dsv(reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h)); break;
     case D3DMTL_CMD_DRAW_INDEXED: draw(nullptr, reinterpret_cast<const d3dmtl_cmd_draw_indexed *>(h)); break;
     case D3DMTL_CMD_EXECUTE_INDIRECT: execute_indirect(reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)); break;
@@ -1333,6 +1357,7 @@ private:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_DISCARD:
+    case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: // begin_render_pass takes or flushes them
       return true;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
@@ -1527,43 +1552,54 @@ private:
   }
 
   void clear_dsv(const d3dmtl_cmd_clear_dsv *c) {
-    if (defer_clears() && c->dsv.layers <= 1) {
+    id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dsv.texture);
+    const int32_t *rects = c->num_rects ? reinterpret_cast<const int32_t *>(c + 1) : nullptr;
+    const int64_t lw = std::max<int64_t>(1, (int64_t)tex.width >> c->dsv.level);
+    const int64_t lh = std::max<int64_t>(1, (int64_t)tex.height >> c->dsv.level);
+    bool whole = !c->num_rects || !rects;
+    for (uint32_t i = 0; i < c->num_rects && !whole; i++)
+      whole = rects[i * 4] <= 0 && rects[i * 4 + 1] <= 0 && rects[i * 4 + 2] >= lw && rects[i * 4 + 3] >= lh;
+    if (whole && defer_clears() && c->dsv.layers <= 1) {
       if (kind_ == Kind::Render) end_encoder();
       PendingClear pc = {};
       pc.depth = true;
       pc.dsv = *c;
+      pc.dsv.num_rects = 0;
       defer(pc);
       return;
     }
+    flush_clears();
     if (profile_on()) {
       g_clear_why[63] += std::max<uint32_t>(1, c->dsv.layers);
       char k[96];
-      snprintf(k, sizeof(k), "dsv layers %u flags %u", c->dsv.layers, c->flags);
+      snprintf(k, sizeof(k), "dsv layers %u flags %u rects %u", c->dsv.layers, c->flags, c->num_rects);
       std::lock_guard<std::mutex> g(g_dl_lock);
       g_rc[k]++;
     }
     for (uint32_t l = 0; l < std::max<uint32_t>(1, c->dsv.layers); l++) {
       d3dmtl_cmd_clear_dsv one = *c;
       one.dsv.slice = c->dsv.slice + l;
-      clear_dsv_slice(&one);
+      if (whole) one.num_rects = 0;
+      clear_dsv_slice(&one, whole ? nullptr : rects);
     }
   }
 
-  void clear_dsv_slice(const d3dmtl_cmd_clear_dsv *c) {
+  void clear_dsv_slice(const d3dmtl_cmd_clear_dsv *c, const int32_t *rects = nullptr) {
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dsv.texture);
+    const bool partial = c->num_rects > 0 && rects != nullptr;
     pass.depthAttachment.texture = tex;
     pass.depthAttachment.level = c->dsv.level;
     pass.depthAttachment.slice = c->dsv.slice;
-    pass.depthAttachment.loadAction = (c->flags & D3DMTL_CLEAR_DEPTH) ? MTLLoadActionClear : MTLLoadActionLoad;
+    pass.depthAttachment.loadAction = (!partial && (c->flags & D3DMTL_CLEAR_DEPTH)) ? MTLLoadActionClear : MTLLoadActionLoad;
     pass.depthAttachment.storeAction = MTLStoreActionStore;
     pass.depthAttachment.clearDepth = c->depth;
     if (c->has_stencil) {
       pass.stencilAttachment.texture = tex;
       pass.stencilAttachment.level = c->dsv.level;
       pass.stencilAttachment.slice = c->dsv.slice;
-      pass.stencilAttachment.loadAction = (c->flags & D3DMTL_CLEAR_STENCIL) ? MTLLoadActionClear : MTLLoadActionLoad;
+      pass.stencilAttachment.loadAction = (!partial && (c->flags & D3DMTL_CLEAR_STENCIL)) ? MTLLoadActionClear : MTLLoadActionLoad;
       pass.stencilAttachment.storeAction = MTLStoreActionStore;
       pass.stencilAttachment.clearStencil = c->stencil;
     }
@@ -1571,6 +1607,31 @@ private:
     g_enc_site[4]++;
     must_barrier_ = true;
     apply_pending_barrier(enc);
+    if (partial) {
+      id<MTLRenderPipelineState> pso = dsv_clear_pipeline(queue_->device, tex.sampleCount);
+      id<MTLDepthStencilState> dss = dsv_clear_state(queue_->device, c->flags);
+      if (pso && dss) {
+        const int64_t lw = std::max<int64_t>(1, (int64_t)tex.width >> c->dsv.level);
+        const int64_t lh = std::max<int64_t>(1, (int64_t)tex.height >> c->dsv.level);
+        [enc setRenderPipelineState:pso];
+        [enc setDepthStencilState:dss];
+        [enc setStencilReferenceValue:c->stencil];
+        [enc setViewport:(MTLViewport){0, 0, (double)lw, (double)lh, 0, 1}];
+        void *cpu = nullptr;
+        uint64_t va = up_.alloc(16, 16, &cpu);
+        float z = c->depth;
+        memcpy(cpu, &z, 4);
+        [queue_->aux_args setAddress:va atIndex:0];
+        [enc setArgumentTable:queue_->aux_args atStages:MTLRenderStageVertex];
+        for (uint32_t i = 0; i < c->num_rects; i++) {
+          int64_t x0 = std::clamp<int64_t>(rects[i * 4], 0, lw), y0 = std::clamp<int64_t>(rects[i * 4 + 1], 0, lh);
+          int64_t x1 = std::clamp<int64_t>(rects[i * 4 + 2], 0, lw), y1 = std::clamp<int64_t>(rects[i * 4 + 3], 0, lh);
+          if (x1 <= x0 || y1 <= y0) continue;
+          [enc setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
+          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+      }
+    }
     [enc endEncoding];
     must_barrier_ = true;
   }
@@ -1926,6 +1987,14 @@ private:
       noattach_w_ = noattach_h_ = 0;
       noattach_has_depth_ = false;
       noattach_fbf_tex_ = nil;
+      if (layers <= 1 && (gfx_.vrs_x > 1 || gfx_.vrs_y > 1) && live_value("D3D12MTL_VRS_VRR", 0) != 0) {
+        uint32_t rw = 0, rh = 0;
+        rt_size(&rw, &rh);
+        if (rw && rh) {
+          if (id<MTLRasterizationRateMap> rrm = vrs_rate_map(queue_->device, rw, rh, gfx_.vrs_x, gfx_.vrs_y))
+            pass.rasterizationRateMap = rrm;
+        }
+      }
     }
     peek_tex_ = nil;
     if (peek_active && gfx_.rts.num_rts && gfx_.rts.rt[0].texture) {
@@ -2099,14 +2168,81 @@ private:
     return queue_->zero_vb.gpuAddress + 16ull * (1u + (index_mode <= 2u ? index_mode : 0u));
   }
 
+  struct PredParams {
+    uint64_t pred_va, dst_va;
+    uint32_t op, words;
+    uint32_t vals[6];
+  };
+  // GPU-ordered SetPredication evaluator: writes original indirect args or 0s into `dst_va` on the GPU (zero CPU stall).
+  uint64_t emit_pred_args(uint32_t words, const uint32_t *vals, bool in_compute) {
+    void *dcpu = nullptr;
+    uint64_t dst_va = up_.alloc(32, 16, &dcpu);
+    memset(dcpu, 0, 32);
+    PredParams *pp = nullptr;
+    uint64_t p_va = up_.alloc(sizeof(PredParams), 16, (void **)&pp);
+    memset(pp, 0, sizeof(*pp));
+    pp->pred_va = pred_va_;
+    pp->dst_va = dst_va;
+    pp->op = pred_op_;
+    pp->words = std::min<uint32_t>(words, 6u);
+    for (uint32_t k = 0; k < pp->words; k++) pp->vals[k] = vals[k];
+    if (!in_compute) end_encoder();
+    const bool was_compute = kind_ == Kind::Compute;
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    const MTLStages st = MTLStageDispatch | MTLStageBlit;
+    if (was_compute) {
+      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      note_cmp_barrier(st, st);
+    }
+    [enc setComputePipelineState:queue_->eval_predication];
+    [queue_->aux_args setAddress:p_va atIndex:0];
+    [enc setArgumentTable:queue_->aux_args];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    note_cmp_stage(MTLStageDispatch);
+    if (in_compute) {
+      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      note_cmp_barrier(st, st);
+      [enc setArgumentTable:queue_->args];
+      cmp_.pso_dirty = true;
+    } else {
+      pending_vs_trans_ = true;
+    }
+    return dst_va;
+  }
+
   void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
-    if (!prepare_draw()) return;
+    uint64_t pred_indirect = 0;
+    if (pred_enabled_ && !(gfx_.pso && (gfx_.pso->gs || gfx_.pso->tess))) {
+      if (c) {
+        const uint32_t vals[4] = {c->vertex_count, c->instance_count, c->start_vertex, c->start_instance};
+        pred_indirect = emit_pred_args(4, vals, false);
+      } else {
+        const uint32_t vals[5] = {ci->index_count, ci->instance_count, ci->start_index, (uint32_t)ci->base_vertex,
+                                  ci->start_instance};
+        pred_indirect = emit_pred_args(5, vals, false);
+      }
+    }
+    if (!prepare_draw(/*force_vs_barrier=*/pred_indirect != 0)) return;
     sum_->draws++;
     sum_->use(gfx_.pso);
     peek_after_draw_ = true;
     if (gfx_.pso->writes_uav) pass_uav_ = true;
     if (peek_tex_ && gfx_.pso && peek_names_.size() < 300 && peek_names_.find(gfx_.pso->name) == std::string::npos)
       peek_names_ += "#" + std::to_string(gfx_.pso->id) + " " + gfx_.pso->name + " ";
+    if (pred_indirect) {
+      if (gfx_.pso->mesh) { BERR("a draw with a mesh shader pipeline (skipped)"); return; }
+      const uint16_t index_mode = ci ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
+      [queue_->args setAddress:pred_indirect atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+      [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
+      if (c) {
+        [render_ drawPrimitives:(MTLPrimitiveType)c->primitive indirectBuffer:pred_indirect];
+        return;
+      }
+      if (!gfx_.ib.va) { BERR("DrawIndexedInstanced without an index buffer"); return; }
+      [render_ drawIndexedPrimitives:(MTLPrimitiveType)ci->primitive indexType:(MTLIndexType)gfx_.ib.index_type
+                         indexBuffer:gfx_.ib.va indexBufferLength:gfx_.ib.size indirectBuffer:pred_indirect];
+      return;
+    }
     // MSC draw parameters: IRRuntimeDrawArgument (16 bytes) or IRRuntimeDrawIndexedArgument
     // (20 bytes) at index 4, and a uint16 at index 5: 0 = non-indexed, else MTLIndexType + 1.
     void *cpu = nullptr;
@@ -2147,11 +2283,22 @@ private:
 
   // DispatchMesh: the object grid (amplification shader) or the mesh grid.
   void dispatch_mesh(const d3dmtl_cmd_dispatch *c) {
-    if (!c->x || !c->y || !c->z || !prepare_draw()) return;
+    if (!c->x || !c->y || !c->z) return;
+    uint64_t pred_indirect = 0;
+    if (pred_enabled_) {
+      const uint32_t vals[3] = {c->x, c->y, c->z};
+      pred_indirect = emit_pred_args(3, vals, false);
+    }
+    if (!prepare_draw(/*force_vs_barrier=*/pred_indirect != 0)) return;
     if (!gfx_.pso->mesh) { BERR("DispatchMesh without a mesh shader pipeline (skipped)"); return; }
     sum_->draws++;
     sum_->use(gfx_.pso);
     pass_uav_ = true;
+    if (pred_indirect) {
+      [render_ drawMeshThreadgroupsWithIndirectBuffer:pred_indirect threadsPerObjectThreadgroup:mesh_object_threads()
+                            threadsPerMeshThreadgroup:gfx_.pso->mesh_threads];
+      return;
+    }
     [render_ drawMeshThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerObjectThreadgroup:mesh_object_threads()
         threadsPerMeshThreadgroup:gfx_.pso->mesh_threads];
   }
@@ -2277,6 +2424,8 @@ private:
     uint32_t pad;
     uint64_t stats; // Queue::ei_stats, or 0
     uint32_t slot;
+    uint32_t pred_op;
+    uint64_t pred_va; // 0 = no predication
   };
   void encode_ei_prepass(id<MTL4ComputeCommandEncoder> enc, const d3dmtl_cmd_execute_indirect *c, uint64_t root_src,
                          uint32_t root_size, uint64_t *act_out_ret, uint64_t *root_base_ret) {
@@ -2316,6 +2465,8 @@ private:
       pp->patch[k * 3 + 1] = c->patches[k].dst_offset;
       pp->patch[k * 3 + 2] = c->patches[k].size;
     }
+    pp->pred_op = pred_op_;
+    pp->pred_va = pred_enabled_ ? pred_va_ : 0;
     *act_out_ret = act_out;
     *root_base_ret = root_base;
   }
@@ -2341,10 +2492,13 @@ private:
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
   const bool cross_list_clear_ = live_value("D3D12MTL_CROSS_LIST_CLEAR", 1) != 0;
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
-  // Direct zero-prepass ExecuteIndirect (D3D12MTL_EI_DIRECT, live, default 1): when no count buffer,
-  // no root patches, 4-byte aligned args/stride, and not GS/tess emulation, pass args_va + action_offset
-  // directly to Metal's indirect dispatch/draw calls, skipping ei_prepare_batch, its barriers, and the
-  // hoisted EI pre-pass compute encoders (preserving late_vertex chaining across render passes).
+  // Direct zero-prepass ExecuteIndirect for indirect draws (D3D12MTL_EI_DIRECT, live, default 1):
+  // when no count buffer, no root patches, 4-byte aligned args/stride, and not GS/tess emulation,
+  // pass args_va + action_offset directly to Metal's indirect draw calls, skipping ei_prepare_batch
+  // and its hoisted compute encoders (preserving late_vertex chaining across render passes).
+  // Indirect dispatches (D3DMTL_EI_DISPATCH) stay on the in-encoder hoist_ei_dispatches/ei_prepare
+  // path, which snapshots args_va, orders with in-encoder barriers, and clamps invalid grids
+  // (direct indirect dispatches caused 64x64 tile checkerboard tearing during fast spins in CP2077).
   const bool ei_direct_ = live_value("D3D12MTL_EI_DIRECT", 1) != 0;
   const bool cmp_barrier_scope_ = live_value("D3D12MTL_CMP_BARRIER_SCOPE", 1) != 0;
   // Cross-encoder stage-scoped queue barriers (D3D12MTL_STAGE_BARRIERS, live, default 1):
@@ -2357,7 +2511,8 @@ private:
   const bool fuse_ei_prepass_ = live_value("D3D12MTL_FUSE_EI_PREPASS", 1) != 0;
   const bool tbdr_dontcare_ = live_value("D3D12MTL_TBDR_DONTCARE", 0) != 0;
   bool can_ei_direct(const d3dmtl_cmd_execute_indirect *c, bool emulated_mesh) const {
-    if (!ei_direct_ || queue_->ei_stats) return false;
+    if (!ei_direct_ || queue_->ei_stats || pred_enabled_) return false;
+    if (c->kind == D3DMTL_EI_DISPATCH) return false;
     if (c->count_va || c->num_patches || !c->max_count || !c->args_va) return false;
     if (emulated_mesh) return false; // execute_indirect_mesh requires 32-byte packed stride
     if (((c->args_va + c->action_offset) & 3u) != 0 || (c->stride & 3u) != 0) return false;
@@ -2744,18 +2899,54 @@ private:
       }
       return;
     }
-    const uint16_t index_mode = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
-    [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
-    if (c->kind == D3DMTL_EI_DRAW_INDEXED && !gfx_.ib.va) { BERR("ExecuteIndirect: indexed draws without an index buffer"); return; }
+    const uint16_t default_index_mode = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
+    [queue_->args setAddress:draw_uniforms_va(default_index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
+    const uint8_t *shared_args = nullptr;
+    uint64_t shared_avail = 0;
+    if (c->num_vb_args > 0 || c->has_ib_arg) {
+      id<MTLBuffer> abuf = nil;
+      uint64_t aoff = 0;
+      if (queue_->device->find_buffer(c->args_va, &abuf, &aoff) && abuf && abuf.storageMode == MTLStorageModeShared) {
+        shared_args = static_cast<const uint8_t *>(abuf.contents) + aoff;
+        shared_avail = abuf.length - aoff;
+      }
+    }
+    if (c->kind == D3DMTL_EI_DRAW_INDEXED && !gfx_.ib.va && !(c->has_ib_arg && shared_args)) {
+      BERR("ExecuteIndirect: indexed draws without an index buffer");
+      return;
+    }
     for (uint32_t i = 0; i < c->max_count; i++) {
       uint64_t act = act_base + i * act_stride;
       if (root_base) [queue_->args setAddress:root_base + (uint64_t)i * root_size atIndex:kIRArgumentBufferBindPoint];
+      const uint64_t cmd_off = (uint64_t)i * c->stride;
+      if (shared_args && c->num_vb_args > 0) {
+        for (uint32_t v = 0; v < c->num_vb_args && v < D3DMTL_MAX_EI_VBS; v++) {
+          if (cmd_off + c->vb_offsets[v] + 16 <= shared_avail) {
+            struct { uint64_t va; uint32_t size; uint32_t stride; } vbv;
+            memcpy(&vbv, shared_args + cmd_off + c->vb_offsets[v], 16);
+            if (c->vb_slots[v] < D3DMTL_MAX_VERTEX_BUFFERS && vbv.va) {
+              [queue_->args setAddress:vbv.va attributeStride:vbv.stride atIndex:kIRVertexBufferBindPoint + c->vb_slots[v]];
+            }
+          }
+        }
+      }
+      uint64_t ib_va = gfx_.ib.va;
+      uint32_t ib_size = gfx_.ib.size;
+      uint32_t ib_type = gfx_.ib.index_type;
+      if (shared_args && c->has_ib_arg && cmd_off + c->ib_offset + 16 <= shared_avail) {
+        struct { uint64_t va; uint32_t size; uint32_t fmt; } ibv;
+        memcpy(&ibv, shared_args + cmd_off + c->ib_offset, 16);
+        ib_va = ibv.va;
+        ib_size = ibv.size;
+        ib_type = (ibv.fmt == 42u) ? (uint32_t)MTLIndexTypeUInt32 : (uint32_t)MTLIndexTypeUInt16;
+        [queue_->args setAddress:draw_uniforms_va((uint16_t)(ib_type + 1)) atIndex:kIRArgumentBufferUniformsBindPoint];
+      }
       [queue_->args setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint]; // MSC reads the same struct
       if (c->kind == D3DMTL_EI_DRAW)
         [render_ drawPrimitives:(MTLPrimitiveType)c->primitive indirectBuffer:act];
-      else
-        [render_ drawIndexedPrimitives:(MTLPrimitiveType)c->primitive indexType:(MTLIndexType)gfx_.ib.index_type
-                           indexBuffer:gfx_.ib.va indexBufferLength:gfx_.ib.size indirectBuffer:act];
+      else if (ib_va)
+        [render_ drawIndexedPrimitives:(MTLPrimitiveType)c->primitive indexType:(MTLIndexType)ib_type
+                           indexBuffer:ib_va indexBufferLength:ib_size indirectBuffer:act];
     }
   }
 
@@ -2876,7 +3067,17 @@ private:
     // dispatch, so the pass profile lists dispatches by pipeline.
     const bool dprof = tsprof_ && dispatch_prof_;
     if (dprof) ts_mark_enc(enc, "(before a dispatch)");
-    [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
+    if (pred_enabled_) {
+      const uint32_t vals[3] = {c->x, c->y, c->z};
+      uint64_t pred_indirect = emit_pred_args(3, vals, true);
+      [enc setComputePipelineState:cmp_.pso->compute];
+      cmp_.pso_dirty = false;
+      bind_heaps();
+      [queue_->args setAddress:cmp_.root_args atIndex:kIRArgumentBufferBindPoint];
+      [enc dispatchThreadgroupsWithIndirectBuffer:pred_indirect threadsPerThreadgroup:cmp_.pso->threads];
+    } else {
+      [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
+    }
     note_cmp_stage(MTLStageDispatch);
     if (dprof) ts_mark_enc(enc, "D #" + std::to_string(cmp_.pso->id) + " " + cmp_.pso->name.substr(0, 40));
     if (peek_active && cmp_.pso->probe) probe(enc, c);
@@ -3756,6 +3957,76 @@ id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUI
   return pso;
 }
 
+id<MTLRenderPipelineState> dsv_clear_pipeline(Device *d, NSUInteger samples) {
+  const uint32_t key = (uint32_t)samples;
+  std::lock_guard<std::mutex> g(d->dsv_clear_lock);
+  auto it = d->dsv_clear_psos.find(key);
+  if (it != d->dsv_clear_psos.end()) return it->second;
+  static id<MTLLibrary> lib;
+  NSError *err = nil;
+  if (!lib) {
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                 "struct V { float4 pos [[position]]; };\n"
+                 "vertex V dsv_clear_vs(uint i [[vertex_id]], constant float &z [[buffer(0)]]) {\n"
+                 "  V v; v.pos = float4(float2((i << 1) & 2, i & 2) * 2.0 - 1.0, z, 1.0); return v;\n"
+                 "}\n";
+    lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (!lib) { BERR("dsv clear kernel: %s", err.localizedDescription.UTF8String); return nil; }
+  }
+  MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new];
+  vf.library = lib;
+  vf.name = @"dsv_clear_vs";
+  MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+  rpd.vertexFunctionDescriptor = vf;
+  rpd.fragmentFunctionDescriptor = nil;
+  rpd.rasterSampleCount = samples;
+  id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
+  if (!pso) BERR("dsv clear pipeline (samples %lu): %s", (unsigned long)samples, err.localizedDescription.UTF8String);
+  d->dsv_clear_psos[key] = pso;
+  return pso;
+}
+
+id<MTLDepthStencilState> dsv_clear_state(Device *d, uint32_t flags) {
+  const uint32_t idx = flags & 3u;
+  std::lock_guard<std::mutex> g(d->dsv_clear_lock);
+  if (d->dsv_clear_dss[idx]) return d->dsv_clear_dss[idx];
+  MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+  dsd.depthCompareFunction = MTLCompareFunctionAlways;
+  dsd.depthWriteEnabled = (idx & D3DMTL_CLEAR_DEPTH) != 0;
+  if (idx & D3DMTL_CLEAR_STENCIL) {
+    MTLStencilDescriptor *sd = [MTLStencilDescriptor new];
+    sd.stencilCompareFunction = MTLCompareFunctionAlways;
+    sd.stencilFailureOperation = MTLStencilOperationReplace;
+    sd.depthFailureOperation = MTLStencilOperationReplace;
+    sd.depthStencilPassOperation = MTLStencilOperationReplace;
+    sd.readMask = 0xff;
+    sd.writeMask = 0xff;
+    dsd.frontFaceStencil = sd;
+    dsd.backFaceStencil = sd;
+  }
+  d->dsv_clear_dss[idx] = [d->mtl newDepthStencilStateWithDescriptor:dsd];
+  return d->dsv_clear_dss[idx];
+}
+
+id<MTLRasterizationRateMap> vrs_rate_map(Device *d, uint32_t w, uint32_t h, uint8_t rx, uint8_t ry) {
+  if (![d->mtl supportsRasterizationRateMapWithLayerCount:1]) return nil;
+  const uint64_t key = ((uint64_t)w << 32) | ((uint64_t)h << 8) | ((uint64_t)rx << 4) | ry;
+  std::lock_guard<std::mutex> g(d->vrs_lock);
+  auto it = d->vrs_maps.find(key);
+  if (it != d->vrs_maps.end()) return it->second;
+  if (d->vrs_maps.size() >= 64) d->vrs_maps.clear();
+  MTLRasterizationRateLayerDescriptor *layer =
+      [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(1, 1, 0)];
+  layer.horizontalSampleStorage[0] = 1.0f / (float)rx;
+  layer.verticalSampleStorage[0] = 1.0f / (float)ry;
+  MTLRasterizationRateMapDescriptor *desc =
+      [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(w, h, 0) layer:layer];
+  id<MTLRasterizationRateMap> rrm = [d->mtl newRasterizationRateMapWithDescriptor:desc];
+  if (rrm) d->vrs_maps[key] = rrm;
+  return rrm;
+}
+
 // A rect clear drawn in a game's render pass: the pipeline matches every attachment of the pass and writes
 // only attachment `index` (colour output [[color(index)]]).
 id<MTLRenderPipelineState> clear_pipeline_in_pass(Device *d, const MTLPixelFormat *fmts, uint32_t index, NSUInteger samples) {
@@ -3805,10 +4076,15 @@ NSString *const kEiPrepareSource = @
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "struct Params { ulong src, count, act_out, root_src, root_out; uint stride, max, act_off, act_words, root_size, npatch;\n"
-"  uint patch[48]; uint kind; uint pad; ulong stats; uint slot; };\n"
+"  uint patch[48]; uint kind; uint pad; ulong stats; uint slot; uint pred_op; ulong pred_va; };\n"
 "static void prepare(device const Params &p, uint i) {\n"
 "  if (i >= p.max) return;\n"
 "  uint n = p.count ? min(*(device const uint *)p.count, p.max) : p.max;\n"
+"  if (p.pred_va != 0ul) {\n"
+"    ulong pv = *(device const ulong *)p.pred_va;\n"
+"    bool skip = (p.pred_op == 0u) ? (pv == 0ul) : (pv != 0ul);\n"
+"    if (skip) n = 0u;\n"
+"  }\n"
 "  device const uchar *cmd = (device const uchar *)p.src + (ulong)i * p.stride;\n"
 "  device uint *act = (device uint *)(p.act_out + (ulong)i * 32);\n"
 "  for (uint k = 0; k < p.act_words; k++)\n"
@@ -3890,6 +4166,13 @@ NSString *const kEiPrepareSource = @
 "  ulong v = p.binary & 2 ? 1ul << 24 : *s;\n"
 "  *((device ulong *)p.dst + i) = p.binary & 1 ? (v ? 1ul : 0ul) : v;\n"
 "  *s = 0;\n"
+"}\n"
+"struct PredParams { ulong pred_va, dst_va; uint op, words; uint vals[6]; };\n"
+"kernel void eval_predication(device const PredParams &p [[buffer(0)]]) {\n"
+"  ulong v = *(device const ulong *)p.pred_va;\n"
+"  bool skip = (p.op == 0u) ? (v == 0ul) : (v != 0ul);\n"
+"  device uint *o = (device uint *)p.dst_va;\n"
+"  for (uint k = 0; k < p.words; k++) o[k] = skip ? 0u : p.vals[k];\n"
 "}\n";
 
 
@@ -4025,6 +4308,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!(Q->ei_mesh = ei_prepare_pipeline(d, @"ei_mesh"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
   if (!(Q->resolve_queries = ei_prepare_pipeline(d, @"resolve_queries"))) return D3DMTL_E_FAIL;
+  if (!(Q->eval_predication = ei_prepare_pipeline(d, @"eval_predication"))) return D3DMTL_E_FAIL;
   if (!(Q->rt_write_header = ei_prepare_pipeline(d, @"rt_write_header"))) return D3DMTL_E_FAIL;
   if (!(Q->rt_convert_instances = ei_prepare_pipeline(d, @"rt_convert_instances"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];

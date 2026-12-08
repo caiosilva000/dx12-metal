@@ -100,6 +100,13 @@ struct Device {
   // Rect clears of render targets: a draw per rect with this pipeline (per format and samples)
   std::mutex clear_pso_lock;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> clear_psos;
+  // Rect clears of depth/stencil targets (per sample count + clear flags)
+  std::mutex dsv_clear_lock;
+  std::unordered_map<uint32_t, id<MTLRenderPipelineState>> dsv_clear_psos;
+  id<MTLDepthStencilState> dsv_clear_dss[4] = {};
+  // Opt-in VRS Tier 1 rasterization rate maps (D3D12MTL_VRS_VRR=1)
+  std::mutex vrs_lock;
+  std::unordered_map<uint64_t, id<MTLRasterizationRateMap>> vrs_maps;
   // Compute ClearUAV pipelines (D3D12MTL_CLEAR_UAV_CS): [type 0=2D,1=2DArray,2=3D]*3 + [elem 0=float,1=uint,2=sint]
   std::mutex clear_uav_pso_lock;
   id<MTLComputePipelineState> clear_uav_psos[9] = {};
@@ -159,7 +166,7 @@ struct Device {
   }
   // MetalFX temporal denoised scaler (DLSS ray reconstruction), per configuration
   std::mutex denoise_lock;
-  std::vector<std::pair<std::array<uint64_t, 12>, id<MTL4FXTemporalDenoisedScaler>>> denoisers;
+  std::vector<std::pair<std::array<uint64_t, 15>, id<MTL4FXTemporalDenoisedScaler>>> denoisers;
   id<MTLFence> denoise_fence;
   void add(id<MTLAllocation> a) {
     std::lock_guard<std::mutex> g(residency_lock);
@@ -266,6 +273,7 @@ struct Queue {
   QueueMutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
   id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_mesh, write_immediate, resolve_queries;
+  id<MTLComputePipelineState> eval_predication;
   id<MTLComputePipelineState> rt_write_header, rt_convert_instances; // acceleration structure helpers
   std::atomic<bool> sparse_dirty{false}; // tile mappings changed since an encoder last waited for them
   id<MTL4ArgumentTable> aux_args;
@@ -598,6 +606,7 @@ void peek_present();
 void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused);
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active = true);
 int fg_effective_mode();
+const char *fg_engine_label();
 
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);

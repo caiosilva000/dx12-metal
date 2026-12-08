@@ -377,6 +377,43 @@ int main() {
     rb_o->Release(); up_r->Release(); up_c->Release(); rm->Release(); o11->Release(); c11->Release();
   }
 
+  // 7. DLSS Ray Reconstruction (feature 13) -> MetalFX temporal denoised scaler
+  {
+    int rr_avail = 0;
+    Parameter_GetI(caps, "SuperSamplingDenoising.Available", &rr_avail);
+    CHECK(rr_avail == 1, "DLSS Ray Reconstruction (feature 13) advertised available (%d)", rr_avail);
+    ID3D12Resource *diff = tex(IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *spec = tex(IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *norm = tex(IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *rgh = tex(IW, IH, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12Resource *rr_out = tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource *rr_mv = tex(IW, IH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    void *prr = nullptr;
+    D3D12_AllocateParameters(&prr);
+    Parameter_SetUI(prr, "Width", IW); Parameter_SetUI(prr, "Height", IH);
+    Parameter_SetUI(prr, "OutWidth", OW); Parameter_SetUI(prr, "OutHeight", OH);
+    Parameter_SetI(prr, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 6));
+    NgxHandle *hrr = nullptr;
+    g.begin();
+    CHECK(D3D12_CreateFeature(g.list, 13, prr, &hrr) == kNgxOk && hrr, "create DLSS Ray Reconstruction feature (13)");
+    if (hrr) {
+      Parameter_SetD3d12Resource(prr, "Color", color);
+      Parameter_SetD3d12Resource(prr, "Depth", depth);
+      Parameter_SetD3d12Resource(prr, "MotionVectors", rr_mv);
+      Parameter_SetD3d12Resource(prr, "DiffuseAlbedo", diff);
+      Parameter_SetD3d12Resource(prr, "SpecularAlbedo", spec);
+      Parameter_SetD3d12Resource(prr, "Normals", norm);
+      Parameter_SetD3d12Resource(prr, "Roughness", rgh);
+      Parameter_SetD3d12Resource(prr, "Output", rr_out);
+      Parameter_SetI(prr, "Reset", 1);
+      CHECK(D3D12_EvaluateFeature(g.list, hrr, prr, nullptr) == kNgxOk, "evaluate DLSS Ray Reconstruction feature (13)");
+    }
+    g.submit_and_wait();
+    if (hrr) CHECK(D3D12_ReleaseFeature(hrr) == kNgxOk, "release feature 13");
+    D3D12_DestroyParameters(prr);
+    rr_mv->Release(); rr_out->Release(); rgh->Release(); norm->Release(); spec->Release(); diff->Release();
+  }
+
   D3D12_DestroyParameters(params);
   D3D12_DestroyParameters(caps);
   readback->Release();

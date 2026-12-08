@@ -734,4 +734,66 @@ void STDMETHODCALLTYPE Device::GetRaytracingAccelerationStructurePrebuildInfo(
   info->UpdateScratchDataSizeInBytes = a.update_scratch_bytes;
 }
 
+// ---- in-process shared handles (CreateSharedHandle / OpenSharedHandle / OpenSharedHandleByName) ----
+
+namespace {
+std::mutex &shared_handle_lock() {
+  static auto *m = new std::mutex();
+  return *m;
+}
+auto &shared_handle_map() {
+  static auto *m = new std::unordered_map<uintptr_t, ID3D12DeviceChild *>();
+  return *m;
+}
+auto &shared_name_map() {
+  static auto *m = new std::unordered_map<std::wstring, uintptr_t>();
+  return *m;
+}
+std::atomic<uintptr_t> g_next_shared_handle{0x53480001ULL};
+} // namespace
+
+HRESULT STDMETHODCALLTYPE Device::CreateSharedHandle(ID3D12DeviceChild *pObject, const SECURITY_ATTRIBUTES *,
+                                                     DWORD, LPCWSTR Name, HANDLE *pHandle) {
+  if (!pObject || !pHandle) return E_INVALIDARG;
+  *pHandle = nullptr;
+  std::lock_guard<std::mutex> g(shared_handle_lock());
+  std::wstring key;
+  if (Name && *Name) {
+    key = Name;
+    if (shared_name_map().count(key)) return E_INVALIDARG;
+  }
+  uintptr_t tok = g_next_shared_handle.fetch_add(4);
+  pObject->AddRef();
+  shared_handle_map()[tok] = pObject;
+  if (!key.empty()) shared_name_map()[key] = tok;
+  *pHandle = (HANDLE)tok;
+  return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE Device::OpenSharedHandle(HANDLE NTHandle, REFIID riid, void **ppvObj) {
+  if (!NTHandle || !ppvObj) return E_INVALIDARG;
+  *ppvObj = nullptr;
+  ID3D12DeviceChild *obj = nullptr;
+  {
+    std::lock_guard<std::mutex> g(shared_handle_lock());
+    auto it = shared_handle_map().find((uintptr_t)NTHandle);
+    if (it == shared_handle_map().end()) return E_INVALIDARG;
+    obj = it->second;
+    obj->AddRef();
+  }
+  HRESULT hr = obj->QueryInterface(riid, ppvObj);
+  obj->Release();
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Device::OpenSharedHandleByName(LPCWSTR Name, DWORD, HANDLE *pNTHandle) {
+  if (!Name || !*Name || !pNTHandle) return E_INVALIDARG;
+  *pNTHandle = nullptr;
+  std::lock_guard<std::mutex> g(shared_handle_lock());
+  auto it = shared_name_map().find(std::wstring(Name));
+  if (it == shared_name_map().end()) return E_INVALIDARG;
+  *pNTHandle = (HANDLE)it->second;
+  return S_OK;
+}
+
 } // namespace d3d12mtl

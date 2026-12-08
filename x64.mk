@@ -46,17 +46,22 @@ NVAPI := $(B)/nvapi/nvapi64.dll
 DXGI := $(B)/dxgi.dll
 SO := build/wine/aarch64-unix/d3d12.so
 D3D11_SO := build/d3d11-d3d10/winemetal.so
+VK_SO := build/vulkan/libtessera_vk.dylib
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe \
-         $(B)/tests/m4_meshshader.exe $(B)/tests/m4_nvapi.exe $(B)/tests/m4_dualsrc.exe
+         $(B)/tests/m4_meshshader.exe $(B)/tests/m4_nvapi.exe $(B)/tests/m4_dualsrc.exe \
+         $(B)/tests/m4_enhanced_barriers.exe $(B)/tests/m4_tiled_resources.exe $(B)/tests/m4_denoiser.exe $(B)/tests/m4_stagebarrier.exe $(B)/tests/m4_vrs_pred.exe
+RT_TEST := $(B)/tests/m4_raytracing.exe
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \
                   build/shaders/texture_vs.h build/shaders/texture_ps.h build/shaders/mesh_vs.h build/shaders/mesh_ps.h \
                   build/shaders/compat_vs.h build/shaders/compat_ps.h build/shaders/compat_rs.h \
                   build/shaders/formats_cs.h build/shaders/layered_vs.h build/shaders/layered_ps.h build/shaders/uavtex_cs.h build/shaders/wave_cs66.h build/shaders/uavread_cs.h build/shaders/uav3d_cs.h build/shaders/stencilread_cs.h build/shaders/tilecount_cs.h \
                   build/shaders/meshshader_as.h build/shaders/meshshader_ms.h build/shaders/meshshader_ms1.h build/shaders/meshshader_ps.h \
-                  build/shaders/dualsrc_vs.h build/shaders/dualsrc_ps.h build/shaders/dualsrc_ps1.h
+                  build/shaders/meshshader_as68.h build/shaders/meshshader_ms68.h build/shaders/meshshader_ms1_68.h build/shaders/meshshader_ps68.h \
+                  build/shaders/dualsrc_vs.h build/shaders/dualsrc_ps.h build/shaders/dualsrc_ps1.h \
+                  build/shaders/fullscreen_vs.h build/shaders/fullscreen_ps.h build/shaders/listinc_cs.h build/shaders/rayquery_cs65.h
 
-all: $(DLL) $(DXGI) $(TESTS) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(D3D11_SO) $(B)/tests/m4_ngx.exe
+all: $(DLL) $(DXGI) $(TESTS) $(RT_TEST) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(D3D11_SO) $(VK_SO) $(B)/tests/m4_ngx.exe
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
@@ -73,6 +78,8 @@ $(SO): FORCE
 	$(MAKE) -f wine.mk $@
 $(D3D11_SO): FORCE
 	$(MAKE) -f d3d11.mk $@
+$(VK_SO): FORCE
+	$(MAKE) -f vulkan.mk $@
 FORCE:
 
 # x86-64 test programs: they link mingw's own d3d12/dxgi import libraries, like a game would.
@@ -83,7 +90,7 @@ $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(DXGI) $(SO) $(D3D11_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
+install: $(DLL) $(DXGI) $(SO) $(D3D11_SO) $(VK_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
 	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
@@ -106,19 +113,24 @@ install: $(DLL) $(DXGI) $(SO) $(D3D11_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
 	    rm -f "$$unixdir/winemetal.so" && cp $(D3D11_SO) "$$unixdir/winemetal.so" && echo "installed d3d11-d3d10 (Metal 4 winemetal.so) into $$unixdir"; \
 	  fi; \
 	done
+	$(MAKE) -f vulkan.mk install RUNTIME="$(RUNTIME)"
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
-test: install $(TESTS) $(B)/tests/m4_ngx.exe
+test: install $(TESTS) $(RT_TEST) $(B)/tests/m4_ngx.exe
 	@for t in $(TESTS); do \
 	  echo "== $$t (x86-64)"; \
 	  WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_PRESENT_PROBE=1 \
 	    MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $$t || exit 1; \
 	  WINEPREFIX=$(PREFIX) $(RUNTIME)/bin/wineserver -w; \
 	done
+	@echo "== $(RT_TEST) (x86-64, D3D12MTL_RAYTRACING=1)"
+	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" D3D12MTL_RAYTRACING=1 \
+	  MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(RT_TEST) || exit 1
+	@WINEPREFIX=$(PREFIX) $(RUNTIME)/bin/wineserver -w
 	@echo "== m1c_window with a stuck present queue (D3D12MTL_TEST_PQ_STALL=100: the present watchdog)"
 	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all D3D12MTL_TEST_PQ_STALL=100 MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(B)/tests/m1c_window.exe || exit 1
 	@echo "== m1c_window in a window twice the back buffer (D3D12MTL_UPSCALE=1: MetalFX spatial upscale)"
-	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINE_MAC_RETINA=0 M1C_WINDOW_SCALE=2 D3D12MTL_UPSCALE=1 D3D12MTL_LOG=1 D3D12MTL_PRESENT_PROBE=1 MTL_DEBUG_LAYER=1 \
+	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINE_MAC_RETINA=0 M1C_WINDOW_SCALE=2 D3D12MTL_ANR_FG=-1 D3D12MTL_UPSCALE=1 D3D12MTL_LOG=1 D3D12MTL_PRESENT_PROBE=1 MTL_DEBUG_LAYER=1 \
 	  $(RUNTIME)/bin/wine $(B)/tests/m1c_window.exe > $(B)/m1c_up.log 2>&1; r=$$?; grep -E "passed|FAIL|upscale:|probe" $(B)/m1c_up.log; \
 	  [ $$r = 0 ] && grep -q "upscale: MetalFX spatial + DXM-SR 640x480 -> 1280x960 .*: ok" $(B)/m1c_up.log || exit 1
 	@echo "== m4_ngx (DLSS -> MetalFX through our NGX core; kept last: run before the window tests, the upscale window test lost its log line, cause not found)"

@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include "present_internal.hpp"
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <sys/sysctl.h>
 #include <cmath>
 
@@ -866,6 +867,22 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   update_hdr_params(S);
   S->layer.displaySyncEnabled = pacing_display_sync(a->sync_interval);
 
+  // Periodically return idle libmalloc magazine pages (LLVM/MSC/DXC shader compile bursts) to macOS
+  // off the present thread (0 ms latency impact).
+  {
+    static std::atomic<double> last_trim{0.0};
+    static std::atomic<bool> trim_busy{false};
+    const double now_t = CACurrentMediaTime();
+    double prev_t = last_trim.load(std::memory_order_relaxed);
+    if (now_t - prev_t >= 20.0 && last_trim.compare_exchange_strong(prev_t, now_t)) {
+      if (!trim_busy.exchange(true, std::memory_order_acq_rel)) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          malloc_zone_pressure_relief(nullptr, 0);
+          trim_busy.store(false, std::memory_order_release);
+        });
+      }
+    }
+  }
   // ANR 2x / 3x frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
   capture_tick(S); // (before frame generation, which returns early)
   peek_present();  // (also before the queue lock: it waits for the GPU)
@@ -1019,7 +1036,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     [drawable present];
     q->submits++;
     [q->mtl signalEvent:q->timeline value:q->submits];
-    q->allocators.push_back({alloc, q->submits});
+    q->release_allocator(alloc, q->submits);
     S->pq_prev_done = 0;
   }
   S->probe_queue = q;
@@ -1345,7 +1362,7 @@ uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t
     [q->mtl commit:cbs count:1 options:commit_options(q)];
     q->submits++;
     [q->mtl signalEvent:q->timeline value:q->submits];
-    q->allocators.push_back({alloc, q->submits});
+    q->release_allocator(alloc, q->submits);
     wait_for = q->submits;
   }
   if (fence) {

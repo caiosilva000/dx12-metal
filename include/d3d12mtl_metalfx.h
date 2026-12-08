@@ -53,4 +53,6 @@ struct d3dmtl_metalfx_denoise_params {
   uint32_t render_w, render_h, out_w, out_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
   float world_to_view[16], view_to_clip[16]; /* column-major */
+  /* Optional MetalFX 4 Temporal Denoised Scaler masks (all nullable). */
+  struct ID3D12Resource *specular_hit_distance, *denoise_strength_mask, *transparency_overlay;
 };

@@ -33,9 +33,10 @@ verb=${1:-}; shift || true
 #   -dxm-sr-next=<0|1|2|3>               DXM-SR model: 3=V2 DeepReuse 1:2 (default), 2=V2 Exact, 1=MS2L-C8, 0=legacy v5
 #   -dxm-sr-v5                           use legacy DXM-SR v5 (same as -dxm-sr-next=0)
 #   -dxm-sr-temporal=<0..0.85>           V2 temporal accumulation blend weight (default 0.65)
-#   -dxm-anr-fg[=2x|3x]                  ANR FG-V.B20 neural 2x/3x frame generation (default on when runtime installed)
-#   -dxm-no-anr-fg                       bypass ANR frame generation (1x native present; Option+G / F9 toggles live)
-#   -dxm-api=dx12|dx11|vulkan|dx9|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
+#   -dxm-anr-fg[=2x|3x]                  neural 2x/3x frame generation (default built-in DXM-FG Next v3.2; Option+G / F9)
+#   -dxm-fg-engine=<next|anr>            frame gen engine: next=built-in DXM-FG Next v3.2 (default), anr=legacy ANR FG-V.B20
+#   -dxm-no-anr-fg                       bypass frame generation (1x native present; Option+G / F9 toggles live)
+#   -dxm-api=dx12|dx11|vulkan|dx9|dx8|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
@@ -44,7 +45,7 @@ verb=${1:-}; shift || true
 #   -dxm-aa[=0..1]                       FXAA on the game's image before -dxm-upscale's MetalFX scaler (D3D12MTL_AA, live)
 #   -dxm-upscale                         games without an upscaler: set the game to a lower resolution than the window;
 #                                        MetalFX's spatial scaler brings it to the window's size (D3D12MTL_UPSCALE=1)
-#   -dxm-anr-scale=<0.25..1>             ANR network size as a fraction of the output (default 0.8; 1 = full, sharpest)
+#   -dxm-anr-scale=<0.25..1>             FG network scale as a fraction of output (default 1.0 DXM-FG Next, 0.8 legacy ANR)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite on (default; 64-bit atomics emulated on M1/M2) / off
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
@@ -74,6 +75,9 @@ verb=${1:-}; shift || true
 #   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
 #   -dxm-vendor-amd                      report an AMD GPU (the saved hardware profile is renamed to match)
 #   -dxm-dx11                            d3d11-d3d10 (Direct3D 11 / 10 -> Metal 4) runtime instead
+#   -dxm-vulkan                          Vulkan -> KosmicKrisp Metal 4 + VK_LAYER_TESSERA_metal4
+#   -dxm-dx8-vulkan / -dxm-no-dx8-vulkan route DX8/DDraw wined3d through Vulkan Metal 4 (default on for dx8)
+#   -dxm-no-vi-fonts                     disable automatic Vietnamese font mapping in Wine prefix
 #   -dxm-d3d11-metal3 / -dxm-d3d11-metal4  D3D11/D3D10: force Metal 3 fallback (DXMT_METAL4=0) / Metal 4 (default)
 #   -dxm-rt / -dxm-no-rt                 opt-in DXR 1.1 inline RayQuery (D3D12MTL_RAYTRACING=1; default off)
 #   -dxm-dll=<name>=n,b                  add a Wine DLL override (repeatable; e.g. -dxm-dll=dwmapi=n,b)
@@ -130,6 +134,7 @@ for a in "$@"; do
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) export D3D12MTL_ANR_FG=2 ;;
         -dxm-anr-fg=3|-dxm-anr-fg=3x) export D3D12MTL_ANR_FG=3 ;;
+        -dxm-fg-engine=*) export D3D12MTL_FG_ENGINE=${a#-dxm-fg-engine=} ;;
         -dxm-no-anr-fg) export D3D12MTL_ANR_FG=-1 ;;
         -dxm-fg) export D3D12MTL_FG_FORCE=1 ;;
         -dxm-upscale) export D3D12MTL_UPSCALE=1 ;;
@@ -163,6 +168,10 @@ for a in "$@"; do
         -dxm-foliage=*) D3D12METAL_FOLIAGE=${a#*=} ;;
         -dxm-no-capture) D3D12METAL_CAPTURE=0 ;;
         -dxm-dx11) D3D12METAL_MODE=dx11 ;;
+        -dxm-vulkan) D3D12METAL_MODE=vulkan ;;
+        -dxm-dx8-vulkan) D3D12METAL_DX8_VULKAN=1 ;;
+        -dxm-no-dx8-vulkan) D3D12METAL_DX8_VULKAN=0 ;;
+        -dxm-no-vi-fonts) D3D12METAL_VI_FONTS=0 ;;
         -dxm-d3d11-metal3) export DXMT_METAL4=0 ;;
         -dxm-d3d11-metal4) export DXMT_METAL4=1 ;;
         -dxm-rt) export D3D12MTL_RAYTRACING=1 ;;
@@ -187,8 +196,8 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
-                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, DXMT_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_PAD_*, FEX_*)" >&2 ;;
+                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_D3D11_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, DXMT_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
         -dxm-linux) D3D12METAL_ENGINE=linux ;;
@@ -265,14 +274,46 @@ case $verb in
                 while IFS= read -r f; do cands+=("$f"); done < <(find "$gdir" -maxdepth 5 -iname "*.exe" -size +1M -print0 2>/dev/null | xargs -0 ls -S 2>/dev/null | head -4)
                 api=$("$PY" -I "$(dirname "$0")/detect_api.py" ${cands[@]+"${cands[@]}"} 2>/dev/null || echo unknown)
             fi
-            case $api in dx12) mode=dx12 ;; *) mode=dx11 ;; esac
+            case $api in
+                dx12) mode=dx12 ;;
+                vulkan) mode=vulkan ;;
+                dx8) mode=dx8 ;;
+                *) mode=dx11 ;;
+            esac
             detected_api=$api
         fi
-        if [ "$mode" = dx11 ]; then
+        vk_layer_mode=0
+        if [ "$mode" = vulkan ] || [ "$mode" = dx8 ]; then
+            export WINE_INSTALL=$STOCK
+            if [ "$mode" = vulkan ] || [ "${D3D12METAL_DX8_VULKAN:-1}" = 1 ]; then
+                vk_layer_mode=1
+                vk_ldir="$WINE_INSTALL/share/vulkan/implicit_layer.d"
+                if [ -d "$vk_ldir" ]; then
+                    export VK_ADD_LAYER_PATH="${VK_ADD_LAYER_PATH:+${VK_ADD_LAYER_PATH}:}$vk_ldir"
+                fi
+                case ":${VK_INSTANCE_LAYERS:-}:" in
+                    *:VK_LAYER_TESSERA_metal4:*) ;;
+                    *) export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+${VK_INSTANCE_LAYERS}:}VK_LAYER_TESSERA_metal4" ;;
+                esac
+                [ "${D3D12MTL_UPSCALE:-0}" = 1 ] && export TESSERA_VK_UPSCALE=1
+                [ "${D3D12MTL_FG_FORCE:-0}" = 1 ] && export TESSERA_VK_FG=1
+                if [ -n "${D3D12MTL_ANR_FG:-}" ] && [ "${D3D12MTL_ANR_FG}" -ge 2 ] 2>/dev/null; then
+                    export TESSERA_VK_FG_MODE="$D3D12MTL_ANR_FG"
+                fi
+                [ -n "${D3D12MTL_FG_ENGINE:-}" ] && export TESSERA_VK_FG_ENGINE="$D3D12MTL_FG_ENGINE"
+                [ -n "${D3D12MTL_AA:-}" ] && export TESSERA_VK_AA="$D3D12MTL_AA"
+                [ "${D3D12METAL_HUD:-0}" = 1 ] && export TESSERA_VK_HUD=1
+                [ "${D3D12MTL_ALLOW_TEARING:-0}" = 1 ] && export TESSERA_VK_ALLOW_TEARING=1
+                [ -f "$R/anr_runtime_v20/manifest.json" ] && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
+            fi
+        elif [ "$mode" = dx11 ]; then
             export WINE_INSTALL=$STOCK
             # Unreal games choose their RHI by argument; others get no extra argument
             [ -d "$(dirname "${1:-.}")/Engine/Binaries" ] && extra=(-dx11)
             [ "${D3D12METAL_MODE:-auto}" = dx11 ] && extra=(-dx11)
+            [ -f "$R/anr_runtime_v20/manifest.json" ] && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
+            [ -n "${D3D12MTL_FG_ENGINE:-}" ] && export TESSERA_POST_FG_ENGINE="$D3D12MTL_FG_ENGINE"
+            [ "${D3D12METAL_HUD:-0}" = 1 ] && export TESSERA_POST_HUD=1
         else
             export WINE_INSTALL=$R/runtime-d3d12mtl
             configure_ue_engine_ini "$@"
@@ -402,13 +443,16 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         configure_auto_mods "${1:-}"
         configure_apple_hw_env
+        if [ "${vk_layer_mode:-0}" = 1 ] && [ -n "${D3D12MTL_GPU_NAME:-}" ]; then
+            export TESSERA_VK_GPU_NAME="${TESSERA_VK_GPU_NAME:-$D3D12MTL_GPU_NAME}"
+        fi
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
@@ -453,7 +497,24 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKLM\System\CurrentControlSet\Control\GraphicsDrivers' /v HwSchMode /t REG_DWORD /d 2 /f >/dev/null 2>&1
             fi
+            if [ "$mode" = dx8 ]; then
+                want_d3d_ren=$([ "${D3D12METAL_DX8_VULKAN:-1}" = 1 ] && echo vulkan || echo gl)
+                need_d3d_ren=1
+                if [ -f "$compat/pfx/user.reg" ] && awk -v want="\"renderer\"=\"$want_d3d_ren\"" '
+                    /^\[Software\\\\Wine\\\\Direct3D\]/ { in_sec=1; next }
+                    /^\[/ { in_sec=0 }
+                    in_sec && $0 == want { found=1; exit 0 }
+                    END { exit(found ? 0 : 1) }
+                ' "$compat/pfx/user.reg" 2>/dev/null; then
+                    need_d3d_ren=0
+                fi
+                if [ "$need_d3d_ren" = 1 ]; then
+                    WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
+                        reg add 'HKCU\Software\Wine\Direct3D' /v renderer /t REG_SZ /d "$want_d3d_ren" /f >/dev/null 2>&1
+                fi
+            fi
             apply_apple_cpu_registry
+            apply_vietnamese_fonts
         fi
         configure_dualsense_pad "${1:-}"
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before

@@ -26,7 +26,7 @@ thunk() { echo "0x0f,0x3f$(printf '%s' "$1" | shasum -a 256 | cut -c1-64 | sed -
   -o "$OUT/x86_64-unix/d3d12.so"
 
 # Host: the plugin, the backend built in (as wine.mk's d3d12.so, without its Wine unixlib table).
-BACKEND="backend.mm metalfx.mm raytracing.mm resources.mm shader.mm present.mm framegen.mm anr_runtime.mm nanite.mm peek.mm hud.mm pacing.mm dxil_patch.cpp"
+BACKEND="backend.mm metalfx.mm raytracing.mm resources.mm shader.mm present.mm framegen.mm anr_runtime.mm dxm_fg_next.mm nanite.mm peek.mm hud.mm pacing.mm dxil_patch.cpp"
 srcs=(); for s in $BACKEND; do srcs+=("$ROOT/src/backend/$s"); done
 clang++ -std=c++20 -O2 -g -fobjc-arc -Wall -Wno-unused-parameter -fvisibility=hidden -mmacosx-version-min=27.0 \
   -I"$ROOT/include" -I/usr/local/include -dynamiclib -install_name @rpath/libtessera_bridge.dylib \

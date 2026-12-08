@@ -1735,7 +1735,7 @@ _MetalLayer_setProps(void *obj) {
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
-    layer.framebufferOnly = props->framebuffer_only;
+    layer.framebufferOnly = dxmt_m4_post_wanted() ? NO : props->framebuffer_only;
     layer.contentsScale = props->contents_scale;
     layer.displaySyncEnabled = props->display_sync_enabled;
     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);

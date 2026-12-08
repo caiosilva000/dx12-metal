@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
 #include <os/lock.h>
@@ -12,6 +13,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
+#include "tessera_post.h"
 
 #define DXMT_M4_BUMP_SIZE (4u << 20)
 #define DXMT_M4_ALL_BARRIER_STAGES MTLStageAll
@@ -113,6 +115,77 @@ dxmt_m4_enabled(id<MTLDevice> device) {
     return [device supportsFamily:MTLGPUFamilyMetal4];
   }
   return false;
+}
+
+bool
+dxmt_m4_post_wanted(void) {
+  static int wanted = -1;
+  if (wanted < 0) {
+    const char *vars[] = {
+      "TESSERA_D3D11_POST", "TESSERA_POST_UPSCALE", "D3D12MTL_UPSCALE",
+      "TESSERA_POST_FG", "D3D12MTL_FG_FORCE", "TESSERA_POST_AA", "D3D12MTL_AA",
+      "TESSERA_POST_HDR", "TESSERA_POST_PROBE",
+    };
+    wanted = 0;
+    for (unsigned i = 0; i < sizeof(vars) / sizeof(vars[0]); i++) {
+      const char *v = getenv(vars[i]);
+      if (v && atof(v) > 0.0) {
+        wanted = 1;
+        break;
+      }
+    }
+  }
+  return wanted != 0;
+}
+
+@interface DXMTM4PostEntry : NSObject {
+@public
+  TesseraPost *post;
+  id<MTLTexture> snap;
+}
+@end
+
+@implementation DXMTM4PostEntry
+- (void)dealloc {
+  if (post) {
+    tessera_post_destroy(post);
+    post = NULL;
+  }
+  [snap release];
+  [super dealloc];
+}
+@end
+
+static os_unfair_lock g_post_lock = OS_UNFAIR_LOCK_INIT;
+static NSMapTable *g_post_entries;
+
+static DXMTM4PostEntry *
+dxmt_m4_post_entry_for(id<MTLDevice> device, CAMetalLayer *layer) {
+  if (!device || !layer)
+    return nil;
+  os_unfair_lock_lock(&g_post_lock);
+  if (!g_post_entries) {
+    g_post_entries = [[NSMapTable alloc]
+        initWithKeyOptions:NSPointerFunctionsOpaquePersonality | NSPointerFunctionsOpaqueMemory
+              valueOptions:NSPointerFunctionsStrongMemory
+                  capacity:4];
+  }
+  DXMTM4PostEntry *e = [g_post_entries objectForKey:layer];
+  if (!e) {
+    e = [[DXMTM4PostEntry alloc] init];
+    TesseraPostConfig cfg;
+    tessera_post_config_from_env(&cfg);
+    cfg.api_label = "D3D11 -> Metal 4";
+    e->post = tessera_post_create(device, layer, &cfg);
+    if (e->post) {
+      [g_post_entries setObject:e forKey:layer];
+    }
+    [e release];
+    e = [g_post_entries objectForKey:layer];
+  }
+  [e retain];
+  os_unfair_lock_unlock(&g_post_lock);
+  return [e autorelease];
 }
 
 void
@@ -607,7 +680,77 @@ struct dxmt_present_op {
 - (void)closeSegment:(BOOL)final {
   if (!open)
     return;
+  tessera_qos_promote_thread("d3d11-submit");
   DXMTM4State *state = queue->state;
+
+  struct dxmt_post_pending {
+    DXMTM4PostEntry *entry;
+    id<MTLDrawable> drawable;
+    CAMetalLayer *layer;
+    TesseraColorSpace cs;
+    CGSize orig_size;
+  };
+  struct dxmt_post_pending post_ops[4];
+  unsigned post_count = 0;
+  BOOL post_handled[4] = {NO, NO, NO, NO};
+  if (final && presents.count > 0 && dxmt_m4_post_wanted()) {
+    NSUInteger n = presents.count < 4 ? presents.count : 4;
+    for (NSUInteger i = 0; i < n; i++) {
+      struct dxmt_present_op op;
+      [presents[i] getValue:&op];
+      if (![op.drawable conformsToProtocol:@protocol(CAMetalDrawable)])
+        continue;
+      id<CAMetalDrawable> cd = (id<CAMetalDrawable>)op.drawable;
+      CAMetalLayer *layer = cd.layer;
+      id<MTLTexture> dtex = cd.texture;
+      if (!layer || !dtex || layer.framebufferOnly)
+        continue;
+      DXMTM4PostEntry *entry = dxmt_m4_post_entry_for(queue->device, layer);
+      if (!entry || !entry->post)
+        continue;
+      if (!entry->snap || entry->snap.width != dtex.width || entry->snap.height != dtex.height ||
+          entry->snap.pixelFormat != dtex.pixelFormat) {
+        [entry->snap release];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dtex.pixelFormat
+                                                                                      width:dtex.width
+                                                                                     height:dtex.height
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        entry->snap = [queue->device newTextureWithDescriptor:td];
+      }
+      if (!entry->snap)
+        continue;
+      [self makeResident:entry->snap];
+      id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+      [ce barrierAfterQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit
+                      beforeStages:MTLStageBlit
+                 visibilityOptions:MTL4VisibilityOptionDevice];
+      [ce copyFromTexture:dtex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(dtex.width, dtex.height, 1)
+                toTexture:entry->snap
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+      [ce endEncoding];
+
+      TesseraColorSpace cs = (dtex.pixelFormat == MTLPixelFormatRGBA16Float) ? TESSERA_CS_SCRGB_LINEAR
+                           : (dtex.pixelFormat == MTLPixelFormatRGB10A2Unorm && layer.wantsExtendedDynamicRangeContent)
+                                 ? TESSERA_CS_HDR10_PQ
+                                 : TESSERA_CS_SDR_SRGB;
+      post_ops[post_count].entry = [entry retain];
+      post_ops[post_count].drawable = op.drawable; /* ownership transfers from presents */
+      post_ops[post_count].layer = [layer retain];
+      post_ops[post_count].cs = cs;
+      post_ops[post_count].orig_size = layer.drawableSize;
+      post_count++;
+      post_handled[i] = YES;
+    }
+  }
+
   dxmt_m4_commit_residency(state);
   if (transient) {
     [transient commit];
@@ -664,9 +807,11 @@ struct dxmt_present_op {
   [opts release];
 
   if (final) {
-    for (NSValue *v in presents) {
+    for (NSUInteger i = 0; i < presents.count; i++) {
+      if (i < 4 && post_handled[i])
+        continue;
       struct dxmt_present_op op;
-      [v getValue:&op];
+      [presents[i] getValue:&op];
       [queue->queue signalDrawable:op.drawable];
       if (op.has_after)
         [op.drawable presentAfterMinimumDuration:op.after];
@@ -698,6 +843,20 @@ struct dxmt_present_op {
       status = MTLCommandBufferStatusCommitted;
     [self releaseTransientLocked];
     os_unfair_lock_unlock(&lock);
+
+    if (post_count > 0) {
+      [queue->recycle waitUntilSignaledValue:value timeoutMS:2000];
+      for (unsigned i = 0; i < post_count; i++) {
+        /* Release DXMT's source drawable first so the layer pool has drawables for post_present */
+        [post_ops[i].drawable release];
+        tessera_post_present(post_ops[i].entry->post, post_ops[i].entry->snap, nil, post_ops[i].cs, NULL);
+        CGSize cur = post_ops[i].layer.drawableSize;
+        if (cur.width != post_ops[i].orig_size.width || cur.height != post_ops[i].orig_size.height)
+          post_ops[i].layer.drawableSize = post_ops[i].orig_size;
+        [post_ops[i].layer release];
+        [post_ops[i].entry release];
+      }
+    }
   }
 }
 @end
@@ -718,6 +877,8 @@ dxmt_m4_is_cmdbuf(id obj) {
 
 id
 dxmt_m4_new_queue(id<MTLDevice> device) {
+  tessera_qos_enable();
+  tessera_qos_promote_thread("d3d11-init");
   DXMTM4State *state = dxmt_m4_state(device);
   DXMTM4Queue *q = [[DXMTM4Queue alloc] init];
   q->device = [device retain];

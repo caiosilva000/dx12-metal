@@ -15,6 +15,8 @@
 #   --toolchain <dir>     llvm-mingw dir (default: ~/projects/proton-macos-toolchain/llvm-mingw-20261020-ucrt-macos-universal)
 #   --dualsense-only      Apply & build only mouselook + DualSense USB/BT patches
 #   --engine-only         Apply & build only wine-engine patches
+#   --unix-only           Build & install only pure-ARM64 .so unixlibs, wineserver, and winebus.sys (skip ARM64X PE DLLs)
+#   --arm64ec-build-dir   Optional ARM64EC/ARM64X Wine build dir for PE DLLs (prevents pure-ARM64 overwrite)
 #   --apply-only          Only apply patches to --wine-src (no build or install)
 #   --no-install          Build modules, skip copying into --runtime
 #   --check               Dry-run git apply --check on --wine-src without modifying it
@@ -30,6 +32,8 @@ JOBS=${JOBS:-10}
 
 DO_DUALSENSE=1
 DO_ENGINE=1
+UNIX_ONLY=0
+ARM64EC_BUILD_DIR=${ARM64EC_BUILD_DIR:-}
 APPLY_ONLY=0
 DO_INSTALL=1
 CHECK_ONLY=0
@@ -38,10 +42,12 @@ while [ $# -gt 0 ]; do
     case $1 in
         --wine-src) WINE_SRC=$2; shift ;;
         --build-root) BUILD_ROOT=$2; shift ;;
+        --arm64ec-build-dir) ARM64EC_BUILD_DIR=$2; shift ;;
         --runtime) RUNTIME=$2; shift ;;
         --toolchain) TOOLCHAIN=$2; shift ;;
         --dualsense-only) DO_ENGINE=0 ;;
         --engine-only) DO_DUALSENSE=0 ;;
+        --unix-only) UNIX_ONLY=1 ;;
         --apply-only) APPLY_ONLY=1 ;;
         --no-install) DO_INSTALL=0 ;;
         --check) CHECK_ONLY=1 ;;
@@ -155,8 +161,17 @@ if [ "$DO_ENGINE" = 1 ]; then
     )
 fi
 
+if [ "$UNIX_ONLY" = 1 ]; then
+    # Keep only pure-ARM64 winebus.sys in PE_TARGETS when --unix-only is requested.
+    NEW_PE=()
+    for t in ${PE_TARGETS[@]+"${PE_TARGETS[@]}"}; do
+        [[ "$(basename "$t")" == "winebus.sys" ]] && NEW_PE+=("$t")
+    done
+    PE_TARGETS=(${NEW_PE[@]+"${NEW_PE[@]}"})
+fi
+
 # Deduplicate target list
-ALL_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" "${PE_TARGETS[@]}" ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"} | awk '!seen[$0]++'))
+ALL_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" ${PE_TARGETS[@]+"${PE_TARGETS[@]}"} ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"} | awk '!seen[$0]++'))
 
 export PATH="$TOOLCHAIN/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
 say "Building ${#ALL_TARGETS[@]} Wine modules in $BUILD_DIR (-j$JOBS)"
@@ -167,9 +182,50 @@ make -C "$BUILD_DIR" -j"$JOBS" "${ALL_TARGETS[@]}"
 LIB="$RUNTIME/lib/wine"
 [ -d "$LIB/aarch64-unix" ] || die "Runtime lib dir not found: $LIB/aarch64-unix"
 
+pe_is_arm64x() {
+    python3 - "$1" <<'PY'
+import struct, sys
+p = sys.argv[1]
+try:
+    d = open(p, 'rb').read()
+    if len(d) < 0x40 or d[:2] != b'MZ': sys.exit(1)
+    pe = struct.unpack_from('<I', d, 0x3c)[0]
+    if d[pe:pe+4] != b'PE\0\0': sys.exit(1)
+    opt = pe + 24
+    magic = struct.unpack_from('<H', d, opt)[0]
+    if magic != 0x20b: sys.exit(1)
+    dd = opt + 112
+    lc_rva, lc_sz = struct.unpack_from('<II', d, dd + 10 * 8)
+    if not lc_rva or lc_sz < 0xc8: sys.exit(1)
+    nsec = struct.unpack_from('<H', d, pe + 6)[0]
+    optsz = struct.unpack_from('<H', d, pe + 20)[0]
+    sec0 = opt + optsz
+    lc_off = None
+    for i in range(nsec):
+        vsize, va, rsize, raw = struct.unpack_from('<IIII', d, sec0 + i * 40 + 8)
+        if va <= lc_rva < va + max(vsize, rsize):
+            lc_off = lc_rva - va + raw; break
+    if lc_off is None or lc_off + 0xc8 > len(d): sys.exit(1)
+    chpe = struct.unpack_from('<Q', d, lc_off + 0xc0)[0]
+    sys.exit(0 if chpe != 0 else 1)
+except Exception:
+    sys.exit(1)
+PY
+}
+
 install_mod() {
-    local src="$BUILD_DIR/$1"
+    local rel="$1"
     local dst="$2"
+    local src="$BUILD_DIR/$rel"
+    if [[ "$dst" == *.dll ]] || [[ "$dst" == *.sys ]]; then
+        if [ -n "$ARM64EC_BUILD_DIR" ] && [ -f "$ARM64EC_BUILD_DIR/$rel" ]; then
+            src="$ARM64EC_BUILD_DIR/$rel"
+        fi
+        if [ -f "$dst" ] && pe_is_arm64x "$dst" && ! pe_is_arm64x "$src"; then
+            printf '  SKIP (ARM64X guard: refusing pure-ARM64 overwrite)  %s\n' "${dst#$RUNTIME/}" >&2
+            return 0
+        fi
+    fi
     [ -f "$src" ] || die "Built module missing: $src"
     [ -f "$dst.protium" ] || [ ! -f "$dst" ] || cp -p "$dst" "$dst.protium"
     rm -f "$dst"
@@ -185,7 +241,7 @@ for t in "${UNIX_TARGETS[@]}"; do
     base=$(basename "$t")
     install_mod "$t" "$LIB/aarch64-unix/$base"
 done
-for t in "${PE_TARGETS[@]}"; do
+for t in ${PE_TARGETS[@]+"${PE_TARGETS[@]}"}; do
     base=$(basename "$t")
     install_mod "$t" "$LIB/aarch64-windows/$base"
 done
@@ -202,7 +258,7 @@ if [ -d "$STOCK/lib/wine/aarch64-unix" ]; then
         base=$(basename "$t")
         install_mod "$t" "$STOCK/lib/wine/aarch64-unix/$base"
     done
-    for t in "${PE_TARGETS[@]}"; do
+    for t in ${PE_TARGETS[@]+"${PE_TARGETS[@]}"}; do
         base=$(basename "$t")
         install_mod "$t" "$STOCK/lib/wine/aarch64-windows/$base"
     done

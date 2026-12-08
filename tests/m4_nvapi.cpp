@@ -29,6 +29,11 @@ struct SleepStatus { unsigned version; unsigned char bLowLatencyMode, bFsVrr, bC
 typedef int(__cdecl *PFN_SetSleep)(IUnknown *, SleepMode *);
 typedef int(__cdecl *PFN_GetSleep)(IUnknown *, SleepStatus *);
 typedef int(__cdecl *PFN_Sleep)(IUnknown *);
+struct LatencyMarker { unsigned version; unsigned long long frameID; unsigned markerType; unsigned char rsvd[32]; };
+struct LatencyFrameReport { unsigned long long frameID, inputSample, simStart, simEnd, rsubStart, rsubEnd, presStart, presEnd; unsigned char rest[176]; };
+struct LatencyResult { unsigned version; unsigned pad; LatencyFrameReport reports[64]; };
+typedef int(__cdecl *PFN_SetMarker)(IUnknown *, LatencyMarker *);
+typedef int(__cdecl *PFN_GetLatency)(IUnknown *, LatencyResult *);
 typedef int(__cdecl *PFN_ExtnOp)(IUnknown *, unsigned, bool *);
 typedef int(__cdecl *PFN_SetFlipConfig)(void *, unsigned, void *);
 struct FlipMeteringCaps { unsigned version, count, query_id, flags; unsigned char pad[0x110]; };
@@ -86,11 +91,24 @@ int main() {
   SleepMode sm = {};
   sm.version = sizeof(sm) | (1 << 16);
   sm.bLowLatencyMode = 1;
+  sm.minimumIntervalUs = 2000;
   SleepStatus ss = {};
   ss.version = sizeof(ss) | (1 << 16);
+  auto set_marker = (PFN_SetMarker)qi(0xd9984c05);
+  auto get_latency = (PFN_GetLatency)qi(0x1a587f9c);
   CHECK(((PFN_SetSleep)qi(0xac1ca9e0))(dev, &sm) == 0 && ((PFN_GetSleep)qi(0xaef96ca1))(dev, &ss) == 0 && ss.bLowLatencyMode == 1 &&
-            ((PFN_Sleep)qi(0x852cd1d2))(dev) == 0,
-        "Reflex: sleep mode set, read back, sleep");
+            ((PFN_Sleep)qi(0x852cd1d2))(dev) == 0 && ((PFN_Sleep)qi(0x852cd1d2))(dev) == 0,
+        "Reflex: sleep mode set, read back, paced sleep");
+  if (set_marker && get_latency) {
+    LatencyMarker m0 = {sizeof(m0) | (1 << 16), 42, 0, {}};
+    LatencyMarker m1 = {sizeof(m1) | (1 << 16), 42, 1, {}};
+    LatencyResult lr = {};
+    lr.version = (unsigned)(sizeof(lr) | (1u << 16));
+    CHECK(set_marker(dev, &m0) == 0 && set_marker(dev, &m1) == 0 && get_latency(dev, &lr) == 0 &&
+          lr.reports[63].frameID == 42 && lr.reports[63].simStart > 0 && lr.reports[63].simEnd >= lr.reports[63].simStart,
+          "Reflex latency markers recorded & returned (frameID=%llu simStart=%llu)",
+          lr.reports[63].frameID, lr.reports[63].simStart);
+  }
   bool sup = true;
   CHECK(((PFN_ExtnOp)qi(0x3dfacec8))(dev, 20, &sup) == 0 && !sup, "NVIDIA shader extension opcodes: not supported");
   auto set_flip = (PFN_SetFlipConfig)qi(0xf3148c42);

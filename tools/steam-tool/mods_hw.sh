@@ -87,3 +87,40 @@ apply_apple_cpu_registry() {
     WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
         reg import "$cpu_reg" >/dev/null 2>&1 || true
 }
+
+apply_vietnamese_fonts() {
+    # Map Windows UI/game fonts to macOS Vietnamese-capable system fonts (Latin Extended Additional).
+    # Runs once per prefix (marker $data/.tessera-vi-fonts); -dxm-no-vi-fonts disables.
+    [ "${D3D12METAL_VI_FONTS:-1}" = 1 ] || return 0
+    [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$STOCK}/bin/wine" ] || return 0
+    local marker="$data/.tessera-vi-fonts"
+    [ ! -f "$marker" ] || return 0
+    local vi_reg="$data/tessera-vi-fonts.reg"
+    "$PY" -c '
+import sys
+out = ["Windows Registry Editor Version 5.00", ""]
+subs = {
+    "Segoe UI": "Helvetica Neue",
+    "Calibri": "Arial",
+    "Cambria": "Times New Roman",
+    "Consolas": "Menlo",
+    "MS Shell Dlg": "Tahoma",
+    "MS Shell Dlg 2": "Tahoma",
+    "MS Sans Serif": "Tahoma",
+}
+out.append("[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]")
+for k, v in subs.items():
+    out.append(f"\"{k}\"=\"{v}\"")
+out.append("")
+links = ["Arial.ttf,Arial", "Tahoma.ttf,Tahoma", "Times New Roman.ttf,Times New Roman"]
+blob = ("\0".join(links) + "\0\0").encode("utf-16-le")
+hex7 = "hex(7):" + ",".join(f"{b:02x}" for b in blob)
+out.append("[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]")
+for fam in ("Segoe UI", "Arial", "Tahoma", "Times New Roman", "Calibri", "Verdana", "Microsoft Sans Serif", "MS Shell Dlg", "MS Shell Dlg 2"):
+    out.append(f"\"{fam}\"={hex7}")
+out.append("")
+open(sys.argv[1], "wb").write("\r\n".join(out).encode("ascii"))
+' "$vi_reg" 2>/dev/null || return 0
+    WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
+        reg import "$vi_reg" >/dev/null 2>&1 && printf '1\n' > "$marker" || true
+}

@@ -514,16 +514,141 @@ void STDMETHODCALLTYPE CommandList::OMSetStencilRef(UINT ref) {
 }
 
 void STDMETHODCALLTYPE CommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_CLEAR_FLAGS flags,
-                                                          FLOAT depth, UINT8 stencil, UINT nrects, const D3D12_RECT *) {
+                                                          FLOAT depth, UINT8 stencil, UINT nrects, const D3D12_RECT *rects) {
   auto *d = reinterpret_cast<const RtvDescriptor *>(dsv.ptr);
   if (!d->texture) return;
-  if (nrects) D3D12MTL_ERR("ClearDepthStencilView with rects is not implemented; clearing the whole view");
-  auto *c = emit<d3dmtl_cmd_clear_dsv>(D3DMTL_CMD_CLEAR_DSV);
+  if (!rects) nrects = 0;
+  auto *c = emit<d3dmtl_cmd_clear_dsv>(D3DMTL_CMD_CLEAR_DSV, sizeof(D3D12_RECT) * nrects);
+  if (nrects) memcpy(c + 1, rects, sizeof(D3D12_RECT) * nrects);
   c->dsv = {d->texture, d->level, d->slice, d->layers, 0};
   c->flags = ((flags & D3D12_CLEAR_FLAG_DEPTH) ? D3DMTL_CLEAR_DEPTH : 0) | ((flags & D3D12_CLEAR_FLAG_STENCIL) ? D3DMTL_CLEAR_STENCIL : 0);
   c->depth = depth;
   c->stencil = stencil;
   c->has_stencil = has_stencil(d->mtl_format);
+  c->num_rects = nrects;
+  c->pad = 0;
+}
+
+void STDMETHODCALLTYPE CommandList::SetPredication(ID3D12Resource *pBuffer, UINT64 offset, D3D12_PREDICATION_OP op) {
+  auto *c = emit<d3dmtl_cmd_set_predication>(D3DMTL_CMD_SET_PREDICATION);
+  c->va = pBuffer ? pBuffer->GetGPUVirtualAddress() + offset : 0;
+  c->op = (op == D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) ? 1u : 0u;
+  c->enabled = pBuffer ? 1u : 0u;
+}
+
+void STDMETHODCALLTYPE CommandList::RSSetShadingRate(D3D12_SHADING_RATE base, const D3D12_SHADING_RATE_COMBINER *) {
+  uint8_t rx = 1, ry = 1;
+  switch (base) {
+  case D3D12_SHADING_RATE_1X2: rx = 1; ry = 2; break;
+  case D3D12_SHADING_RATE_2X1: rx = 2; ry = 1; break;
+  case D3D12_SHADING_RATE_2X2: rx = 2; ry = 2; break;
+  case D3D12_SHADING_RATE_2X4: rx = 2; ry = 4; break;
+  case D3D12_SHADING_RATE_4X2: rx = 4; ry = 2; break;
+  case D3D12_SHADING_RATE_4X4: rx = 4; ry = 4; break;
+  default: rx = 1; ry = 1; break;
+  }
+  auto *c = emit<d3dmtl_cmd_set_shading_rate>(D3DMTL_CMD_SET_SHADING_RATE);
+  c->rate_x = rx;
+  c->rate_y = ry;
+}
+
+void STDMETHODCALLTYPE CommandList::RSSetShadingRateImage(ID3D12Resource *) {
+  // Tier 1 VRS ignores per-tile shading rate image.
+}
+
+void STDMETHODCALLTYPE CommandList::CopyTiles(ID3D12Resource *pTiledResource,
+                                              const D3D12_TILED_RESOURCE_COORDINATE *pStart,
+                                              const D3D12_TILE_REGION_SIZE *pSize, ID3D12Resource *pBuffer,
+                                              UINT64 buf_off, D3D12_TILE_COPY_FLAGS flags) {
+  if (!pTiledResource || !pBuffer) return;
+  auto *tiled = static_cast<Resource *>(pTiledResource);
+  auto *buf = static_cast<Resource *>(pBuffer);
+  const bool to_tiled = (flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) != 0;
+  const bool to_buf = (flags & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) != 0;
+  if (!to_tiled && !to_buf) return;
+  constexpr uint64_t kTileBytes = 65536;
+
+  if (tiled->is_buffer()) {
+    const uint64_t start_tile = pStart ? (uint64_t)pStart->X : 0;
+    const uint64_t ntiles = pSize ? (uint64_t)std::max<UINT>(1, pSize->NumTiles) : 1;
+    const uint64_t res_size = tiled->desc().Width;
+    const uint64_t t_off = start_tile * kTileBytes;
+    if (t_off >= res_size) return;
+    const uint64_t copy_bytes = std::min<uint64_t>(ntiles * kTileBytes, res_size - t_off);
+    auto *c = emit<d3dmtl_cmd_copy_buffer>(D3DMTL_CMD_COPY_BUFFER);
+    if (to_tiled) {
+      c->src = buf->handle(); c->src_offset = buf_off;
+      c->dst = tiled->handle(); c->dst_offset = t_off;
+    } else {
+      c->src = tiled->handle(); c->src_offset = t_off;
+      c->dst = buf->handle(); c->dst_offset = buf_off;
+    }
+    c->size = copy_bytes;
+    return;
+  }
+
+  const UINT sub = pStart ? pStart->Subresource : 0;
+  D3D12_TILE_SHAPE shape = {};
+  D3D12_SUBRESOURCE_TILING sub_tiling = {};
+  UINT num_sub = 1;
+  device()->GetResourceTiling(pTiledResource, nullptr, nullptr, &shape, &num_sub, sub, &sub_tiling);
+  if (!shape.WidthInTexels || !shape.HeightInTexels || !shape.DepthInTexels) return;
+
+  uint32_t level = 0, slice = 0;
+  tiled->subresource(sub, &level, &slice);
+  const auto &rd = tiled->desc();
+  const uint32_t mip_w = std::max<uint32_t>(1, (uint32_t)(rd.Width >> level));
+  const uint32_t mip_h = std::max<uint32_t>(1, rd.Height >> level);
+  const uint32_t mip_d = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                             ? std::max<uint32_t>(1, (uint32_t)rd.DepthOrArraySize >> level) : 1;
+  const FormatInfo fi = format_info(rd.Format);
+  if (!fi.bytes) return;
+  const uint32_t blk = std::max<uint32_t>(1, fi.block);
+
+  uint32_t sx = pStart ? pStart->X : 0;
+  uint32_t sy = pStart ? pStart->Y : 0;
+  uint32_t sz = pStart ? pStart->Z : 0;
+  const bool use_box = pSize && pSize->UseBox;
+  const uint32_t bw = use_box ? std::max<uint32_t>(1, pSize->Width) : 1;
+  const uint32_t bh = use_box ? std::max<uint32_t>(1, pSize->Height) : 1;
+  const uint32_t bd = use_box ? std::max<uint32_t>(1, pSize->Depth) : 1;
+  const uint32_t total = use_box ? (bw * bh * bd) : (pSize ? std::max<uint32_t>(1, pSize->NumTiles) : 1);
+  const uint32_t row_tiles = std::max<uint32_t>(1, sub_tiling.WidthInTiles);
+  const uint32_t col_tiles = std::max<uint32_t>(1, sub_tiling.HeightInTiles);
+
+  uint32_t cx = sx, cy = sy, cz = sz;
+  for (uint32_t i = 0; i < total; i++) {
+    uint32_t tx, ty, tz;
+    if (use_box) {
+      tx = sx + (i % bw);
+      ty = sy + ((i / bw) % bh);
+      tz = sz + (i / (bw * bh));
+    } else {
+      tx = cx; ty = cy; tz = cz;
+      if (++cx >= row_tiles) { cx = 0; if (++cy >= col_tiles) { cy = 0; cz++; } }
+    }
+    const uint32_t ox = tx * shape.WidthInTexels;
+    const uint32_t oy = ty * shape.HeightInTexels;
+    const uint32_t oz = tz * shape.DepthInTexels;
+    if (ox < mip_w && oy < mip_h && oz < mip_d) {
+      const uint32_t w = std::min<uint32_t>(shape.WidthInTexels, mip_w - ox);
+      const uint32_t h = std::min<uint32_t>(shape.HeightInTexels, mip_h - oy);
+      const uint32_t d = std::min<uint32_t>(shape.DepthInTexels, mip_d - oz);
+      const uint32_t bpr = ((w + blk - 1) / blk) * fi.bytes;
+      const uint32_t bpi = bpr * ((h + blk - 1) / blk);
+      auto *c = emit<d3dmtl_cmd_copy_tex_buf>(to_tiled ? D3DMTL_CMD_COPY_BUF_TO_TEX : D3DMTL_CMD_COPY_TEX_TO_BUF);
+      c->texture = tiled->handle();
+      c->buffer = buf->handle();
+      c->level = level;
+      c->slice = slice;
+      c->x = ox; c->y = oy; c->z = oz;
+      c->width = w; c->height = h; c->depth = d;
+      c->buffer_offset = buf_off;
+      c->bytes_per_row = bpr;
+      c->bytes_per_image = bpi;
+    }
+    buf_off += kTileBytes;
+  }
 }
 
 // Usage counters (D3D12MTL_LOG): which hints the game gives that a TBDR GPU could use.
@@ -661,6 +786,11 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
   c->action_offset = s->action_offset;
   c->num_patches = s->num_patches;
   memcpy(c->patches, s->patches, sizeof(c->patches));
+  c->num_vb_args = s->num_vb_args;
+  c->has_ib_arg = s->has_ib_arg;
+  c->ib_offset = s->ib_offset;
+  memcpy(c->vb_slots, s->vb_slots, sizeof(c->vb_slots));
+  memcpy(c->vb_offsets, s->vb_offsets, sizeof(c->vb_offsets));
   c->args_va = args->GetGPUVirtualAddress() + args_offset;
   c->count_va = count ? count->GetGPUVirtualAddress() + count_offset : 0;
   if (dispatch && peek_enabled()) peek_outputs();
@@ -1118,6 +1248,9 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
     c->diffuse_albedo = h(r->diffuse_albedo); c->specular_albedo = h(r->specular_albedo);
     c->normal = h(r->normal); c->roughness = h(r->roughness); c->exposure = h(r->exposure);
     c->reactive = h(r->reactive); c->output = h(r->output);
+    c->specular_hit_distance = h(r->specular_hit_distance);
+    c->denoise_strength_mask = h(r->denoise_strength_mask);
+    c->transparency_overlay = h(r->transparency_overlay);
     c->render_w = r->render_w; c->render_h = r->render_h; c->out_w = r->out_w; c->out_h = r->out_h;
     c->jitter_x = r->jitter_x; c->jitter_y = r->jitter_y; c->mv_scale_x = r->mv_scale_x; c->mv_scale_y = r->mv_scale_y;
     c->pre_exposure = r->pre_exposure; c->flags = r->flags;

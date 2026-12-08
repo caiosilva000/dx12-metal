@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Which graphics API a Windows game uses: prints dx12, dx11, vulkan, dx9 or unknown.
+"""Which graphics API a Windows game uses: prints dx12, dx11, vulkan, dx9, dx8 or unknown.
 
 Reads the PE import table of each executable given (and, for strings loaded at run time with
 LoadLibrary, scans the file for the DLL names). D3D12 wins when an executable can use it (Unreal
-loads its D3D12 RHI dynamically), then Vulkan-only, D3D11/10, D3D9/8/OpenGL.
+loads its D3D12 RHI dynamically), then D3D11/10, Vulkan, D3D9/OpenGL, D3D8/DirectDraw.
 Usage: detect_api.py <exe> [<exe> ...]"""
 import struct, sys
 
@@ -11,7 +11,8 @@ NAMES = {
     'd3d12.dll': 'dx12', 'd3d12core.dll': 'dx12', 'd3d12rhi.dll': 'dx12',
     'd3d11.dll': 'dx11', 'd3d10.dll': 'dx11', 'd3d10_1.dll': 'dx11', 'd3d11rhi.dll': 'dx11',
     'vulkan-1.dll': 'vulkan', 'vulkanrhi.dll': 'vulkan',
-    'd3d9.dll': 'dx9', 'd3d8.dll': 'dx9', 'opengl32.dll': 'dx9',
+    'd3d9.dll': 'dx9', 'opengl32.dll': 'dx9',
+    'd3d8.dll': 'dx8', 'ddraw.dll': 'dx8',
 }
 
 def imports(data):
@@ -53,7 +54,7 @@ def apis(path):
 if __name__ == '__main__':
     found = set()
     for p in sys.argv[1:]: found |= apis(p)
-    for api in ('dx12', 'dx11', 'vulkan', 'dx9'):
+    for api in ('dx12', 'dx11', 'vulkan', 'dx9', 'dx8'):
         if api in found:
             print(api); break
     else:

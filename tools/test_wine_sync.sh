@@ -240,12 +240,63 @@ static void test_pulse_and_signal_wait(void) {
     printf("  PASS: pulse_and_signal_wait\n");
 }
 
+struct susp_arg { HANDLE evs[6]; volatile LONG *stop; int id; };
+static DWORD WINAPI susp_worker(LPVOID p) {
+    struct susp_arg *a = (struct susp_arg *)p;
+    int k = a->id;
+    while (!InterlockedCompareExchange(a->stop, 0, 0)) {
+        WaitForMultipleObjectsEx(6, a->evs, FALSE, 1, TRUE);
+        WaitForMultipleObjects(2, a->evs, TRUE, 0);
+        SetEvent(a->evs[k % 6]);
+        if ((k & 3) == 0) PulseEvent(a->evs[(k + 1) % 6]);
+        else if ((k & 3) == 1) ResetEvent(a->evs[(k + 2) % 6]);
+        k++;
+    }
+    return 0;
+}
+
+static void test_suspend_deadlock_stress(void) {
+    /* Regression for 0021 (Elden Ring freeze): SIGUSR1 SuspendThread while a worker
+     * holds a DXMsync shared-memory lock + concurrent QueueUserAPC/wineserver calls. */
+    struct susp_arg a;
+    volatile LONG stop = 0;
+    HANDLE th[4];
+    a.stop = &stop;
+    for (int i = 0; i < 6; i++) a.evs[i] = CreateEventA(NULL, (i & 1) != 0, FALSE, NULL);
+    struct susp_arg wa[4];
+    for (int i = 0; i < 4; i++) {
+        wa[i] = a;
+        wa[i].id = i;
+        th[i] = CreateThread(NULL, 0, susp_worker, &wa[i], 0, NULL);
+        CHECK(th[i] != NULL, "create susp_worker");
+    }
+    for (int r = 0; r < 600; r++) {
+        for (int i = 0; i < 4; i++) {
+            QueueUserAPC(test_apc, th[i], 1);
+            DWORD sc = SuspendThread(th[i]);
+            CHECK(sc != (DWORD)-1, "SuspendThread");
+            Sleep(0);
+            /* Force a wineserver round-trip while worker is suspended */
+            CHECK(GetThreadPriority(th[i]) != THREAD_PRIORITY_ERROR_RETURN, "wineserver alive while suspended");
+            CHECK(ResumeThread(th[i]) != (DWORD)-1, "ResumeThread");
+            SetEvent(a.evs[(r + i) % 6]);
+        }
+    }
+    InterlockedExchange(&stop, 1);
+    for (int i = 0; i < 6; i++) SetEvent(a.evs[i]);
+    CHECK(WaitForMultipleObjects(4, th, TRUE, 10000) == WAIT_OBJECT_0, "suspend_deadlock_stress workers joined");
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    for (int i = 0; i < 6; i++) CloseHandle(a.evs[i]);
+    printf("  PASS: suspend_deadlock_stress (2400 suspend/resume + APC cycles)\n");
+}
+
 int main(void) {
     test_events_and_sem();
     test_mutex_contention();
     test_alertable_single_direct_futex();
     test_wfmo_any_and_all();
     test_pulse_and_signal_wait();
+    test_suspend_deadlock_stress();
     printf("sync_regress: %s (%d failures)\n", failures ? "FAILED" : "ALL PASS", failures);
     return failures ? 1 : 0;
 }

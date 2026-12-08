@@ -486,6 +486,9 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
     dp.roughness = res("Roughness", "GBuffer.Roughness");
     dp.exposure = res("ExposureTexture");
     dp.reactive = res("DLSS.Input.Bias.Current.Color.Mask", "TransparencyMask");
+    dp.specular_hit_distance = res("SpecularHitDistance", "GBuffer.SpecularHitDistance");
+    dp.denoise_strength_mask = res("DenoiseStrengthMask", "DLSS.Denoise.Strength.Mask");
+    dp.transparency_overlay = res("TransparencyLayer", "TransparencyOverlay");
     if (!dp.color || !dp.output || !dp.depth || !dp.motion || !dp.diffuse_albedo || !dp.specular_albedo || !dp.normal || !dp.roughness) {
       static int logged;
       if (logged++ < 5) log("ray reconstruction: missing input (color %p depth %p motion %p diffuse %p specular %p normal %p roughness %p output %p)",

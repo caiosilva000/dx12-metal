@@ -9,6 +9,10 @@
 #include "meshshader_ms.h"
 #include "meshshader_ms1.h"
 #include "meshshader_ps.h"
+#include "meshshader_as68.h"
+#include "meshshader_ms68.h"
+#include "meshshader_ms1_68.h"
+#include "meshshader_ps68.h"
 
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE T, class V> struct alignas(void *) Sub {
   D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = T;
@@ -30,6 +34,19 @@ int main() {
   D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
   HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof(o7)));
   CHECK(o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_1, "mesh shader tier 1 reported (%d)", (int)o7.MeshShaderTier);
+  D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL_6_8};
+  HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)));
+  CHECK(sm.HighestShaderModel == D3D_SHADER_MODEL_6_8, "shader model 6.8 reported (0x%x)", (unsigned)sm.HighestShaderModel);
+  D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19 = {};
+  HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19)));
+  CHECK(o19.MismatchingOutputDimensionsSupported && o19.MaxSamplerDescriptorHeapSize >= 2048,
+        "OPTIONS19 reported (mismatch=%d samplers=%u views=%u)", (int)o19.MismatchingOutputDimensionsSupported,
+        o19.MaxSamplerDescriptorHeapSize, o19.MaxViewDescriptorHeapSize);
+  D3D12_FEATURE_DATA_D3D12_OPTIONS21 o21 = {};
+  HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, &o21, sizeof(o21)));
+  CHECK(o21.SampleCmpGradientAndBiasSupported && o21.WorkGraphsTier == D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED,
+        "OPTIONS21 reported (sampleCmpGradBias=%d workGraphs=%d)", (int)o21.SampleCmpGradientAndBiasSupported,
+        (int)o21.WorkGraphsTier);
   ID3D12Device2 *dev2 = nullptr;
   HR(g.dev->QueryInterface(__uuidof(ID3D12Device2), (void **)&dev2));
   ID3D12GraphicsCommandList6 *list6 = nullptr;
@@ -48,7 +65,7 @@ int main() {
   s.rast.v = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE, FALSE, 0, 0, 0, TRUE, FALSE, FALSE, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF};
   s.ds.v.DepthEnable = FALSE;
   D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(s), &s};
-  ID3D12PipelineState *mesh = nullptr, *amp = nullptr;
+  ID3D12PipelineState *mesh = nullptr, *amp = nullptr, *mesh68 = nullptr, *amp68 = nullptr;
   s.ms.v = {meshshader_ms, meshshader_ms_len};
   HRESULT hr = dev2->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void **)&mesh);
   CHECK(SUCCEEDED(hr) && mesh, "mesh shader pipeline created (hr %08x)", (unsigned)hr);
@@ -56,7 +73,18 @@ int main() {
   s.ms.v = {meshshader_ms1, meshshader_ms1_len};
   hr = dev2->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void **)&amp);
   CHECK(SUCCEEDED(hr) && amp, "amplification + mesh shader pipeline created (hr %08x)", (unsigned)hr);
-  if (!mesh || !amp) return finish("m4_meshshader");
+
+  // SM 6.8 mesh + amplification + pixel shader pipelines (ms_6_8 / as_6_8 / ps_6_8)
+  s.as.v = {nullptr, 0};
+  s.ms.v = {meshshader_ms68, meshshader_ms68_len};
+  s.ps.v = {meshshader_ps68, meshshader_ps68_len};
+  hr = dev2->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void **)&mesh68);
+  CHECK(SUCCEEDED(hr) && mesh68, "SM 6.8 mesh shader pipeline created (hr %08x)", (unsigned)hr);
+  s.as.v = {meshshader_as68, meshshader_as68_len};
+  s.ms.v = {meshshader_ms1_68, meshshader_ms1_68_len};
+  hr = dev2->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void **)&amp68);
+  CHECK(SUCCEEDED(hr) && amp68, "SM 6.8 amplification + mesh shader pipeline created (hr %08x)", (unsigned)hr);
+  if (!mesh || !amp || !mesh68 || !amp68) return finish("m4_meshshader");
 
   D3D12_INDIRECT_ARGUMENT_DESC arg = {};
   arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
@@ -95,14 +123,16 @@ int main() {
   g.list->RSSetViewports(1, &vpt);
   g.list->RSSetScissorRects(1, &sc);
   g.list->SetGraphicsRootSignature(root);
-  g.list->SetPipelineState(mesh);
+  g.list->SetPipelineState(mesh68);
   g.list->SetGraphicsRoot32BitConstant(0, 0, 0);
   list6->DispatchMesh(64, 1, 1);
+  g.list->SetPipelineState(mesh);
   g.list->SetGraphicsRoot32BitConstant(0, 3, 0);
   list6->DispatchMesh(4, 2, 3);
+  g.list->SetPipelineState(mesh68);
   g.list->SetGraphicsRoot32BitConstant(0, 2, 0);
   g.list->ExecuteIndirect(sig, 1, args, 0, nullptr, 0);
-  g.list->SetPipelineState(amp);
+  g.list->SetPipelineState(amp68);
   g.list->SetGraphicsRoot32BitConstant(0, 1, 0);
   list6->DispatchMesh(8, 1, 1);
   D3D12_RESOURCE_BARRIER b = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -127,7 +157,7 @@ int main() {
   }
   rb->Unmap(0, nullptr);
   rb->Release(); rtvs->Release(); rt->Release(); args->Release(); sig->Release(); list6->Release();
-  mesh->Release(); amp->Release(); root->Release(); dev2->Release();
+  mesh->Release(); amp->Release(); mesh68->Release(); amp68->Release(); root->Release(); dev2->Release();
   g.release();
   return finish("m4_meshshader");
 }

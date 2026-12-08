@@ -18,10 +18,10 @@ STUB_IFACES := ID3D12Device10 ID3D12CommandQueue ID3D12CommandAllocator ID3D12Gr
                ID3D12Resource2 ID3D12Fence1 ID3D12DescriptorHeap ID3D12RootSignature ID3D12PipelineState ID3D12Heap1 ID3D12CommandSignature ID3D12QueryHeap
 
 FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxguids.o
-BACKEND  := $(B)/obj/backend.o $(B)/obj/metalfx.o $(B)/obj/raytracing.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o
+BACKEND  := $(B)/obj/backend.o $(B)/obj/metalfx.o $(B)/obj/raytracing.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/dxm_fg_next.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o
 HEADERS  := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser d3d11
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred d3d11
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -70,6 +70,18 @@ $(B)/shaders/%_ms1.h: tests/shaders/%.hlsl | $(B)/shaders
 $(B)/shaders/%_as.h: tests/shaders/%.hlsl | $(B)/shaders
 	$(DXC) -T as_6_5 -E as_main $< -Fo $(B)/shaders/$*_as.dxil
 	cd $(B)/shaders && xxd -i -n $*_as $*_as.dxil > $*_as.h
+$(B)/shaders/%_ms68.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T ms_6_8 -E ms_main $< -Fo $(B)/shaders/$*_ms68.dxil
+	cd $(B)/shaders && xxd -i -n $*_ms68 $*_ms68.dxil > $*_ms68.h
+$(B)/shaders/%_ms1_68.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T ms_6_8 -E ms1_main $< -Fo $(B)/shaders/$*_ms1_68.dxil
+	cd $(B)/shaders && xxd -i -n $*_ms1_68 $*_ms1_68.dxil > $*_ms1_68.h
+$(B)/shaders/%_as68.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T as_6_8 -E as_main $< -Fo $(B)/shaders/$*_as68.dxil
+	cd $(B)/shaders && xxd -i -n $*_as68 $*_as68.dxil > $*_as68.h
+$(B)/shaders/%_ps68.h: tests/shaders/%.hlsl | $(B)/shaders
+	$(DXC) -T ps_6_8 -E ps_main $< -Fo $(B)/shaders/$*_ps68.dxil
+	cd $(B)/shaders && xxd -i -n $*_ps68 $*_ps68.dxil > $*_ps68.h
 $(B)/shaders/%_cs.h: tests/shaders/%.hlsl | $(B)/shaders
 	$(DXC) -T cs_6_0 -E cs_main $< -Fo $(B)/shaders/$*_cs.dxil
 	cd $(B)/shaders && xxd -i -n $*_cs $*_cs.dxil > $*_cs.h
@@ -97,7 +109,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h \
                   $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h $(B)/shaders/stencilread_cs.h $(B)/shaders/vsread_vs.h $(B)/shaders/vsread_ps.h $(B)/shaders/nullread_cs.h $(B)/shaders/oob_cs.h \
                   $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h $(B)/shaders/gspt_vs.h $(B)/shaders/gspt_gs.h $(B)/shaders/gspt_ps.h $(B)/shaders/atomic64_cs66.h $(B)/shaders/waveappend_cs66.h $(B)/shaders/wavebin_cs66.h $(B)/shaders/recordindex_cs66.h $(B)/shaders/listinc_cs.h $(B)/shaders/append_cs.h $(B)/shaders/bindless_cs66.h \
-                  $(B)/shaders/missinginput_vs.h $(B)/shaders/missinginput_ps.h $(B)/shaders/culldist_vs.h $(B)/shaders/culldist_ps.h $(B)/shaders/atomic64ps_vs.h $(B)/shaders/atomic64ps_ps66.h $(B)/shaders/atomic64hsr_vs.h $(B)/shaders/atomic64hsr_ps66.h $(B)/shaders/atomic64hsr_cs66.h $(B)/shaders/vsmraster_vs.h $(B)/shaders/vsmraster_ps66.h $(B)/shaders/meshshader_as.h $(B)/shaders/meshshader_ms.h $(B)/shaders/meshshader_ms1.h $(B)/shaders/meshshader_ps.h $(B)/shaders/native16_cs16.h \
+                  $(B)/shaders/missinginput_vs.h $(B)/shaders/missinginput_ps.h $(B)/shaders/culldist_vs.h $(B)/shaders/culldist_ps.h $(B)/shaders/atomic64ps_vs.h $(B)/shaders/atomic64ps_ps66.h $(B)/shaders/atomic64hsr_vs.h $(B)/shaders/atomic64hsr_ps66.h $(B)/shaders/atomic64hsr_cs66.h $(B)/shaders/vsmraster_vs.h $(B)/shaders/vsmraster_ps66.h $(B)/shaders/meshshader_as.h $(B)/shaders/meshshader_ms.h $(B)/shaders/meshshader_ms1.h $(B)/shaders/meshshader_ps.h $(B)/shaders/meshshader_as68.h $(B)/shaders/meshshader_ms68.h $(B)/shaders/meshshader_ms1_68.h $(B)/shaders/meshshader_ps68.h $(B)/shaders/native16_cs16.h \
                   $(B)/shaders/latevertex_cs.h $(B)/shaders/latevertex_vs.h $(B)/shaders/latevertex_ps.h $(B)/shaders/latetex_vs.h $(B)/shaders/latetex_ps.h $(B)/shaders/tilecount_cs.h $(B)/shaders/logicop_vs.h $(B)/shaders/logicop_ps.h $(B)/shaders/dualsrc_vs.h $(B)/shaders/dualsrc_ps.h $(B)/shaders/dualsrc_ps1.h \
                   $(B)/shaders/tess_vs.h $(B)/shaders/tess_hs.h $(B)/shaders/tess_ds.h $(B)/shaders/tess_hs1.h $(B)/shaders/tess_ds1.h $(B)/shaders/tess_ps.h $(B)/shaders/occlusion_vs.h $(B)/shaders/occlusion_ps.h \
                   $(B)/shaders/fullscreen_vs.h $(B)/shaders/fullscreen_ps.h $(B)/shaders/rayquery_cs65.h
@@ -121,11 +133,17 @@ comma := ,
 $(B)/m1a_clear_readback: tests/m1a_clear_readback.cpp $(B)/libd3d12mtl.dylib $(B)/obj/dxguids.o
 	$(CXX) $(CXXFLAGS) $< $(B)/obj/dxguids.o -L$(B) -ld3d12mtl -Wl,-rpath,@executable_path -o $@
 
+$(B)/m4_dxm_fg: tests/m4_dxm_fg.mm $(B)/obj/dxm_fg_next.o src/backend/dxm_fg_next.hpp
+	$(CXX) $(OBJCXXFLAGS) -Isrc/backend tests/m4_dxm_fg.mm $(B)/obj/dxm_fg_next.o $(LDFLAGS) -o $@
+
 $(B)/obj:
 	mkdir -p $@
 
 d3d11:
 	$(MAKE) -f d3d11.mk
+
+vulkan:
+	$(MAKE) -f vulkan.mk
 
 test: all
 	MTL_DEBUG_LAYER=1 $(B)/m1a_clear_readback
@@ -183,7 +201,10 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m4_tiled_resources
 	MTL_DEBUG_LAYER=1 D3D12MTL_RAYTRACING=1 $(B)/m4_raytracing
 	MTL_DEBUG_LAYER=1 $(B)/m4_denoiser
+	MTL_DEBUG_LAYER=1 $(B)/m4_dxm_fg
+	MTL_DEBUG_LAYER=1 $(B)/m4_vrs_pred
 	$(MAKE) -f d3d11.mk test
+	@if [ -f "$(HOME)/projects/protium-release/runtime-d3d12mtl/lib/external/libvulkan.1.dylib" ]; then $(MAKE) -f vulkan.mk test; fi
 
 stubs:
 	python3 -I tools/gen_stubs.py $(DXH)/include/directx/d3d12.h $(STUB_IFACES) > src/frontend/d3d12_stubs.hpp
@@ -191,4 +212,4 @@ stubs:
 clean:
 	rm -rf $(B)/obj $(B)/shaders $(B)/d3d11-d3d10 $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
 
-.PHONY: all d3d11 test stubs clean
+.PHONY: all d3d11 vulkan test stubs clean

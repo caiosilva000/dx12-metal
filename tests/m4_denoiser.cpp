@@ -74,9 +74,12 @@ int main() {
   ID3D12Resource *specular = make_tex(g.dev, IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT);
   ID3D12Resource *normal = make_tex(g.dev, IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT);
   ID3D12Resource *rough = make_tex(g.dev, IW, IH, DXGI_FORMAT_R16_FLOAT);
+  ID3D12Resource *spec_hit = make_tex(g.dev, IW, IH, DXGI_FORMAT_R16_FLOAT);
+  ID3D12Resource *strength = make_tex(g.dev, IW, IH, DXGI_FORMAT_R8_UNORM);
   ID3D12Resource *output = make_tex(g.dev, OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-  CHECK(color && depth && motion && diffuse && specular && normal && rough && output, "denoiser textures created");
+  CHECK(color && depth && motion && diffuse && specular && normal && rough && spec_hit && strength && output,
+        "denoiser textures created");
 
   // Upload non-zero G-buffer values
   const uint16_t kColor[4] = {0x3800, 0x3a00, 0x3c00, 0x3c00};  // (0.5, 0.75, 1.0, 1.0)
@@ -86,9 +89,11 @@ int main() {
   const uint16_t kSpec[4] = {0x3400, 0x3400, 0x3400, 0x3c00};   // (0.25, 0.25, 0.25, 1.0)
   const uint16_t kNorm[4] = {0x0000, 0x0000, 0x3c00, 0x0000};   // (0, 0, 1, 0)
   const uint16_t kRough = 0x3800;                               // 0.5
+  const uint16_t kHit = 0x3c00;                                 // 1.0
+  const uint8_t kStrength = 0x80;                               // 0.5
 
   g.begin();
-  ID3D12Resource *ups[7] = {
+  ID3D12Resource *ups[9] = {
       upload_fill(g, color, IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT, kColor, 8),
       upload_fill(g, depth, IW, IH, DXGI_FORMAT_R32_FLOAT, &kDepth, 4),
       upload_fill(g, motion, IW, IH, DXGI_FORMAT_R16G16_FLOAT, kMotion, 4),
@@ -96,6 +101,8 @@ int main() {
       upload_fill(g, specular, IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT, kSpec, 8),
       upload_fill(g, normal, IW, IH, DXGI_FORMAT_R16G16B16A16_FLOAT, kNorm, 8),
       upload_fill(g, rough, IW, IH, DXGI_FORMAT_R16_FLOAT, &kRough, 2),
+      upload_fill(g, spec_hit, IW, IH, DXGI_FORMAT_R16_FLOAT, &kHit, 2),
+      upload_fill(g, strength, IW, IH, DXGI_FORMAT_R8_UNORM, &kStrength, 1),
   };
   g.submit_and_wait();
   for (auto *u : ups) u->Release();
@@ -124,6 +131,8 @@ int main() {
   dp.specular_albedo = specular;
   dp.normal = normal;
   dp.roughness = rough;
+  dp.specular_hit_distance = spec_hit;
+  dp.denoise_strength_mask = strength;
   dp.output = output;
   dp.render_w = IW;
   dp.render_h = IH;
@@ -177,6 +186,8 @@ int main() {
 
   rb->Release();
   output->Release();
+  strength->Release();
+  spec_hit->Release();
   rough->Release();
   normal->Release();
   specular->Release();

@@ -4,21 +4,38 @@
 #   make -f d3d11.mk wine     drop-in winemetal.so for Protium's runtime (forwards SM50* to winemetal.so.protium)
 S := src/d3d11-d3d10
 B := build/d3d11-d3d10
-CFLAGS := -O2 -g -fno-objc-arc -Wall -Wno-unused-function -Wno-deprecated-declarations -mmacosx-version-min=26.0 -ObjC
+CFLAGS := -O2 -g -fno-objc-arc -Wall -Wno-unused-function -Wno-deprecated-declarations -mmacosx-version-min=26.0 -ObjC -Isrc/post
+POST_CXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=26.0 -Isrc/post -Isrc/backend
 FW := -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework CoreGraphics \
       -framework CoreFoundation -framework ColorSync -framework Cocoa -lsqlite3
 
 HDRS := $(S)/winemetal.h $(S)/winemetal_thunks.h $(S)/airconv_thunks.h $(S)/airconv_public.h \
-        $(S)/unix/winemetal_metal4.h $(S)/native/wineunixlib.h
+        $(S)/unix/winemetal_metal4.h $(S)/native/wineunixlib.h src/post/tessera_post.h
+POST_HDRS := src/post/tessera_post.h src/backend/metalfx_cnn.inc src/backend/metalfx_v5_weights.inc \
+             src/backend/metalfx_next_weights.inc src/backend/anr_runtime.hpp \
+             src/backend/dxm_fg_next.hpp src/backend/dxm_fg_next_weights.inc
+POST_OBJS := $(B)/post/qos.o $(B)/post/post_metal4.o $(B)/post/dxm_fg_next.o $(B)/post/anr_runtime.o
 NATIVE_SRC := $(S)/winemetal_thunks.c $(S)/unix/winemetal_unix.c $(S)/unix/cache.c $(S)/unix/winemetal_metal4.m $(S)/sm50_stubs.c
 WINE_SRC := $(S)/unix/winemetal_unix.c $(S)/unix/cache.c $(S)/unix/winemetal_metal4.m $(S)/airconv_dlopen.c
 
 all: $(B)/m4_d3d11
 
-$(B)/libd3d11_m4.dylib: $(NATIVE_SRC) $(HDRS)
+$(B)/post/%.o: src/post/%.mm $(POST_HDRS)
+	@mkdir -p $(B)/post
+	clang++ $(POST_CXXFLAGS) -c $< -o $@
+
+$(B)/post/dxm_fg_next.o: src/backend/dxm_fg_next.mm src/backend/dxm_fg_next.hpp src/backend/dxm_fg_next_weights.inc src/backend/anr_runtime.hpp
+	@mkdir -p $(B)/post
+	clang++ $(POST_CXXFLAGS) -c $< -o $@
+
+$(B)/post/anr_runtime.o: src/backend/anr_runtime.mm src/backend/anr_runtime.hpp
+	@mkdir -p $(B)/post
+	clang++ $(POST_CXXFLAGS) -c $< -o $@
+
+$(B)/libd3d11_m4.dylib: $(NATIVE_SRC) $(POST_OBJS) $(HDRS)
 	@mkdir -p $(B)
 	clang -std=gnu17 $(CFLAGS) -I$(S)/native -I$(S) -I$(S)/unix -DDXMT_NATIVE=1 -dynamiclib \
-	  -install_name @rpath/libd3d11_m4.dylib $(NATIVE_SRC) $(FW) -o $@
+	  -install_name @rpath/libd3d11_m4.dylib $(NATIVE_SRC) $(POST_OBJS) $(FW) -lc++ -o $@
 
 $(B)/m4_d3d11: tests/m4_d3d11.c $(B)/libd3d11_m4.dylib $(HDRS)
 	@mkdir -p $(B)
@@ -28,12 +45,14 @@ $(B)/m4_d3d11: tests/m4_d3d11.c $(B)/libd3d11_m4.dylib $(HDRS)
 test: $(B)/m4_d3d11
 	@echo "=== d3d11-d3d10 Metal 4 (DXMT_METAL4=1) ==="; MTL_DEBUG_LAYER=1 DXMT_METAL4=1 $(B)/m4_d3d11
 	@echo "=== d3d11-d3d10 Metal 3 (DXMT_METAL4=0) ==="; MTL_DEBUG_LAYER=1 DXMT_METAL4=0 $(B)/m4_d3d11
+	@echo "=== d3d11-d3d10 Metal 4 + Shared Post-Chain (TESSERA_D3D11_POST=1) ==="
+	MTL_DEBUG_LAYER=1 DXMT_METAL4=1 TESSERA_D3D11_POST=1 TESSERA_POST_UPSCALE=1 TESSERA_POST_PROBE=1 $(B)/m4_d3d11
 
 # Wine's own ntdll/winemac symbols are resolved at load time by Wine's loader.
-$(B)/winemetal.so: $(WINE_SRC) $(HDRS)
+$(B)/winemetal.so: $(WINE_SRC) $(POST_OBJS) $(HDRS)
 	@mkdir -p $(B)
 	clang -std=gnu17 $(CFLAGS) -I$(S) -I$(S)/unix -DWINE_UNIX_LIB -dynamiclib \
-	  -Wl,-install_name,@rpath/winemetal.so -Wl,-undefined,dynamic_lookup $(WINE_SRC) $(FW) -o $@
+	  -Wl,-install_name,@rpath/winemetal.so -Wl,-undefined,dynamic_lookup $(WINE_SRC) $(POST_OBJS) $(FW) -lc++ -o $@
 	codesign -f -s - $@
 
 wine: $(B)/winemetal.so

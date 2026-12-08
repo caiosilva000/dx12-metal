@@ -1,0 +1,294 @@
+From: Tessera <tessera@local>
+Subject: [PATCH] ntdll/dxmsync: block server_block_set signals while holding shared-memory locks
+
+In DXMsync v3.3, client threads acquiring shared-memory object locks
+(dxm_lock_obj, dxm_trylock_obj, dxm_lock_set) or fwd_lock (dxm_register_fwd)
+did not mask SIGUSR1. If Wine delivered SIGUSR1 to suspend a thread while it
+held a DXMsync lock, usr1_handler -> wait_suspend -> wine_server_call blocked
+waiting on wineserver while holding the lock, and wineserver then blocked
+forever in dxm_lock_obj (e.g. req_select -> thread_dequeue_apc ->
+fsync_reset_event) waiting for that suspended thread (AB-BA deadlock observed
+live in Elden Ring).
+
+Block server_block_set (including SIGUSR1) before acquiring any client-side
+DXMsync lock and restore the previous signal mask immediately after unlocking.
+Lock-free fast paths (optimistic reads, CAS signaling, direct-futex waits) are
+untouched (0 overhead on the hot path).
+
+---
+diff --git a/dlls/ntdll/unix/fsync.c b/dlls/ntdll/unix/fsync.c
+--- a/dlls/ntdll/unix/fsync.c
++++ b/dlls/ntdll/unix/fsync.c
+@@ -1113,6 +1113,33 @@
+     dxm_count_fast();
+     *out_status = st;
+     return 1;
++}
++
++/* Block SIGUSR1 (and other server_block_set signals) while holding any shared-memory DXMsync
++ * lock so Wine thread suspension (usr1_handler -> wait_suspend -> wine_server_call) can never
++ * suspend a thread holding a lock that wineserver (or another thread) needs (AB-BA deadlock). */
++static inline void dxm_cli_lock_obj( struct dxm_object *o, uint64_t mine, sigset_t *sigset )
++{
++    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    dxm_lock_obj( &dxm_cli, o, mine );
++}
++
++static inline void dxm_cli_unlock_obj( struct dxm_object *o, uint64_t mine, const sigset_t *sigset )
++{
++    dxm_unlock_obj( o, mine );
++    pthread_sigmask( SIG_SETMASK, sigset, NULL );
++}
++
++static inline void dxm_cli_lock_set( uint64_t mine, const uint32_t *set, uint32_t n, sigset_t *sigset )
++{
++    pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
++    dxm_lock_set( &dxm_cli, mine, set, n );
++}
++
++static inline void dxm_cli_unlock_set( uint64_t mine, const uint32_t *set, uint32_t n, const sigset_t *sigset )
++{
++    dxm_unlock_set( &dxm_cli, mine, set, n );
++    pthread_sigmask( SIG_SETMASK, sigset, NULL );
+ }
+ 
+ static NTSTATUS dxm_release_semaphore( HANDLE handle, ULONG count, ULONG *prev )
+@@ -1123,6 +1150,7 @@
+     uint64_t s, mine;
+     uint32_t cur, max_cnt, qw, nw;
+     int wa_done = 0;
++    sigset_t sigset;
+     NTSTATUS ret;
+ 
+     if ((ret = dxm_get_object( handle, &ref ))) return ret;
+@@ -1158,11 +1186,11 @@
+ 
+     mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
+     dxm_wb_init( &wb );
+-    dxm_lock_obj( &dxm_cli, o, mine );
++    dxm_cli_lock_obj( o, mine, &sigset );
+     cur = dxm_o_val_locked( o );
+     if (count > max_cnt || cur > max_cnt - count)
+     {
+-        dxm_unlock_obj( o, mine );
++        dxm_cli_unlock_obj( o, mine, &sigset );
+         dxm_put_ref( ref.idx );
+         return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+     }
+@@ -1176,7 +1204,7 @@
+     }
+     dxm_o_set_val( o, cur + (uint32_t)count );
+     dxm_dispatch( &dxm_cli, mine, ref.idx, 0, &wb, &wa_done );
+-    dxm_unlock_obj( o, mine );
++    dxm_cli_unlock_obj( o, mine, &sigset );
+     nw = dxm_flush_wakes( &dxm_cli, &wb );
+     if (dxm_o_val_peek( o ) > 0) nw += dxm_wake_fwd_targets( &dxm_cli, o );
+     if (__builtin_expect( dxm_stats_interval > 0, 0 ))
+@@ -1217,6 +1245,7 @@
+     uint64_t s, mine;
+     uint32_t old, nw;
+     int wa_done = 0;
++    sigset_t sigset;
+     NTSTATUS ret;
+ 
+     /* Optimistic zero-write fast-path when event is already signaled. */
+@@ -1277,11 +1306,11 @@
+ 
+     mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
+     dxm_wb_init( &wb );
+-    dxm_lock_obj( &dxm_cli, o, mine );
++    dxm_cli_lock_obj( o, mine, &sigset );
+     old = dxm_o_val_locked( o );
+     dxm_o_set_val( o, 1 );
+     if (!old) dxm_dispatch( &dxm_cli, mine, ref.idx, 0, &wb, &wa_done );
+-    dxm_unlock_obj( o, mine );
++    dxm_cli_unlock_obj( o, mine, &sigset );
+     nw = dxm_flush_wakes( &dxm_cli, &wb );
+     if (!old && dxm_o_val_peek( o )) nw += dxm_wake_fwd_targets( &dxm_cli, o );
+     if (__builtin_expect( dxm_stats_interval > 0, 0 ))
+@@ -1300,6 +1329,7 @@
+     struct dxm_object *o;
+     uint64_t s, mine;
+     uint32_t old;
++    sigset_t sigset;
+     NTSTATUS ret;
+ 
+     /* Optimistic zero-write fast-path when event is already unsignaled. */
+@@ -1354,10 +1384,10 @@
+     }
+ 
+     mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
+-    dxm_lock_obj( &dxm_cli, o, mine );
++    dxm_cli_lock_obj( o, mine, &sigset );
+     old = dxm_o_val_locked( o );
+     dxm_o_set_val( o, 0 );
+-    dxm_unlock_obj( o, mine );
++    dxm_cli_unlock_obj( o, mine, &sigset );
+     if (prev) *prev = (LONG)old;
+     dxm_put_ref( ref.idx );
+     return STATUS_SUCCESS;
+@@ -1371,6 +1401,7 @@
+     uint64_t mine;
+     uint32_t old, otype, dw, nw;
+     int woken, wa_done = 0;
++    sigset_t sigset;
+     NTSTATUS ret;
+ 
+     if ((ret = dxm_get_object( handle, &ref ))) return ret;
+@@ -1383,7 +1414,7 @@
+     otype = __atomic_load_n( &o->type, __ATOMIC_RELAXED );
+     mine = dxm_make_mine( (uint32_t)dxm_cur_pid, GetCurrentThreadId() );
+     dxm_wb_init( &wb );
+-    dxm_lock_obj( &dxm_cli, o, mine );
++    dxm_cli_lock_obj( o, mine, &sigset );
+     old = dxm_o_val_locked( o );
+     dxm_o_set_val( o, 0 );
+     woken = dxm_dispatch( &dxm_cli, mine, ref.idx, 1, &wb, &wa_done );
+@@ -1412,7 +1443,7 @@
+             woken += 1;
+         }
+     }
+-    dxm_unlock_obj( o, mine );
++    dxm_cli_unlock_obj( o, mine, &sigset );
+     nw = dxm_flush_wakes( &dxm_cli, &wb );
+     nw += dxm_wake_fwd_targets( &dxm_cli, o );
+     if (__builtin_expect( dxm_stats_interval > 0, 0 ))
+@@ -1454,6 +1485,7 @@
+     uint32_t tid = GetCurrentThreadId(), c, nw;
+     uint64_t s, mine;
+     int wa_done = 0;
++    sigset_t sigset;
+     NTSTATUS ret;
+ 
+     if ((ret = dxm_get_object( handle, &ref ))) return ret;
+@@ -1497,7 +1529,7 @@
+ 
+     mine = dxm_make_mine( (uint32_t)dxm_cur_pid, tid );
+     dxm_wb_init( &wb );
+-    dxm_lock_obj( &dxm_cli, o, mine );
++    dxm_cli_lock_obj( o, mine, &sigset );
+     if (dxm_o_val_locked( o ) != tid)
+     {
+         ret = STATUS_MUTANT_NOT_OWNED;
+@@ -1518,7 +1550,7 @@
+         }
+         ret = STATUS_SUCCESS;
+     }
+-    dxm_unlock_obj( o, mine );
++    dxm_cli_unlock_obj( o, mine, &sigset );
+     nw = dxm_flush_wakes( &dxm_cli, &wb );
+     if (ret == STATUS_SUCCESS && dxm_o_val_peek( o ) == 0) nw += dxm_wake_fwd_targets( &dxm_cli, o );
+     if (__builtin_expect( dxm_stats_interval > 0, 0 ))
+@@ -1575,6 +1607,7 @@
+     uint32_t tid = 0, i, sleep_obj = 0;
+     uint64_t mine;
+     struct dxm_waiter *w;
++    sigset_t sigset;
+     NTSTATUS ret;
+ 
+     if (count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER;
+@@ -1950,7 +1983,11 @@
+                 }
+                 if (!hit)
+                 {
+-                    if (!dxm_register_fwd( &dxm_cli, sec, refs[0].idx, (uint32_t)dxm_cur_pid ))
++                    int reg_ok;
++                    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++                    reg_ok = dxm_register_fwd( &dxm_cli, sec, refs[0].idx, (uint32_t)dxm_cur_pid );
++                    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++                    if (!reg_ok)
+                     {
+                         fwd_ok = 0;
+                         break;
+@@ -2260,6 +2297,7 @@
+                 if (ready)
+                 {
+                     uint32_t k, got = 0;
++                    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+                     for (k = 0; k < n; k++)
+                     {
+                         if (!dxm_trylock_obj( &dxm_cli.objs[set[k]], mine )) break;
+@@ -2270,7 +2308,7 @@
+                         int all_ok = 1;
+                         if (alert_idx && dxm_obj_ready_locked( &dxm_cli.objs[alert_idx], tid ))
+                         {
+-                            dxm_unlock_set( &dxm_cli, mine, set, n );
++                            dxm_cli_unlock_set( mine, set, n, &sigset );
+                             goto userapc;
+                         }
+                         for (i = 0; i < count; i++)
+@@ -2285,13 +2323,13 @@
+                         {
+                             for (i = 0; i < count; i++)
+                                 if (slots[i]) dxm_obj_consume( &dxm_cli.objs[slots[i]], tid, &ab );
+-                            dxm_unlock_set( &dxm_cli, mine, set, n );
++                            dxm_cli_unlock_set( mine, set, n, &sigset );
+                             dxm_count_fast();
+                             dxm_put_refs( refs, count, wrote_last_pid );
+                             return ab ? STATUS_ABANDONED : STATUS_SUCCESS;
+                         }
+                     }
+-                    dxm_unlock_set( &dxm_cli, mine, set, got );
++                    dxm_cli_unlock_set( mine, set, got, &sigset );
+                 }
+                 if ((iter & 7) == 7 && dxm_now_ns() >= spin_end) break;
+                 dxm_cpu_relax();
+@@ -2317,10 +2355,10 @@
+             sleep_obj = slots[0];
+     }
+ 
+-    dxm_lock_set( &dxm_cli, mine, set, n );
++    dxm_cli_lock_set( mine, set, n, &sigset );
+     if (alert_idx && dxm_obj_ready_locked( &dxm_cli.objs[alert_idx], tid ))
+     {
+-        dxm_unlock_set( &dxm_cli, mine, set, n );
++        dxm_cli_unlock_set( mine, set, n, &sigset );
+         goto userapc;
+     }
+     if (count > 0)
+@@ -2352,7 +2390,7 @@
+     }
+     if (res != -1000 || zero_timeout)
+     {
+-        dxm_unlock_set( &dxm_cli, mine, set, n );
++        dxm_cli_unlock_set( mine, set, n, &sigset );
+         dxm_put_refs( refs, count, wrote_last_pid );
+         if (res == -1000) return STATUS_TIMEOUT;
+         return ab ? (STATUS_ABANDONED_WAIT_0 + res) : (NTSTATUS)res;
+@@ -2388,7 +2426,7 @@
+             __atomic_store_n( &w->blocks[i].linked, 0, __ATOMIC_RELAXED );
+         }
+     }
+-    dxm_unlock_set( &dxm_cli, mine, set, n );
++    dxm_cli_unlock_set( mine, set, n, &sigset );
+ 
+     for (;;)
+     {
+@@ -2415,11 +2453,11 @@
+                     if (un)
+                     {
+                         dxm_sort_unique( uset, &un );
+-                        dxm_lock_set( &dxm_cli, mine, uset, un );
++                        dxm_cli_lock_set( mine, uset, un, &sigset );
+                         for (i = 0; i < total; i++)
+                             if (slots[i] && __atomic_load_n( &w->blocks[i].linked, __ATOMIC_RELAXED ))
+                                 dxm_unlink_block( &dxm_cli, &dxm_cli.objs[slots[i]], (widx << 7) | i );
+-                        dxm_unlock_set( &dxm_cli, mine, uset, un );
++                        dxm_cli_unlock_set( mine, uset, un, &sigset );
+                     }
+                     __atomic_store_n( &w->state, DXM_W_IDLE, __ATOMIC_RELEASE );
+                     dxm_put_refs( refs, count, wrote_last_pid );
+@@ -2451,11 +2489,11 @@
+         if (un)
+         {
+             dxm_sort_unique( uset, &un );
+-            dxm_lock_set( &dxm_cli, mine, uset, un );
++            dxm_cli_lock_set( mine, uset, un, &sigset );
+             for (i = 0; i < total; i++)
+                 if (slots[i] && __atomic_load_n( &w->blocks[i].linked, __ATOMIC_RELAXED ))
+                     dxm_unlink_block( &dxm_cli, &dxm_cli.objs[slots[i]], (widx << 7) | i );
+-            dxm_unlock_set( &dxm_cli, mine, uset, un );
++            dxm_cli_unlock_set( mine, uset, un, &sigset );
+         }
+     }
+ 

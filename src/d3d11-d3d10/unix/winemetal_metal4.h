@@ -33,6 +33,7 @@ extern "C" {
 #endif
 
 bool dxmt_m4_enabled(id<MTLDevice> device);
+bool dxmt_m4_post_wanted(void);
 
 /* classification of handles */
 bool dxmt_m4_is_queue(id obj);

@@ -1,0 +1,1208 @@
+// Tessera shared Metal 4 Post-Processing, Frame Generation (built-in DXM-FG Next v3.2 +
+// legacy ANR FG-V.B20 fallback), HDR10 PQ->EDR, Metal HUD & Present Watchdog Engine.
+// Reuses DXM-SR / FXAA kernels from src/backend/metalfx_cnn.inc, built-in DxmFgRuntime from
+// src/backend/dxm_fg_next.mm, and legacy anr::Runtime from src/backend/anr_runtime.mm.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#import <Cocoa/Cocoa.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include "anr_runtime.hpp"
+#include "dxm_fg_next.hpp"
+#include "tessera_post.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <strings.h>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+#include <unistd.h>
+
+namespace tessera_post_internal {
+
+static bool post_log_on() {
+  static const bool on = [] {
+    const char *v = getenv("TESSERA_POST_LOG");
+    if (!v) v = getenv("TESSERA_VK_LOG");
+    return v && atoi(v) != 0;
+  }();
+  return on;
+}
+
+#define BLOG(fmt, ...)                                                            \
+  do {                                                                            \
+    if (tessera_post_internal::post_log_on())                                     \
+      fprintf(stderr, "[tessera-post] " fmt "\n", ##__VA_ARGS__);                 \
+  } while (0)
+#define BERR(fmt, ...) fprintf(stderr, "[tessera-post] ERR: " fmt "\n", ##__VA_ARGS__)
+
+struct Queue {
+  id<MTL4CommandQueue> mtl = nil;
+};
+
+struct Device {
+  id<MTLDevice> mtl = nil;
+  id<MTL4Compiler> compiler = nil;
+  id<MTLResidencySet> residency = nil;
+  std::mutex res_lock;
+  std::unordered_set<const void *> tracked;
+  bool dirty = false;
+
+  void add(id<MTLAllocation> a) {
+    if (!a || !residency) return;
+    std::lock_guard<std::mutex> g(res_lock);
+    const void *k = (__bridge const void *)a;
+    if (tracked.insert(k).second) {
+      [residency addAllocation:a];
+      dirty = true;
+    }
+  }
+  void remove(id<MTLAllocation> a) {
+    if (!a || !residency) return;
+    std::lock_guard<std::mutex> g(res_lock);
+    const void *k = (__bridge const void *)a;
+    if (tracked.erase(k)) {
+      [residency removeAllocation:a];
+      dirty = true;
+    }
+  }
+  void commit_residency() {
+    if (!residency) return;
+    std::lock_guard<std::mutex> g(res_lock);
+    if (dirty) {
+      [residency commit];
+      dirty = false;
+    }
+  }
+};
+
+inline void device_bury(Device *d, id<MTLAllocation> a) {
+  if (d && a) d->remove(a);
+}
+
+// Directly reuse DXM-SR (v4, v5, MS2L-C8, V4.1) + FXAA 3.11 shaders and pre-trained weights.
+#include "metalfx_cnn.inc"
+
+NSString *const kPostPresentSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; };
+vertex V present_vs(uint vid [[vertex_id]]) {
+  float2 uv = float2((vid << 1) & 2, vid & 2);
+  V v;
+  v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+  return v;
+}
+fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+  uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
+  return src.read(p);
+}
+struct PqEdrParams { float headroom; float ref_nits; float tonemap; float pad; };
+fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                  constant PqEdrParams &P [[buffer(0)]]) {
+  uint2 pos = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
+  float4 s = src.read(pos);
+  float3 pq = clamp(s.rgb, 0.0f, 1.0f);
+  float3 p = pow(pq, float3(32.0f / 2523.0f));
+  float3 num = max(p - (3424.0f / 4096.0f), 0.0f);
+  float3 den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);
+  float3 nits = 10000.0f * pow(num / den, float3(16384.0f / 2610.0f));
+  float3 c2020 = nits * (1.0f / max(P.ref_nits, 1.0f));
+  float3 c709 = float3(
+       1.6604910f * c2020.r - 0.5876411f * c2020.g - 0.0728499f * c2020.b,
+      -0.1245505f * c2020.r + 1.1328999f * c2020.g - 0.0083494f * c2020.b,
+      -0.0181508f * c2020.r - 0.1005789f * c2020.g + 1.1187297f * c2020.b);
+  c709 = select(c709, float3(0.0f), !isfinite(c709));
+  float H = clamp(P.headroom, 1.0f, 16.0f);
+  if (P.tonemap > 0.5f) {
+    float m = max(c709.r, max(c709.g, c709.b));
+    float K = (H <= 1.25f ? 0.55f : 0.70f) * H;
+    if (m > K) {
+      float span = max(H - K, 1e-4f);
+      float t = m - K;
+      float m_out = K + span * (t / (t + span));
+      c709 *= (m_out / m);
+    }
+    return float4(clamp(c709, -H, H), 1.0f);
+  }
+  return float4(clamp(c709, -2.0f, 16.0f), 1.0f);
+}
+)";
+
+NSString *const kPostFlowFgSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct FlowP { uint radius, has_init, enc; float lambda; };
+inline float luma(float3 c) { return dot(c, float3(0.299f, 0.587f, 0.114f)); }
+kernel void flow_luma(texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::write> dst [[texture(1)]],
+                      constant FlowP &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
+  const uint2 hi = uint2(src.get_width() - 1, src.get_height() - 1);
+  float s = 0;
+  for (uint y = 0; y < 4; y++)
+    for (uint x = 0; x < 4; x++) {
+      float3 c = src.read(min(g * 4u + uint2(x, y), hi)).rgb;
+      c = select(c, float3(0), !isfinite(c));
+      if (p.enc == 0u) c = c / (1.f + c);
+      s += luma(clamp(c, 0.f, 1.f));
+    }
+  dst.write(float4(s / 16.f), g);
+}
+kernel void flow_down(texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::write> dst [[texture(1)]],
+                      uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
+  const uint2 hi = uint2(src.get_width() - 1, src.get_height() - 1);
+  float s = src.read(min(g * 2u, hi)).x + src.read(min(g * 2u + uint2(1, 0), hi)).x +
+            src.read(min(g * 2u + uint2(0, 1), hi)).x + src.read(min(g * 2u + uint2(1, 1), hi)).x;
+  dst.write(float4(s * 0.25f), g);
+}
+kernel void flow_search(texture2d<float, access::read> cur [[texture(0)]],
+                        texture2d<float, access::read> prev [[texture(1)]],
+                        texture2d<float, access::read> init [[texture(2)]],
+                        texture2d<float, access::write> out [[texture(3)]],
+                        constant FlowP &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
+  const int2 sz = int2(cur.get_width(), cur.get_height());
+  if (int(g.x) >= sz.x || int(g.y) >= sz.y) return;
+  int2 base = int2(0);
+  if (p.has_init != 0u) {
+    const uint2 ih = uint2(init.get_width() - 1, init.get_height() - 1);
+    base = int2(round(init.read(min(g / 2u, ih)).xy * 2.f));
+  }
+  float c[9];
+  for (int k = 0; k < 9; k++)
+    c[k] = cur.read(uint2(clamp(int2(g) + int2(k % 3 - 1, k / 3 - 1), int2(0), sz - 1))).x;
+  const int r = int(p.radius);
+  float best = INFINITY;
+  int2 bd = base;
+  for (int dy = -r; dy <= r; dy++)
+    for (int dx = -r; dx <= r; dx++) {
+      const int2 d = base + int2(dx, dy);
+      float cost = p.lambda * float(abs(d.x) + abs(d.y));
+      for (int k = 0; k < 9; k++)
+        cost += abs(c[k] - prev.read(uint2(clamp(int2(g) + d + int2(k % 3 - 1, k / 3 - 1), int2(0), sz - 1))).x);
+      if (cost < best) { best = cost; bd = d; }
+    }
+  out.write(float4(float2(bd), 0, 0), g);
+}
+kernel void fg_prep_inputs(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::read> mv_low [[texture(1)]],
+                           texture2d<float, access::write> color_out [[texture(2)]],
+                           texture2d<float, access::write> depth_out [[texture(3)]],
+                           texture2d<float, access::write> mv_out [[texture(4)]],
+                           uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= color_out.get_width() || g.y >= color_out.get_height()) return;
+  uint2 sp = min(g, uint2(src.get_width() - 1, src.get_height() - 1));
+  color_out.write(src.read(sp), g);
+  depth_out.write(float4(0.5f, 0.f, 0.f, 0.f), g);
+  uint2 mp = min(g / 4u, uint2(mv_low.get_width() - 1, mv_low.get_height() - 1));
+  float2 mv = mv_low.read(mp).xy;
+  mv_out.write(float4(mv * 4.0f, 0.f, 0.f), g);
+}
+)";
+
+// ---- App Lifecycle Guard (Cmd+Tab protection, safe against dylib teardown) ----
+std::atomic<bool> g_app_active{true};
+
+// ---- Metal Performance HUD custom labels ----
+struct HudState {
+  id service = nil;
+  bool modern = false;
+  bool tried = false;
+  bool added = false;
+  std::string api_label;
+  double last_update = 0.0;
+
+  void update(const TesseraPostStats &st, double fps, bool upscale_on, int fg_mode, bool fg_next) {
+    const double now = CACurrentMediaTime();
+    if (now - last_update < 0.5) return;
+    last_update = now;
+    if (!tried) {
+      tried = true;
+      Class cls = objc_lookUpClass("MTLHUDService");
+      if (cls) {
+        modern = true;
+      } else {
+        cls = objc_lookUpClass("_CADeveloperHUDProperties");
+      }
+      if (cls && [cls respondsToSelector:@selector(instance)]) {
+        service = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(instance));
+      }
+    }
+    if (!service) return;
+    SEL add_sel = @selector(addLabel:after:);
+    SEL upd_sel = modern && [service respondsToSelector:@selector(updateLabelMetric:label:)]
+                      ? @selector(updateLabelMetric:label:)
+                      : @selector(updateLabel:value:);
+    if (![service respondsToSelector:upd_sel]) return;
+    if (!added && [service respondsToSelector:add_sel]) {
+      ((BOOL (*)(id, SEL, id, id))objc_msgSend)(service, add_sel, @"TesseraAPI", nil);
+      ((BOOL (*)(id, SEL, id, id))objc_msgSend)(service, add_sel, @"TesseraSR", @"TesseraAPI");
+      ((BOOL (*)(id, SEL, id, id))objc_msgSend)(service, add_sel, @"TesseraFG", @"TesseraSR");
+      added = true;
+    }
+    NSString *v1 = [NSString stringWithFormat:@"%s (%.1f fps)",
+                                              api_label.empty() ? "Metal 4" : api_label.c_str(), fps];
+    NSString *v2 = upscale_on ? [NSString stringWithFormat:@"DXM-SR %ux%u -> %ux%u", st.last_input_w, st.last_input_h,
+                                                           st.last_output_w, st.last_output_h]
+                              : @"DXM-SR Off";
+    NSString *v3 = fg_mode >= 2 ? [NSString stringWithFormat:@"%s %dx Active", fg_next ? "DXM-FG" : "ANR", fg_mode]
+                                : @"FG Off";
+    ((void (*)(id, SEL, id, id))objc_msgSend)(service, upd_sel, @"TesseraAPI", v1);
+    ((void (*)(id, SEL, id, id))objc_msgSend)(service, upd_sel, @"TesseraSR", v2);
+    ((void (*)(id, SEL, id, id))objc_msgSend)(service, upd_sel, @"TesseraFG", v3);
+  }
+};
+
+float half_to_float(uint16_t h) {
+  uint32_t s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+  float v = e == 0 ? m / 1024.0f / 16384.0f : e == 31 ? 65504.0f : (1.0f + m / 1024.0f) * std::ldexp(1.0f, (int)e - 15);
+  return s ? -v : v;
+}
+
+void pack_anr_frame_constants(uint32_t uw, uint32_t uh, uint32_t rw, uint32_t rh, float mv_sx, float mv_sy,
+                              bool state_valid, uint8_t out[204]) {
+  memset(out, 0, 204);
+  const float values[8] = {0.1f, 1000.0f, 0.1f, 1000.0f, mv_sx * (float)uw / (float)std::max(1u, rw),
+                           mv_sy * (float)uh / (float)std::max(1u, rh), 0.0f, 0.0f};
+  memcpy(out, values, sizeof(values));
+  const uint32_t flags = 128u | (state_valid ? 256u : 0u);
+  memcpy(out + 32, &flags, sizeof(flags));
+  const uint32_t sizes[] = {uw, uh, uw, uh, 0, 0, 0, 0, 0, 0};
+  memcpy(out + 36, sizes, sizeof(sizes));
+  const float camera[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                          1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  memcpy(out + 76, camera, sizeof(camera));
+}
+
+struct FlowFgState {
+  uint32_t w = 0, h = 0;
+  anr::Encoding enc = anr::Encoding::SRGB8;
+  bool use_next = true;
+  id<MTLComputePipelineState> pso_luma = nil, pso_down = nil, pso_search = nil, pso_prep = nil;
+  id<MTLTexture> pyr[2][3] = {};
+  id<MTLTexture> mv[3] = {};
+  id<MTLTexture> anr_color = nil, anr_depth = nil, anr_motion = nil;
+  id<MTLTexture> gen[2] = {};
+  id<MTL4ArgumentTable> args[8] = {};
+  id<MTLBuffer> flow_params = nil;
+  int cur = 0;
+  unsigned frame_slot = 0;
+  bool have_prev = false;
+  bool fg_primed = false;
+  bool init_failed = false;
+  std::unique_ptr<d3d12mtl::backend::DxmFgRuntime> dxm_rt;
+  std::unique_ptr<anr::Runtime> anr_rt;
+};
+
+} // namespace tessera_post_internal
+
+using namespace tessera_post_internal;
+
+struct TesseraPost {
+  Device dev;
+  Queue q;
+  CAMetalLayer *layer = nil;
+  TesseraPostConfig cfg = {};
+  std::string anr_dir_str;
+  std::string api_label_str;
+
+  id<MTLSharedEvent> pq_ev = nil;
+  std::atomic<uint64_t> pq_val{0};
+  std::atomic<bool> pq_forced{false};
+  std::atomic<bool> shutting_down{false};
+  std::atomic<double> pq_progress_t{0.0};
+  std::atomic<uint64_t> pq_seen{0};
+  std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> allocs;
+  std::vector<id> graveyard;
+  std::mutex watch_lock;
+  std::thread watchdog_thread;
+
+  id<MTLLibrary> present_lib = nil;
+  id<MTLRenderPipelineState> pso_sdr = nil;
+  MTLPixelFormat pso_sdr_fmt = MTLPixelFormatInvalid;
+  id<MTLRenderPipelineState> pso_pq_edr = nil;
+  id<MTL4ArgumentTable> present_args = nil;
+  id<MTLBuffer> hdr_params = nil;
+  id<MTLBuffer> cnn_params = nil;
+  id<MTLBuffer> probe_buf = nil;
+  bool hdr10_active = false;
+
+  // Private copy + FXAA + MetalFX 4 Spatial + DXM-SR scratch textures
+  id<MTLTexture> priv_src = nil;
+  id<MTLTexture> aa_tex = nil;
+  id<MTL4FXSpatialScaler> up_sc = nil;
+  id<MTLTexture> up_tex = nil;
+  id<MTLTexture> up_sr = nil;
+  id<MTLFence> up_fence = nil;
+
+  // Optical Flow + Frame Generation (built-in DXM-FG Next v3.2 default, legacy ANR fallback)
+  std::unique_ptr<FlowFgState> fg;
+
+  id obs_resign = nil;
+  id obs_become = nil;
+  HudState hud;
+  TesseraPostStats stats = {};
+  double fps_t0 = 0.0;
+  uint64_t fps_n = 0;
+  double cur_fps = 0.0;
+  bool stall_tested = false;
+};
+
+namespace {
+
+id<MTLRenderPipelineState> make_present_pso(TesseraPost *P, MTLPixelFormat fmt, bool pq_edr) {
+  NSError *err = nil;
+  if (!P->present_lib) {
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kPostPresentSource;
+    P->present_lib = [P->dev.compiler newLibraryWithDescriptor:ld error:&err];
+    if (!P->present_lib) {
+      BERR("present shader compile failed: %s", err.localizedDescription.UTF8String);
+      return nil;
+    }
+  }
+  MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new];
+  vf.library = P->present_lib;
+  vf.name = @"present_vs";
+  MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
+  ff.library = P->present_lib;
+  ff.name = pq_edr ? @"present_pq_edr_fs" : @"present_fs";
+  MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+  rpd.vertexFunctionDescriptor = vf;
+  rpd.fragmentFunctionDescriptor = ff;
+  rpd.colorAttachments[0].pixelFormat = fmt;
+  id<MTLRenderPipelineState> pso = [P->dev.compiler newRenderPipelineStateWithDescriptor:rpd
+                                                                     compilerTaskOptions:nil
+                                                                                   error:&err];
+  if (!pso) BERR("present PSO (fmt=%lu pq=%d) failed: %s", (unsigned long)fmt, (int)pq_edr, err.localizedDescription.UTF8String);
+  return pso;
+}
+
+id<MTL4CommandAllocator> acquire_alloc(TesseraPost *P) {
+  const uint64_t done = P->pq_ev ? P->pq_ev.signaledValue : 0;
+  for (auto &a : P->allocs) {
+    if (a.second <= done) {
+      [a.first reset];
+      a.second = UINT64_MAX;
+      return a.first;
+    }
+  }
+  id<MTL4CommandAllocator> alloc = [P->dev.mtl newCommandAllocator];
+  P->allocs.push_back({alloc, UINT64_MAX});
+  return alloc;
+}
+
+void rebuild_queue_after_watchdog(TesseraPost *P) {
+  std::lock_guard<std::mutex> g(P->watch_lock);
+  if (P->q.mtl) P->graveyard.push_back(P->q.mtl);
+  if (P->pq_ev) P->graveyard.push_back(P->pq_ev);
+  for (auto &a : P->allocs) P->graveyard.push_back(a.first);
+  P->allocs.clear();
+  P->q.mtl = [P->dev.mtl newMTL4CommandQueue];
+  if (P->dev.residency) [P->q.mtl addResidencySet:P->dev.residency];
+  P->pq_ev = [P->dev.mtl newSharedEvent];
+  P->pq_val.store(0);
+  P->pq_seen.store(0);
+  P->pq_progress_t.store(CACurrentMediaTime());
+  P->pq_forced.store(false);
+}
+
+void ensure_private_tex(Device &dev, __strong id<MTLTexture> &slot, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
+                        MTLTextureUsage usage) {
+  if (slot && slot.width == w && slot.height == h && slot.pixelFormat == fmt && (slot.usage & usage) == usage) return;
+  if (slot) dev.remove(slot);
+  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+  td.storageMode = MTLStorageModePrivate;
+  td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  td.usage = usage;
+  slot = [dev.mtl newTextureWithDescriptor:td];
+  if (slot) dev.add(slot);
+}
+
+std::string resolve_anr_dir(const TesseraPost *P) {
+  if (!P->anr_dir_str.empty()) {
+    std::string m = P->anr_dir_str + "/manifest.json";
+    if (access(m.c_str(), R_OK) == 0) return P->anr_dir_str;
+  }
+  if (const char *env = getenv("FSR4_ANR_RUNTIME"); env && *env) {
+    std::string m = std::string(env) + "/manifest.json";
+    if (access(m.c_str(), R_OK) == 0) return env;
+  }
+  if (const char *home = getenv("HOME"); home && *home) {
+    std::string def = std::string(home) + "/projects/protium-release/anr_runtime_v20";
+    if (access((def + "/manifest.json").c_str(), R_OK) == 0) return def;
+  }
+  return {};
+}
+
+bool ensure_fg_state(TesseraPost *P, uint32_t w, uint32_t h, TesseraColorSpace cs) {
+  const bool want_next = P->cfg.fg_use_next;
+  const uint32_t min_w = want_next ? 64u : 640u;
+  const uint32_t min_h = want_next ? 64u : 360u;
+  if (P->cfg.fg_mode < 2 || w < min_w || h < min_h) return false;
+
+  anr::Encoding enc = (cs == TESSERA_CS_HDR10_PQ) ? anr::Encoding::PQ10
+                    : (cs == TESSERA_CS_SCRGB_LINEAR) ? anr::Encoding::SCRGB16
+                    : anr::Encoding::SRGB8;
+  if (P->fg && P->fg->w == w && P->fg->h == h && P->fg->enc == enc && P->fg->use_next == want_next) {
+    return (want_next ? (P->fg->dxm_rt != nullptr) : (P->fg->anr_rt != nullptr)) && !P->fg->init_failed;
+  }
+  if (P->fg) {
+    for (auto &row : P->fg->pyr) for (id<MTLTexture> t : row) if (t) P->dev.remove(t);
+    for (id<MTLTexture> t : P->fg->mv) if (t) P->dev.remove(t);
+    if (P->fg->anr_color) P->dev.remove(P->fg->anr_color);
+    if (P->fg->anr_depth) P->dev.remove(P->fg->anr_depth);
+    if (P->fg->anr_motion) P->dev.remove(P->fg->anr_motion);
+    for (id<MTLTexture> t : P->fg->gen) if (t) P->dev.remove(t);
+    if (P->fg->flow_params) P->dev.remove(P->fg->flow_params);
+    P->fg.reset();
+  }
+
+  P->fg = std::make_unique<FlowFgState>();
+  FlowFgState *F = P->fg.get();
+  F->w = w;
+  F->h = h;
+  F->enc = enc;
+  F->use_next = want_next;
+
+  MTLPixelFormat fg_cfmt = (enc == anr::Encoding::PQ10) ? MTLPixelFormatRGB10A2Unorm
+                         : (enc == anr::Encoding::SCRGB16) ? MTLPixelFormatRGBA16Float
+                         : MTLPixelFormatRGBA8Unorm;
+
+  std::string err_str;
+  if (want_next) {
+    auto rt = std::make_unique<d3d12mtl::backend::DxmFgRuntime>();
+    if (!rt->initialize(P->dev.mtl, P->dev.compiler, w, h, fg_cfmt,
+                        [P](id<MTLAllocation> a) { P->dev.add(a); },
+                        [P](id<MTLAllocation> a) { P->dev.remove(a); },
+                        err_str)) {
+      BERR("DXM-FG Next initialize(%ux%u) failed: %s", w, h, err_str.c_str());
+      F->init_failed = true;
+      return false;
+    }
+    F->dxm_rt = std::move(rt);
+  } else {
+    std::string rdir = resolve_anr_dir(P);
+    if (rdir.empty()) {
+      F->init_failed = true;
+      return false;
+    }
+    auto rt = std::make_unique<anr::Runtime>(P->dev.mtl, rdir);
+    anr::PhaseMode pmode = (P->cfg.fg_mode >= 3) ? anr::PhaseMode::ThreeX : anr::PhaseMode::TwoX;
+    if (!rt->initialize(err_str, w, h, enc, pmode)) {
+      BERR("ANR FG initialize(%ux%u) failed: %s", w, h, err_str.c_str());
+      F->init_failed = true;
+      return false;
+    }
+    F->anr_rt = std::move(rt);
+  }
+
+  NSError *err = nil;
+  MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+  ld.source = kPostFlowFgSource;
+  id<MTLLibrary> lib = [P->dev.compiler newLibraryWithDescriptor:ld error:&err];
+  auto mk = [&](NSString *name) -> id<MTLComputePipelineState> {
+    if (!lib) return nil;
+    MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+    fd.library = lib;
+    fd.name = name;
+    MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+    cpd.computeFunctionDescriptor = fd;
+    return [P->dev.compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+  };
+  F->pso_luma = mk(@"flow_luma");
+  F->pso_down = mk(@"flow_down");
+  F->pso_search = mk(@"flow_search");
+  F->pso_prep = mk(@"fg_prep_inputs");
+
+  auto mk_tex = [&](MTLPixelFormat fmt, uint32_t tw, uint32_t th) -> id<MTLTexture> {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:std::max(1u, tw)
+                                                                                 height:std::max(1u, th) mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> t = [P->dev.mtl newTextureWithDescriptor:td];
+    if (t) P->dev.add(t);
+    return t;
+  };
+  for (int l = 0; l < 3; l++) {
+    uint32_t lw = (w + (4u << l) - 1) / (4u << l);
+    uint32_t lh = (h + (4u << l) - 1) / (4u << l);
+    F->pyr[0][l] = mk_tex(MTLPixelFormatR16Float, lw, lh);
+    F->pyr[1][l] = mk_tex(MTLPixelFormatR16Float, lw, lh);
+    F->mv[l] = mk_tex(MTLPixelFormatRG16Float, lw, lh);
+  }
+  if (!want_next) {
+    F->anr_color = mk_tex(fg_cfmt, w, h);
+    F->anr_depth = mk_tex(MTLPixelFormatR32Float, w, h);
+  }
+  F->anr_motion = mk_tex(MTLPixelFormatRG16Float, w, h);
+  F->gen[0] = mk_tex(fg_cfmt, w, h);
+  F->gen[1] = mk_tex(fg_cfmt, w, h);
+  F->flow_params = [P->dev.mtl newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+  if (F->flow_params) P->dev.add(F->flow_params);
+
+  MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+  atd.maxBufferBindCount = 1;
+  atd.maxTextureBindCount = 5;
+  for (auto &a : F->args) a = [P->dev.mtl newArgumentTableWithDescriptor:atd error:&err];
+  P->dev.commit_residency();
+
+  const bool io_ok = want_next ? (F->anr_motion != nil) : (F->anr_color != nil && F->anr_depth != nil && F->anr_motion != nil);
+  if (!F->pso_luma || !F->pso_down || !F->pso_search || !F->pso_prep || !io_ok || !F->gen[0] || !F->flow_params) {
+    F->init_failed = true;
+    F->dxm_rt.reset();
+    F->anr_rt.reset();
+    return false;
+  }
+  BLOG("%s %dx ready (%ux%u, enc=%d)", want_next ? "DXM-FG Next v3.2" : "ANR FG-V.B20", P->cfg.fg_mode, w, h, (int)enc);
+  return true;
+}
+
+void read_probe_pixel(TesseraPost *P, MTLPixelFormat fmt, uint32_t *out_rgba) {
+  if (!P->probe_buf) return;
+  const uint8_t *p = (const uint8_t *)P->probe_buf.contents;
+  float lin[4] = {0, 0, 0, 1};
+  uint8_t rgba[4] = {0, 0, 0, 255};
+  switch (fmt) {
+  case MTLPixelFormatBGRA8Unorm:
+  case MTLPixelFormatBGRA8Unorm_sRGB:
+    rgba[0] = p[2]; rgba[1] = p[1]; rgba[2] = p[0]; rgba[3] = p[3];
+    for (int i = 0; i < 4; i++) lin[i] = rgba[i] / 255.0f;
+    break;
+  case MTLPixelFormatRGBA8Unorm:
+  case MTLPixelFormatRGBA8Unorm_sRGB:
+    memcpy(rgba, p, 4);
+    for (int i = 0; i < 4; i++) lin[i] = rgba[i] / 255.0f;
+    break;
+  case MTLPixelFormatRGB10A2Unorm: {
+    uint32_t v = 0;
+    memcpy(&v, p, 4);
+    lin[0] = (v & 0x3ffu) / 1023.0f;
+    lin[1] = ((v >> 10) & 0x3ffu) / 1023.0f;
+    lin[2] = ((v >> 20) & 0x3ffu) / 1023.0f;
+    lin[3] = ((v >> 30) & 0x3u) / 3.0f;
+    for (int i = 0; i < 4; i++) rgba[i] = (uint8_t)std::clamp((int)lroundf(lin[i] * 255.0f), 0, 255);
+    break;
+  }
+  case MTLPixelFormatRGBA16Float:
+    for (int i = 0; i < 4; i++) {
+      uint16_t hv = 0;
+      memcpy(&hv, p + i * 2, 2);
+      lin[i] = half_to_float(hv);
+      rgba[i] = (uint8_t)std::clamp((int)lroundf(lin[i] * 255.0f), 0, 255);
+    }
+    break;
+  default:
+    memcpy(rgba, p, 4);
+    break;
+  }
+  uint32_t packed = (uint32_t)rgba[0] | ((uint32_t)rgba[1] << 8) | ((uint32_t)rgba[2] << 16) | ((uint32_t)rgba[3] << 24);
+  P->stats.last_probe_rgba = packed;
+  memcpy(P->stats.last_probe_linear, lin, sizeof(lin));
+  if (out_rgba) *out_rgba = packed;
+}
+
+void present_single_texture(TesseraPost *P, id<MTLTexture> tex, id<CAMetalDrawable> drawable, double min_dur,
+                            bool do_probe, bool simulate_stall, uint32_t *out_probe_rgba) {
+  id<MTL4CommandAllocator> alloc = acquire_alloc(P);
+  id<MTL4CommandBuffer> cb = [P->dev.mtl newCommandBuffer];
+  [cb beginCommandBufferWithAllocator:alloc];
+  if (id<MTLResidencySet> lrs = P->layer.residencySet) [cb useResidencySet:lrs];
+  if (P->dev.residency) [cb useResidencySet:P->dev.residency];
+
+  MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+  pass.colorAttachments[0].texture = drawable.texture;
+  pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+  id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
+  [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
+  [enc setRenderPipelineState:(P->hdr10_active && P->pso_pq_edr) ? P->pso_pq_edr : P->pso_sdr];
+  [P->present_args setTexture:tex.gpuResourceID atIndex:0];
+  if (P->hdr_params) [P->present_args setAddress:P->hdr_params.gpuAddress atIndex:0];
+  [enc setArgumentTable:P->present_args atStages:MTLRenderStageFragment];
+  [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
+  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  [enc endEncoding];
+
+  if (do_probe && P->probe_buf) {
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    uint32_t px = std::min<uint32_t>(4, (uint32_t)drawable.texture.width - 1);
+    uint32_t py = std::min<uint32_t>(4, (uint32_t)drawable.texture.height - 1);
+    [ce copyFromTexture:drawable.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(px, py, 0)
+             sourceSize:MTLSizeMake(1, 1, 1) toBuffer:P->probe_buf destinationOffset:0
+     destinationBytesPerRow:16 destinationBytesPerImage:16];
+    [ce endEncoding];
+  }
+  [cb endCommandBuffer];
+
+  [P->q.mtl waitForDrawable:drawable];
+  id<MTL4CommandBuffer> cbs[] = {cb};
+  [P->q.mtl commit:cbs count:1];
+  [P->q.mtl signalDrawable:drawable];
+  if (min_dur > 0.0) [drawable presentAfterMinimumDuration:min_dur];
+  else [drawable present];
+
+  const uint64_t val = P->pq_val.fetch_add(1) + 1;
+  if (!simulate_stall) {
+    [P->q.mtl signalEvent:P->pq_ev value:val];
+  }
+  for (auto &a : P->allocs)
+    if (a.first == alloc) { a.second = val; break; }
+
+  if (simulate_stall || do_probe) {
+    const uint64_t timeout_ms = simulate_stall ? std::max<uint64_t>(2000, P->cfg.test_stall_ms * 10ULL) : 2000;
+    [P->pq_ev waitUntilSignaledValue:val timeoutMS:timeout_ms];
+    if (do_probe && !simulate_stall) read_probe_pixel(P, drawable.texture.pixelFormat, out_probe_rgba);
+  }
+}
+
+} // namespace
+
+extern "C" {
+
+void tessera_post_config_from_env(TesseraPostConfig *cfg) {
+  if (!cfg) return;
+  memset(cfg, 0, sizeof(*cfg));
+  auto env3 = [](const char *a, const char *b, const char *c) -> const char * {
+    const char *v = a ? getenv(a) : nullptr;
+    if (!v && b) v = getenv(b);
+    if (!v && c) v = getenv(c);
+    return v;
+  };
+  auto env_bool = [&](const char *a, const char *b, const char *c, bool def) {
+    const char *v = env3(a, b, c);
+    return v ? (atoi(v) != 0) : def;
+  };
+  auto env_float = [&](const char *a, const char *b, const char *c, float def) {
+    const char *v = env3(a, b, c);
+    return v ? (float)atof(v) : def;
+  };
+  cfg->upscale = env_bool("TESSERA_POST_UPSCALE", "TESSERA_VK_UPSCALE", "D3D12MTL_UPSCALE", false);
+  cfg->dxm_sr = env_bool("TESSERA_POST_SR", "TESSERA_VK_SR", "D3D12MTL_MFX_SR", true);
+  cfg->sr_nn_strength = env_float("TESSERA_POST_NN", "TESSERA_VK_NN", "D3D12MTL_MFX_NN", 1.0f);
+  cfg->sr_crisp = env_float("TESSERA_POST_CRISP", "TESSERA_VK_CRISP", "D3D12MTL_MFX_CRISP", 0.5f);
+  cfg->aa_amount = env_float("TESSERA_POST_AA", "TESSERA_VK_AA", "D3D12MTL_AA", 0.0f);
+  if (env_bool("TESSERA_POST_FG", "TESSERA_VK_FG", "D3D12MTL_FG_FORCE", false)) {
+    const char *m = env3("TESSERA_POST_FG_MODE", "TESSERA_VK_FG_MODE", "D3D12MTL_ANR_FG");
+    cfg->fg_mode = (m && atoi(m) >= 3) ? 3 : 2;
+  }
+  const char *eng = env3("TESSERA_POST_FG_ENGINE", "TESSERA_VK_FG_ENGINE", "D3D12MTL_FG_ENGINE");
+  cfg->fg_use_next = !(eng && (strcasecmp(eng, "anr") == 0 || strcasecmp(eng, "legacy") == 0 || strcmp(eng, "0") == 0));
+
+  cfg->force_hdr10 = env_bool("TESSERA_POST_HDR", "TESSERA_VK_HDR", nullptr, false);
+  cfg->hud = env_bool("TESSERA_POST_HUD", "TESSERA_VK_HUD", "MTL_HUD_ENABLED", false);
+  cfg->allow_tearing = env_bool("TESSERA_POST_ALLOW_TEARING", "TESSERA_VK_ALLOW_TEARING", "D3D12MTL_ALLOW_TEARING", false);
+  cfg->probe_pixel = env_bool("TESSERA_POST_PROBE", "TESSERA_VK_PROBE", "D3D12MTL_PRESENT_PROBE", false);
+  if (const char *s = env3("TESSERA_POST_TEST_STALL_MS", "TESSERA_VK_TEST_STALL_MS", nullptr)) {
+    cfg->test_stall_ms = (uint32_t)std::max(0, atoi(s));
+  }
+  cfg->anr_dir = getenv("FSR4_ANR_RUNTIME");
+  cfg->api_label = "Metal 4";
+}
+
+TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, const TesseraPostConfig *cfg) {
+  if (!device || !layer) return nullptr;
+
+  auto *P = new TesseraPost();
+  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+  P->obs_resign = [nc addObserverForName:NSApplicationDidResignActiveNotification
+                                  object:nil
+                                   queue:nil
+                              usingBlock:^(NSNotification *) { g_app_active.store(false, std::memory_order_release); }];
+  P->obs_become = [nc addObserverForName:NSApplicationDidBecomeActiveNotification
+                                  object:nil
+                                   queue:nil
+                              usingBlock:^(NSNotification *) { g_app_active.store(true, std::memory_order_release); }];
+  P->dev.mtl = device;
+  P->layer = layer;
+  if (cfg) {
+    P->cfg = *cfg;
+    if (cfg->anr_dir) P->anr_dir_str = cfg->anr_dir;
+    if (cfg->api_label) P->api_label_str = cfg->api_label;
+  } else {
+    tessera_post_config_from_env(&P->cfg);
+  }
+  P->hud.api_label = P->api_label_str;
+
+  NSError *err = nil;
+  MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+  P->dev.compiler = [device newCompilerWithDescriptor:cd error:&err];
+  if (!P->dev.compiler) {
+    BERR("MTL4Compiler creation failed: %s", err.localizedDescription.UTF8String);
+    delete P;
+    return nullptr;
+  }
+
+  MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+  rsd.initialCapacity = 128;
+  P->dev.residency = [device newResidencySetWithDescriptor:rsd error:&err];
+  P->q.mtl = [device newMTL4CommandQueue];
+  if (!P->q.mtl) {
+    BERR("MTL4CommandQueue creation failed");
+    delete P;
+    return nullptr;
+  }
+  if (P->dev.residency) [P->q.mtl addResidencySet:P->dev.residency];
+  P->pq_ev = [device newSharedEvent];
+  P->pq_progress_t.store(CACurrentMediaTime());
+
+  MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+  atd.maxTextureBindCount = 1;
+  atd.maxBufferBindCount = 1;
+  P->present_args = [device newArgumentTableWithDescriptor:atd error:&err];
+  P->hdr_params = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+  P->cnn_params = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+  if (P->cfg.probe_pixel) P->probe_buf = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+  if (P->hdr_params) {
+    float hp[4] = {4.0f, 203.0f, 1.0f, 0.0f};
+    memcpy(P->hdr_params.contents, hp, sizeof(hp));
+    P->dev.add(P->hdr_params);
+  }
+  if (P->cnn_params) P->dev.add(P->cnn_params);
+  if (P->probe_buf) P->dev.add(P->probe_buf);
+  P->dev.commit_residency();
+
+  layer.device = device;
+  layer.framebufferOnly = NO;
+  layer.allowsNextDrawableTimeout = YES;
+  layer.displaySyncEnabled = P->cfg.allow_tearing ? NO : YES;
+
+  // Background Present Watchdog thread (1 s default, or test_stall_ms when testing stall recovery).
+  P->watchdog_thread = std::thread([P] {
+    const double limit_s = P->cfg.test_stall_ms > 0 ? (P->cfg.test_stall_ms / 1000.0) : 1.0;
+    const useconds_t sleep_us = P->cfg.test_stall_ms > 0 ? 10000 : 100000;
+    while (!P->shutting_down.load(std::memory_order_acquire)) {
+      usleep(sleep_us);
+      std::lock_guard<std::mutex> g(P->watch_lock);
+      if (!P->pq_ev) continue;
+      const uint64_t target = P->pq_val.load(std::memory_order_acquire);
+      const uint64_t done = P->pq_ev.signaledValue;
+      const double now = CACurrentMediaTime();
+      if (done >= target) {
+        P->pq_seen.store(done);
+        P->pq_progress_t.store(now);
+        continue;
+      }
+      if (done != P->pq_seen.load()) {
+        P->pq_seen.store(done);
+        P->pq_progress_t.store(now);
+        continue;
+      }
+      if (now - P->pq_progress_t.load() >= limit_s) {
+        BERR("present watchdog: queue stalled for %.0f ms (done=%llu target=%llu) -> recovering",
+             (now - P->pq_progress_t.load()) * 1000.0, (unsigned long long)done, (unsigned long long)target);
+        P->pq_ev.signaledValue = target;
+        P->pq_forced.store(true, std::memory_order_release);
+        P->stats.watchdog_recoveries++;
+        P->pq_progress_t.store(now);
+      }
+    }
+  });
+
+  return P;
+}
+
+void tessera_post_resize(TesseraPost *P, uint32_t w, uint32_t h) {
+  if (!P || !w || !h) return;
+  P->layer.drawableSize = CGSizeMake(w, h);
+  if (P->fg) {
+    P->fg->have_prev = false;
+    P->fg->fg_primed = false;
+  }
+}
+
+bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocation> backing_alloc,
+                          TesseraColorSpace color_space, uint32_t *out_probe_rgba) {
+  if (!P || !src_tex || !P->layer) return false;
+  tessera_qos_promote_thread("present");
+  tessera_qos_sweep_threads();
+
+  if (P->pq_forced.load(std::memory_order_acquire)) {
+    rebuild_queue_after_watchdog(P);
+  }
+
+  // Cmd+Tab background guard (skip drawable stalls while app is inactive, unless probing).
+  if (!g_app_active.load(std::memory_order_acquire) && !P->cfg.probe_pixel) {
+    P->layer.displaySyncEnabled = NO;
+    if (P->fg) {
+      P->fg->have_prev = false;
+      P->fg->fg_primed = false;
+    }
+    usleep(16000);
+    P->stats.presented_frames++;
+    return true;
+  }
+  P->layer.displaySyncEnabled = P->cfg.allow_tearing ? NO : YES;
+
+  // Ensure imported Metal texture & its backing heap/buffer are resident.
+  if (backing_alloc) P->dev.add(backing_alloc);
+  P->dev.add(src_tex);
+
+  // Sync HDR10 PQ -> Extended Linear EDR mode.
+  const bool want_hdr10 = (color_space == TESSERA_CS_HDR10_PQ) || P->cfg.force_hdr10;
+  if (want_hdr10 != P->hdr10_active) {
+    if (want_hdr10) {
+      if (!P->pso_pq_edr) P->pso_pq_edr = make_present_pso(P, MTLPixelFormatRGBA16Float, true);
+      P->layer.pixelFormat = MTLPixelFormatRGBA16Float;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+      if (cs) { P->layer.colorspace = cs; CGColorSpaceRelease(cs); }
+      P->layer.wantsExtendedDynamicRangeContent = YES;
+      P->hdr10_active = true;
+    } else {
+      P->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      if (cs) { P->layer.colorspace = cs; CGColorSpaceRelease(cs); }
+      P->layer.wantsExtendedDynamicRangeContent = NO;
+      P->hdr10_active = false;
+    }
+  }
+  if (!P->hdr10_active) {
+    MTLPixelFormat dfmt = P->layer.pixelFormat ? P->layer.pixelFormat : MTLPixelFormatBGRA8Unorm;
+    if (!P->pso_sdr || P->pso_sdr_fmt != dfmt) {
+      P->pso_sdr = make_present_pso(P, dfmt, false);
+      P->pso_sdr_fmt = dfmt;
+    }
+  }
+  if ((P->hdr10_active && !P->pso_pq_edr) || (!P->hdr10_active && !P->pso_sdr)) return false;
+
+  // Determine target output resolution (for MetalFX Spatial + DXM-SR upscale).
+  CGSize b = P->layer.bounds.size;
+  CGFloat scale = P->layer.contentsScale > 0 ? P->layer.contentsScale : 1.0;
+  NSUInteger target_w = (b.width > 0) ? (NSUInteger)lround(b.width * scale) : src_tex.width;
+  NSUInteger target_h = (b.height > 0) ? (NSUInteger)lround(b.height * scale) : src_tex.height;
+  const bool want_upscale = P->cfg.upscale && target_w > src_tex.width && target_h > src_tex.height &&
+                            target_w <= 16384 && target_h <= 16384;
+  const bool want_aa = P->cfg.aa_amount > 0.001f;
+
+  if (want_upscale) {
+    if (P->layer.drawableSize.width != target_w || P->layer.drawableSize.height != target_h) {
+      P->layer.drawableSize = CGSizeMake(target_w, target_h);
+    }
+  } else {
+    target_w = src_tex.width;
+    target_h = src_tex.height;
+    if (P->layer.drawableSize.width != target_w || P->layer.drawableSize.height != target_h) {
+      P->layer.drawableSize = CGSizeMake(target_w, target_h);
+    }
+  }
+
+  // Step 1: Private texture conversion + FXAA + MetalFX 4 Spatial + DXM-SR in one Metal 4 command buffer.
+  id<MTLTexture> current = src_tex;
+  bool need_pre_cb = (src_tex.storageMode != MTLStorageModePrivate && (want_upscale || want_aa || P->cfg.fg_mode >= 2)) ||
+                     want_aa || want_upscale;
+  bool did_upscale = false;
+  bool did_aa = false;
+
+  if (need_pre_cb) {
+    id<MTL4ArgumentTable> cnn_args = nil;
+    DxmCnnState *cnn = (want_aa || (want_upscale && P->cfg.dxm_sr))
+                           ? dxm_cnn_for(&P->dev, &P->q, src_tex.pixelFormat, target_w, target_h, nullptr, &cnn_args)
+                           : nullptr;
+    if (want_aa && cnn && cnn->pso_aa && cnn_args) {
+      ensure_private_tex(P->dev, P->aa_tex, src_tex.pixelFormat, src_tex.width, src_tex.height,
+                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    } else if (src_tex.storageMode != MTLStorageModePrivate) {
+      ensure_private_tex(P->dev, P->priv_src, src_tex.pixelFormat, src_tex.width, src_tex.height,
+                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    }
+
+    if (want_upscale) {
+      if (!P->up_sc || P->up_sc.inputWidth != src_tex.width || P->up_sc.inputHeight != src_tex.height ||
+          P->up_sc.outputWidth != target_w || P->up_sc.outputHeight != target_h ||
+          P->up_sc.colorTextureFormat != src_tex.pixelFormat) {
+        MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
+        sd.colorTextureFormat = sd.outputTextureFormat = src_tex.pixelFormat;
+        sd.inputWidth = src_tex.width;
+        sd.inputHeight = src_tex.height;
+        sd.outputWidth = target_w;
+        sd.outputHeight = target_h;
+        sd.colorProcessingMode = (src_tex.pixelFormat == MTLPixelFormatRGBA16Float)
+                                     ? MTLFXSpatialScalerColorProcessingModeHDR
+                                     : MTLFXSpatialScalerColorProcessingModePerceptual;
+        P->up_sc = [sd newSpatialScalerWithDevice:P->dev.mtl compiler:P->dev.compiler];
+        if (P->up_sc) {
+          ensure_private_tex(P->dev, P->up_tex, src_tex.pixelFormat, target_w, target_h,
+                             P->up_sc.outputTextureUsage | MTLTextureUsageShaderRead);
+          ensure_private_tex(P->dev, P->up_sr, src_tex.pixelFormat, target_w, target_h,
+                             MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+          if (!P->up_fence) P->up_fence = [P->dev.mtl newFence];
+        }
+      }
+    }
+    P->dev.commit_residency();
+
+    id<MTL4CommandAllocator> pre_alloc = acquire_alloc(P);
+    id<MTL4CommandBuffer> pre_cb = [P->dev.mtl newCommandBuffer];
+    [pre_cb beginCommandBufferWithAllocator:pre_alloc];
+    if (P->dev.residency) [pre_cb useResidencySet:P->dev.residency];
+
+    // FXAA or Private copy
+    if (want_aa && cnn && cnn->pso_aa && cnn_args && P->aa_tex) {
+      DxmCnnParams *pp = (DxmCnnParams *)P->cnn_params.contents;
+      pp->strength = std::min(P->cfg.aa_amount, 1.0f);
+      pp->crisp = 0.0f;
+      pp->pad[0] = (color_space == TESSERA_CS_HDR10_PQ) ? 2u : (color_space == TESSERA_CS_SCRGB_LINEAR) ? 0u : 1u;
+      pp->pad[1] = 0u;
+      id<MTL4ComputeCommandEncoder> ce = [pre_cb computeCommandEncoder];
+      [ce setComputePipelineState:cnn->pso_aa];
+      [cnn_args setTexture:current.gpuResourceID atIndex:0];
+      [cnn_args setTexture:P->aa_tex.gpuResourceID atIndex:1];
+      [cnn_args setAddress:P->cnn_params.gpuAddress atIndex:1];
+      [ce setArgumentTable:cnn_args];
+      [ce dispatchThreadgroups:MTLSizeMake((current.width + 15) / 16, (current.height + 15) / 16, 1)
+         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+      if (want_upscale && P->up_sc && P->up_tex) {
+        [ce updateFence:P->up_fence afterEncoderStages:MTLStageDispatch];
+      }
+      [ce endEncoding];
+      current = P->aa_tex;
+      did_aa = true;
+    } else if (current.storageMode != MTLStorageModePrivate && P->priv_src) {
+      id<MTL4ComputeCommandEncoder> ce = [pre_cb computeCommandEncoder];
+      [ce copyFromTexture:current sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(current.width, current.height, 1) toTexture:P->priv_src destinationSlice:0
+         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+      if (want_upscale && P->up_sc && P->up_tex) {
+        [ce updateFence:P->up_fence afterEncoderStages:MTLStageBlit];
+      }
+      [ce endEncoding];
+      current = P->priv_src;
+    } else if (want_upscale && P->up_sc && P->up_tex) {
+      id<MTL4ComputeCommandEncoder> ce = [pre_cb computeCommandEncoder];
+      [ce updateFence:P->up_fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
+      [ce endEncoding];
+    }
+
+    // MetalFX 4 Spatial + DXM-SR
+    if (want_upscale && P->up_sc && P->up_tex) {
+      P->up_sc.colorTexture = current;
+      P->up_sc.outputTexture = P->up_tex;
+      P->up_sc.inputContentWidth = current.width;
+      P->up_sc.inputContentHeight = current.height;
+      P->up_sc.fence = P->up_fence;
+      [P->up_sc encodeToCommandBuffer:pre_cb];
+      current = P->up_tex;
+      did_upscale = true;
+
+      if (P->cfg.dxm_sr && cnn && cnn_args && P->up_sr) {
+        const bool use_ms2l = P->cfg.sr_nn_strength > 0.0f && cnn->pso_ms2l_spatial && cnn->weights_ms2l;
+        const bool use_v5 = !use_ms2l && P->cfg.sr_nn_strength > 0.0f && cnn->pso_v5_spatial && cnn->weights_v5;
+        id<MTLComputePipelineState> sr_pso = use_ms2l ? cnn->pso_ms2l_spatial
+                                           : use_v5 ? cnn->pso_v5_spatial
+                                           : cnn->pso_v4_spatial;
+        if (sr_pso) {
+          DxmCnnParams *pp = (DxmCnnParams *)((uint8_t *)P->cnn_params.contents + 16);
+          pp->strength = P->cfg.sr_nn_strength;
+          pp->crisp = P->cfg.sr_crisp;
+          pp->pad[0] = (color_space == TESSERA_CS_HDR10_PQ) ? 2u : (color_space == TESSERA_CS_SCRGB_LINEAR) ? 0u : 1u;
+          pp->pad[1] = 0u;
+          id<MTL4ComputeCommandEncoder> ce = [pre_cb computeCommandEncoder];
+          [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+          [ce setComputePipelineState:sr_pso];
+          [cnn_args setTexture:P->up_tex.gpuResourceID atIndex:0];
+          [cnn_args setTexture:P->up_sr.gpuResourceID atIndex:1];
+          if (use_ms2l) [cnn_args setAddress:cnn->weights_ms2l.gpuAddress atIndex:0];
+          else if (use_v5) [cnn_args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
+          [cnn_args setAddress:P->cnn_params.gpuAddress + 16 atIndex:1];
+          [ce setArgumentTable:cnn_args];
+          [ce dispatchThreadgroups:MTLSizeMake((target_w + 15) / 16, (target_h + 15) / 16, 1)
+             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+          [ce endEncoding];
+          current = P->up_sr;
+        }
+      }
+    }
+
+    [pre_cb endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[] = {pre_cb};
+    [P->q.mtl commit:cbs count:1];
+    const uint64_t val = P->pq_val.fetch_add(1) + 1;
+    [P->q.mtl signalEvent:P->pq_ev value:val];
+    for (auto &a : P->allocs)
+      if (a.first == pre_alloc) { a.second = val; break; }
+  } else {
+    P->dev.commit_residency();
+  }
+
+  // Step 2: Optional Optical-Flow Neural Frame Generation (built-in DXM-FG Next v3.2 default, legacy ANR fallback).
+  if (P->cfg.fg_mode >= 2 && ensure_fg_state(P, (uint32_t)current.width, (uint32_t)current.height, color_space)) {
+    FlowFgState *F = P->fg.get();
+    struct FlowP { uint32_t radius, has_init, enc; float lambda; };
+    const uint32_t f_enc = (color_space == TESSERA_CS_SCRGB_LINEAR) ? 0u : 1u;
+    FlowP *fp = (FlowP *)F->flow_params.contents;
+    fp[0] = {0, 0, f_enc, 0.0f};
+    fp[1] = {4, 0, f_enc, 0.004f};
+    fp[2] = {2, 1, f_enc, 0.004f};
+    fp[3] = {2, 1, f_enc, 0.004f};
+
+    const int cur = F->cur, prev = cur ^ 1;
+    if (F->use_next && F->have_prev) {
+      if (!F->fg_primed) F->dxm_rt->reset_history();
+      else F->dxm_rt->swap_history();
+      F->dxm_rt->set_frame_slot(F->frame_slot++ & 3u);
+    }
+
+    id<MTL4CommandAllocator> fg_alloc = acquire_alloc(P);
+    id<MTL4CommandBuffer> fg_cb = [P->dev.mtl newCommandBuffer];
+    [fg_cb beginCommandBufferWithAllocator:fg_alloc];
+    if (P->dev.residency) [fg_cb useResidencySet:P->dev.residency];
+
+    auto groups = [](id<MTLTexture> t) { return MTLSizeMake((t.width + 15) / 16, (t.height + 15) / 16, 1); };
+    const MTLSize tg = MTLSizeMake(16, 16, 1);
+
+    id<MTL4ComputeCommandEncoder> ce = [fg_cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    auto step = [&](int ai, id<MTLComputePipelineState> pso, std::initializer_list<id<MTLTexture>> ts, int pslot,
+                    id<MTLTexture> grid) {
+      id<MTL4ArgumentTable> a = F->args[ai];
+      unsigned idx = 0;
+      for (id<MTLTexture> t : ts) [a setTexture:t.gpuResourceID atIndex:idx++];
+      if (pslot >= 0) [a setAddress:F->flow_params.gpuAddress + 16 * pslot atIndex:0];
+      [ce setComputePipelineState:pso];
+      [ce setArgumentTable:a];
+      [ce dispatchThreadgroups:groups(grid) threadsPerThreadgroup:tg];
+      [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+    };
+    step(0, F->pso_luma, {current, F->pyr[cur][0]}, 0, F->pyr[cur][0]);
+    step(1, F->pso_down, {F->pyr[cur][0], F->pyr[cur][1]}, -1, F->pyr[cur][1]);
+    step(2, F->pso_down, {F->pyr[cur][1], F->pyr[cur][2]}, -1, F->pyr[cur][2]);
+    if (F->have_prev) {
+      step(3, F->pso_search, {F->pyr[cur][2], F->pyr[prev][2], F->pyr[cur][2], F->mv[2]}, 1, F->mv[2]);
+      step(4, F->pso_search, {F->pyr[cur][1], F->pyr[prev][1], F->mv[2], F->mv[1]}, 2, F->mv[1]);
+      step(5, F->pso_search, {F->pyr[cur][0], F->pyr[prev][0], F->mv[1], F->mv[0]}, 3, F->mv[0]);
+      id<MTLTexture> dst_col = F->use_next ? F->dxm_rt->current_color() : F->anr_color;
+      id<MTLTexture> dst_dep = F->use_next ? F->dxm_rt->current_depth() : F->anr_depth;
+      step(6, F->pso_prep, {current, F->mv[0], dst_col, dst_dep, F->anr_motion}, -1, dst_col);
+    }
+    [ce endEncoding];
+
+    bool produced = false;
+    unsigned phase_cnt = 0;
+    if (F->have_prev) {
+      const double phases_2x[1] = {0.5};
+      const double phases_3x[2] = {1.0 / 3.0, 2.0 / 3.0};
+      const double *phases = (P->cfg.fg_mode >= 3) ? phases_3x : phases_2x;
+      id<MTLTexture> outs[2] = {F->gen[0], F->gen[1]};
+      phase_cnt = F->fg_primed ? (P->cfg.fg_mode >= 3 ? 2u : 1u) : 0u;
+      std::string err_str;
+      if (F->use_next) {
+        if (phase_cnt > 0) {
+          if (F->dxm_rt->encode_frame(fg_cb, F->anr_motion, 1.0f, 1.0f, /*depthRev=*/true,
+                                      /*hudLock=*/true, /*hudThresh=*/0.004f,
+                                      phases, outs, phase_cnt, err_str)) {
+            produced = true;
+          } else {
+            BERR("DXM-FG Next encode_frame failed: %s", err_str.c_str());
+          }
+        }
+        F->fg_primed = true;
+      } else {
+        uint8_t hard_frame[204];
+        pack_anr_frame_constants(F->w, F->h, F->w, F->h, 1.0f / (float)F->w, 1.0f / (float)F->h, F->fg_primed,
+                                 hard_frame);
+        if (F->anr_rt->encode_frame(fg_cb, F->anr_color, F->anr_depth, F->anr_motion, hard_frame, sizeof(hard_frame),
+                                    phase_cnt ? phases : nullptr, phase_cnt ? outs : nullptr, phase_cnt, err_str)) {
+          produced = (phase_cnt > 0);
+          F->fg_primed = true;
+        } else {
+          BERR("ANR FG encode_frame failed: %s", err_str.c_str());
+        }
+      }
+    }
+
+    [fg_cb endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[] = {fg_cb};
+    [P->q.mtl commit:cbs count:1];
+    const uint64_t val = P->pq_val.fetch_add(1) + 1;
+    [P->q.mtl signalEvent:P->pq_ev value:val];
+    for (auto &a : P->allocs)
+      if (a.first == fg_alloc) { a.second = val; break; }
+
+    F->cur = prev;
+    F->have_prev = true;
+
+    if (produced) {
+      [P->pq_ev waitUntilSignaledValue:val timeoutMS:1000];
+      if (!F->use_next && F->anr_rt) F->anr_rt->swap_history();
+      for (unsigned p = 0; p < phase_cnt; p++) {
+        id<CAMetalDrawable> gdraw = [P->layer nextDrawable];
+        if (gdraw) {
+          present_single_texture(P, F->gen[p], gdraw, 0.004, false, false, nullptr);
+          P->stats.fg_generated_frames++;
+        }
+      }
+    } else if (F->fg_primed) {
+      [P->pq_ev waitUntilSignaledValue:val timeoutMS:1000];
+      if (!F->use_next && F->anr_rt) F->anr_rt->swap_history();
+    }
+  }
+
+  // Step 3: Present final real frame (with optional watchdog stall injection on frame 2).
+  id<CAMetalDrawable> drawable = [P->layer nextDrawable];
+  if (!drawable) return true;
+  const bool sim_stall = (P->cfg.test_stall_ms > 0 && !P->stall_tested && P->stats.presented_frames >= 1);
+  if (sim_stall) P->stall_tested = true;
+
+  present_single_texture(P, current, drawable, 0.0, P->cfg.probe_pixel, sim_stall, out_probe_rgba);
+
+  P->stats.presented_frames++;
+  if (did_upscale) P->stats.upscaled_frames++;
+  if (did_aa) P->stats.aa_frames++;
+  if (P->hdr10_active) P->stats.hdr_frames++;
+  P->stats.last_input_w = (uint32_t)src_tex.width;
+  P->stats.last_input_h = (uint32_t)src_tex.height;
+  P->stats.last_output_w = (uint32_t)drawable.texture.width;
+  P->stats.last_output_h = (uint32_t)drawable.texture.height;
+
+  const double now = CACurrentMediaTime();
+  if (P->fps_t0 == 0.0) P->fps_t0 = now;
+  P->fps_n++;
+  if (now - P->fps_t0 >= 1.0) {
+    P->cur_fps = P->fps_n / (now - P->fps_t0);
+    P->fps_t0 = now;
+    P->fps_n = 0;
+  }
+  if (P->cfg.hud) P->hud.update(P->stats, P->cur_fps, did_upscale, P->cfg.fg_mode, P->cfg.fg_use_next);
+  return true;
+}
+
+void tessera_post_get_stats(const TesseraPost *P, TesseraPostStats *out_stats) {
+  if (!P || !out_stats) return;
+  *out_stats = P->stats;
+}
+
+void tessera_post_destroy(TesseraPost *P) {
+  if (!P) return;
+  P->shutting_down.store(true, std::memory_order_release);
+  if (P->watchdog_thread.joinable()) P->watchdog_thread.join();
+  if (P->pq_ev) {
+    const uint64_t val = P->pq_val.load(std::memory_order_acquire);
+    [P->pq_ev waitUntilSignaledValue:val timeoutMS:500];
+  }
+  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+  if (P->obs_resign) { [nc removeObserver:P->obs_resign]; P->obs_resign = nil; }
+  if (P->obs_become) { [nc removeObserver:P->obs_become]; P->obs_become = nil; }
+  delete P;
+}
+
+} // extern "C"

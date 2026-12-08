@@ -370,6 +370,10 @@ public:
   void STDMETHODCALLTYPE CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ,
                                            const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox) override;
   void STDMETHODCALLTYPE CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource) override;
+  void STDMETHODCALLTYPE CopyTiles(ID3D12Resource *pTiledResource,
+                                   const D3D12_TILED_RESOURCE_COORDINATE *pTileRegionStartCoordinate,
+                                   const D3D12_TILE_REGION_SIZE *pTileRegionSize, ID3D12Resource *pBuffer,
+                                   UINT64 BufferStartOffsetInBytes, D3D12_TILE_COPY_FLAGS Flags) override;
   void STDMETHODCALLTYPE ResolveSubresource(ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource,
                                             UINT SrcSubresource, DXGI_FORMAT Format) override;
   void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY,
@@ -444,9 +448,11 @@ public:
   void STDMETHODCALLTYPE ResolveQueryData(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT StartIndex,
                                           UINT NumQueries, ID3D12Resource *pDestinationBuffer,
                                           UINT64 AlignedDestinationBufferOffset) override;
-  void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64, D3D12_PREDICATION_OP) override {
-    if (pBuffer) D3D12MTL_LOG("SetPredication ignored (draws always run)");
-  }
+  void STDMETHODCALLTYPE SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset,
+                                        D3D12_PREDICATION_OP Operation) override;
+  void STDMETHODCALLTYPE RSSetShadingRate(D3D12_SHADING_RATE baseShadingRate,
+                                          const D3D12_SHADING_RATE_COMBINER *combiners) override;
+  void STDMETHODCALLTYPE RSSetShadingRateImage(ID3D12Resource *shadingRateImage) override;
   void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount,
                                          ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset,
                                          ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override;
@@ -628,6 +634,9 @@ public:
   HRESULT init();
   uint32_t kind = 0, stride = 0, action_offset = 0, num_patches = 0;
   d3dmtl_ei_patch patches[D3DMTL_MAX_EI_PATCHES] = {};
+  uint32_t num_vb_args = 0, has_ib_arg = 0, ib_offset = 0;
+  uint32_t vb_slots[D3DMTL_MAX_EI_VBS] = {};
+  uint32_t vb_offsets[D3DMTL_MAX_EI_VBS] = {};
 
 private:
   std::vector<D3D12_INDIRECT_ARGUMENT_DESC> args_;
@@ -916,6 +925,10 @@ public:
   HRESULT STDMETHODCALLTYPE CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
                                                    ID3D12RootSignature *pRootSignature, REFIID riid,
                                                    void **ppvCommandSignature) override;
+  HRESULT STDMETHODCALLTYPE CreateSharedHandle(ID3D12DeviceChild *pObject, const SECURITY_ATTRIBUTES *pAttributes,
+                                               DWORD Access, LPCWSTR Name, HANDLE *pHandle) override;
+  HRESULT STDMETHODCALLTYPE OpenSharedHandle(HANDLE NTHandle, REFIID riid, void **ppvObj) override;
+  HRESULT STDMETHODCALLTYPE OpenSharedHandleByName(LPCWSTR Name, DWORD Access, HANDLE *pNTHandle) override;
   D3D12_RESOURCE_ALLOCATION_INFO allocation_info(UINT n, const D3D12_RESOURCE_DESC *descs,
                                                  D3D12_RESOURCE_ALLOCATION_INFO1 *each);
 

@@ -4,7 +4,9 @@
  * both must pass.
  */
 #define WINEMETAL_API
+#import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -817,6 +819,68 @@ test_benchmark(void) {
   }
 }
 
+static void
+test_post_present(void) {
+  @autoreleasepool {
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 1280, 960)
+                                                styleMask:NSWindowStyleMaskTitled
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+    win.releasedWhenClosed = NO;
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.bounds = CGRectMake(0, 0, 1280, 960);
+    layer.contentsScale = 1.0;
+    win.contentView.wantsLayer = YES;
+    win.contentView.layer = layer;
+    [win orderFront:nil];
+
+    struct WMTLayerProps props = {0};
+    props.device = dev;
+    props.opaque = true;
+    props.framebuffer_only = true; /* winemetal_unix must override to NO when post-chain is active */
+    props.contents_scale = 1.0f;
+    props.display_sync_enabled = true;
+    props.drawable_width = 640;
+    props.drawable_height = 480;
+    props.pixel_format = WMTPixelFormatBGRA8Unorm;
+    MetalLayer_setProps((obj_handle_t)layer, &props);
+
+    int ok = 1;
+    for (int f = 0; f < 3; f++) {
+      @autoreleasepool {
+        obj_handle_t drawable = MetalLayer_nextDrawable((obj_handle_t)layer);
+        if (!drawable) { ok = 0; break; }
+        id<MTLTexture> dtex = [(id<CAMetalDrawable>)drawable texture];
+        struct WMTRenderPassInfo rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.colors[0].texture = (obj_handle_t)dtex;
+        rp.colors[0].load_action = WMTLoadActionClear;
+        rp.colors[0].store_action = WMTStoreActionStore;
+        rp.colors[0].clear_color = (struct WMTClearColor){0.25, 0.50, 0.75, 1.0};
+        rp.default_raster_sample_count = 1;
+        rp.render_target_width = 640;
+        rp.render_target_height = 480;
+        rp.render_target_array_length = 1;
+
+        obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+        NSObject_retain(cb);
+        obj_handle_t enc = MTLCommandBuffer_renderCommandEncoder(cb, &rp);
+        MTLCommandEncoder_endEncoding(enc);
+        MTLCommandBuffer_presentDrawable(cb, drawable);
+        finish(cb);
+        if (MTLCommandBuffer_status(cb) != WMTCommandBufferStatusCompleted) ok = 0;
+        NSObject_release(cb);
+      }
+    }
+    CHECK(ok && layer.drawableSize.width == 640 && layer.drawableSize.height == 480,
+          "d3d11 shared Metal 4 post-chain upscale present (640x480 -> 1280x960, drawableSize restored)");
+    [win close];
+    [win release];
+  }
+}
+
 int
 main(void) {
   @autoreleasepool {
@@ -834,6 +898,8 @@ main(void) {
     test_pso_and_archive();
     test_untracked_fences();
     test_tracked_chain();
+    if (!(mode && mode[0] == '0') && getenv("TESSERA_D3D11_POST") && atoi(getenv("TESSERA_D3D11_POST")) != 0)
+      test_post_present();
     test_benchmark();
   }
   uint64_t barriers, all, psos;
