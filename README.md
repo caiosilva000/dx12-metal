@@ -1,79 +1,80 @@
+<div align="center">
+
 # Tessera-macos
 
-**Windows games on Apple Silicon through Metal: our native Direct3D 12 → Metal 4 layer and `d3d11-d3d10` (Direct3D 10/11 → Metal 4, derived from DXMT), plus KosmicKrisp (Vulkan) and wined3d (Direct3D 8/9, OpenGL), behind one Steam Play tool that picks the path from the game.**
+**Native Direct3D 12 & Direct3D 11/10 → Metal 4 translation stack for Windows games on Apple Silicon.**
 
-| The game uses | Tessera-macos runs it with |
-|---|---|
-| Direct3D 12 | our D3D12 → Metal 4 layer (MetalFX + DXM-SR upscaling, ANR frame generation) |
-| Direct3D 10 / 11 | our `d3d11-d3d10` → Metal 4 layer (derived from DXMT; `-dxm-d3d11-metal3` / `DXMT_METAL4=0` falls back to Metal 3) |
-| Vulkan | KosmicKrisp (Vulkan → Metal), in the bundled runtime |
-| Direct3D 8 / 9, OpenGL | Wine's wined3d, in the bundled runtime |
-
-The tool reads the game's executables (imports and the DLLs they load at run time, `tools/steam-tool/detect_api.py`);
-`-dxm-api=dx12|dx11|vulkan|dx9` forces a path, and a D3D12 start that fails within 30 s falls back to D3D11 next time.
-GPU families: Apple7 (M1) through Apple10+ (M5 and later) are detected at run time; 64-bit atomics (Nanite) are
-emulated below Apple9 (M1, M2) and native from M3 (only M1 Pro is tested).
-
-[![API](https://img.shields.io/badge/Graphics-Direct3D_12_%E2%86%92_Metal_4-0A84FF?style=flat-square)](#1-system-architecture)
-[![Arch](https://img.shields.io/badge/ABI-ARM64X_%2B_FEX_JIT-30D158?style=flat-square)](#1-system-architecture)
-[![Upscaler](https://img.shields.io/badge/Upscaler-DXM--SR_(MetalFX_%2B_CNN)-BF5AF2?style=flat-square)](#2-core-subsystems)
+[![D3D12](https://img.shields.io/badge/Direct3D_12-Metal_4-0A84FF?style=flat-square)](#2-core-subsystems)
+[![D3D11/10](https://img.shields.io/badge/Direct3D_11%2F10-Metal_4-32ADE6?style=flat-square)](#2-core-subsystems)
+[![ABI](https://img.shields.io/badge/ABI-ARM64X_%2B_FEX_JIT-30D158?style=flat-square)](#1-system-architecture)
+[![Upscaler](https://img.shields.io/badge/Upscaler-DXM--SR_Next_%28MetalFX_%2B_CNN%29-BF5AF2?style=flat-square)](#2-core-subsystems)
 [![FrameGen](https://img.shields.io/badge/Frame_Gen-ANR_2x_%2F_3x-FF9F0A?style=flat-square)](#2-core-subsystems)
-[![License](https://img.shields.io/badge/License-LGPL--2.1-64D2FF?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/macOS_26%2B-Apple_Silicon-5E5CE6?style=flat-square)](#5-quick-start-and-build)
+[![License](https://img.shields.io/badge/License-LGPL--2.1%2B-64D2FF?style=flat-square)](LICENSE)
 
-Optimized on **MacBook Pro M1 Pro (16-core Apple7 GPU, 16 GB unified memory, macOS 26/27+)**.
-🇻🇳 Hướng dẫn tiếng Việt: [docs/HUONG-DAN.md](docs/HUONG-DAN.md) · 📓 Lab notebook: [docs/NOTES.md](docs/NOTES.md) · 🏛️ Initial design: [ARCHITECTURE.md](ARCHITECTURE.md)
+[Architecture](#1-system-architecture) · [Core Subsystems](#2-core-subsystems) · [Benchmarks](#4-compatibility-and-benchmarks) · [Quick Start](#5-quick-start-and-build) · [Launch Flags](#6-controls-and-launch-flags) · [Layout & Tests](#7-repository-layout-and-tests)
 
-> [!IMPORTANT]
-> **A standalone runtime:** one installer (`Install Tessera.command`) sets up Wine 11 (ARM64EC + FEX, hardware TSO, fsync), the Steam Play tool and its launcher, with no other app needed at play time, and `Uninstall Tessera.command` takes it all out again. The Wine runtime and the launcher come from [Protium](https://github.com/0xLeathery/protium) (Ethan Hurst's macOS port of Valve's Proton); Tessera replaces its graphics stack (`vkd3d-proton → Vulkan → MoltenVK`) with a direct **Direct3D 12 → Metal 4** implementation. Experimental research project; not affiliated with Apple, Microsoft, AMD, Valve, or Epic Games.
+🇻🇳 [Hướng dẫn tiếng Việt](docs/HUONG-DAN.md) · 📓 [Lab Notebook](docs/NOTES.md) · 🏛️ [Initial Architecture](ARCHITECTURE.md) · 🔌 [D3D11/D3D10 Layer](src/d3d11-d3d10/README.md) · 🩹 [Wine Patches](patches/README.md)
+
+</div>
 
 ---
 
-## Contents
+> [!IMPORTANT]
+> **One standalone Steam Play tool — zero extra apps needed at play time.**
+> `Install Tessera.command` installs Wine 11 (`ARM64EC + FEX` with hardware TSO & macOS `fsync`), the bundled Steam Play launcher, and our two native **Metal 4** backends (**`d3d12mtl`** for Direct3D 12 and **`d3d11-d3d10`** for Direct3D 11/10) — replacing `vkd3d-proton → Vulkan → MoltenVK` and Metal 3 DXMT. `Uninstall Tessera.command` cleanly removes it while keeping your saves. Built on [Protium](https://github.com/0xLeathery/protium). Experimental research project; not affiliated with Apple, Microsoft, AMD, NVIDIA, Valve, or Epic Games.
 
-1. [System Architecture](#1-system-architecture)
-2. [Core Subsystems](#2-core-subsystems)
-3. [Deep-Dive Pipelines](#3-deep-dive-pipelines)
-4. [Compatibility & Benchmarks](#4-compatibility--benchmarks)
-5. [Quick Start & Build](#5-quick-start--build)
-6. [Controls, Launch Flags & Configuration](#6-controls-launch-flags--configuration)
-7. [Repository Layout & Test Suites](#7-repository-layout--test-suites)
-8. [Credits, Prior Art & References](#8-credits-prior-art--references)
+## At a Glance: Unified API Auto-Routing
+
+Select **`Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)`** once in Steam. At launch, [`detect_api.py`](tools/steam-tool/detect_api.py) inspects the game's PE imports and dynamically loaded DLLs and picks the optimal path automatically:
+
+| Game Graphics API | Runtime Path in Tessera-macos | Key Capabilities |
+|---|---|---|
+| **Direct3D 12** | Native **`d3d12mtl`** → **Metal 4** (`d3d12.dll` + `dxgi.dll` + `d3d12.so`) | Enhanced Barriers, Tiled Resources Tier 4, opt-in DXR 1.1 Inline RayQuery, Mesh/GS/Tess pipelines, Apple7 64-bit atomic emulation (UE5 Nanite), `DXM-SR Next`, `MTL4FX` Ray Reconstruction, `ANR 2x/3x` FG |
+| **Direct3D 10 / 11** | Native **`d3d11-d3d10`** → **Metal 4** (`winemetal.so`, derived from [3Shain/dxmt](https://github.com/3Shain/dxmt)) | `MTL4CommandQueue`, pooled `MTL4CommandAllocator`s, `MTL4Compiler`, `MTL4ArgumentTable`, stage-scoped hazard barriers (`~3.1×` faster CPU draw encode vs Metal 3); instant Metal 3 fallback (`-dxm-d3d11-metal3`) |
+| **Vulkan** | **KosmicKrisp** (Vulkan → Metal, bundled runtime) | Automatic routing for Vulkan-native Windows titles |
+| **Direct3D 8 / 9, OpenGL** | Wine **`wined3d`** (bundled runtime) | Legacy Direct3D & OpenGL compatibility |
+
+- **Override or auto-recover:** pass `-dxm-api=dx12|dx11|vulkan|dx9|auto` (or `-dxm-dx11`) to force a path. If a D3D12 launch crashes within `30 s`, the next launch automatically falls back to D3D11 (`<prefix>/tessera-api`).
+- **Apple Silicon scaling:** detects GPU families from **Apple7 (M1)** through **Apple12**; 64-bit texture atomics are automatically emulated below Apple9 (`M1`/`M2`) and native from `M3+`. Developed and measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 26/27+)**.
 
 ---
 
 ## 1. System Architecture
 
-Tessera-macos splits execution cleanly across the Windows PE boundary (`ARM64X` DLLs running natively alongside `x86-64` game code under FEX) and a native macOS `arm64` Metal 4 unix library (`d3d12.so`), crossing Wine's boundary only once per command-queue submission.
+Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `ARM64X` Windows DLLs execute natively alongside `x86-64` game code running under FEX, crossing into macOS `arm64` Metal 4 unix libraries (`d3d12.so` and `winemetal.so`) with minimal per-submit overhead.
 
 ```mermaid
 flowchart TB
-  subgraph Host["1. Launcher & Wine Host (macOS)"]
+  subgraph Host["1. Launcher & Patched Wine Host (macOS arm64)"]
     direction LR
-    Steam["Steam for macOS"] --> Tool["Steam Play Tool (tools/steam-tool/run)"]
+    Steam["Steam for macOS"] --> Tool["Steam Play Tool (run + ue/pad/mods modules)"]
     Tool --> Launch["steamplay-launch (bundled launcher)"]
-    Launch --> Wine["Wine 11 Runtime (ARM64EC + fsync + winemac.drv)"]
+    Launch --> Wine["Wine 11 Runtime (ARM64EC + fsync + 34 Wine/DualSense patches)"]
   end
 
   subgraph Guest["2. Windows Process Space (PE / ARM64X)"]
     direction TB
-    Game["Windows DX12 Game (.exe, x86-64)"]
+    Game["Windows Game (.exe, x86-64)"]
     FEX["FEX-Emu JIT (x86-64 -> ARM64 + Hardware TSO)"]
-    NGX["Drop-in NGX Bridge (nvngx.dll + nvapi64.dll)"]
-    FE["Frontend: d3d12.dll + dxgi.dll (COM, Heaps, Compact Stream)"]
+    Shims["Drop-in Shims (nvngx.dll + nvapi64.dll + amd_ags_x64.dll)"]
+    FE12["D3D12 Frontend (d3d12.dll + dxgi.dll: COM & Compact Stream)"]
+    FE11["D3D11 / D3D10 Frontend (d3d11.dll + d3d10*.dll + winemetal.dll)"]
 
     Game -->|"CPU Instructions"| FEX
-    Game -->|"DLSS SR / FG (NGX)"| NGX
-    Game -->|"ID3D12* / IDXGI* Calls"| FE
-    NGX -->|"Private GUID Commands"| FE
+    Game -->|"DLSS SR / RR / FG & AGS HDR"| Shims
+    Game -->|"ID3D12* / IDXGI*"| FE12
+    Game -->|"ID3D11* / ID3D10*"| FE11
+    Shims -->|"Private GUID Commands"| FE12
   end
 
-  subgraph Backend["3. Native Metal 4 Backend (d3d12.so, macOS arm64)"]
+  subgraph Back12["3A. Native D3D12 -> Metal 4 Backend (d3d12.so)"]
     direction TB
-    Replay["Stream Replay & Sync (MTL4CommandQueue, Argument Tables, Batched EI)"]
-    Shaders["Shader Engine (dxilconv -> DXC Patcher -> Apple MSC -> Async PSOs)"]
-    SR["DXM-SR Upscaler (MTL4FXTemporalScaler + CleanSR-v4 + learned v5 CNN)"]
+    Replay["Stream Replay (MTL4CommandQueue, Enhanced Barriers, Sparse Tiles, RayQuery)"]
+    Shaders["Shader Engine (dxilconv -> DXC Patcher -> Apple MSC -> Async MTL4Compiler)"]
+    SR["DXM-SR Next (MTL4FXTemporalScaler + V2 DeepReuse CNN + MTL4FX Denoiser)"]
     FG["ANR Neural Frame Gen (2x / 3x Optical Flow + Async Presenter)"]
-    Pres["Presentation & HUD (HDR10 PQ->EDR, Cmd+Tab Guard, Live MHz/W HUD)"]
+    Pres["Present & Telemetry (HDR10 PQ->EDR, Cmd+Tab Guard, Unprivileged MHz/W HUD)"]
 
     Replay --> Shaders
     Replay --> SR
@@ -81,27 +82,38 @@ flowchart TB
     FG --> Pres
   end
 
-  subgraph Silicon["4. Apple Silicon Hardware (M1 Pro / Apple7+ SoC)"]
+  subgraph Back11["3B. Native D3D11 / D3D10 -> Metal 4 Backend (d3d11-d3d10 / winemetal.so)"]
+    direction TB
+    WM4["MTL4 Backend (MTL4CommandQueue, ArgumentTables, Stage-Scoped Barriers, MTL4FX)"]
+    Airconv["SM50 Airconv Forwarder (airconv_dlopen -> winemetal.so.protium)"]
+    WM4 --> Airconv
+  end
+
+  subgraph Silicon["4. Apple Silicon Hardware (Apple7 - Apple12 SoC)"]
     direction LR
-    Pcore["8 Firestorm P-Cores (2-Tier QoS Pinned)"]
-    TBDR["16-Core TBDR GPU (Unified Memory)"]
-    XDR["Liquid Retina XDR Display (Direct / EDR)"]
+    Pcore["Firestorm / Avalanche P-Cores (2-Tier QoS Pinned)"]
+    TBDR["Apple TBDR GPU (Unified Memory)"]
+    XDR["Liquid Retina XDR Display (Direct-to-Display / EDR)"]
   end
 
   Wine --> Guest
-  FE ==>|"__wine_unix_call (1 call / submit)"| Replay
+  FE12 ==>|"__wine_unix_call (1 call / submit)"| Replay
+  FE11 ==>|"146 __wine_unix_call thunks"| WM4
   FEX --> Pcore
   Shaders --> TBDR
   Replay --> TBDR
+  WM4 --> TBDR
   Pres --> XDR
 
   classDef host fill:#1e293b,stroke:#64748b,color:#f8fafc
   classDef guest fill:#1e3a5f,stroke:#60a5fa,color:#f8fafc
-  classDef back fill:#14532d,stroke:#4ade80,color:#f8fafc
+  classDef back12 fill:#14532d,stroke:#4ade80,color:#f8fafc
+  classDef back11 fill:#164e63,stroke:#22d3ee,color:#f8fafc
   classDef hw fill:#3b0764,stroke:#c084fc,color:#f8fafc
   class Steam,Tool,Launch,Wine host
-  class Game,FEX,NGX,FE guest
-  class Replay,Shaders,SR,FG,Pres back
+  class Game,FEX,Shims,FE12,FE11 guest
+  class Replay,Shaders,SR,FG,Pres back12
+  class WM4,Airconv back11
   class Pcore,TBDR,XDR hw
 ```
 
@@ -109,36 +121,62 @@ flowchart TB
 
 ## 2. Core Subsystems
 
-| Subsystem | Technical Design | Measured Impact |
+### Native Metal 4 Graphics Backends
+
+| Subsystem | Technical Design | Measured Impact / Status |
 |---|---|---|
-| **Direct3D 12 → Metal 4 Core** | Records `ID3D12GraphicsCommandList` calls into a compact binary stream on the PE side and replays them into `MTL4CommandBuffer`s. Descriptor heaps map 1:1 to shared `MTLBuffer`s of MSC `IRDescriptorTableEntry` structs. Deferred RTV/DSV clears fold into TBDR `MTLLoadActionClear`. Cross-queue `zero_event` tracking orders new-resource zeroing across graphics/compute queues. | `0.47 µs` CPU per `ExecuteIndirect` draw (batched GPU pre-pass); `+44%` FPS after aligning `QueryVideoMemoryInfo` to Metal's working set; `+29%` FPS from batched indirect compute runs. |
-| **Shader Pipeline & M1 Emulation** | Legacy `SM5` (`DXBC`) converts via macOS-ported `dxilconv`. Before Apple's **Metal Shader Converter (MSC)** runs, `dxil_patch.cpp` rewrites DXIL via DXC to: **(1)** emulate missing Apple7 64-bit `InterlockedMax` using `3 × 32-bit` atomics + early-Z load skip on buffer-backed textures; **(2)** encode sub-16B `Buffer<T>` offsets into view width (`16k + off`). Geometry shaders, tessellation and D3D12 mesh/amplification shaders (Tier 1) run on Metal 4 **Mesh Pipelines**. PSOs compile asynchronously on worker threads (`8 ms` grace window). | Enables **UE5 Nanite** on M1 GPUs (`13 → 17.5 fps` in heavy geometry with full foliage), fixes UE4 GS shadows/fog (*Lies of P*), and eliminates unaligned skin-cache stalls. |
-| **`DXM-SR` Hybrid Super-Resolution** | Drop-in `nvngx.dll` (`src/ngx_metalfx`) routes game DLSS inputs (`Color`, `Depth`, `MotionVectors`, `Jitter`) to `MTL4FXTemporalScaler`, followed by **DXM-SR v5**: our own small CNN (trained with MLX on Expedition 33 MetalFX-vs-native frames) on top of **`DXM-CleanSR-v4`**'s gated detail restoration on mid-contrast texture with a hard halo clamp, plus targeted VSM shadow-stipple denoising. Native AMD FSR and Intel XeSS DLLs run untouched. | `+8–10%` higher FPS than native FSR 3.1 compute; **+6.1 dB PSNR** over plain MetalFX on held-out still frames, +1.2 dB while the camera moves (v4 alone +2.9); ~2–3 % fps below v4. |
-| **`ANR FG-V.B20` `2x / 3x` Frame Gen** | 33-dispatch packed FP16 optical-flow + frame-synthesis network running in-order on `q->mtl` (zero dual-queue contention on M1), paired with an async `QOS_CLASS_USER_INTERACTIVE` presenter queue (`CAMetalLayer` 3-drawable ceiling). Includes Reversed-Z camera plane protection, adaptive HUD-less UI compositing, and live **`Option + G` / `F9`** `2x ↔ 3x` switching with an on-screen Metal OSD badge. | *Expedition 33*: `~35 fps` base → **`~57 fps` (`2x`)** → **`77–99 fps` (`3x`)** with `0.0 ms` game-thread stall. |
-| **HDR10 EDR & Window Lifecycle** | Keeps 10-bit SDR (`R10G10B10A2_UNORM` + `G22_P709`) on integer `BGR10A2Unorm + sRGB` to prevent double-gamma gray washout. When HDR10 PQ (`G2084_P2020` or UE `RGBA16Float` HDR scene output) is active, `present_pq_edr_fs` decodes **ST.2084 PQ + BT.2020 → Extended Linear sRGB (`nits / 203`)** on an `RGBA16Float` EDR layer. Passive `NSNotificationCenter` observers release drawables during `Cmd+Tab` to prevent Wine/Cocoa deadlocks. | Pure `0-nit` mini-LED blacks and `1000-nit` XDR highlights in both Direct-to-Display and Composited modes; freeze-free `Cmd+Tab`. |
-| **P-Core QoS & Hardware HUD** | Two-tier Mach/pthread QoS steering pins **Game/Present**, **Render/Fence**, **Submit**, and **ANR Presenter** threads to Tier-1 `USER_INTERACTIVE` (`prio 47`) and sweeps UE TaskGraph workers to Tier-2 `USER_INITIATED` (`prio >= 37`) on Firestorm P-cores off M1's 2 E-cores. Custom `MTLHUDService` metrics show live FEX JIT `ms/s`, unprivileged **CPU/GPU `MHz` & `Watts`** (`pmgr` + `IOReport` + `AppleSMC`), `DXM-SR`, and `ANR 2x/3x` status. | `96%` P-core residency in *Expedition 33*; full hardware telemetry without `sudo`. |
+| **Direct3D 12 → Metal 4 Core** (`src/frontend/`, `src/backend/`) | Records `ID3D12GraphicsCommandList` calls into a compact binary stream on the PE side and replays into `MTL4CommandBuffer`s. Bindless descriptor heaps map 1:1 to MSC `IRDescriptorTableEntry` buffers. Supports **Enhanced Barriers (`Barrier()`)**, **Tiled Resources Tier 4** (`MTLHeap` sparse mapping + `UpdateTileMappings`), **opt-in DXR 1.1 Inline RayQuery** (BLAS/TLAS + `-dxm-rt`), deferred TBDR clears, and cross-queue `zero_event` synchronization. | `0.47 µs` CPU per `ExecuteIndirect` draw (batched GPU pre-pass); `+44%` FPS after aligning `QueryVideoMemoryInfo`; `+29%` FPS from batched indirect compute runs. |
+| **Shader Pipeline & Apple7 Emulation** (`shader.mm`, `dxil_patch.cpp`) | Converts legacy `SM5` (`DXBC`) via macOS-ported `dxilconv`. Before Apple's **Metal Shader Converter (MSC)** runs, `dxil_patch.cpp` rewrites DXIL via per-thread DXC instances to: **(1)** emulate missing M1/M2 64-bit `InterlockedMax` using compact cache-staggered linear buffers (`D3D12MTL_A64_COMPACT` + `EarlyZ`, saving `343–391 MB` VRAM) and `3 × 32-bit` atomics; **(2)** encode sub-16B `Buffer<T>` offsets into view width (`16k + off`). Geometry shaders, tessellation, and D3D12 Mesh/Amplification Shaders (Tier 1) run on Metal 4 **Mesh Pipelines**. Async PSO compilation (`8 ms` grace window) + disk cache. | Enables **UE5 Nanite** on M1 GPUs (`13 → 17.5 fps` in heavy geometry with full foliage), fixes UE4 GS shadows/fog (*Lies of P*), and eliminates unaligned skin-cache stalls. |
+| **Direct3D 11 / 10 → Metal 4** (`src/d3d11-d3d10/`, `d3d11.mk`) | Drop-in `winemetal.so` (146 `__wine_unix_call` thunks, derived from [3Shain/dxmt](https://github.com/3Shain/dxmt), LGPL-2.1+). Implements `MTL4CommandQueue`, pooled `MTL4CommandAllocator`s, `MTL4Compiler`, `MTL4ArgumentTable` + bump buffer for `setBytes`, **stage-scoped hazard barriers** (`0` `MTLStageAll` barriers), global + transient `MTLResidencySet`s, `MTL4CounterHeap`, `MTL4PipelineDataSetSerializer`, and `MTL4FX`. [`airconv_dlopen.c`](src/d3d11-d3d10/airconv_dlopen.c) forwards all 12 `SM50*` shader-conversion calls to `winemetal.so.protium` (no LLVM 15 rebuild). Installed into both `runtime-d3d12mtl` and `runtime-stock`. | **`~3.1×` faster CPU draw encoding** at 2000 draws/frame (`1.45 ms` vs `4.58 ms` CPU encode+commit; `2.66 ms` vs `5.95 ms` wall). Instant Metal 3 fallback via `-dxm-d3d11-metal3` (`DXMT_METAL4=0`). |
+
+### Upscaling, Ray Reconstruction & Neural Frame Generation
+
+| Subsystem | Technical Design | Measured Impact / Status |
+|---|---|---|
+| **`DXM-SR Next` Hybrid Super-Resolution** (`nvngx.cpp`, `metalfx.mm`, `metalfx_cnn.inc`) | Drop-in `nvngx.dll` routes game **DLSS Super Resolution** (`Color`, `Depth`, `MotionVectors`, `Jitter`, and `DLSS.Input.Bias.Current.Color.Mask` reactive mask) to `MTL4FXTemporalScaler` followed by **`DXM-SR Next` (`V2 DeepReuse 1:2`, default)**: a 16-ch quarter-res context mini-UNet reused `1:2` across frames + full-res `MS2L-C8` temporal neural refiner with decoupled `RG11B10Float` history, free SRAM 4-direction inverse-gradient edge-AA, and 5-tap dilated reactive-mask anti-ghosting. Legacy `v5` and `v4` remain selectable live (`-dxm-sr-next=`). **Native AMD FSR and Intel XeSS DLLs run completely untouched.** | **`0.95–0.97 ms`** GPU latency at `1728×1117` (`~1.31×` faster than `v5`); **`+75%` sharper** and **`-15%` to `-29%` lower grain** than raw MetalFX across *Expedition 33* and *Cyberpunk 2077*; zero ghosting on animated holograms/chevrons. |
+| **DLSS Ray Reconstruction** (`nvngx.cpp`, `metalfx.mm`) | Routes NGX `SuperSamplingDenoising` calls through Apple's **`MTL4FXTemporalDenoisedScaler`** (albedo, normals, roughness, specular/diffuse inputs). | Validated end-to-end in `m4_denoiser` with `MTL_DEBUG_LAYER=1`. |
+| **`ANR FG-V.B20` `2x / 3x` Frame Gen** (`framegen.mm`, `anr_runtime.mm`, `nvapi.cpp`) | 33-dispatch packed FP16 optical-flow + frame-synthesis network running in-order on `q->mtl` (zero dual-queue contention on M1), paired with an async `USER_INTERACTIVE` presenter (`CAMetalLayer` 3-drawable cap). Driven natively by the game's **DLSS Frame Generation** (`sl.dlss_g`, `2x` & `3x` MFG via `nvngx.dll` + `nvapi64.dll`), or via `-dxm-fg` (block-matched optical flow + static-HUD preservation) for games without FG. Reversed-Z camera guard, HUD-less compositing, and live **`Option + G` / `F9`** `2x ↔ 3x` toggle with top-left Metal OSD badge. | *Expedition 33*: `~35 fps` base → **`~57 fps` (`2x`)** → **`77–99 fps` (`3x`)**; *ELDEN RING* (`-dxm-fg`): `32 fps` → **`56.8` (`2x`)** / **`79.6 fps` (`3x`)**; `0.0 ms` game-thread stall. |
+
+### Display, Scheduling & Telemetry
+
+| Subsystem | Technical Design | Measured Impact / Status |
+|---|---|---|
+| **HDR10 EDR, AGS HDR & Lifecycle** (`present.mm`, `pacing.mm`, `ags.cpp`) | Keeps 10-bit SDR (`R10G10B10A2_UNORM` + `G22_P709`) on integer `BGR10A2Unorm + sRGB` (zero double-gamma washout). Decodes HDR10 PQ (`G2084_P2020`) via `present_pq_edr_fs` (`ST.2084 PQ + BT.2020 → Extended Linear sRGB`) on `RGBA16Float` EDR. Drop-in `amd_ags_x64.dll` unlocks HDR10 in AGS-only titles (*ELDEN RING*). Passive `NSNotificationCenter` observers + `1 s` present watchdog prevent `Cmd+Tab` hangs. | Pure `0-nit` mini-LED blacks and `1000-nit` XDR peaks in both Direct-to-Display and Composited modes; freeze-free `Cmd+Tab`. |
+| **P-Core QoS & Unprivileged Hardware HUD** (`backend.mm`, `hud.mm`) | Two-tier Mach/pthread QoS steering pins Game/Present/Submit/ANR threads to Tier-1 `USER_INTERACTIVE` (`prio 47`) and sweeps Wine/FEX/UE TaskGraph workers to Tier-2 `USER_INITIATED` (`prio >= 37`) on P-cores off M1's 2 E-cores. Custom `MTLHUDService` metrics show live FEX JIT `ms/s`, unprivileged **CPU/GPU `%`, `MHz` & `Watts`** (`pmgr` + `IOReport` + `AppleSMC`), `DXM-SR`, and `ANR 2x/3x` base → output FPS. | **`96%` P-core residency** in *Expedition 33*; full hardware telemetry without `sudo`. |
+
+### Wine 11 Platform, DualSense, Modding & Optional Linux Engine
+
+| Subsystem | Technical Design | Key Capabilities |
+|---|---|---|
+| **DualSense / Edge Full Stack** (`patches/dualsense/`, 16 patches + `pad_config.sh`) | Ported from [MacGameFix](https://github.com/MathiasKowoll/MacGameFix) + Tessera integration (`0017`). Shows Bluetooth DualSense/Edge as a wired USB pad (`-dxm-pad-bt-wired`, default on) with virtual 4-channel audio endpoint and **3 kHz Bluetooth haptics** (`257-tap` windowed-sinc filter), adaptive trigger presets (`-dxm-trigger-l2`/`r2`), DualShock 4 emulation (`-dxm-pad-ds4`), rumble-to-haptics synth, XInput bridge modes, quiet stick deadzone, and `in^N` rumble gamma (`-dxm-rumble`). | Native PlayStation prompts, 3 kHz haptics, and adaptive triggers over both USB and Bluetooth; live `pad.conf` reload. |
+| **18 Wine Engine Patches + Recall Mouselook** (`patches/wine-engine/`, `build_wine_patches.sh`) | Ported from [Recall](https://github.com/AsherJN/recall), [MacGameFix](https://github.com/MathiasKowoll/MacGameFix), and [MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine): raw `GCMouse` mouselook without cursor-warp stalls, HAGS (`HwSchMode=2`), MacBook notch safe area, `posix_spawn` (eliminating 4–14 s subprocess freezes), ARM64 unaligned `IO_STATUS_BLOCK` fix, dual-stack IPv4 socket options & `TCP_NOOPT` (`-dxm-tcp-noopt`), Apple Silicon display modes, 8.3 short-name skip, USB vendor HID passthrough. | Single-command rebuild & verify via `tools/build_wine_patches.sh`. |
+| **Auto Proxy-DLL Mod Loader & HW Identity** (`mods_hw.sh`, `apple_hw.py`) | Automatically scans game directories for drop-in proxy mods (`dinput8.dll`, `winmm.dll`, `version.dll`, `dwmapi.dll`, etc. — e.g. translations, CET, REFramework) and registers Wine `n,b` overrides (`-dxm-dll=` to add more, `-dxm-no-mods` to disable). Auto-reports real Apple Silicon GPU/CPU names and clocks in DXGI and Wine Registry/WMI (`-dxm-gpu-name`, `-dxm-cpu-name`, `-dxm-no-hw-id`). | Zero-config mod loading and accurate system info out of the box. |
+| **Optional Linux Engine** (`src/linux_engine/`, `tools/linux-engine/`, `-dxm-linux`) | Runs `x86-64` Linux Wine on `voile-lkd`/FEX with our D3D12 backend as a FEX thunk plugin (`libtessera_bridge.dylib`), presenting through `wsd` memfd frames and Valve's Linux `steamclient.so` bridged to Mac Steam. | Enables games whose **Easy Anti-Cheat** ships a Linux module (*ELDEN RING* reaches title screen at 60 fps with EAC on). |
 
 ---
 
 ## 3. Deep-Dive Pipelines
 
-### 3.1 Frame Execution, `DXM-SR` & `ANR 2x/3x` Async Presentation
+<details>
+<summary><b>🔬 Click to expand architecture sequence & pipeline diagrams (Frame Gen, Shaders, HDR10 EDR)</b></summary>
+
+### 3.1 Frame Execution, `DXM-SR Next` & `ANR 2x/3x` Async Presentation
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant Game as Game Thread (x86-64 / FEX)
-  participant FE as Frontend (d3d12.dll + ngx_metalfx)
+  participant FE as Frontend (d3d12.dll + nvngx.dll)
   participant GPUQ as Backend Replay (d3d12.so / q->mtl)
   participant ANRW as Async Presenter (A->worker / A->pq)
   participant Disp as CAMetalLayer (XDR Display)
 
-  Game->>FE: Record CommandLists + DLSS Evaluate (Upscale)
+  Game->>FE: Record CommandLists + DLSS Evaluate (Color, Depth, MV, Reactive)
   FE->>FE: Serialize D3D12 + private MetalFX commands into stream
   Game->>FE: ExecuteCommandLists()
   FE->>GPUQ: __wine_unix_call (single batch submit)
   GPUQ->>GPUQ: Sync zero_event -> Batched EI pre-pass -> Render/Compute passes
-  GPUQ->>GPUQ: MTL4FXTemporalScaler -> DXM-SR (Full CNN on jitter>=0 / Reproject on jitter<0)
+  GPUQ->>GPUQ: MTL4FXTemporalScaler -> DXM-SR Next V2 (16-ch ctx 1:2 + MS2L-C8 TNR)
   Game->>FE: DLSS-G Evaluate (Depth, Motion, HUDLess) + Present()
   FE->>GPUQ: swapchain_present()
   GPUQ->>GPUQ: Encode ANR V.B20 in-order (1 phase for 2x, 2 phases for 3x) + HUD blend
@@ -158,8 +196,8 @@ flowchart LR
   Conv --> PatchCheck
 
   PatchCheck -->|"Unaligned Buffer<T>"| Typed["Encode width = 16k + off & add (dim & 15) in DXIL"]
-  PatchCheck -->|"64-bit UMax on M1"| A64["Rewrite to Early-Z Load + 3x 32-bit Atomics"]
-  PatchCheck -->|"Clean DXIL"| MSC["Apple Metal Shader Converter (RootSig + GS->Mesh)"]
+  PatchCheck -->|"64-bit UMax on M1/M2"| A64["Rewrite to Compact Buffer + Early-Z Load + 3x 32-bit Atomics"]
+  PatchCheck -->|"Clean DXIL"| MSC["Apple Metal Shader Converter (RootSig + GS/Tess -> Mesh)"]
 
   Typed --> MSC
   A64 --> MSC
@@ -203,54 +241,60 @@ flowchart LR
   class Panel out
 ```
 
+</details>
+
 ---
 
-## 4. Compatibility & Benchmarks
+## 4. Compatibility and Benchmarks
 
 Measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)** at `1728×1117`, `0` GPU errors across all runs.
 
+### Tested AAA Titles (Direct3D 12 → Metal 4)
+
 | Game | Engine | Key Features Exercised | Performance (M1 Pro) | Status |
 |---|---|---|---|---|
-| **Clair Obscur: Expedition 33** (`1903340`) | Unreal Engine 5.4 | Emulated 64-bit Nanite (+ page-request guard), VSM SMRT, `DXM-SR`, `ANR 2x/3x` FG, Direct Display Capture, P-Core QoS | **`35–38 fps`** base (`DXM-SR`) · **`~57 fps`** (`ANR 2x`) · **`77–99 fps`** (`ANR 3x`); heavy Nanite greenhouse `17.5 fps` (vs `13 fps` fallback) | **Playable** |
+| **Clair Obscur: Expedition 33** (`1903340`) | Unreal Engine 5.4 | Emulated 64-bit Nanite (+ page-request guard), VSM SMRT, `DXM-SR Next`, `ANR 2x/3x` FG, Direct Display Capture, P-Core QoS, raw DualSense | **`32–38 fps`** base (`DXM-SR Next`, `+44%` Quality to `+86%` Ultra Perf vs Native `18.7 fps`) · **`~57 fps`** (`ANR 2x`) · **`77–99 fps`** (`ANR 3x`); heavy Nanite greenhouse `17.5 fps` (vs `13 fps` fallback) | **Playable** |
 | **Lies of P** (`1627720`) | Unreal Engine 4.27 | `SM5` (`dxilconv`), Geometry-Shader → Mesh shadows & fog, `SubsurfaceProfile` skin LUTs, HDR10 PQ → XDR EDR, `DXM-SR` + FG | **`27–31 fps`** base (`+8%` over native FSR 3) · **`48–58 fps`** with Frame Generation | **Playable** |
-| **Cyberpunk 2077** (`1091500`) | REDengine 4 | `WriteBufferImmediate`, pipeline libraries, missing-input zero VB, MSAA resolve, dual-source blend without a second output (mirror glass), logic ops (XOR via framebuffer fetch) | **`~30 fps`** in the first bar (Low, 1728×1117); MetalFX + `DXM-SR` upscaling and **`ANR 2x / 3x`** frame generation through the game's *DLSS* settings (`nvngx.dll` + `nvapi64.dll`); native FSR and XeSS DLLs run untouched | **Playable** |
-| **ELDEN RING** (`1245620`) | FromSoftware in-house engine | Geometry-shader embers through ExecuteIndirect (MSC mesh emulation), `SV_CullDistance` → clip distances, real occlusion queries, HDR10 through our AMD AGS DLL (the game offers HDR only via AGS), Easy Anti-Cheat with its Linux module on the optional Linux engine (`-dxm-linux`) | **`~30 fps`** in Limgrave / Stormhill (`27–35 fps`, 1728×1117; ~37 at the Stormveil save, High) | **Playable** (fog still denser than on Windows) |
+| **Cyberpunk 2077** (`1091500`) | REDengine 4 | `WriteBufferImmediate`, pipeline libraries, missing-input zero VB, MSAA resolve, dual-source blend (mirror glass), logic ops (XOR via framebuffer fetch), DLSS SR + Reactive Mask + `2x/3x` MFG (`nvngx.dll` + `nvapi64.dll`), raw DualSense | **`~30–40 fps`** base (`1728×1117`, DLSS Quality `40.3 fps` with `DXM-SR Next` `-28.6%` lower grain vs raw MetalFX) · **`~56+ fps`** (`ANR 2x`) · **`75+ fps`** (`ANR 3x`); native FSR/XeSS run untouched | **Playable** |
+| **ELDEN RING** (`1245620`) | FromSoftware Engine | Geometry-shader embers via `ExecuteIndirect` (MSC mesh emulation), `SV_CullDistance`, real occlusion queries, HDR10 via `amd_ags_x64.dll`, `-dxm-fg` & `-dxm-upscale`, optional `-dxm-linux` EAC engine | **`~30–37 fps`** native (`1728×1117`, High); **`36.8 fps`** with `-dxm-upscale`; **`56.8` (`2x`) / `79.6 fps` (`3x`)** with `-dxm-fg` | **Playable** *(fog denser than Windows)* |
+
+### `d3d11-d3d10` Micro-Benchmark (`m4_d3d11`, 2000 draws/frame, `MTL_DEBUG_LAYER=1`)
+
+| Backend Mode | CPU Encode + Commit / Frame | Wall Time / Frame | Stage-Scoped Barriers / `MTLStageAll` |
+|---|---|---|---|
+| **Metal 4 (`DXMT_METAL4=1`, default)** | **`1.450 ms`** (`~3.1×` faster) | **`2.658 ms`** | `4` stage-scoped / **`0`** `MTLStageAll` (`11` Metal 4 PSOs) |
+| **Metal 3 (`DXMT_METAL4=0`, `-dxm-d3d11-metal3`)** | `4.577 ms` | `5.951 ms` | Metal 3 implicit tracking |
 
 <details>
 <summary><b>📸 Visual Comparisons & GPU Frame-Time Breakdown (click to expand)</b></summary>
 
-### Upscaling: FSR 3.1 vs MetalFX / DXM-SR (`1728×1117`)
-![Upscaling comparison](docs/img/cmp_upscale.jpg)
+### `DXM-SR Next` (`V2 DeepReuse 1:2`) vs Raw MetalFX — *Expedition 33* (`1728×1120`)
+`+75%` sharper detail and `-15%` lower grain at `0.95–0.97 ms` GPU cost (`~1.31×` faster than `v5`).
+![MetalFX Raw vs DXM-SR Next V2 DeepReuse 1:2](docs/img/cmp_sr_next_vs_metalfx.png)
 
-### Plain MetalFX vs `v4` vs `v5` (learned CNN) (same session, standing, 2026-12-02)
-Left: MetalFX only, **34.8 fps**. Middle: v4 (`-dxm-no-nn`), **34.1–34.5 fps**. Right: **v5**, **~33.6 fps**: railing pattern, rock texture and the far boats resolve. Crops at 2×.
-Held-out frames, PSNR vs native: MetalFX 31.73 dB, v4 +2.94 dB, **v5 +6.06 dB**.
+### `DXM-SR Next` (`V2.2 Decoupled` + Reactive Mask) vs Raw MetalFX — *Cyberpunk 2077* (`1728×1117`, DLSS Quality)
+`-28.6%` lower flat grain, smoother 45° diagonal wire mesh/chevrons, zero ghosting, zero color shift.
+![MetalFX Raw vs DXM-SR Next V2.2 (Cyberpunk 2077)](docs/img/cmp_cp2077_v22_vs_metalfx.png)
+
+### Legacy Progression: Raw MetalFX vs `v4` vs `v5` (2× crops, *Expedition 33*)
+Held-out PSNR vs native: MetalFX `31.73 dB`, `v4` `+2.94 dB`, `v5` **`+6.06 dB`**.
 ![MetalFX vs v4 vs v5, flowers](docs/img/cmp_sr_v5_flowers.jpg)
 ![MetalFX vs v4 vs v5, railing](docs/img/cmp_sr_v5_rail.jpg)
 
-### Upscalers compared (*Expedition 33*, greenhouse, quality mode 6 = 576×373 for FSR, 2026-11-30)
-| Upscaler / frame generation | fps (shown) | Picture |
-|---|---|---|
-| MetalFX through the game's FSR | 38.3 | close to FSR 3.1 |
-| FSR 3.1 (AMD's DLL) | 37.5 | a little more hair and leaf detail |
-| MetalFX + AMD FSR frame generation | 64.1 | clean standing |
-| TSR | 23.5 | smoothest, softest |
-
-### ANR network size (`-dxm-anr-scale`, *Expedition 33*, 3x, 2026-12-02)
-Generated frames, left to right: full size **77.6 shown / 25.9 real fps** · **0.8 + sharpening (default) 83.2 / 27.7** · 2/3 87.9 / 29.3 (visibly soft). In 2x: full ~59.6 / 29.8, 0.8 63.1 / 31.5. The real frames are always full size; ghosting while turning is not measured yet.
+### Upscaling Overview (`1728×1117`) & ANR Network Scale (`-dxm-anr-scale`, 3×)
+Generated frames left to right: full size `77.6 shown / 25.9 real` · **`0.8` (default) `83.2 / 27.7`** · `2/3` `87.9 / 29.3`.
+![Upscaling comparison](docs/img/cmp_upscale.jpg)
 ![ANR network size](docs/img/cmp_anr_scale.jpg)
 
-### Nanite on M1: Fallback Meshes vs 64-Bit Atomic Emulation
+### Nanite on Apple7 (M1): Fallback Meshes vs 64-Bit Atomic Emulation
 ![Nanite comparison](docs/img/cmp_nanite.jpg)
+![Expedition 33 emulated Nanite](docs/img/e33_nanite_emulated.png)
 
-### Global Illumination: SSGI (Default) vs Lumen Light vs Full Lumen
+### Global Illumination, Virtual Shadow Maps, UE4 GS Shadows & Linux Engine EAC
 ![GI comparison](docs/img/cmp_gi.jpg)
-
-### Virtual Shadow Maps vs Cascaded Shadows
 ![Shadows comparison](docs/img/cmp_shadows.jpg)
-
-### UE4 Geometry-Shader Shadows Emulated via Metal 4 Mesh Pipelines (*Lies of P*)
 ![Lies of P GS shadows](docs/img/lies_of_p_gs_shadows.png)
+![ELDEN RING Linux engine EAC title screen](docs/img/eldenring_linux_engine_title.jpg)
 
 ### Per-Frame GPU Pass Breakdown (*Expedition 33*, M1 Pro)
 ![GPU time per frame](docs/img/gpu_time.svg)
@@ -259,50 +303,36 @@ Generated frames, left to right: full size **77.6 shown / 25.9 real fps** · **0
 
 ---
 
-## 5. Quick Start & Build
+## 5. Quick Start and Build
 
-### Install (players): one click
-1. Install **Steam for Mac**, sign in once.
-2. Put the runtime archive (`tessera-runtime-*.tar.xz`, made with `tools/package.sh`) next to
-   **`Install Tessera.command`**, and double-click it (or run `tools/install.sh --runtime <archive>` in Terminal).
-3. Start Steam. Windows games default to **Tessera-macos**; a game's **Properties → Compatibility** lets you pick it
-   (or `Tessera-macos: D3D12 only` / `D3D11 / DXMT only`) per game.
+### Install for Players (One Click)
 
-The installer puts everything into its root (`~/Library/Application Support/Tessera`; `~/projects/protium-release` on
-the development Mac, where the existing game prefixes live):
+1. Install **Steam for Mac** and sign in once.
+2. Place the runtime archive (`tessera-runtime-*.tar.xz`, built with `tools/package.sh`) next to **`Install Tessera.command`** and double-click it (or run `tools/install.sh --runtime <archive>`).
+3. Restart Steam. Windows games default to **`Tessera-macos`** (or choose it per game under **Properties → Compatibility**).
 
-| In the root | What it is |
+The installer stores everything cleanly under its root (`~/Library/Application Support/Tessera`, or `~/projects/protium-release` on a developer Mac):
+
+| Directory in Root | Contents |
 |---|---|
-| `runtime-d3d12mtl` | Wine 11 (ARM64EC + FEX) with our D3D12/DXGI, NGX/NVAPI/AGS DLLs and the winemac/winebus patches |
-| `runtime-stock` | the same Wine with the stock `d3d12.dll`/`dxgi.dll` (an APFS clone, no extra space): DXMT, Vulkan, wined3d games |
-| `steamplay` | the Steam Play launcher (prefix setup, Valve's Windows client DLLs, `steam.exe`); `third_party/protium-steamplay`, GPL-3, a separate program |
-| `python` | an arm64 Python for the launcher |
-| `compatdata/<appid>` | each game's Wine prefix (saves, settings) |
+| `runtime-d3d12mtl` | Wine 11 (`ARM64EC + FEX`) with our `d3d12.dll`/`dxgi.dll`/`d3d12.so`, `d3d11-d3d10` `winemetal.so`, NGX/NVAPI/AGS shims, and 34 DualSense/Wine patches |
+| `runtime-stock` | APFS clone (zero extra space) with stock `d3d12.dll`/`dxgi.dll` + our `d3d11-d3d10` Metal 4 `winemetal.so`, KosmicKrisp (Vulkan), and `wined3d` |
+| `steamplay` | Bundled Steam Play launcher (`third_party/protium-steamplay`, GPL-3) |
+| `python` | Standalone `arm64` Python for `detect_api.py` and `apple_hw.py` |
+| `compatdata/<appid>` | Per-game Wine prefix (saves & settings) |
 
-It also installs the compatibility tools into Steam, turns Steam Play on through
-[NotProton](https://github.com/NotProtonNot/NotProton)'s Steam hook (GPL-3; downloaded into `/Applications` when missing,
-you click its Install button once: no CrossOver needed, it only gates NotProton's own CrossOver tool on a CrossOver
-licence), and pick `Tessera-macos` per game or as the default in Steam's Compatibility settings. With
-`--no-notproton` (or no hook after 10 minutes) it falls back to Steam's platform switch `@sSteamCmdForcePlatformType linux`,
-with installed Windows games and the default mapped to `tessera-macos`, and blocks Steam client updates in `steam.cfg` (an update would drop
-the switch; `tools/install.sh --allow-steam-updates` lets Steam update again).
+Steam Play is enabled via [NotProton](https://github.com/NotProtonNot/NotProton)'s Steam hook (GPL-3; no CrossOver license required). With `--no-notproton` (or if the hook isn't installed within 10 min), the installer falls back to Steam's `@sSteamCmdForcePlatformType linux` switch and pins `steam.cfg` (`--allow-steam-updates` reverts that).
 
-### Uninstall
-Double-click **`Uninstall Tessera.command`** (or `tools/uninstall.sh`). It quits Steam, sets the games mapped to our
-tools back to Steam's own choice, removes the tools, the platform switch (only if the installer wrote it: Steam then
-shows Mac games only and removes the Windows installs it made through the switch) and the `steam.cfg` lines it added,
-and deletes `runtime-stock`, `steamplay` and `python`. Game prefixes and saves stay; `--all` deletes the whole root too,
-after asking.
+**Uninstall:** Double-click **`Uninstall Tessera.command`** (or run `tools/uninstall.sh`). Restores Steam and removes the tools/runtime while preserving game prefixes & saves (`--all` deletes everything after prompting).
 
-### Build from source (developers)
-Prerequisites:
-- **Hardware / OS:** Apple Silicon Mac (`M1` or newer), **macOS 26+** (developed on `macOS 27.3`), Xcode Command Line Tools, CMake, Ninja, Python 3.
-- **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/):** installed at `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter`.
+### Build from Source (Developers)
+
+**Prerequisites:**
+- **Mac & OS:** Apple Silicon (`M1` or newer), **macOS 26+** (developed on `macOS 27.3`), Xcode Command Line Tools, CMake, Ninja, Python 3.
+- **[Apple Metal Shader Converter](https://developer.apple.com/metal/shader-converter/):** `/usr/local/lib/libmetalirconverter.dylib` and `/usr/local/include/metal_irconverter`.
 - **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)** (`20261020` `ucrt` `macos-universal`) & an `ARM64EC` Wine import-lib tree (`winecrt0`, `ntdll`).
-- A base runtime: an existing `runtime-d3d12mtl` (or an archive from `tools/package.sh`); for the very first one,
-  Protium 0.7.0's signed Wine runtime (`PROTIUM_APP=<Protium.app>` for `make -f x64.mk install`). Its Wine loader carries
-  Apple's `cross-architecture-support` entitlement (FEX's hardware TSO), which only a Developer ID build can have.
-- *(Optional)* External `ANR FG-V.B20` weights at `<root>/anr_runtime_v20` for neural `2x/3x` Frame Generation (auto-detected when present).
+- **Base signed Wine runtime:** an existing `runtime-d3d12mtl` or `Protium.app` (`PROTIUM_APP=<Protium.app>`, Protium 0.7.0) providing Apple's `cross-architecture-support` entitlement for FEX hardware TSO.
+- *(Optional)* External `ANR FG-V.B20` weights at `<root>/anr_runtime_v20` for neural `2x/3x` Frame Generation (auto-detected).
 
 ```bash
 # 1. Fetch pinned DirectX-Headers and DirectXShaderCompiler sources
@@ -316,65 +346,110 @@ cmake -S third_party/dxc-src -B build/dxc -G Ninja \
   -DLLVM_INCLUDE_TESTS=OFF -DCLANG_INCLUDE_TESTS=OFF -DHLSL_BUILD_DXILCONV=ON
 ninja -C build/dxc dxc dxcompiler dxilconv
 
-# 3. Build & verify native macOS Metal 4 libraries (D3D12 + d3d11-d3d10 validation runs)
+# 3. Build & verify native Metal 4 libraries (53 validation runs: D3D12 + d3d11-d3d10 Metal 4 & Metal 3)
 make -j8 && make test
 
-# 4. Build ARM64X d3d12.dll/dxgi.dll + NGX/NVAPI/AGS shims + d3d12.so + d3d11-d3d10 winemetal.so into the runtime & test under Wine/FEX
-make -f x64.mk install && make -f x64.mk test
+# 4. Build & install ARM64X DLLs, NGX/NVAPI/AGS shims, d3d12.so & d3d11-d3d10 winemetal.so, then test under Wine/FEX
+make -f x64.mk -j8 install && make -f x64.mk test
 
-# 5. Install into Steam; pack the runtime for other Macs
-tools/install.sh
+# 5. (Optional) Build & install the 34 Wine/DualSense patches into the runtime
+tools/build_wine_patches.sh
+
+# 6. Install into Steam or package the runtime for other Macs
+tools/install_steam_tool.sh    # developer fast install (or tools/install.sh for full standalone setup)
 tools/package.sh
 ```
 
-### Updating the upstream parts
-`tools/update_upstream.sh --check` lists new releases of what Tessera takes from others (Protium's launcher,
-DirectX-Headers, DXC; DXMT is reported, it reaches us inside Protium's runtime). Without `--check` it moves the pins, rebuilds,
-runs `make test` and `make -f x64.mk test`, and commits + pushes only when all
-pass; otherwise the old pins come back. `--no-push`, or name sources: `tools/update_upstream.sh protium dxc`.
+> [!TIP]
+> Run `tools/update_upstream.sh --check` to check new upstream pins (Protium launcher, DirectX-Headers, DXC, DXMT). Without `--check`, it bumps pins, rebuilds, runs both test suites, and commits only if everything passes.
 
 ---
 
-## 6. Controls, Launch Flags & Configuration
+## 6. Controls and Launch Flags
 
 ### Live In-Game Hotkeys
+
 | Shortcut | Action |
 |---|---|
-| **`Option + G`** or **`F9`** | Toggles Frame Generation live between **`ANR 2x` ↔ `ANR 3x`** (with top-left Metal OSD badge) whenever Frame Generation is enabled in the game's graphics menu. Turning FG off in-game sets HUD status to `Inactive`. |
+| **`Option + G`** or **`F9`** | Toggles Frame Generation live between **`ANR 2x` ↔ `ANR 3x`** (with top-left Metal OSD badge) whenever Frame Generation is enabled in-game (or `-dxm-fg`). Persists per game across launches. |
 
 ### Steam Launch Options (`%command% -dxm-…`)
-Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` flags **after** `%command%` (or persist settings in `~/Library/Application Support/Steam/compatibilitytools.d/d3d12-metal/d3d12-metal.conf`):
 
-| Launch Flag | Description |
+Steam on macOS blocks `VAR=val %command%` ("OS Error 260"). Place `-dxm-…` flags **after** `%command%` (or save defaults in `~/Library/Application Support/Steam/compatibilitytools.d/tessera-macos/d3d12-metal.conf`).
+
+#### Graphics API, D3D11/D3D10 & Engine
+
+| Flag | Effect |
 |---|---|
-| *(empty)* | **Recommended defaults:** `DXM-SR` upscaling, `ANR 2x` FG (when in-game FG is on), emulated Nanite, VSM, SSGI, P-core QoS, Direct Display Capture, HDR10 EDR. |
-| `-dxm-hud` | Enables Metal Performance HUD + custom telemetry (`D3D12 -> Metal 4` shader tasks, FEX JIT `ms/s` (with `-dxm-env:FEX_PROFILESTATS=1`), **CPU/GPU `%`, `MHz` & `Watts`**, draws/dispatches, **`DXM-SR`** scale, **`ANR 2x/3x`** FPS). |
-| `-dxm-nanite-edge=N` | UE5 `r.Nanite.MaxPixelsPerEdge` (default `2` on M1: more clusters go to Nanite's compute rasteriser instead of the emulated HW-raster pixel shader; +3 % in *Expedition 33*, same picture; `1` = UE's own). |
-| `-dxm-low-latency` | At most 1 presented frame unfinished on the GPU (`D3D12MTL_MAX_FRAME_LATENCY=1`); Unreal already keeps the queue short, so it saves ~2 ms. |
-| `-dxm-allow-tearing` | Follow the game's VSync off (tears in full screen). By default every present is display-synced. |
-| `-dxm-pad-xinput` / `-dxm-pad-raw` | PlayStation pads (DualSense, DualShock 4) appear as Xbox (XInput) pads / reach the game as themselves (PlayStation prompts, the pad's own rumble; needs our patched `winebus.sys`). Default: as themselves only when the game's executables name the DualSense (Cyberpunk 2077, Expedition 33); otherwise as Xbox pads (Elden Ring: pick PlayStation prompts in its Display settings). |
-| `-dxm-rumble=N` | Rumble strength curve `out = in^N`: default `0.6` makes low and mid rumble stronger (a DualSense felt weak); `1` = exactly what the game sends. |
-| `-dxm-no-mouselook` | Turns off mouselook: by default the game gets the mouse's own motion (`GCMouse`, every report) while it hides the cursor, instead of Wine warping the Mac pointer (ported from [Recall](https://github.com/AsherJN/recall); needs our patched `winemac.so`). |
-| `-dxm-anr-scale=N` | ANR network size as a fraction of the output (default `0.8`; `1` = full). |
-| `-dxm-anr-fg=2x\|3x` | Starts ANR Frame Generation in `2x` or `3x` mode (`Option + G` / `F9` still switches live). Without it, a game starts in the mode last picked with the hotkey (saved per game; `2x` the first time). |
-| `-dxm-fg` | ANR Frame Generation for games without DLSS frame generation (Elden Ring): motion is estimated from the frames themselves (block matching at 1/4 size), no depth. Softer generated frames than with the game's own motion; pixels that did not change between the real frames (a still HUD) are kept from the real frame (`D3D12MTL_FG_HUD=0` off), moving HUD text can smear. Elden Ring: 32 → 56.8 shown (2x) / 79.6 (3x). Not with `-dxm-upscale`. |
-| `-dxm-upscale` | For games without an upscaler: set the game to a lower resolution than the screen; MetalFX's spatial scaler brings it to the window's size, then our `DXM-SR` (as after the temporal upscale; `-dxm-no-sr` off), with no display mode change. Elden Ring at 1168x755: 36.8 fps vs ~32 at 1728x1117. The mouse may not line up with menus in games that do not scale it. |
-| `-dxm-no-dlss` | Disables the `nvngx.dll` DLSS → MetalFX / ANR FG hook (native FSR and XeSS always use the game's own DLLs). |
-| `-dxm-no-nn` / `-dxm-nn=N` | `DXM-SR` v4 only (no learned CNN) / strength of the learned CNN residual (default `1`). |
-| `-dxm-no-sr` / `-dxm-sr-crisp=N` | Disables `DXM-SR` / sets its detail gain (default `0.5`). |
-| `-dxm-no-nanite` / `-dxm-nanite` | UE5 Nanite off / on (default; through 64-bit atomic emulation on M1/M2, all clusters through Nanite's compute rasteriser: its HW raster path shadowed the ground). |
-| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Cascaded shadow maps (`CSM`) / UE5 Virtual Shadow Maps (`VSM`, default). |
-| `-dxm-gi=game` | UE5 GI and reflections as the game sets them (its own Lumen; default). |
-| `-dxm-lumen` / `-dxm-no-lumen` | Lightweight UE5 Lumen GI / screen-space GI + SSR instead of the game's GI. |
+| *(empty)* | **Defaults:** auto API routing, `d3d11-d3d10` Metal 4, `DXM-SR Next` (`V2 DeepReuse 1:2`), `ANR 2x` FG (when in-game FG is on), emulated Nanite, VSM, game's own GI, P-core QoS, Direct Display Capture, HDR10 EDR, auto proxy-DLL mods, DualSense BT wired emulation. |
+| `-dxm-api=dx12\|dx11\|vulkan\|dx9\|auto` | Forces a specific graphics path (`auto` clears any remembered 30 s crash fallback). |
+| `-dxm-dx11` | Runs on our **`d3d11-d3d10`** (`Direct3D 11 / 10 → Metal 4`) path instead of D3D12. |
+| `-dxm-d3d11-metal3` / `-dxm-d3d11-metal4` | For D3D11/D3D10 games: falls back to Metal 3 (`DXMT_METAL4=0`) / forces Metal 4 (`DXMT_METAL4=1`, default). |
+| `-dxm-rt` / `-dxm-no-rt` | Opt-in DXR 1.1 inline RayQuery (`D3D12MTL_RAYTRACING=1`; default off). |
+| `-dxm-linux` / `-dxm-no-linux` | Runs on the experimental Linux engine (for games with Linux Easy Anti-Cheat) / usual Wine path (default). |
+
+#### Upscaling (`DXM-SR Next`) & Frame Generation (`ANR`)
+
+| Flag | Effect |
+|---|---|
+| `-dxm-dlss` / `-dxm-no-dlss` | Enables (default for games shipping `nvngx_dlss.dll`) / disables our `nvngx.dll` DLSS → MetalFX + `DXM-SR Next` + ANR FG hook. Native FSR and XeSS DLLs are never hooked. |
+| `-dxm-no-nvapi` | Leaves out `nvapi64.dll` (Streamline DLSS FG / Reflex) while keeping DLSS SR. |
+| `-dxm-sr-next=3\|2\|1\|0` | Selects `DXM-SR` model: `3` = V2 DeepReuse `1:2` (default), `2` = V2 Exact, `1` = `MS2L-C8`, `0` = legacy `v5` (same as `-dxm-sr-v5`). |
+| `-dxm-sr-temporal=<0..0.85>` | Sets V2 temporal accumulation blend weight (default `0.65`). |
+| `-dxm-no-sr` / `-dxm-sr-crisp=N` / `-dxm-no-nn` | Disables `DXM-SR` (raw MetalFX) / sets detail gain (`0.5`) / `v4` analytical only (no CNN). |
+| `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | Starts ANR FG in `2x` or `3x` / bypasses ANR (`1x` native). |
+| `-dxm-anr-scale=<0.25..1>` | ANR network resolution fraction (default `0.8`; `1` = full resolution, sharpest). |
+| `-dxm-fg` | Enables ANR `2x/3x` FG for games without DLSS FG (e.g., *ELDEN RING*) using frame-to-frame optical flow + static-HUD preservation. |
+| `-dxm-upscale` / `-dxm-aa[=0..1]` | Spatial MetalFX + `DXM-SR` upscale for games without an upscaler (set lower in-game res) / optional FXAA 3.11 pre-pass. |
+
+#### Display, Presentation & HUD
+
+| Flag | Effect |
+|---|---|
+| `-dxm-hud` / `-dxm-no-hud` | Metal Performance HUD + live telemetry (FEX JIT, CPU/GPU `%`, `MHz`, `W`, draws/dispatches, `DXM-SR`, `ANR 2x/3x` FPS). |
+| `-dxm-no-hdr` | Forces SDR sRGB output even on XDR displays (also restores stock AMD AGS DLL). |
+| `-dxm-retina` | Exposes native 2× Retina resolutions (e.g., `3456×2234`) to the game. |
+| `-dxm-low-latency` | Caps GPU queue to 1 unfinished presented frame (`D3D12MTL_MAX_FRAME_LATENCY=1`). |
+| `-dxm-allow-tearing` | Follows the game's VSync off (display-synced by default). |
+| `-dxm-no-capture` | Keeps fullscreen windows composited by WindowServer instead of Direct-to-Display capture. |
+
+#### Unreal Engine 5 Tuning
+
+| Flag | Effect |
+|---|---|
+| `-dxm-no-nanite` / `-dxm-nanite` | Disables / enables UE5 Nanite (default on; emulated 64-bit atomics on M1/M2). |
+| `-dxm-nanite-edge=N` | Sets `r.Nanite.MaxPixelsPerEdge` (default `2` on M1; `1` = UE default). |
+| `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Cascaded Shadow Maps (`CSM`) / Virtual Shadow Maps (`VSM`, default). |
+| `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | Game's own GI (default) / lightweight Lumen / SSGI + SSR. |
 | `-dxm-foliage=<0..1>` | Overrides UE5 grass/foliage density scale (default `0.75` on M1). |
-| `-dxm-no-hdr` | Forces SDR sRGB output even on XDR displays. |
-| `-dxm-no-capture` | Keeps fullscreen windows composited by macOS WindowServer instead of Direct-to-Display capture. |
-| `-dxm-linux` / `-dxm-no-linux` | Forces the experimental Linux engine (Easy Anti-Cheat games, e.g. ELDEN RING) / keeps the usual Wine path. By default every game uses the usual Wine path; the Linux engine runs only with `-dxm-linux`. |
-| `-dxm-retina` | Exposes native 2× Retina pixel resolutions (e.g. `3456×2234`) to the game. |
-| `-dxm-dx11` | Runs the game on our `d3d11-d3d10` (`Direct3D 11 / 10 → Metal 4`) path instead. |
-| `-dxm-d3d11-metal3` | For D3D11/D3D10 games: falls back to the Metal 3 path inside `d3d11-d3d10` (`DXMT_METAL4=0`). |
-| `-dxm-profile[-ms=N]` | Logs GPU pass utilization every `2 s` (and submits slower than `N ms`). |
-| `-dxm-env:KEY=VALUE` | Passes any `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `FSR4_*`, `MTL_*`, `WINE_FSYNC_*`, or `FEX_*` variable. |
+| `-dxm-no-sharpen` / `-dxm-sharpen=N` | Overrides `r.Tonemapper.Sharpen` (`0` with `DXM-SR`, `0.5` without). |
+| `-dxm-skincache` / `-dxm-transient` | Re-enables UE5 GPU skin cache / UE transient `MTLHeap` aliasing. |
+| `-dxm-cvar:NAME=value` | Injects any Unreal console variable into `Engine.ini` on every launch. |
+
+#### Controllers (DualSense), Input, Mods & Hardware Identity
+
+| Flag | Effect |
+|---|---|
+| `-dxm-pad-raw` / `-dxm-pad-xinput` | Raw Sony HID (PS prompts + haptics; auto for games mentioning DualSense) / XInput Xbox mapping. |
+| `-dxm-pad-bt-wired` / `-dxm-pad-no-bt-wired` | Exposes Bluetooth DualSense/Edge as wired USB with 3 kHz haptics (default on). |
+| `-dxm-pad-ds4` / `-dxm-pad-edge-as-ds` | Spoofs DualSense as USB DualShock 4 (older `libScePad` games) / Edge as standard DualSense. |
+| `-dxm-pad-haptics-gain=<1..4>` / `-dxm-rumble-haptics` | Haptics gain multiplier / plays motor rumble on Bluetooth haptic actuators (65/160 Hz). |
+| `-dxm-trigger-l2=<fx>` / `-dxm-trigger-r2=<fx>` | Adaptive trigger presets: `resist`, `weapon`, `slope`, `vibrate`, `rumble`, `recoil`. |
+| `-dxm-rumble=N` | Rumble curve `out = in^N` (default `0.6`; `1` = linear). |
+| `-dxm-no-mouselook` | Disables Recall raw `GCMouse` mouselook (reverts to Wine pointer warping). |
+| `-dxm-dll=<name>=n,b` / `-dxm-no-mods` | Adds a repeatable Wine DLL override / disables automatic proxy-DLL mod detection. |
+| `-dxm-gpu-name=…` / `-dxm-cpu-name=…` / `-dxm-no-hw-id` | Overrides reported GPU/CPU names (and `-dxm-device-id`, `-dxm-cpu-mhz`) / disables Apple Silicon HW ID. |
+| `-dxm-vendor-amd` / `-dxm-tcp-noopt` | Reports AMD vendor (`0x1002`) / enables macOS `TCP_NOOPT` (Red Dead Online). |
+
+#### Profiling & Debugging
+
+| Flag | Effect |
+|---|---|
+| `-dxm-profile` / `-dxm-profile-ms=<ms>` | Logs GPU utilization every `2 s` and submits slower than `<ms>` with shader names. |
+| `-dxm-no-shader-cache` / `-dxm-skip=<names>` | Recompiles all shaders / skips passes matching shader entry names. |
+| `-dxm-no-fsync` / `-dxm-fsync-stats[=s]` | Disables Wine `fsync` / logs thread wake statistics every `s` seconds. |
+| `-dxm-env:KEY=VALUE` | Passes any `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `FSR4_*`, `MTL_*`, `WINE_*`, `WINEBUS_*`, `TESSERA_PAD_*`, or `FEX_*` variable. |
+| `-dxm-print` | Dry-run: writes resolved launch environment to `logs/steam-tool.log` without starting the game. |
 
 <details>
 <summary><b>🔧 Developer & Profiling Environment Variables (click to expand)</b></summary>
@@ -384,8 +459,9 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 | `D3D12MTL_PASS_PROFILE=1` | Per-encoder Metal 4 GPU timestamp profiler (logs top 25 passes every `5 s`). |
 | `D3D12MTL_LIVE_FILE=<path>` | Hot-reloads `NAME=value` pairs twice per second for single-session A/B benchmarking. |
 | `D3D12MTL_TRACE_FILE=<path>` / `D3D12MTL_TRACE=<s>` | Records submit/commit/GPU/fence timelines for GPU idle-gap analysis. |
-| `D3D12MTL_MFX_SR=0` / `D3D12MTL_MFX_CRISP=N` / `D3D12MTL_MFX_NN=N` | Live: `DXM-SR` off / detail gain (0.5) / learned CNN strength (1; 0 = v4 only). |
-| `D3D12MTL_QOS=0` / `D3D12MTL_PCORE_QOS=0` | Disables Tier-1/Tier-2 Firestorm P-core QoS thread steering. |
+| `D3D12MTL_MFX_NEXT=3\|2\|1\|0` / `D3D12MTL_MFX_SR=0` | Live switch between `DXM-SR Next` modes (`V2 DeepReuse`, `V2 Exact`, `MS2L-C8`, `v5`) or raw MetalFX. |
+| `DXMT_METAL4=1\|0` / `DXMT_AIRCONV_PATH=<path>` | Toggle Metal 4 vs Metal 3 inside `d3d11-d3d10` (`winemetal.so`) / custom `SM50*` library path. |
+| `D3D12MTL_QOS=0` / `D3D12MTL_PCORE_QOS=0` | Disables Tier-1/Tier-2 P-core QoS thread steering. |
 | `D3D12MTL_SCREENSHOT_DIR=<dir>` | Touch `<dir>/shot` to dump full-resolution `PPM` frames (real + ANR generated phases). |
 | `D3D12MTL_PEEK_DIR=<dir>` | Dumps per-render-pass intermediate thumbnails to bisect rendering bugs. |
 | `D3D12MTL_SKIP=<substr\|=exact>` | Skips draws/dispatches matching shader entry names to isolate visual/perf issues. |
@@ -395,80 +471,67 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"), so pass `-dxm-…` f
 
 ---
 
-## 7. Repository Layout & Test Suites
+## 7. Repository Layout and Tests
 
 ```text
 tessera-macos/
-├── include/            # d3d12mtl_abi.h (PE <-> Unix stream ABI) & d3d12mtl_metalfx.h (private MetalFX GUIDs)
+├── include/                    # d3d12mtl_abi.h (PE <-> Unix stream ABI) & d3d12mtl_metalfx.h (private GUIDs)
 ├── src/
-│   ├── frontend/       # ARM64X d3d12.dll: COM devices, heaps, PSOs, command recording, swapchain hotkey
-│   ├── dxgi/           # ARM64X dxgi.dll: factory, adapter, BT.2020/SDR output modes, swapchain glue
-│   ├── ngx_metalfx/    # Drop-in nvngx.dll -> MetalFX / DXM-SR / ANR FG bridge for DLSS
-│   ├── nvapi/          # Drop-in nvapi64.dll for NVIDIA Streamline / Reflex / DLSS Frame Generation
-│   ├── ags_metal/      # Drop-in amd_ags_x64.dll (AGS 5.0.x HDR detection for Elden Ring)
-│   ├── wine/           # Wine PE entry points & __wine_unix_call dispatch tables
-│   ├── d3d11-d3d10/    # Direct3D 11 / 10 -> Metal 4 unix library (winemetal.so, derived from 3Shain/dxmt)
-│   ├── linux_engine/   # Linux engine bridge (x86-64 Linux Wine on voile-lkd/FEX): guest d3d12.so + host thunk plugin
-│   └── backend/        # Native macOS arm64 d3d12.so (Metal 4):
-│       ├── backend.mm          # Stream replay, barriers, batched ExecuteIndirect, resources, P-core QoS
-│       ├── metalfx_cnn.inc     # DXM-SR: CleanSR-v4 landing + v5 learned CNN, shadow denoiser
-│       ├── shader.mm           # MSC root signatures, GS->Mesh pipelines, async PSO compiler, disk cache
-│       ├── dxil_patch.cpp      # DXC-based DXIL rewrites (M1 64-bit UMax emulation & typed-buffer offsets)
-│       ├── present.mm          # CAMetalLayer, HDR10 PQ->EDR shader, FG OSD, capture & Cmd+Tab guards
-│       ├── framegen.mm         # ANR FG-V.B20 2x/3x orchestrator & async drawable presenter
-│       ├── anr_runtime.mm      # Packed V2 neural graph loader & Metal compute dispatcher
-│       ├── hud.mm              # MTLHUDService overlay + unprivileged pmgr/IOReport/AppleSMC MHz & W telemetry
-│       ├── nanite.mm           # UE5 Nanite out-of-range streaming page filter
-│       └── peek.mm             # Per-pass intermediate render-target debugger
-├── d3d11.mk            # Build & test rules for src/d3d11-d3d10 (native lib + drop-in Wine winemetal.so)
-├── patches/            # macOS port patch for Microsoft DXC's dxilconv (SM5 DXBC -> DXIL)
-├── tests/              # D3D12/Metal validation tests (m1..m4_*), d3d11-d3d10 test (m4_d3d11.c) + microbenchmark
-├── tools/              # Steam Play launcher (steam-tool/run), installer, runner, keysend, scripts
-└── docs/               # HUONG-DAN.md (Vietnamese guide), NOTES.md (lab notebook), comparison captures
+│   ├── frontend/               # ARM64X d3d12.dll: COM devices, heaps, PSOs, command stream, swapchain hotkey
+│   ├── dxgi/                   # ARM64X dxgi.dll: factory, adapter, BT.2020/SDR modes, NGX trust, crash info
+│   ├── backend/                # Native macOS arm64 d3d12.so (Metal 4, modular):
+│   │   ├── backend.mm          #   Stream replay, Enhanced Barriers, batched ExecuteIndirect, P-core QoS
+│   │   ├── resources.mm        #   Heaps, buffers, textures, Tiled Resources Tier 4 (sparse), views, graveyard
+│   │   ├── metalfx.mm          #   MTL4FXTemporalScaler, DXM-SR Next/v5/v4, MTL4FXTemporalDenoisedScaler, FXAA
+│   │   ├── metalfx_cnn.inc     #   DXM-SR Next V2 DeepReuse / MS2L-C8 + v5/v4 Metal kernels (+ *_weights.inc)
+│   │   ├── raytracing.mm       #   DXR 1.1 Inline RayQuery BLAS/TLAS descriptors & acceleration-structure graveyard
+│   │   ├── shader.mm           #   Apple MSC root signatures, GS/Tess->Mesh pipelines, async PSOs, disk cache
+│   │   ├── dxil_patch.cpp      #   DXC-based DXIL rewrites (Apple7 64-bit UMax emulation & typed-buffer offsets)
+│   │   ├── present.mm          #   CAMetalLayer, HDR10 PQ->EDR shader, FG OSD, capture/Cmd+Tab guards, watchdog
+│   │   ├── pacing.mm           #   Window/Space visibility, display sync, frame-latency pacing
+│   │   ├── framegen.mm         #   ANR FG-V.B20 2x/3x orchestrator & async drawable presenter (+ anr_runtime.mm)
+│   │   ├── hud.mm              #   MTLHUDService overlay + unprivileged pmgr/IOReport/AppleSMC MHz & W telemetry
+│   │   └── nanite.mm, peek.mm  #   UE5 Nanite page-request filter & per-pass intermediate render-target debugger
+│   ├── d3d11-d3d10/            # Native macOS arm64 winemetal.so (Direct3D 11 / 10 -> Metal 4, derived from DXMT)
+│   │   ├── unix/               #   winemetal_metal4.{h,m} (MRC Metal 4 backend), winemetal_unix.c (Metal 3), cache.c
+│   │   └── airconv_dlopen.c    #   Dynamic SM50* shader-converter forwarder -> winemetal.so.protium
+│   ├── ngx_metalfx/            # Drop-in nvngx.dll -> MetalFX / DXM-SR Next / Ray Reconstruction / ANR FG
+│   ├── nvapi/                  # Drop-in nvapi64.dll for NVIDIA Streamline / Reflex / DLSS 2x & 3x MFG
+│   ├── ags_metal/              # Drop-in amd_ags_x64.dll (AGS 5.0.x HDR detection for ELDEN RING)
+│   ├── wine/                   # Wine PE entry points & __wine_unix_call dispatch tables
+│   └── linux_engine/           # Optional Linux engine bridge (guest d3d12.so + host FEX thunk plugin)
+├── patches/                    # 16 DualSense patches, 18 Wine engine patches, Recall mouselook, DXC dxilconv port
+├── tests/                      # 42+ native/Wine Metal 4 validation tests (m1..m4_*, m4_d3d11.c) + benchmarks
+├── tools/
+│   ├── steam-tool/             # Modular Steam Play tool (run, ue_config.sh, pad_config.sh, mods_hw.sh, detect_api.py, apple_hw.py)
+│   ├── linux-engine/           # Build & run scripts for the optional Linux EAC engine
+│   └── *.sh                    # install.sh, uninstall.sh, package.sh, build_wine_patches.sh, update_upstream.sh
+├── Makefile, d3d11.mk, wine.mk, x64.mk
+└── docs/                       # HUONG-DAN.md (Vietnamese guide), NOTES.md (lab notebook), comparison captures
 ```
+
+### Verification Suites
 
 | Test Suite | Command | Coverage |
 |---|---|---|
-| **Native Metal 4** | `make test` | Native D3D12 validation runs with `MTL_DEBUG_LAYER=1` (clears, bindless, `ExecuteIndirect`, GS→Mesh, M1 64-bit atomics, unaligned typed views, wave ops, heap aliasing, async PSOs, FP16, late-vertex fences) plus `d3d11-d3d10` (`m4_d3d11`) in both Metal 4 (`DXMT_METAL4=1`) and Metal 3 (`DXMT_METAL4=0`) modes. |
-| **Wine ARM64** | `make -f wine.mk test` | Full D3D12 + windowed swapchain presentation suite as `aarch64` Windows PE binaries under Wine. |
-| **Wine x86-64 + FEX** | `make -f x64.mk test` | Production game path (`x86-64` PE under FEX → `ARM64X` `d3d12.dll`/`dxgi.dll` → `d3d12.so`), including `m4_ngx` and `m4_nvapi` DLSS / Streamline tests. |
-| **Linux engine** (experimental) | `tools/linux-engine/run.sh -t 120 -- /home/user/tests/X.exe` | The same x64 tests in x86-64 Linux Wine on voile-lkd/FEX (for games with Linux Easy Anti-Cheat), backend as a FEX thunk plugin, presents through `wsd`, Steam through Proton's lsteamclient and Valve's Linux client talking to the Mac's Steam. ELDEN RING reaches its title screen with EAC on. Build: `tools/linux-engine/build-wine.sh`, `build-bridge.sh`, `build-steam.sh`. |
+| **Native Metal 4 (All)** | `make -j8 && make test` | **53** `MTL_DEBUG_LAYER=1` validation runs across **42** programs: 51 D3D12 runs (clears, bindless, `ExecuteIndirect`, GS/Tess/Mesh shaders, Apple7 64-bit atomics, Enhanced Barriers, Tiled Resources Tier 4, DXR 1.1 RayQuery, `MTL4FX` Denoiser, unaligned typed views, wave ops, heap aliasing, async PSOs, FP16, late-vertex fences) + 2 `d3d11-d3d10` runs (`DXMT_METAL4=1` and `DXMT_METAL4=0`). |
+| **D3D11/D3D10 Standalone** | `make -f d3d11.mk test` | `tests/m4_d3d11.c` exercising lifecycle, blit, compute, all 4 draw kinds, events, fences, `MTL4FX` spatial scaling, specialized pipelines, binary archives, tracked/untracked barriers, and 2000-draw micro-benchmark in both Metal 4 and Metal 3 modes. |
+| **Wine x86-64 + FEX** | `make -f x64.mk test` | **15** production-path runs across **13** `x86-64` PE tests under FEX → `ARM64X` DLLs → `d3d12.so` (`MTL_DEBUG_LAYER=1`), including windowed swapchain, present watchdog stall recovery, spatial upscale, `m4_meshshader`, `m4_dualsrc`, `m4_nvapi`, and `m4_ngx`. |
+| **Wine ARM64** | `make -f wine.mk test` | Native `aarch64` Windows PE suite under Wine. |
+| **Linux Engine** *(optional)* | `tools/linux-engine/run.sh -t 120 -- <exe>` | Runs the x64 tests and EAC titles inside Linux Wine on `voile-lkd`/FEX presenting via `wsd`. |
 
 ---
 
-## 8. Credits, Prior Art & References
+## 8. Credits and License
 
-Tessera-macos stands on the shoulders of extraordinary open-source and platform engineering across the Wine, Proton, Linux/macOS graphics, and upscaling communities. Deepest gratitude and respect go to the authors and maintainers of:
+Tessera-macos stands on the shoulders of extraordinary open-source and platform engineering across the Wine, Proton, macOS graphics, controller, and upscaling communities. Deepest gratitude to the authors and maintainers of:
 
-### Runtime, Wine & CPU Emulation Foundation
-- **[Protium](https://github.com/0xLeathery/protium)** — *Ethan Hurst (`0xLeathery`)*: The native macOS port of Valve's Proton providing the Wine 11 `ARM64EC` runtime, macOS `fsync`, `steamplay-launch`, and notarized FEX loader that host Tessera-macos.
-- **[Valve Proton](https://github.com/ValveSoftware/Proton)** — *Valve Corporation & CodeWeavers*: Steam Play compatibility tool architecture, prefix lifecycle, and Steam client bridging.
-- **[Wine](https://gitlab.winehq.org/wine/wine)** & **CrossOver `winemac.drv`** — *Alexandre Julliard, CodeWeavers & the Wine team*: The PE/Unix split (`__wine_unix_call`) and macOS Cocoa `CAMetalLayer` window integration (`macdrv_functions`).
-- **[FEX-Emu](https://github.com/FEX-Emu/FEX)** — *Ryan Houdek (`Sonicadvance1`) & the FEX-Emu team*: Fast `x86-64 → ARM64EC` JIT leveraging Apple Silicon hardware TSO and shared-memory JIT telemetry.
-- **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)** — *Martin Storsjö (`mstorsjo`)*: Clang/LLD `ARM64EC` & `ARM64X` cross-compilation toolchain on macOS.
+- **Runtime, Wine & Emulation:** [Protium](https://github.com/0xLeathery/protium) (*Ethan Hurst*), [Valve Proton](https://github.com/ValveSoftware/Proton), [Wine](https://gitlab.winehq.org/wine/wine) & CrossOver `winemac.drv`, [FEX-Emu](https://github.com/FEX-Emu/FEX) (*Ryan Houdek* & team), [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (*Martin Storsjö*), [NotProton](https://github.com/NotProtonNot/NotProton) (GPL-3 Steam Play hook).
+- **Graphics Translation & Inspiration:** [DXMT](https://github.com/3Shain/dxmt) (*Zhenbo Li / `3Shain`*, LGPL-2.1+ — foundation of `src/d3d11-d3d10/` and inspiration for our PE/Unix bridge & hazard tracking), [Mullion](https://github.com/dttdrv/mullion) (*`dttdrv`*), [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) (*Hans-Kristian Arntzen* & contributors), [DXVK](https://github.com/doitsujin/dxvk) (*Philip Rebohle*, *Joshua Ashton* & contributors), [MoltenVK](https://github.com/KhronosGroup/MoltenVK) (*Bill Hollings*), [apple-silicon-port-factory](https://github.com/mweinbach/apple-silicon-port-factory) (*`mweinbach`*), [wine-msync](https://github.com/marzent/wine-msync) (*`marzent`*).
+- **Wine, Controller & Input Patches:** [MacGameFix](https://github.com/MathiasKowoll/MacGameFix) (*Mathias Kowoll*, LGPL-2.1+ — DualSense USB/BT haptics & adaptive triggers stack and ARM64 Wine engine fixes), [MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine) (LGPL-2.1+ — macOS Wine engine fixes), [Recall](https://github.com/AsherJN/recall) (*`AsherJN`*, Apache-2.0 — raw `GCMouse` mouselook).
+- **Compilers, SDKs, Upscaling & Frame Generation:** [Apple Metal 4, MetalFX & Metal Shader Converter](https://developer.apple.com/metal/shader-converter/), [DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler) & [DirectX-Headers](https://github.com/microsoft/DirectX-Headers), [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK), [fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos) (*`UzenUPoZiTiV4ik`*), [OptiScaler](https://github.com/optiscaler/OptiScaler) (*`cdozdil`* & community), HelixSR & Epic Games UE macOS engineering.
 
-### Graphics Translation Layers & Architectural Inspiration
-- **[DXMT](https://github.com/3Shain/dxmt)** — *Zhenbo Li (`3Shain`)*: Direct3D 11 / 10 → Metal translation layer (LGPL-2.1+); inspired our PE/Unix bridge, `winemac.drv` drawable hookup, and hazard-tracking insights ([#51](https://github.com/3Shain/dxmt/pull/51), [#73](https://github.com/3Shain/dxmt/pull/73)), and forms the foundation of our Metal 4 `src/d3d11-d3d10/` unix library.
-- **[Mullion](https://github.com/dttdrv/mullion)** — *`dttdrv`*: Direct3D → Metal research fork whose cross-pass vertex overlap design directly inspired our `D3D12MTL_LATE_VERTEX` fence optimization and fast-math investigation.
-- **[vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)** — *Hans-Kristian Arntzen (`HansKristian-Work`) & contributors*: The gold-standard D3D12 specification reference for root signatures, bindless descriptor heaps, and `ExecuteIndirect` semantics.
-- **[DXVK](https://github.com/doitsujin/dxvk)** — *Philip Rebohle (`doitsujin`), Joshua Ashton & contributors*: Compact command-stream recording and state-cache patterns.
-- **[MoltenVK](https://github.com/KhronosGroup/MoltenVK)** — *Bill Hollings & The Khronos Group*: Apple TBDR lessons on `MTLHeap` placement aliasing, concurrent pipeline compilation, and load/store actions.
-- **[apple-silicon-port-factory](https://github.com/mweinbach/apple-silicon-port-factory)** — *`mweinbach`*: D3DMetal encoder and barrier-narrowing analysis ([#41](https://github.com/mweinbach/apple-silicon-port-factory/pull/41)).
-- **[wine-msync](https://github.com/marzent/wine-msync)** — *`marzent`*: Mach semaphore synchronization design studied alongside Protium's `fsync`.
-
-### Compilers, SDKs, Upscaling & Neural Frame Generation
-- **[Apple Metal 4, MetalFX & Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)** — *Apple Inc.*: Explicit Metal 4 command queues/argument tables/residency sets, `MTL4FXTemporalScaler`, DXIL → Metal IR conversion with GS→Mesh emulation, and Apple's [TBDR](https://developer.apple.com/documentation/metal/tailor-your-apps-for-apple-gpus-and-tile-based-deferred-rendering) & EDR engineering guides.
-- **[DirectXShaderCompiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler)** & **[DirectX-Headers](https://github.com/microsoft/DirectX-Headers)** — *Microsoft*: DXIL disassembly/assembly for Apple7 shader patching, `dxilconv` (`SM5 DXBC → DXIL`), and D3D12/DXGI C++ headers.
-- **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** & **FSR 4 Research** — *AMD GPUOpen*: Temporal jitter cadence principles (`jitter.x` 2-frame residual scheduling) and upscaling reference.
-- **[NotProton](https://github.com/NotProtonNot/NotProton)** — *`NotProtonNot`*: Steam Play in Mac Steam through a Steam hook (GPL-3); `tools/install.sh` installs its app and runs Tessera as one of its compatibility tools.
-- **[Recall](https://github.com/AsherJN/recall)** — *`AsherJN`*: Overwatch on Apple Silicon; its Wine mouselook patch (Apache-2.0, frozen pointer + raw `GCMouse` input) is ported in `patches/wine-winemac-mouselook-protium-0.6.1.patch`.
-- **[fsr4-native-macos](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos)** — *`UzenUPoZiTiV4ik`*: Pioneering macOS Metal upscaling & ANR neural frame-generation runtime research that informed our external ANR V2 graph integration.
-- **[OptiScaler](https://github.com/optiscaler/OptiScaler)** — *`cdozdil` & the OptiScaler community*: Middleware upscaler/FG interception patterns, HUD-less UI handling, and Reversed-Z camera insights across Unreal Engine titles.
-- **HelixSR** & **[Epic Games Unreal Engine macOS Engineering Blog](https://www.unrealengine.com/en-US/tech-blog/bringing-unreal-engine-on-macos-up-to-feature-parity-with-windowsprogress-report)**: Studied during upscaler A/B benchmarking and UE5 Nanite/Lumen/VSM memory and performance tuning on Apple Silicon.
-
----
-
-## License
+### License
 
 Tessera-macos is free software licensed under the **GNU Lesser General Public License v2.1 or later** ([LICENSE](LICENSE)).
-Upstream components in the runtime and build tree (Protium, Wine, FEX-Emu, DXMT, Microsoft DirectX-Headers / DXC, AMD FidelityFX API headers, and Apple Metal Shader Converter) retain their respective licenses and copyrights. Game titles and diagnostic screenshots in `docs/` belong to their respective owners and are used strictly to document interoperability.
+Upstream components in the runtime and build tree (Protium, Wine, FEX-Emu, DXMT, MacGameFix, MetalSharp-Wine, Recall, Microsoft DirectX-Headers / DXC, AMD FidelityFX headers, and Apple Metal Shader Converter) retain their respective licenses and copyrights. Game titles and diagnostic screenshots in `docs/` belong to their respective owners and are used strictly to document interoperability.
