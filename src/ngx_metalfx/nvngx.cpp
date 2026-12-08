@@ -7,7 +7,7 @@
 // call to the core's exports of the same name. This DLL is such a core. It reports DLSS Super Resolution
 // as available, answers the optimal-settings callback with the usual DLSS render scales, and records each
 // evaluate into the game's command list as a d3d12mtl MetalFX command (include/d3d12mtl_metalfx.h), the
-// same path as our FFX upscaler (src/ffx_metalfx).
+// MetalFX's temporal scaler (+ DXM-SR) and ANR frame generation via include/d3d12mtl_metalfx.h.
 //
 // The NGX interface below is written from the public DLSS SDK documentation and headers (names, values
 // and calling conventions only). NVSDK_NGX_Parameter is a C++ interface compiled by the game with MSVC;

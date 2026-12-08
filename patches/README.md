@@ -20,8 +20,6 @@ tools/build_wine_patches.sh
 |---|---|---|
 | `wine-winemac-mouselook-protium-0.6.1.patch` | Recall (Apache-2.0) | Freezes macOS cursor during mouselook and delivers raw `GCMouse` deltas (`WM_INPUT` + relative motion) at full polling rate without `CGWarpMouseCursorPosition` stalls. |
 | `wine-winebus-pad-relations-protium-0.6.1.patch` | Tessera | Serializes `IoInvalidateDeviceRelations` across SDL/IOHID threads and re-initializes unlinked `list_entry` so raw HID DualSense devices are never dropped. |
-| `wine-winebus-rumble-protium-0.6.1.patch` | Tessera | *(Superseded by `dualsense/0017` when building the full DualSense stack.)* Standalone `WINEBUS_RUMBLE_GAMMA` power curve (`in^0.6`) and firmware 2.24 improved rumble bit. |
-| `wine-winebus-pad-quiet-protium-0.6.1.patch` | Tessera | *(Superseded by `dualsense/0017` when building the full DualSense stack.)* Standalone worn-stick deadzone (`WINEBUS_PAD_DEADZONE=20`) + idle report deduplication (`WINEBUS_PAD_QUIET=1`). |
 | `dxc-dxilconv-macos.patch` | Tessera | Ports Microsoft DirectXShaderCompiler `dxilconv` (SM5 DXBC → DXIL) to macOS arm64. |
 
 ---

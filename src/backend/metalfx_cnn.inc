@@ -13,14 +13,6 @@ struct DxmCnnParams {
 };
 static_assert(sizeof(DxmCnnParams) == 16, "DxmCnnParams ABI");
 
-struct DxmReactiveParams {
-  float scale;
-  float cutoff;
-  float binary_val;
-  uint32_t flags;
-};
-static_assert(sizeof(DxmReactiveParams) == 16, "DxmReactiveParams ABI");
-
 struct DxmSrV2Params {
   float strength;        // neural dv_detail scale (default 1.0)
   float temporal_weight; // max temporal accumulation blend (default 0.65)
@@ -507,31 +499,6 @@ kernel void dxm_fxaa(texture2d<float, access::sample> src [[texture(0)]],
   dst.write(float4(sanitize_hdr3(src.sample(smp, posM, level(0)).rgb), 1.0f), gid);
 }
 
-struct DxmReactiveParams {
-  float scale;
-  float cutoff;
-  float binary_val;
-  uint flags;
-};
-
-kernel void dxm_gen_reactive(texture2d<float, access::read> opaque      [[texture(0)]],
-                             texture2d<float, access::read> pre_upscale [[texture(1)]],
-                             texture2d<float, access::write> out_mask   [[texture(2)]],
-                             constant DxmReactiveParams &R              [[buffer(1)]],
-                             uint2 gid [[thread_position_in_grid]]) {
-  if (gid.x >= out_mask.get_width() || gid.y >= out_mask.get_height()) return;
-  uint2 ic0 = min(gid, uint2(opaque.get_width() - 1u, opaque.get_height() - 1u));
-  uint2 ic1 = min(gid, uint2(pre_upscale.get_width() - 1u, pre_upscale.get_height() - 1u));
-  float3 c0 = sanitize_hdr3(opaque.read(ic0).rgb);
-  float3 c1 = sanitize_hdr3(pre_upscale.read(ic1).rgb);
-  if ((R.flags & 1u) != 0u) { c0 = c0 / (1.0f + c0); c1 = c1 / (1.0f + c1); }
-  if ((R.flags & 2u) != 0u) { c0 = c0 / max(1.0f - c0, 1e-4f); c1 = c1 / max(1.0f - c1, 1e-4f); }
-  float3 d = abs(c1 - c0);
-  float v = ((R.flags & 8u) != 0u) ? max(d.x, max(d.y, d.z)) : fast::length(d);
-  v = ((R.flags & 4u) != 0u) ? ((v < R.cutoff) ? 0.0f : R.binary_val) : clamp(v * R.scale, 0.0f, 1.0f);
-  out_mask.write(float4(v, 0.0f, 0.0f, 0.0f), gid);
-}
-
 // ============================================================================
 // DXM-SR Next: MS2L-C8 (~0.65 ms) & V2 Temporal Neural Refiner + YCoCg (~0.895 ms)
 // ============================================================================
@@ -1009,7 +976,6 @@ struct DxmCnnState {
   id<MTLComputePipelineState> pso_v2_ctx;
   id<MTLComputePipelineState> pso_v2_tnr;
   id<MTLComputePipelineState> pso_aa;
-  id<MTLComputePipelineState> pso_reactive;
   id<MTLBuffer> weights_v5;
   id<MTLBuffer> weights_ms2l;
   id<MTLBuffer> weights_v2_ctx;
@@ -1066,7 +1032,6 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     st->pso_v2_ctx = make_pso(@"dxm_sr_v2_context");
     st->pso_v2_tnr = make_pso(@"dxm_sr_v2_tnr");
     st->pso_aa = make_pso(@"dxm_fxaa");
-    st->pso_reactive = make_pso(@"dxm_gen_reactive");
     if (!st->pso_v4) {
       BERR("DXM-SR PSO compile failed: %s", err.localizedDescription.UTF8String);
       by_dev[d] = st;

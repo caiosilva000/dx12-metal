@@ -503,7 +503,6 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_QUERY,                /* struct d3dmtl_cmd_query: BeginQuery/EndQuery (occlusion) */
   D3DMTL_CMD_RESOLVE_QUERIES,      /* struct d3dmtl_cmd_resolve_queries */
   D3DMTL_CMD_DISPATCH_MESH,        /* struct d3dmtl_cmd_dispatch: DispatchMesh's threadgroup counts */
-  D3DMTL_CMD_METALFX_GEN_REACTIVE, /* struct d3dmtl_cmd_metalfx_gen_reactive */
   D3DMTL_CMD_BUILD_AS,             /* struct d3dmtl_cmd_build_as + geoms */
   D3DMTL_CMD_COPY_AS,              /* struct d3dmtl_cmd_copy_as */
   D3DMTL_CMD_EMIT_AS_POSTBUILD,    /* struct d3dmtl_cmd_emit_as_postbuild + source VAs */
@@ -559,7 +558,7 @@ struct d3dmtl_cmd_metalfx_denoise {
 
 
 
-/* MetalFX temporal upscale (include/d3d12mtl_metalfx.h: the FFX upscaler replacement DLL asks for
+/* MetalFX temporal upscale (include/d3d12mtl_metalfx.h: the NGX/DLSS replacement DLL asks for
    it through SetPrivateData on the command list). Texture handles of the resources; 0 = none. */
 #define D3DMTL_MFX_RESET          1u
 #define D3DMTL_MFX_DEPTH_REVERSED 2u
@@ -592,14 +591,6 @@ struct d3dmtl_cmd_metalfx_upscale {
   d3dmtl_handle color, depth, motion, exposure, reactive, output;
   uint32_t render_w, render_h, out_w, out_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
-  uint32_t flags;
-};
-
-struct d3dmtl_cmd_metalfx_gen_reactive {
-  struct d3dmtl_cmd_header h;
-  d3dmtl_handle opaque, pre_upscale, out_reactive;
-  uint32_t render_w, render_h;
-  float scale, cutoff, binary_value;
   uint32_t flags;
 };
 

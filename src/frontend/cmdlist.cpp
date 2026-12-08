@@ -1087,8 +1087,7 @@ bool take_skip_present() {
 
 HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, const void *data) {
   static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT,
-                    kFg = D3DMTL_METALFX_FG_GUID_INIT, kReactive = D3DMTL_METALFX_REACTIVE_GUID_INIT,
-                    kDenoise = D3DMTL_METALFX_DENOISE_GUID_INIT;
+                    kFg = D3DMTL_METALFX_FG_GUID_INIT, kDenoise = D3DMTL_METALFX_DENOISE_GUID_INIT;
   if (guid == kProbe) return D3DMTL_METALFX_PROBE_OK;
   if (guid == kDenoise) {
     auto *r = static_cast<const d3dmtl_metalfx_denoise_params *>(data);
@@ -1106,22 +1105,6 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
     c->pre_exposure = r->pre_exposure; c->flags = r->flags;
     memcpy(c->world_to_view, r->world_to_view, sizeof(c->world_to_view));
     memcpy(c->view_to_clip, r->view_to_clip, sizeof(c->view_to_clip));
-    return S_OK;
-  }
-  if (guid == kReactive) {
-    auto *r = static_cast<const d3dmtl_metalfx_reactive_params *>(data);
-    if (!r || size < sizeof(*r) || r->version != D3DMTL_METALFX_VERSION || !r->opaque || !r->pre_upscale || !r->out_reactive)
-      return E_INVALIDARG;
-    auto *c = emit<d3dmtl_cmd_metalfx_gen_reactive>(D3DMTL_CMD_METALFX_GEN_REACTIVE);
-    c->opaque = static_cast<Resource *>(r->opaque)->handle();
-    c->pre_upscale = static_cast<Resource *>(r->pre_upscale)->handle();
-    c->out_reactive = static_cast<Resource *>(r->out_reactive)->handle();
-    c->render_w = r->render_w;
-    c->render_h = r->render_h;
-    c->scale = r->scale;
-    c->cutoff = r->cutoff;
-    c->binary_value = r->binary_value;
-    c->flags = r->flags;
     return S_OK;
   }
   if (guid == kFg) {

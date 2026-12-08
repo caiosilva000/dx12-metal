@@ -1,6 +1,6 @@
 /* d3d12mtl: MetalFX temporal upscaling for D3D12 programs (SPDX-License-Identifier: LGPL-2.1-or-later).
  *
- * A program-side DLL (src/ffx_metalfx: a drop-in amd_fidelityfx_upscaler_dx12.dll) records a
+ * A program-side DLL (src/ngx_metalfx: a drop-in nvngx.dll) records a
  * MetalFX upscale into a d3d12mtl command list by calling
  *     list->SetPrivateData(D3DMTL_METALFX_GUID, sizeof(struct d3dmtl_metalfx_params), &params);
  * d3d12mtl's command lists treat that GUID as a command, not as data. On another D3D12
@@ -29,7 +29,7 @@ struct d3dmtl_metalfx_params {
 };
 
 /* Frame generation: list->SetPrivateData(D3DMTL_METALFX_FG_GUID, sizeof(struct d3dmtl_metalfx_fg_params), &params)
- * once per frame (the FFX "prepare" dispatch). */
+ * once per frame (the DLSS-G prepare dispatch). */
 /* {6d4e2f93-3b7a-4c55-9e1d-0a8f3c2b7d10} */
 #define D3DMTL_METALFX_FG_GUID_INIT {0x6d4e2f93, 0x3b7a, 0x4c55, {0x9e, 0x1d, 0x0a, 0x8f, 0x3c, 0x2b, 0x7d, 0x10}}
 struct d3dmtl_metalfx_fg_params {
@@ -40,18 +40,6 @@ struct d3dmtl_metalfx_fg_params {
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y; /* fov in radians */
 };
-
-/* Auto-reactive mask generation (FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK). */
-/* {6d4e2f94-3b7a-4c55-9e1d-0a8f3c2b7d10} */
-#define D3DMTL_METALFX_REACTIVE_GUID_INIT {0x6d4e2f94, 0x3b7a, 0x4c55, {0x9e, 0x1d, 0x0a, 0x8f, 0x3c, 0x2b, 0x7d, 0x10}}
-struct d3dmtl_metalfx_reactive_params {
-  uint32_t version;              /* D3DMTL_METALFX_VERSION */
-  uint32_t flags;                /* FFX_UPSCALE_AUTOREACTIVEFLAGS_* */
-  struct ID3D12Resource *opaque, *pre_upscale, *out_reactive;
-  uint32_t render_w, render_h;
-  float scale, cutoff, binary_value;
-};
-
 
 /* DLSS ray reconstruction: list->SetPrivateData(D3DMTL_METALFX_DENOISE_GUID, sizeof(struct d3dmtl_metalfx_denoise_params), &params)
  * records a MetalFX temporal denoised scale (MTL4FXTemporalDenoisedScaler). */

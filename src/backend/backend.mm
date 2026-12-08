@@ -899,7 +899,6 @@ private:
     case D3DMTL_CMD_COPY_AS: copy_as(reinterpret_cast<const d3dmtl_cmd_copy_as *>(h)); break;
     case D3DMTL_CMD_EMIT_AS_POSTBUILD: emit_as_postbuild(reinterpret_cast<const d3dmtl_cmd_emit_as_postbuild *>(h)); break;
     case D3DMTL_CMD_METALFX_DENOISE: metalfx_denoise(reinterpret_cast<const d3dmtl_cmd_metalfx_denoise *>(h)); break;
-    case D3DMTL_CMD_METALFX_GEN_REACTIVE: metalfx_gen_reactive(reinterpret_cast<const d3dmtl_cmd_metalfx_gen_reactive *>(h)); break;
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
       id<MTLTexture> depth = borrow<id<MTLTexture>>(c->depth), motion = borrow<id<MTLTexture>>(c->motion);
@@ -2518,7 +2517,7 @@ private:
     peek_push(queue_, queue_->submits + 1, out, MTLPixelFormatInvalid, 0, 0, 0, 0, 0, std::move(names));
   }
 
-  // MetalFX temporal upscale (the FFX upscaler replacement, src/ffx_metalfx). MetalFX encodes its
+  // MetalFX temporal upscale (used by our NGX/DLSS replacement, src/ngx_metalfx). MetalFX encodes its
   // own encoders; a fence orders them after everything before (an empty encoder that waits for all
   // earlier work updates it) and the queue barrier of our next encoder orders what follows.
   void metalfx_upscale(const d3dmtl_cmd_metalfx_upscale *c) {
@@ -3133,42 +3132,6 @@ private:
       pending_vis_ = MTL4VisibilityOptionDevice;
     }
   }
-
-  void metalfx_gen_reactive(const d3dmtl_cmd_metalfx_gen_reactive *c) {
-    Device *d = queue_->device;
-    id<MTLTexture> opaque = borrow<id<MTLTexture>>(c->opaque);
-    id<MTLTexture> pre_up = borrow<id<MTLTexture>>(c->pre_upscale);
-    id<MTLTexture> out_mask = borrow<id<MTLTexture>>(c->out_reactive);
-    if (!opaque || !pre_up || !out_mask || !(out_mask.usage & MTLTextureUsageShaderWrite)) return;
-    id<MTL4ArgumentTable> args = nil;
-    DxmCnnState *cnn = dxm_cnn_for(d, queue_, out_mask.pixelFormat, 0, 0, nullptr, &args);
-    if (!cnn || !cnn->pso_reactive || !args) return;
-    const NSUInteger rw = std::min<NSUInteger>(c->render_w ? c->render_w : out_mask.width, out_mask.width);
-    const NSUInteger rh = std::min<NSUInteger>(c->render_h ? c->render_h : out_mask.height, out_mask.height);
-    if (!rw || !rh) return;
-    DxmReactiveParams *rp = nullptr;
-    uint64_t rp_va = up_.alloc(sizeof(DxmReactiveParams), 16, (void **)&rp);
-    rp->scale = c->scale;
-    rp->cutoff = c->cutoff;
-    rp->binary_val = c->binary_value;
-    rp->flags = c->flags;
-    flush_clears(); // ensure any deferred clear on out_mask runs before we write it
-    end_encoder();
-    id<MTL4ComputeCommandEncoder> ce = [cb_ computeCommandEncoder];
-    apply_pending_barrier(ce);
-    [ce setComputePipelineState:cnn->pso_reactive];
-    [args setTexture:opaque.gpuResourceID atIndex:0];
-    [args setTexture:pre_up.gpuResourceID atIndex:1];
-    [args setTexture:out_mask.gpuResourceID atIndex:2];
-    [args setAddress:rp_va atIndex:1];
-    [ce setArgumentTable:args];
-    [ce dispatchThreadgroups:MTLSizeMake((rw + 15) / 16, (rh + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [ce endEncoding];
-    sum_->encoders++;
-    pending_after_ = pending_before_ = MTLStageAll;
-    pending_vis_ = MTL4VisibilityOptionDevice;
-  }
-
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
     {

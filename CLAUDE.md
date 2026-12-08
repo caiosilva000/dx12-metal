@@ -1,6 +1,6 @@
 # CLAUDE.md: project brief for coding agents. Just read one time when I ask if I don't don't need ro read every time you run
 
-Read this first (then `docs/HANDOFF.md`, the latest state). It replaces re-reading `docs/NOTES.md` (≈2,000 lines; the lab notebook, newest at the
+Read this first. It replaces re-reading `docs/NOTES.md` (the lab notebook, newest at the
 bottom). Open NOTES only for the history of a specific subsystem.
 
 ## What this is
@@ -52,13 +52,9 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
     with per-thread DXC instances.
-- `src/xess_metalfx/xess.cpp`: drop-in `libxess.dll` (Intel XeSS) → the same MetalFX command (Cyberpunk).
 - `src/ags_metal/ags.cpp`: drop-in `amd_ags_x64.dll` (AMD AGS 5.0.x) → HDR10 display + `agsSetDisplayMode` → swap chain colour space
   (Elden Ring offers HDR only through AGS on an AMD GPU; the tool swaps it in and reports vendor AMD).
-- `src/ngx_metalfx/nvngx.cpp` (+ `src/dxgi/ngx_trust.hpp`, `src/nvapi`): NGX core (`nvngx.dll`) for every game that ships `nvngx_dlss.dll` (default since 2026-12-07, `-dxm-no-dlss` to opt out): Super Resolution (including `DLSS.Input.Bias.Current.Color.Mask` reactive mask) through MetalFX's temporal scaler + `DXM-SR`, and DLSS Frame Generation (`sl.dlss_g`, feature 11, 2x & 3x MFG) routed to ANR at present. Test `m4_ngx`.
-- `src/ffx_metalfx/upscaler.cpp`: drop-in for `amd_fidelityfx_*_dx12.dll` (FFX API: upscale, auto-reactive mask `kDispatchReactiveMask`,
-  frame generation, swap chain) → MetalFX. The FG swap chain hands out a real interpolation
-  command list (UE5's plugin skips FG without one).
+- `src/ngx_metalfx/nvngx.cpp` (+ `src/dxgi/ngx_trust.hpp`, `src/nvapi`): NGX core (`nvngx.dll`) for every game that ships `nvngx_dlss.dll` (default on; `-dxm-no-dlss` to opt out): Super Resolution (including `DLSS.Input.Bias.Current.Color.Mask` reactive mask) through MetalFX's temporal scaler + `DXM-SR`, Ray Reconstruction via `MTL4FXTemporalDenoisedScaler`, and DLSS Frame Generation (`sl.dlss_g`, feature 11, 2x & 3x MFG) routed to ANR at present. Native AMD FSR and Intel XeSS DLLs run untouched. Tests `m4_ngx`, `m4_nvapi`, `m4_denoiser`.
 - `src/linux_engine/` + `tools/linux-engine/`: the **Linux engine bridge** (games with Linux EAC, e.g. Elden Ring):
   x86-64 Linux Wine on voile-lkd/FEX in `~/projects/linux-engine`, our backend as a FEX thunk plugin
   (`libtessera_bridge.dylib`), swap chains through wsd memfd frames, Steam through Proton's lsteamclient + Valve's
@@ -68,8 +64,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
   engine bridge", "Steam on the Linux engine", "ELDEN RING on the Linux engine").
 - `tools/steam-tool/run`: the Steam Play tool. It handles:
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
-  - UE `Engine.ini` cvars;
-  - swapping the FFX DLLs (originals kept as `.orig`).
+  - UE `Engine.ini` cvars, auto proxy-DLL mod loader, Apple Silicon HW ID, DualSense config;
+  - installing our `nvngx.dll` / `nvapi64.dll` (DLSS) and `amd_ags_x64.dll` (AGS 5.0 HDR), while restoring any legacy `.orig` FSR/XeSS backups.
 - **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for DXMT/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play through NotProton's Steam hook (its app downloaded into /Applications when missing, the user clicks Install; no CrossOver needed: licence only gates its CrossOver tool; `--no-notproton` or no hook in 10 min →), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`). `tools/uninstall.sh` (`Uninstall Tessera.command`) undoes it (markers `<root>/.tessera-switch`, `.tessera-steamcfg`); saves kept unless `--all`.
 - `tools/run_game.sh` (direct Shipping exe) hangs E33 in ~half the runs; the Steam path (its launcher) does not.
 - `tools/update_upstream.sh [--check] [--no-push] [source…]`: new releases of Protium's launcher, DirectX-Headers,
@@ -83,13 +79,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (a copy of Protium's runtime, **Protium 0.7.0** since
   2026-12-05; 0.6.1 kept as `Protium-0.6.1.app` / `runtime-d3d12mtl-0.6.1`).
-  New Protium release: its Wine commit is in `SharedSupport/licenses/SOURCE.txt`; check out that commit in
-  `~/projects/wine-protium-061`, `git apply` the four `patches/wine-*-protium-0.6.1.patch` (pad-quiet after rumble) (they applied cleanly to 0.7.0),
-  copy the changed files into `~/projects/proton-macos-build-061/wine-src`, `make dlls/winemac.drv/winemac.so
-  dlls/winebus.sys/winebus.so dlls/winebus.sys/aarch64-windows/winebus.sys` in `wine-aarch64` (llvm-mingw, bison, flex on PATH);
-  new `Protium.app`, move the old runtime aside, `make -f x64.mk install`, drop the three modules in (old ones as `.protium`,
-  `codesign -f -s -`), rebuild `runtime-stock` as `install.sh` does, `tools/update_upstream.sh protium` for the launcher.
-- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ffx_fg`.
+  New Protium release: its Wine commit is in `SharedSupport/licenses/SOURCE.txt`; apply & build the unified Wine patch stack via `tools/build_wine_patches.sh` (`patches/README.md`).
+- `make -f x64.mk test`: the same tests as x86-64 Windows programs in Wine/FEX, plus `m4_ngx` and `m4_nvapi`.
 - `make -f wine.mk test`: the arm64 Windows variant.
 - `.inc` files are build dependencies; shader cache key changes need a version bump in
   `shader.mm`, or stale cached entries come back.
@@ -97,17 +88,14 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## Defaults (Steam tool, as of 2026-12-02)
 On by default:
-- **`DXM-SR` v5 (learned CNN on `DXM-CleanSR-v4`) + MetalFX upscaling through the game's FSR (`amd_fidelityfx_upscaler_dx12.dll`, `D3D12METAL_METALFX=1`; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NN=1` (0 = v4 only), `D3D12MTL_MFX_CRISP=0.5`, `D3D12MTL_MFX_AE=0`: MetalFX auto exposure off, it blacked out frames in E33).
-  **DLSS → MetalFX was removed on 2026-11-30 (the user's choice) for games that have FSR/XeSS; it came back on 2026-12-06 for DLSS-only games and on 2026-12-07 as the default for every game that ships `nvngx_dlss.dll` (the user's choice again; `-dxm-no-dlss` for FSR/XeSS);** the tool deletes our old `nvngx.dll` /
-  `nvapi64.dll` and turns a saved `CurrentSelectedUpscaler=DLSS` into FSR. With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and `r.Tonemapper.Sharpen=0` (v4 already restores detail; 0.5 without DXM-SR).
+- **`DXM-SR` (Next V2 DeepReuse / v5) + MetalFX upscaling through DLSS (`nvngx.dll`, `D3D12METAL_DLSS=1`, default on for games shipping `nvngx_dlss.dll`; `-dxm-no-dlss` opts out; live `D3D12MTL_MFX_SR=1`, `D3D12MTL_MFX_NEXT=3`, `D3D12MTL_MFX_NN=1`, `D3D12MTL_MFX_CRISP=0.5`, `D3D12MTL_MFX_AE=0`).** Native AMD FSR and Intel XeSS DLLs run untouched (custom `ffx_metalfx`/`xess_metalfx` hooks were removed on 2026-12-08). With `DXM-SR` active, UE5 gets `r.MipMapLODBias=-0.5`, smoother 2-ray×4-sample VSM SMRT penumbras (`r.Shadow.Virtual.SMRT.RayCountDirectional=2`, `SamplesPerRayDirectional=4`, `TexelDitherScaleDirectional=0.5`), and `r.Tonemapper.Sharpen=0` (0.5 without DXM-SR).
 - **`ANR FG-V.B20` neural frame generation (`2x` default, live toggleable `2x ↔ 3x`)**: whenever
-  `~/projects/protium-release/anr_runtime_v20/manifest.json` exists, `tools/steam-tool/run` automatically sets
-  `D3D12METAL_METALFX_FG=1` and `FSR4_ANR_RUNTIME` with **zero Steam Launch Options needed**. Turning Frame Generation
-  on/off is controlled by the game's own Frame Generation menu setting (HUD shows `Inactive` when off); when enabled,
+  `~/projects/protium-release/anr_runtime_v20/manifest.json` exists, `tools/steam-tool/run` automatically exports
+  `FSR4_ANR_RUNTIME` with **zero Steam Launch Options needed**. Turning Frame Generation
+  on/off is controlled by the game's own DLSS Frame Generation menu setting (or `-dxm-fg` for games without FG; HUD shows `Inactive` when off); when enabled,
   pressing **`Option + G`** or **`F9`** switches strictly between **`ANR 2x` ↔ `ANR 3x`** with a 2.6 s top-left Metal OSD badge.
   (`MetalFX 2x` FG and hotkey `Off` were removed per the user's choice; `ANR 4x` is intentionally disallowed because
   `CAMetalLayer`'s hard `maximumDrawableCount = 3` ceiling stalls `nextDrawable` and can lock exclusive display capture.)
-  Games that ship `amd_fidelityfx_framegeneration_dx12.dll` get vendor AMD (`0x1002`) by default so the in-game FSR FG toggle is enabled.
 - **Apple Silicon P-core QoS steering (`D3D12MTL_QOS=1`, `D3D12MTL_PCORE_QOS=1`)**: prevents macOS from scheduling game/TaskGraph threads onto M1 Pro's 2 Efficiency (`Icestorm`) cores.
 - Nanite **on everywhere again since 2026-12-05** (emulated on M1/M2, `-dxm-no-nanite` off) with UE's own HW/compute raster split (compute-only, `r.Nanite.MinPixelsPerEdgeHW=100000`, dropped E33's far floors; the HW path is bit-exact against a DXIL interpreter and draws a real backdrop mountain whose shadow covers E33's canyon; shadowed areas with Lumen + emulated Nanite still come out too dark), `r.Nanite.MaxPixelsPerEdge=2` (`-dxm-nanite-edge=N`; +3 % in E33, same picture), foliage density `0.75` (`grass.DensityScale=0.75 foliage.DensityScale=0.75`)
 - virtual shadow maps (`-dxm-fast-shadows` = cascaded)
@@ -127,7 +115,6 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-skincache` | GPU skin cache back on |
 | `-dxm-dlss` / `-dxm-no-dlss` | DLSS -> MetalFX through our NGX core: **default for every game that ships `nvngx_dlss.dll` since 2026-12-07** (the user's choice; before: only without AMD FidelityFX / XeSS DLLs); no launch option needed, the game's DLSS (frame) generation settings drive ANR 2x/3x; `-dxm-no-dlss` keeps FSR / XeSS. Reports an NVIDIA GPU, the signature check accepts our core (`D3D12MTL_NGX_SIGNED_FILE`). Expedition 33 ships DLSS too, so it now takes this path (untested; the tool keeps a one-time copy `SharedGameUserSettings.sav.dxm-bak` because an NVIDIA GPU reruns its benchmark) |
 | `-dxm-no-nvapi` | with DLSS: leave out our `nvapi64.dll` (NVIDIA Streamline: DLSS frame generation -> ANR, multi-frame up to 3x; `D3D12MTL_DLSSG=0` turns the frame generation offer off; NOTES 2026-12-06/07; tested in Cyberpunk) |
-| `-dxm-no-metalfx` | the game's own FSR (AMD's upscaler DLL) |
 | `-dxm-no-nn` / `-dxm-nn=N` | v4 only / strength of the learned residual (default 1) |
 | `-dxm-no-sr` / `-dxm-sr-crisp=N` | DXM-SR off / detail gain (default `0.5`) |
 | `-dxm-anr-fg=2x\|3x` / `-dxm-no-anr-fg` | start in ANR `2x` or `3x` (default: the mode last picked with the hotkey, per game in `<prefix dir>/anr-fg-mode`, `D3D12MTL_FG_STATE`; `Option+G` / `F9` toggles `2x ↔ 3x` live; `-dxm-no-anr-fg` bypasses ANR) |
@@ -140,12 +127,11 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-pad-xinput` / `-dxm-pad-raw` | PlayStation pads as Xbox (XInput) pads / as themselves (raw HID). Default: raw only when the game's executables name the DualSense (Cyberpunk, E33), else XInput (Elden Ring, Lies of P) |
 | `-dxm-rumble=N` | rumble curve `out = in^N` (default `0.6`: stronger low/mid rumble; `1` = as the game sends it) |
 | `-dxm-no-mouselook` | Wine warps the pointer as before (mouselook with raw `GCMouse` input is on by default for the game exe) |
-| `-dxm-amd-fg` | keep AMD's original `amd_fidelityfx_framegeneration_dx12.dll` instead of ANR |
 | `-dxm-env:D3D12MTL_ANR_DEBUG=1` | tint generated ANR frames where motion/depth are doubtful (red halo, magenta un-vectored, cyan motion boundary); `D3D12MTL_ANR_GUARD=0` turns the default motion guards off (silhouette dilation, un-vectored fill); `-dxm-env:D3D12MTL_STALL_MS=N` logs a diagnostic dump when no Present completes for N ms (default 6000, 0 off) |
 | `-dxm-no-sharpen` / `-dxm-sharpen=N` | Unreal sharpening after the upscale (default `0` with `DXM-SR`, `0.5` without) |
 | `-dxm-hud` | Metal HUD, plus our lines (`D3D12 -> Metal 4`, FEX JIT ms/s only with `-dxm-env:FEX_PROFILESTATS=1` (it crashed Elden Ring), CPU % + `MHz`/`W`, GPU passes/% + `MHz`/`W`, draws/dispatches, `DXM-SR` `Active`/`Off` + `in -> out` size, `ANR 2x/3x Frame Gen` + `Base -> Output` fps) via `MTLHUDService` |
 | `-dxm-no-hdr` | SDR only (HDR10/scRGB via EDR are offered on HDR screens; also puts back a game's own AMD AGS DLL) |
-| `-dxm-vendor-amd` | report an AMD GPU (default for games that ship AMD's frame generation DLL) |
+| `-dxm-vendor-amd` | report an AMD GPU (`0x1002`) |
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-cvar:NAME=value` | an Unreal console variable written into Engine.ini (rewritten every launch) |
@@ -319,8 +305,7 @@ Flags (after `%command%` in Steam Launch Options):
    sync), ~42 passes end at a ClearRTV of a bound target (drawing it in the open pass was tried: no gain), ~49 at barriers
    (narrowing: ≤0.7 ms, GPU-hang risk), MetalFX 1.2 ms + DXM-SR 0.75 ms. (The bathroom mirror was fixed on 2026-12-03:
    dual-source blending with no second output, see Key mechanisms.)
-   It has no FSR 3.1 upscaling (FSR 2.1 is compiled in); MetalFX runs behind its **XeSS** setting through our
-   `libxess.dll` (`src/xess_metalfx`, swapped by the Steam tool); its "AMD FSR 3.1 Frame Generation" (game restart) runs ANR.
+   It has no FSR 3.1 upscaling (FSR 2.1 is compiled in; FSR 4 is RX 9000 only); MetalFX + DXM-SR + ANR FG run behind its **DLSS** settings (`nvngx.dll` + `nvapi64.dll`), while native FSR and XeSS DLLs run untouched.
 3. Nanite: Lumen's indirect light in shadowed areas comes out dark with emulated Nanite at `<100%` render scale (E33 greenhouse/canyon; NOTES 2026-12-04/05/07 — all backend opts/rewrites ruled out; `100%` render scale `1728x1117` DLAA is fully lit with `84.1%` lit world radiance probes, while `864x559`/`1017x658` drop to `30.8%` lit probes and surface-cache cvars did not recover it); the root cause of the bad page requests (hierarchy data of new meshes); freezes on load.
 4. Transient allocator with MTLHeap aliasing (`-dxm-transient`): works since heaps are padded to a
    64 KB-aligned start; same fps, more memory. Worth more only with memoryless/DontCare use of discards.
