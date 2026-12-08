@@ -1,0 +1,134 @@
+#!/bin/bash
+# Unreal Engine 4/5 detection, Engine.ini tuning, and GameUserSettings.ini vendor profile sync.
+# Sourced by tools/steam-tool/run.
+
+configure_ue_engine_ini() {
+    # Unreal Engine (its executables live in <Project>/Binaries/Win64): RDG's transient
+    # allocator needs placed resources that alias heap memory. d3d12mtl does that with
+    # MTLHeaps only with D3D12MTL_HEAP_ALIAS=1 (D3D12METAL_TRANSIENT=1, -dxm-transient,
+    # experimental); otherwise the allocator is turned off.
+    # Steam often starts the small launcher in the install folder (Game_Steam.exe), which
+    # passes its arguments on to <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe.
+    exe_dir=$(dirname "${1:-.}")
+    ue_project=""
+    ue_exe=""
+    case ${1:-} in
+        */Binaries/Win64/*) extra=("-rdgtransientallocator=0")
+            [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && extra=()
+            ue_exe=$1
+            ue_project=$(basename "$(dirname "$(dirname "$exe_dir")")") ;;
+        *) if [ -d "$exe_dir/Engine/Binaries" ]; then
+               extra=("-rdgtransientallocator=0")
+               [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && extra=()
+               ue_exe=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
+               [ -n "$ue_exe" ] && ue_project=$(basename "$(dirname "$(dirname "$(dirname "$ue_exe")")")")
+           fi ;;
+    esac
+    [ -n "$ue_project" ] || return 0
+
+    # UE5's executable names its UE5 archive versions; UE4 (Lies of P) has none of the
+    # UE5-only settings below (Nanite, Lumen/SSGI choice, virtual shadow maps).
+    # Cache the probe per (mtime, size) so we don't scan a ~200 MB .exe on every Play click.
+    local ue5=0 ue_sig ue_cache ini local_cfg kvs def_sharp nanite gi skin refl kv key
+    ue_sig=$(stat -f '%m:%z' "$ue_exe" 2>/dev/null || echo "")
+    ue_cache="$data/.ue5_probe"
+    if [ -n "$ue_sig" ] && [ -f "$ue_cache" ] && [ "$(sed -n '1p' "$ue_cache")" = "$ue_sig" ]; then
+        ue5=$(sed -n '2p' "$ue_cache")
+    else
+        LC_ALL=C grep -F -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
+        [ -n "$ue_sig" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
+    fi
+    # UE4 games start in D3D11 unless asked (Lies of P): D3D12 needs -dx12 on their command line.
+    if [ "$ue5" = 0 ]; then
+        case " $* " in *" -dx12 "*|*" -dx11 "*|*" -d3d12 "*) ;; *) extra+=(-dx12) ;; esac
+    fi
+    # UE5 reads <AppData>/Local/<Project>/Saved/Config/Windows; UE4 reads .../WindowsNoEditor,
+    # and some UE4 games (Lies of P) keep Saved/ in the install folder instead.
+    if [ "$ue5" = 1 ]; then
+        ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/Engine.ini"
+    else
+        ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/WindowsNoEditor/Engine.ini"
+        local_cfg="$(dirname "$(dirname "$(dirname "$ue_exe")")")/Saved/Config/WindowsNoEditor"
+        [ -d "$local_cfg" ] && ini="$local_cfg/Engine.ini"
+    fi
+    mkdir -p "$(dirname "$ini")"
+    touch "$ini"
+    kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
+    # Restrict PreferCompute=1 to UE5 only (UE4.27 SubsurfaceProfile skin scattering uses PS SSS).
+    [ "$ue5" = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
+    # Sharpening after the upscale: DXM-SR already restores gated detail, so none on top; 0.5 when off.
+    def_sharp=0
+    [ "${D3D12METAL_DLSS:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
+    kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
+    case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
+        kvs="$kvs r.MorphTarget.Mode=0"
+        nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
+        gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
+        [ "${D3D12METAL_LUMEN:-0}" = 1 ] && gi="r.DynamicGlobalIlluminationMethod=1 r.Lumen.TraceMeshSDFs=0 r.Lumen.ScreenProbeGather.DownsampleFactor=32 r.Lumen.ScreenProbeGather.TracingOctahedronResolution=4 r.Lumen.Reflections.Allow=0 r.Lumen.ScreenProbeGather.ShortRangeAO=0"
+        skin=0; [ "${D3D12METAL_SKINCACHE:-0}" = 1 ] && skin=1
+        refl="r.ReflectionMethod=2"
+        if [ "${D3D12METAL_LUMEN:-0}" = game ]; then
+            gi=""; refl=""
+            sed -i "" -E -e '/^[rR]\.(DynamicGlobalIlluminationMethod|SSGI\.Quality|ReflectionMethod|Lumen\.[A-Za-z.]+)=/d' "$ini"
+        fi
+        [ "$ue5" = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin $refl grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
+    esac
+    if [ "$ue5" = 1 ]; then
+        if [ "${D3D12METAL_FAST_SHADOWS:-0}" = 1 ]; then
+            kvs="$kvs r.Shadow.Virtual.Enable=0 r.ShadowQuality=5"
+        else
+            kvs="$kvs r.Shadow.Virtual.Enable=1 r.Shadow.Virtual.SMRT.RayCountDirectional=2 r.Shadow.Virtual.SMRT.SamplesPerRayDirectional=4 r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional=0.5"
+        fi
+    fi
+    if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
+        kvs="$kvs r.Streaming.PoolSize=2500"
+        [ "$ue5" = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
+    fi
+    if [ "$ue5" = 1 ]; then
+        if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then
+            kvs="$kvs r.Nanite.MaxPixelsPerEdge=${D3D12METAL_NANITE_EDGE:-2}"
+        else
+            kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"
+        fi
+    fi
+    for kv in ${D3D12METAL_UE_CVARS:-}; do # -dxm-cvar: values win over the ones in the file and ours
+        key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g'); sed -i "" -e "/^$key=/d" "$ini"
+        kvs=$(printf '%s\n' $kvs | grep -v "^$key=" | tr '\n' ' ')
+    done
+    kvs="$kvs ${D3D12METAL_UE_CVARS:-}"
+    if [ "$ue5" = 0 ] && grep -qi '^r\.PostProcessing\.PreferCompute=1$' "$ini"; then
+        sed -i "" -e "/^[rR]\.PostProcessing\.PreferCompute=1$/d" "$ini"
+    fi
+    if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
+        sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"
+    fi
+    sed -i "" -E -e '/^r\.(VT\.PoolSizeScale=0\.5|Nanite\.Streaming\.StreamingPoolSize=256|Streaming\.PoolSize=1500|Nanite\.MinPixelsPerEdgeHW=100000)$/d' "$ini"
+    for kv in $kvs; do
+        grep -Fxq "$kv" "$ini" && continue
+        case "${kv%%=*}" in r.Nanite|r.Nanite.MaxPixelsPerEdge|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
+            if grep -qi "^${kv%%=*}=" "$ini"; then
+                key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
+                sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue
+            fi ;;
+        esac
+        grep -qi "^${kv%%=*}=" "$ini" && continue
+        if grep -q '^\[SystemSettings\]' "$ini"; then
+            awk -v line="$kv" '{print} /^\[SystemSettings\]/{print line}' "$ini" > "$ini.tmp" && mv "$ini.tmp" "$ini"
+        else
+            printf '\n[SystemSettings]\n%s\n' "$kv" >> "$ini"
+        fi
+    done
+}
+
+configure_ue_hardware_profile() {
+    # A reported GPU vendor is part of Unreal's hardware profile name. Rename the saved profile
+    # to match the reported vendor so the game does not rerun its benchmark and wipe settings.
+    [ -n "${ue_project:-}" ] || return 0
+    local gus="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini"
+    local vend=$((${D3D12MTL_VENDOR_ID:-0x106B}))
+    if [ -f "$gus" ]; then
+        if grep -qE "^UserConfigHardwareProfile=.*(4203|4318|4098|32902)\r?$" "$gus" && ! grep -qE "^UserConfigHardwareProfile=.*${vend}\r?$" "$gus"; then
+            perl -pi -e 's/^(UserConfigHardwareProfile=[^\r\n]*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
+        fi
+    fi
+}

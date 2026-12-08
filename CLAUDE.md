@@ -40,8 +40,11 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll`).
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
-  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, resources, cross-queue `zero_new_textures` sync, MetalFX + `DXM-SR` upscale, Apple Silicon P-core QoS steering.
-  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX pass: default **v5** = v4 landing + our own MLX-trained sep8 luma CNN (`dxm_clean_sr_v5`, weights in `metalfx_v5_weights.inc`, training in `tools/sr/`); v4 = `DXM-CleanSR-v4` (`dxm_clean_sr_v4`, no CNN: gated mid-contrast detail gain + shadow stipple denoiser, halo clamp `min(0.5·range, 0.02 + 0.25·range)` that also bounds v5's residual).
+  - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, queue sync, cross-queue `zero_new_textures` sync, Apple Silicon P-core QoS steering, dispatch (`d3d12mtl_backend_call`).
+  - `metalfx.mm`: MetalFX temporal upscale, `DXM-SR` (v4/v5/MS2L-C8/V2 DeepReuse via `metalfx_cnn.inc` + weights), MetalFX temporal denoised scaler (DLSS RR), FXAA (`-dxm-aa`).
+  - `raytracing.mm`: DXR 1.1 BLAS/TLAS descriptors (Metal 4 + Metal 3 bridge), AS graveyard, `rt_prebuild_info`.
+  - `resources.mm`: heaps, buffers, textures, tiled resources (Tier 4 sparse), views, samplers, resource graveyard.
+  - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX shaders: Next V2 TNR DeepReuse / MS2L-C8 (`metalfx_next_weights.inc`), v5 sep8 luma CNN (`metalfx_v5_weights.inc`), and v4 analytical landing + shadow stipple denoiser.
   - `shader.mm`: MSC, root signatures, PSOs, shader cache.
   - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
   - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
@@ -62,9 +65,9 @@ bottom). Open NOTES only for the history of a specific subsystem.
   title screen with EAC on (301); presents are asynchronous (title 60 fps vs 39), gamepads through voile's
   `obelisk-input`, `-dxm-hud` shows the Metal HUD in wsd. The Steam tool uses it only with `-dxm-linux` (since 2026-12-04; before, games with an `EasyAntiCheat` folder went there) (NOTES, "Linux
   engine bridge", "Steam on the Linux engine", "ELDEN RING on the Linux engine").
-- `tools/steam-tool/run`: the Steam Play tool. It handles:
+- `tools/steam-tool/run` (+ `ue_config.sh`, `pad_config.sh`, `mods_hw.sh`, `detect_api.py`, `apple_hw.py`): the Steam Play tool. It handles:
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
-  - UE `Engine.ini` cvars, auto proxy-DLL mod loader, Apple Silicon HW ID, DualSense config;
+  - UE `Engine.ini` cvars & hardware profile (`ue_config.sh`), DualSense probe & `tessera-pad.conf` (`pad_config.sh`), auto proxy-DLL mod loader & Apple Silicon HW ID (`mods_hw.sh`);
   - installing our `nvngx.dll` / `nvapi64.dll` (DLSS) and `amd_ags_x64.dll` (AGS 5.0 HDR), while restoring any legacy `.orig` FSR/XeSS backups.
 - **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for DXMT/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play through NotProton's Steam hook (its app downloaded into /Applications when missing, the user clicks Install; no CrossOver needed: licence only gates its CrossOver tool; `--no-notproton` or no hook in 10 min →), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`). `tools/uninstall.sh` (`Uninstall Tessera.command`) undoes it (markers `<root>/.tessera-switch`, `.tessera-steamcfg`); saves kept unless `--all`.
 - `tools/run_game.sh` (direct Shipping exe) hangs E33 in ~half the runs; the Steam path (its launcher) does not.

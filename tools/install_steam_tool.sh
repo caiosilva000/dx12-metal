@@ -14,7 +14,7 @@ to_os=${TESSERA_TO_OSLIST:-macos}
 install_one() { # <folder> <display name> <mode>
   local dst="$base/$1"
   mkdir -p "$dst"
-  cp "$src/toolmanifest.vdf" "$src/run" "$src/detect_api.py" "$src/apple_hw.py" "$dst/"
+  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$dst/"
   chmod +x "$dst/run" "$dst/apple_hw.py"
   mkdir -p "$dst/linux-engine" && cp "$src/../linux-engine/run.sh" "$dst/linux-engine/"  # the Linux engine (EAC games)
   chmod +x "$dst/run"

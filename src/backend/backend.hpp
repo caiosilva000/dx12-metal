@@ -425,9 +425,46 @@ uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);
 uint32_t pso_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_compute(d3dmtl_compute_pso_create *a);
-// backend.mm
-uint32_t sampler_create(d3dmtl_sampler_create *a);
+// backend.mm & resources.mm
+extern const d3d12mtl_host_hooks *g_host_hooks;
 extern std::atomic<uint64_t> g_exe_base;
+bool has_depth(MTLPixelFormat f);
+bool has_stencil(MTLPixelFormat f);
+uint32_t heap_create(d3dmtl_heap_create *a);
+uint32_t buffer_create(d3dmtl_buffer_create *a);
+uint32_t texture_create(d3dmtl_texture_create *a);
+void reap_graves(Device *d);
+uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a);
+uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a);
+uint32_t resource_destroy(d3dmtl_resource_destroy *a);
+uint32_t buffer_view_create(d3dmtl_buffer_view_create *a);
+uint32_t texture_view_create(d3dmtl_texture_view_create *a);
+uint32_t sampler_create(d3dmtl_sampler_create *a);
+
+// raytracing.mm (DXR 1.1 acceleration structure descriptors and prebuild info)
+constexpr uint64_t kRtInstanceStride = 72;
+id<MTLAccelerationStructure> as_find(Device *d, uint64_t va);
+void as_bury(Device *d, id<MTLAccelerationStructure> as);
+MTL4AccelerationStructureDescriptor *make_as_descriptor(bool tlas, uint32_t build_flags, uint32_t count,
+                                                        const d3dmtl_rt_geom_desc *geoms, uint64_t inst_va, bool for_prebuild);
+MTLAccelerationStructureDescriptor *make_m3_as_descriptor(Device *d, bool tlas, uint32_t build_flags, uint32_t count,
+                                                          const d3dmtl_rt_geom_desc *geoms, uint64_t inst_va,
+                                                          id<MTLBuffer> count_buf, uint64_t count_off, bool for_prebuild);
+uint32_t rt_prebuild_info(d3dmtl_rt_prebuild_info *a);
+
+// metalfx.mm (MetalFX temporal upscale, DXM-SR CNN/Next, MetalFX temporal denoiser, FXAA)
+struct MetalfxReplayResult {
+  bool encoded = false;
+  uint32_t extra_encoders = 0;
+};
+MetalfxReplayResult metalfx_encode_upscale(
+    Device *d, Queue *q, id<MTL4CommandBuffer> cb, const d3dmtl_cmd_metalfx_upscale *c,
+    uint64_t (^alloc_upload)(uint64_t bytes, uint64_t align, void **cpu_out),
+    void (^signal_fence)(id<MTLFence> fence),
+    void (^mark_ts)(const char *label));
+bool metalfx_encode_denoise(
+    Device *d, Queue *q, id<MTL4CommandBuffer> cb, const d3dmtl_cmd_metalfx_denoise *c,
+    void (^signal_fence)(id<MTLFence> fence));
 
 // nanite.mm (Nanite page-request filtering & readback debugging)
 bool nanite_check();

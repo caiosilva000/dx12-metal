@@ -7,8 +7,12 @@
 # on our D3D12 still.
 # Steam runs this tool as x86-64 (Rosetta), where /usr/bin/python3 (an xcrun shim with no x86-64 slice) fails:
 # use an arm64 Python by its own path.
-conf="$(dirname "$0")/d3d12-metal.conf"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+conf="$SCRIPT_DIR/d3d12-metal.conf"
 [ -f "$conf" ] && . "$conf"
+. "$SCRIPT_DIR/ue_config.sh"
+. "$SCRIPT_DIR/pad_config.sh"
+. "$SCRIPT_DIR/mods_hw.sh"
 R=${D3D12METAL_ROOT:-$HOME/projects/protium-release}
 # The standalone install (tools/install.sh) puts the launcher, a stock runtime and Python into $R; an older
 # install still has them in $R/Protium.app.
@@ -263,167 +267,7 @@ case $verb in
             [ "${D3D12METAL_MODE:-auto}" = dx11 ] && extra=(-dx11)
         else
             export WINE_INSTALL=$R/runtime-d3d12mtl
-            # Unreal Engine (its executables live in <Project>/Binaries/Win64): RDG's transient
-            # allocator needs placed resources that alias heap memory. d3d12mtl does that with
-            # MTLHeaps only with D3D12MTL_HEAP_ALIAS=1 (D3D12METAL_TRANSIENT=1, -dxm-transient,
-            # experimental); otherwise the allocator is turned off: without aliasing UE 5.4 crashed on
-            # a null transient buffer a few frames in.
-            # Steam often starts the small launcher in the install folder (Game_Steam.exe), which
-            # passes its arguments on to <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe.
-            exe_dir=$(dirname "${1:-.}")
-            ue_project=""
-            ue_exe=""
-            case ${1:-} in
-                */Binaries/Win64/*) extra=("-rdgtransientallocator=0")
-                    [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && extra=()
-                    ue_exe=$1
-                    ue_project=$(basename "$(dirname "$(dirname "$exe_dir")")") ;;
-                *) if [ -d "$exe_dir/Engine/Binaries" ]; then
-                       extra=("-rdgtransientallocator=0")
-                       [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && extra=()
-                       ue_exe=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
-                       [ -n "$ue_exe" ] && ue_project=$(basename "$(dirname "$(dirname "$(dirname "$ue_exe")")")")
-                   fi ;;
-            esac
-            # Unreal console variables d3d12mtl needs, merged into the game's own Engine.ini in our
-            # prefix (a value the player set there wins):
-            #  - r.PostProcessing.PreferCompute=1: UE builds its 3D colour-grading LUT with a geometry
-            #    shader otherwise, which d3d12mtl cannot run yet: no LUT, a black frame.
-            #  - r.LUT.UpdateEveryFrame=1: the LUT is built once and cached; rebuilt every frame
-            #    (32x32x32, cheap) a bad first build cannot leave the game black for good.
-            #  - r.Bloom.CacheKernel=0, r.Bloom.AsyncCompute=0: the FFT bloom kernel is computed once and
-            #    cached; a bad first computation left the frame washed out (or black) for good.
-            #  - r.RDG.AsyncCompute=0: with UE's async compute, Lumen sometimes left a tiled pattern and a
-            #    colour cast over the frame; without it the frames were clean (fps about the same).
-            #  - on M1, screen-space GI instead of Lumen (r.DynamicGlobalIlluminationMethod=2,
-            #    r.SSGI.Quality=3) and SSR reflections (r.ReflectionMethod=2): the game keeps Lumen even
-            #    at its Low preset; Lumen costs ~27 ms of GPU per frame on an M1 Pro (with FSR 18 fps),
-            #    SSGI ~2.5 ms, and the picture keeps indirect light (no GI at all looks flat).
-            #    Put r.DynamicGlobalIlluminationMethod=1 (Lumen) or 0 (none) in Engine.ini to override.
-            #  - on M1 r.MorphTarget.Mode=0: morph targets blended on the CPU; the GPU morph pass
-            #    cost ~3 ms/frame (Expedition 33 with FSR: 30-31 -> 34.4 fps), CPU unchanged.
-            #  - on M1 (Apple7, no 64-bit atomics) r.Nanite=0: Nanite's rasteriser needs them, so its
-            #    meshes were simply missing; the fallback meshes render.
-            #  - grass.DensityScale=0.75 foliage.DensityScale=0.75: Expedition 33 ignores the sg.* levels in
-            #    GameUserSettings.ini and kept its ground cover (ivy, flowers, grass) at Low density;
-            #    0.75 keeps lush ground cover while cutting overlapping Nanite foliage overdraw (33.8 -> 36.1 fps
-            #    in the greenhouse, visually indistinguishable from 1.0; -dxm-foliage=1 restores 1.0).
-            #  - with 16 GB of RAM or less: virtual shadow map pages 2048 (256 MB less) and a 1.5 GB
-            #    texture streaming pool (measured: Metal memory 6.5 -> 5.2 GB in Expedition 33).
-            if [ -n "$ue_project" ]; then
-                # UE5's executable names its UE5 archive versions; UE4 (Lies of P) has none of the
-                # UE5-only settings below (Nanite, Lumen/SSGI choice, virtual shadow maps).
-                # Cache the probe per (mtime, size) so we don't scan a ~200 MB .exe on every Play click.
-                ue5=0
-                ue_sig=$(stat -f '%m:%z' "$ue_exe" 2>/dev/null || echo "")
-                ue_cache="$data/.ue5_probe"
-                if [ -n "$ue_sig" ] && [ -f "$ue_cache" ] && [ "$(sed -n '1p' "$ue_cache")" = "$ue_sig" ]; then
-                    ue5=$(sed -n '2p' "$ue_cache")
-                else
-                    LC_ALL=C grep -F -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
-                    [ -n "$ue_sig" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
-                fi
-                # UE4 games start in D3D11 unless asked (Lies of P): D3D12 needs -dx12 on their command line
-                if [ $ue5 = 0 ]; then case " $* " in *" -dx12 "*|*" -dx11 "*|*" -d3d12 "*) ;; *) extra+=(-dx12) ;; esac; fi
-                # UE5 reads <AppData>/Local/<Project>/Saved/Config/Windows; UE4 reads .../WindowsNoEditor,
-                # and some UE4 games (Lies of P) keep Saved/ in the install folder instead.
-                if [ $ue5 = 1 ]; then
-                    ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/Engine.ini"
-                else
-                    ini="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/WindowsNoEditor/Engine.ini"
-                    local_cfg="$(dirname "$(dirname "$(dirname "$ue_exe")")")/Saved/Config/WindowsNoEditor"
-                    [ -d "$local_cfg" ] && ini="$local_cfg/Engine.ini"
-                fi
-                mkdir -p "$(dirname "$ini")"
-                touch "$ini"
-                kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
-                # UE4.27 (Lies of P) SubsurfaceProfile skin scattering uses pixel-shader Separable/Burley SSS by
-                # default; forcing r.PostProcessing.PreferCompute=1 on UE4 routes post-processing onto experimental
-                # compute UAVs (causing black skin on Medium/High). Restrict PreferCompute=1 to UE5 only.
-                [ $ue5 = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
-                # Sharpening after the upscale: DXM-SR v4 already restores gated detail (it runs before the
-                # tonemapper's sharpen), so none on top; 0.5 when DLSS / DXM-SR is off.
-                def_sharp=0
-                [ "${D3D12METAL_DLSS:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
-                kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
-                case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
-                    kvs="$kvs r.MorphTarget.Mode=0"
-                    nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
-                    # GI: the game's own by default (D3D12METAL_LUMEN=game); 0 = screen-space GI; D3D12METAL_LUMEN=1 (-dxm-lumen) gives Lumen in light
-                    # settings (global distance field only, sparser probes, SSR reflections): softer light
-                    # for about 10 % fps in Expedition 33 (full Lumen fell to 8 fps in busy views).
-                    gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
-                    [ "${D3D12METAL_LUMEN:-0}" = 1 ] && gi="r.DynamicGlobalIlluminationMethod=1 r.Lumen.TraceMeshSDFs=0 r.Lumen.ScreenProbeGather.DownsampleFactor=32 r.Lumen.ScreenProbeGather.TracingOctahedronResolution=4 r.Lumen.Reflections.Allow=0 r.Lumen.ScreenProbeGather.ShortRangeAO=0"
-                    # GPU skin cache off by default (D3D12METAL_SKINCACHE=1 / -dxm-skincache keeps it): in
-                    # Expedition 33 it sometimes reads a garbage bone-influence count (up to 255 per vertex)
-                    # and takes ~210 ms per frame (3.5 fps); skinning in the vertex shader looks the same.
-                    skin=0; [ "${D3D12METAL_SKINCACHE:-0}" = 1 ] && skin=1
-                    # D3D12METAL_LUMEN=game (-dxm-gi=game): no GI / reflection keys, the game's own Lumen.
-                    refl="r.ReflectionMethod=2"
-                    if [ "${D3D12METAL_LUMEN:-0}" = game ]; then gi=""; refl=""
-                        sed -i "" -E -e '/^[rR]\.(DynamicGlobalIlluminationMethod|SSGI\.Quality|ReflectionMethod|Lumen\.[A-Za-z.]+)=/d' "$ini"; fi
-                    [ $ue5 = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin $refl grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
-                esac
-                # D3D12METAL_FAST_SHADOWS=1: cascaded shadow maps instead of virtual shadow maps
-                # (Expedition 33 with emulated Nanite: 17.9 -> 23.3 fps), with PCF filtering:
-                # at the game's Low shadow quality the one-sample CSM lookup shows shadow acne
-                # (a checkerboard of light and shade), which r.ShadowQuality=5 removes.
-                # With Virtual Shadow Maps enabled (default), use 2 SMRT rays x 4 samples with reduced
-                # texel dither so upscaled object shadows in Expedition 33 stay smooth instead of grainy.
-                if [ $ue5 = 1 ]; then
-                    if [ "${D3D12METAL_FAST_SHADOWS:-0}" = 1 ]; then kvs="$kvs r.Shadow.Virtual.Enable=0 r.ShadowQuality=5"
-                    else kvs="$kvs r.Shadow.Virtual.Enable=1 r.Shadow.Virtual.SMRT.RayCountDirectional=2 r.Shadow.Virtual.SMRT.SamplesPerRayDirectional=4 r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional=0.5"; fi
-                fi
-                if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
-                    # Texture pool 2500 MB: 1500 (with halved virtual texture pools) left far textures blurry in
-                    # Expedition 33 until walked up to (2026-12-05).
-                    kvs="$kvs r.Streaming.PoolSize=2500"
-                    [ $ue5 = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
-                fi
-                # Nanite's streaming pool (576 MB in Expedition 33) is allocated even with r.Nanite=0: 64 MB then.
-                # With Nanite on the game's own size (256 MB left far geometry coarse until walked up to).
-                if [ $ue5 = 1 ]; then
-                    # r.Nanite.MaxPixelsPerEdge=2 (default 1 in UE): coarser clusters, more of them go to Nanite's
-                    # compute rasteriser instead of the HW raster pixel shader with our 64-bit atomic emulation.
-                    # Expedition 33, greenhouse: 35.2 -> 36.3 fps (mean of 3 launches each), same picture
-                    # (2026-12-02). -dxm-nanite-edge=N picks another value (1 = UE's own).
-                    if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then kvs="$kvs r.Nanite.MaxPixelsPerEdge=${D3D12METAL_NANITE_EDGE:-2}"
-                        # UE's own split between Nanite's hardware and compute rasterisers: with every cluster in the
-                        # compute rasteriser (r.Nanite.MinPixelsPerEdgeHW=100000, 2026-12-05) far floors in E33 vanished
-                        # (it drops huge triangles); -dxm-cvar:r.Nanite.MinPixelsPerEdgeHW=100000 brings that back.
-                    else kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"; fi
-                fi
-                for kv in ${D3D12METAL_UE_CVARS:-}; do # -dxm-cvar: values win over the ones in the file and ours
-                    key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g'); sed -i "" -e "/^$key=/d" "$ini"
-                    kvs=$(printf '%s\n' $kvs | grep -v "^$key=" | tr '\n' ' ')
-                done
-                kvs="$kvs ${D3D12METAL_UE_CVARS:-}"
-                # Keys that follow d3d12-metal.conf options are rewritten on every launch (so turning an
-                # option off undoes it); the rest are only added once.
-                if [ $ue5 = 0 ] && grep -qi '^r\.PostProcessing\.PreferCompute=1$' "$ini"; then
-                    sed -i "" -e "/^[rR]\.PostProcessing\.PreferCompute=1$/d" "$ini"
-                fi
-                if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
-                    sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"
-                fi
-                # Pool sizes older versions wrote (2026-12-05: blurry far textures, coarse far Nanite geometry)
-                sed -i "" -E -e '/^r\.(VT\.PoolSizeScale=0\.5|Nanite\.Streaming\.StreamingPoolSize=256|Streaming\.PoolSize=1500|Nanite\.MinPixelsPerEdgeHW=100000)$/d' "$ini"
-                for kv in $kvs; do
-                    grep -Fxq "$kv" "$ini" && continue
-                    case "${kv%%=*}" in r.Nanite|r.Nanite.MaxPixelsPerEdge|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
-                        if grep -qi "^${kv%%=*}=" "$ini"; then
-                            key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
-                            sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue
-                        fi ;;
-                    esac
-                    grep -qi "^${kv%%=*}=" "$ini" && continue
-                    if grep -q '^\[SystemSettings\]' "$ini"; then
-                        awk -v line="$kv" '{print} /^\[SystemSettings\]/{print line}' "$ini" > "$ini.tmp" && mv "$ini.tmp" "$ini"
-                    else
-                        printf '\n[SystemSettings]\n%s\n' "$kv" >> "$ini"
-                    fi
-                done
-            fi
+            configure_ue_engine_ini "$@"
         fi
         # The game's own executable when Steam starts something else and it is not Unreal: a launcher in
         # the install folder (Cyberpunk 2077: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe). Find
@@ -519,19 +363,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 fi
             done < <(find "$exe_dir" -maxdepth 3 -name amd_ags_x64.dll 2>/dev/null | head -4)
         fi
-        # A reported GPU vendor is part of Unreal's hardware profile name (Expedition 33:
-        # UserConfigHardwareProfile=UnknownARMCPU6569930 + the vendor ID in decimal). A new name makes
-        # the game rerun its settings benchmark and replace the player's settings (it chose Epic and
-        # 1280x800 full screen). Rename the saved profile to the vendor reported now, so the settings stay.
-        if [ -n "${ue_project:-}" ]; then
-            gus="$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini"
-            vend=$((${D3D12MTL_VENDOR_ID:-0x106B}))
-            if [ -f "$gus" ]; then
-                if grep -qE "^UserConfigHardwareProfile=.*(4203|4318|4098|32902)\r?$" "$gus" && ! grep -qE "^UserConfigHardwareProfile=.*${vend}\r?$" "$gus"; then
-                    perl -pi -e 's/^(UserConfigHardwareProfile=[^\r\n]*?)(4203|4318|4098|32902)(\r?)$/${1}'"$vend"'${3}/' "$gus"
-                fi
-            fi
-        fi
+        configure_ue_hardware_profile
         export PROTIUM_PYTHON=${PROTIUM_PYTHON:-$PY}
         # Metal performance HUD: D3D12METAL_HUD=1 in d3d12-metal.conf (Steam on macOS cannot pass
         # NAME=value launch options to a compatibility tool: it fails with "OS Error 260")
@@ -555,57 +387,8 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # Unreal Engine 5 needs 64-bit atomics for Direct3D 12 and has no other working path
         # here; shaders that really use them get placeholder pipelines (Apple7 has none).
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
-        # ---- Auto-load Vietnamese localization & proxy-DLL mods (UE4SS, BepInEx, RED4ext, CET, etc.) ----
-        # Wine defaults to builtin for Windows system DLLs; any known proxy DLL placed next to the game
-        # executable gets native,builtin so mods load automatically without touching d3d12/dxgi/vulkan-1.
-        [ -n "${exe_dir:-}" ] || exe_dir=$(dirname "${1:-.}")
-        mod_overrides=""
-        if [ "${D3D12METAL_AUTO_MODS:-1}" = 1 ]; then
-            mod_dirs=()
-            [ -d "$exe_dir" ] && mod_dirs+=("$exe_dir")
-            if [ -n "${game_exe:-}" ]; then
-                gd=$(dirname "$game_exe")
-                [ -d "$gd" ] && [ "$gd" != "$exe_dir" ] && mod_dirs+=("$gd")
-            fi
-            [ -d "$exe_dir/bin/x64" ] && mod_dirs+=("$exe_dir/bin/x64")
-            for mdir in ${mod_dirs[@]+"${mod_dirs[@]}"}; do
-                for f in "$mdir"/*.dll "$mdir"/*.DLL; do
-                    [ -f "$f" ] || continue
-                    base=$(basename "$f")
-                    stem=$(printf '%s' "${base%.*}" | tr '[:upper:]' '[:lower:]')
-                    case "$stem" in
-                        dwmapi|version|winmm|dinput8|dsound|winhttp|xinput1_3|xinput1_4|xinput9_1_0|wtsapi32|uxtheme|msimg32|powrprof|cryptsp|iphlpapi|wininet|dxva2|psapi)
-                            case ";$mod_overrides;" in
-                                *";${stem}=n,b;"*) ;;
-                                *) mod_overrides="${mod_overrides:+${mod_overrides};}${stem}=n,b" ;;
-                            esac ;;
-                    esac
-                done
-            done
-        fi
-        if [ -n "$mod_overrides" ] || [ -n "${DXM_EXTRA_DLLS:-}" ]; then
-            wdo="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
-            [ -n "$mod_overrides" ] && wdo="${wdo};${mod_overrides}"
-            [ -n "${DXM_EXTRA_DLLS:-}" ] && wdo="${wdo};${DXM_EXTRA_DLLS}"
-            export WINEDLLOVERRIDES="$wdo"
-        fi
-        # ---- Apple Silicon M-series GPU & CPU identity (preserves VendorId for DLSS / FSR FG hooks) ----
-        hw_cpu_name=""
-        hw_cpu_mhz=""
-        hw_cpu_threads=""
-        if [ "${D3D12METAL_HW_ID:-1}" = 1 ]; then
-            hw_script="$(dirname "$0")/apple_hw.py"
-            if [ -f "$hw_script" ]; then
-                eval "$("$PY" -I "$hw_script" 2>/dev/null || true)"
-            fi
-            if [ -z "${D3D12MTL_GPU_NAME:-}" ] && [ -n "${APPLE_GPU_NAME:-}" ]; then
-                export D3D12MTL_GPU_NAME="$APPLE_GPU_NAME"
-            fi
-            hw_cpu_name="${D3D12METAL_CPU_NAME:-${APPLE_CPU_NAME:-}}"
-            hw_cpu_mhz="${D3D12METAL_CPU_MHZ:-${APPLE_CPU_MHZ:-}}"
-            hw_cpu_threads="${D3D12METAL_CPU_THREADS:-${APPLE_CPU_THREADS:-}}"
-            [ -n "$hw_cpu_name" ] && export PROCESSOR_IDENTIFIER="$hw_cpu_name"
-        fi
+        configure_auto_mods "${1:-}"
+        configure_apple_hw_env
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
@@ -657,111 +440,9 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKLM\System\CurrentControlSet\Control\GraphicsDrivers' /v HwSchMode /t REG_DWORD /d 2 /f >/dev/null 2>&1
             fi
-            # Populate Windows Registry + WMI CPU name, clock (~MHz), and thread count (volatile
-            # CentralProcessor keys live inside the running wineserver, kept alive for 15 s until $LAUNCH attaches).
-            if [ "${D3D12METAL_HW_ID:-1}" = 1 ] && [ -n "${hw_cpu_name:-}" ]; then
-                cpu_reg="$data/tessera-cpu.reg"
-                cpu_n=${hw_cpu_threads:-8}
-                cpu_mhz_hex=$(printf '%08x' "${hw_cpu_mhz:-3200}" 2>/dev/null || echo 00000c80)
-                cpu_esc=$(printf '%s' "$hw_cpu_name" | sed 's/\\/\\\\/g; s/"/\\"/g')
-                {
-                    printf 'Windows Registry Editor Version 5.00\r\n\r\n'
-                    printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment]\r\n'
-                    printf '"PROCESSOR_IDENTIFIER"="%s"\r\n' "$cpu_esc"
-                    printf '"NUMBER_OF_PROCESSORS"="%s"\r\n\r\n' "$cpu_n"
-                    i=0
-                    while [ "$i" -lt "$cpu_n" ]; do
-                        printf '[HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d]\r\n' "$i"
-                        printf '"ProcessorNameString"="%s"\r\n' "$cpu_esc"
-                        printf '"VendorIdentifier"="Apple"\r\n'
-                        printf '"Identifier"="%s"\r\n' "$cpu_esc"
-                        printf '"~MHz"=dword:%s\r\n\r\n' "$cpu_mhz_hex"
-                        i=$((i + 1))
-                    done
-                } > "$cpu_reg"
-                [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -p15 2>/dev/null || true
-                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
-                    reg import "$cpu_reg" >/dev/null 2>&1 || true
-            fi
+            apply_apple_cpu_registry
         fi
-        # PlayStation pads reach games as themselves (raw HID: PlayStation prompts, the pad's own rumble in games that
-        # know them; needs our winebus.sys fixes). Protium sends every pad through SDL as an Xbox pad by default
-        # (PROTON_DISABLE_HIDRAW=1); -dxm-pad-xinput keeps that, for games that know only XInput. Default: raw only
-        # when the game's executables name the DualSense (Cyberpunk, Expedition 33); Elden Ring does not and saw no
-        # pad (it reads XInput and DirectInput); -dxm-pad-raw forces raw.
-        [ -n "${exe_dir:-}" ] || exe_dir=$(dirname "${1:-.}")
-        if [ -z "${D3D12METAL_PAD_XINPUT:-}" ]; then
-            ds_target=${game_exe:-${1:-}}
-            ds_sig=$(stat -f '%m:%z' "$ds_target" 2>/dev/null || echo "")
-            ds_cache="$data/.dualsense_probe"
-            if [ -n "$ds_sig" ] && [ -f "$ds_cache" ] && [ "$(sed -n '1p' "$ds_cache")" = "$ds_sig" ]; then
-                D3D12METAL_PAD_XINPUT=$(sed -n '2p' "$ds_cache")
-            else
-                D3D12METAL_PAD_XINPUT=1
-                # The game's executables: the one found above, those in the folder Steam starts, and the three largest
-                # (> 20 MB) up to three folders down (Cyberpunk: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe).
-                if "$PY" -I -c '
-import os, sys
-top = sys.argv[1]
-files = [f for f in sys.argv[2:] if f]
-deep = []
-for root, dirs, names in os.walk(top):
-    if root[len(top):].count(os.sep) >= 3:
-        dirs[:] = []
-    for n in names:
-        if n.lower().endswith(".exe"):
-            p = os.path.join(root, n)
-            try:
-                size = os.path.getsize(p)
-            except OSError:
-                continue
-            if root == top:
-                files.append(p)
-            elif size > 20 << 20:
-                deep.append((size, p))
-files += [p for _, p in sorted(deep, reverse=True)[:3]]
-pats = (b"DualSense", "DualSense".encode("utf-16-le"))
-for p in files:
-    try:
-        d = open(p, "rb").read()
-    except OSError:
-        continue
-    if any(x in d for x in pats):
-        sys.exit(0)
-sys.exit(1)' "$exe_dir" "${game_exe:-}" 2>>"$R/logs/steam-tool.log"; then D3D12METAL_PAD_XINPUT=0; fi
-                [ -n "$ds_sig" ] && printf '%s\n%s\n' "$ds_sig" "$D3D12METAL_PAD_XINPUT" > "$ds_cache"
-            fi
-            echo "pads: $([ "$D3D12METAL_PAD_XINPUT" = 1 ] && echo 'XInput (game names no DualSense)' || echo 'raw HID (game knows the DualSense)') in $exe_dir" >> "$R/logs/steam-tool.log" 2>/dev/null
-        fi
-        if [ "${D3D12METAL_PAD_XINPUT:-0}" = 1 ]; then export PROTON_DISABLE_HIDRAW=1
-        else export PROTON_DISABLE_HIDRAW=${PROTON_DISABLE_HIDRAW:-0}; fi
-        # DualSense USB + Bluetooth config (patches/dualsense/0001..0017, ported from MacGameFix):
-        # write per-game tessera-pad.conf so both winebus.so and winecoreaudio.so pick up the same
-        # Bluetooth-as-wired, motor power, XInput, DS4, haptics gain, and trigger settings.
-        if [ -z "${TESSERA_PAD_CONF:-}" ] && [ "${PROTON_DISABLE_HIDRAW:-0}" = 0 ]; then
-            pad_conf="$data/tessera-pad.conf"
-            {
-                [ "${D3D12METAL_PAD_BT_WIRED:-1}" = 1 ] && echo "bluetooth=wired"
-                echo "motor_power=full"
-                if [ "${D3D12METAL_PAD_DS4:-0}" = 1 ]; then
-                    echo "pad_as=dualshock4"
-                    echo "edge=edge"
-                elif [ "${D3D12METAL_PAD_EDGE_AS_DS:-0}" = 1 ]; then
-                    echo "edge=dualsense"
-                fi
-                [ -n "${D3D12METAL_PAD_XINPUT_MODE:-}" ] && echo "xinput=$D3D12METAL_PAD_XINPUT_MODE"
-                if [ -n "${D3D12METAL_PAD_HAPTICS_GAIN:-}" ]; then
-                    echo "haptics_gain_cable=$D3D12METAL_PAD_HAPTICS_GAIN"
-                    echo "haptics_gain_bluetooth=$D3D12METAL_PAD_HAPTICS_GAIN"
-                    echo "edge_haptics_gain_cable=$D3D12METAL_PAD_HAPTICS_GAIN"
-                    echo "edge_haptics_gain_bluetooth=$D3D12METAL_PAD_HAPTICS_GAIN"
-                fi
-                [ "${D3D12METAL_PAD_RUMBLE_HAPTICS:-0}" = 1 ] && echo "rumble=haptics"
-                [ -n "${D3D12METAL_PAD_TRIGGER_R2:-}" ] && echo "trigger_r2=$D3D12METAL_PAD_TRIGGER_R2"
-                [ -n "${D3D12METAL_PAD_TRIGGER_L2:-}" ] && echo "trigger_l2=$D3D12METAL_PAD_TRIGGER_L2"
-            } > "$pad_conf"
-            export TESSERA_PAD_CONF="$pad_conf"
-        fi
+        configure_dualsense_pad "${1:-}"
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
         # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
         [ "${D3D12METAL_CAPTURE:-1}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}
