@@ -62,6 +62,9 @@ enum d3dmtl_call_code {
   D3DMTL_CALL_BUFFER_VIEW_CREATE, /* struct d3dmtl_buffer_view_create: typed buffer SRV/UAV */
   D3DMTL_CALL_HEAP_CREATE,       /* struct d3dmtl_heap_create: an MTLHeap for placed resources (destroy: RESOURCE_DESTROY) */
   D3DMTL_CALL_TEXTURE_SIZE,      /* struct d3dmtl_texture_create: in-heap size and alignment (out: heap_size, heap_align) */
+  D3DMTL_CALL_UPDATE_TILE_MAPPINGS, /* struct d3dmtl_tile_mapping_update + ops: UpdateTileMappings on a placement-sparse resource */
+  D3DMTL_CALL_COPY_TILE_MAPPINGS,   /* struct d3dmtl_tile_mapping_copy + ops: CopyTileMappings */
+  D3DMTL_CALL_RT_PREBUILD_INFO,     /* struct d3dmtl_rt_prebuild_info: GetRaytracingAccelerationStructurePrebuildInfo */
   D3DMTL_CALL_COUNT
 };
 
@@ -92,6 +95,10 @@ struct d3dmtl_device_create {
   uint64_t total_memory;          /* out: physical RAM of the Mac */
   uint64_t process_footprint;     /* out: this process's physical footprint (all memory, GPU included) */
   uint64_t exe_base;              /* in: where the game's executable is mapped (game-specific fixes use RVAs) */
+  uint32_t supports_placement_sparse; /* out: Metal placement sparse resources (macOS 26.4+): tiled resources tier 4 */
+  uint32_t supports_raytracing;       /* out: hardware ray tracing: DXR 1.1 */
+  uint32_t supports_denoiser;         /* out: MetalFX temporal denoised scaler (DLSS ray reconstruction) */
+  uint32_t pad_caps;
 };
 
 enum d3dmtl_queue_type { D3DMTL_QUEUE_DIRECT, D3DMTL_QUEUE_COMPUTE, D3DMTL_QUEUE_COPY };
@@ -135,7 +142,7 @@ struct d3dmtl_buffer_create {
   d3dmtl_handle heap;             /* placed resource: its MTLHeap (0 = own memory) */
   uint64_t heap_offset;
   uint32_t placed;                /* out: 1 when it lives in the heap (0: own memory, the fallback) */
-  uint32_t pad2;
+  uint32_t sparse;                /* in: 1 = a placement-sparse buffer (64 KiB tiles, mapped by D3DMTL_CALL_UPDATE_TILE_MAPPINGS) */
 };
 
 struct d3dmtl_heap_create {
@@ -153,6 +160,7 @@ enum d3dmtl_texture_kind { D3DMTL_TEX_1D, D3DMTL_TEX_1D_ARRAY, D3DMTL_TEX_2D, D3
 #define D3DMTL_TEX_USAGE_SHADER_WRITE 0x2u
 #define D3DMTL_TEX_USAGE_RENDER_TARGET 0x4u
 #define D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW 0x8u /* views with another format (typeless, sRGB pairs) */
+#define D3DMTL_TEX_USAGE_SPARSE 0x10u           /* placement sparse (reserved resource), 64 KiB tiles */
 
 struct d3dmtl_texture_create {
   d3dmtl_handle device;
@@ -172,6 +180,52 @@ struct d3dmtl_texture_create {
   uint64_t heap_size, heap_align; /* out of D3DMTL_CALL_TEXTURE_SIZE */
   uint32_t placed;                /* out: 1 when it lives in the heap */
   uint32_t pad2;
+  /* out, sparse textures: tile size in texels for 64 KiB pages, first mip of the tail, tail size in bytes */
+  uint32_t sparse_tile_w, sparse_tile_h, sparse_tile_d, first_mip_in_tail, tail_size_bytes, pad3;
+};
+
+/* ---- tiled resources: Metal placement sparse mappings ---- */
+struct d3dmtl_tile_op {           /* one Metal mapping operation; regions are in tiles */
+  uint32_t map;                   /* 1 = map, 0 = unmap */
+  uint32_t level, slice, pad;
+  uint32_t x, y, z, w, h, d;      /* textures: the region */
+  uint64_t buf_offset, buf_count; /* buffers: the tile range */
+  uint64_t heap_offset;           /* first heap tile (map only) */
+};
+struct d3dmtl_tile_mapping_update {
+  d3dmtl_handle queue, resource, heap;
+  uint32_t is_buffer, count;
+  uint64_t ops;                   /* pointer to struct d3dmtl_tile_op[count] */
+};
+struct d3dmtl_tile_copy_op {
+  uint32_t src_x, src_y, src_z, w, h, d;
+  uint32_t src_level, src_slice, dst_x, dst_y, dst_z, dst_level, dst_slice, pad;
+  uint64_t src_offset, count, dst_offset; /* buffers: tiles */
+};
+struct d3dmtl_tile_mapping_copy {
+  d3dmtl_handle queue, src, dst;
+  uint32_t is_buffer, count;
+  uint64_t ops;                   /* pointer to struct d3dmtl_tile_copy_op[count] */
+};
+
+/* ---- ray tracing: D3D12_RAYTRACING_GEOMETRY_DESC reduced ---- */
+struct d3dmtl_rt_geom_desc {
+  uint32_t type;                  /* 0 triangles, 1 AABBs */
+  uint32_t flags;                 /* D3D12_RAYTRACING_GEOMETRY_FLAGS */
+  uint64_t transform_va;          /* triangles: 3x4 row-major float transform or 0 */
+  uint32_t index_format;          /* DXGI_FORMAT_R16_UINT / R32_UINT / 0 (no index buffer) */
+  uint32_t vertex_format;         /* DXGI_FORMAT (R32G32B32_FLOAT, R16G16B16A16_FLOAT, R32G32_FLOAT ...) */
+  uint32_t index_count, vertex_count;
+  uint64_t index_va, vertex_va, vertex_stride;
+  uint64_t aabb_count, aabb_va, aabb_stride;
+};
+struct d3dmtl_rt_prebuild_info {
+  d3dmtl_handle device;
+  uint32_t is_tlas, build_flags;  /* D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS */
+  uint32_t count;                 /* BLAS: geometries; TLAS: instances */
+  uint32_t pad;
+  uint64_t geoms;                 /* pointer to struct d3dmtl_rt_geom_desc[count] (BLAS) */
+  uint64_t result_bytes, scratch_bytes, update_scratch_bytes; /* out */
 };
 
 struct d3dmtl_resource_destroy {
@@ -450,7 +504,15 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_RESOLVE_QUERIES,      /* struct d3dmtl_cmd_resolve_queries */
   D3DMTL_CMD_DISPATCH_MESH,        /* struct d3dmtl_cmd_dispatch: DispatchMesh's threadgroup counts */
   D3DMTL_CMD_METALFX_GEN_REACTIVE, /* struct d3dmtl_cmd_metalfx_gen_reactive */
+  D3DMTL_CMD_BUILD_AS,             /* struct d3dmtl_cmd_build_as + geoms */
+  D3DMTL_CMD_COPY_AS,              /* struct d3dmtl_cmd_copy_as */
+  D3DMTL_CMD_EMIT_AS_POSTBUILD,    /* struct d3dmtl_cmd_emit_as_postbuild + source VAs */
+  D3DMTL_CMD_METALFX_DENOISE,      /* struct d3dmtl_cmd_metalfx_denoise */
 };
+
+
+
+
 
 
 
@@ -459,6 +521,43 @@ struct d3dmtl_cmd_header {
   uint16_t reserved;
   uint32_t size;                   /* bytes, multiple of 8 */
 };
+
+/* BuildRaytracingAccelerationStructure. For a TLAS the instance descriptors are read from instance_va (D3D12 layout,
+ * or pointers to it when instances_are_pointers). The AS lives in an MTLAccelerationStructure keyed by dst_va; the
+ * 64-bit resource id that shaders need is written at dst_va (IRRaytracingAccelerationStructureGPUHeader). */
+#define D3DMTL_AS_UPDATE 1u
+#define D3DMTL_AS_POINTERS 2u
+struct d3dmtl_cmd_build_as {
+  struct d3dmtl_cmd_header h;
+  uint64_t dst_va, src_va, scratch_va, scratch_size;
+  uint64_t instance_va;            /* TLAS */
+  uint32_t is_tlas, build_flags;
+  uint32_t count;                  /* TLAS: instances; BLAS: geometries (struct d3dmtl_rt_geom_desc follow) */
+  uint32_t flags;                  /* D3DMTL_AS_* */
+};
+struct d3dmtl_cmd_copy_as {
+  struct d3dmtl_cmd_header h;
+  uint64_t dst_va, src_va;
+  uint32_t mode;                   /* D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE */
+  uint32_t pad;
+};
+struct d3dmtl_cmd_emit_as_postbuild {
+  struct d3dmtl_cmd_header h;
+  uint64_t dst_va;
+  uint32_t info_type;              /* D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE */
+  uint32_t count;                  /* source VAs follow */
+};
+/* DLSS ray reconstruction: MetalFX temporal denoised scaler. 0 handle = none. */
+struct d3dmtl_cmd_metalfx_denoise {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle color, depth, motion, diffuse_albedo, specular_albedo, normal, roughness, exposure, reactive, output;
+  uint32_t render_w, render_h, out_w, out_h;
+  float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
+  uint32_t flags;                  /* D3DMTL_MFX_* */
+  float world_to_view[16], view_to_clip[16]; /* column-major */
+};
+
+
 
 /* MetalFX temporal upscale (include/d3d12mtl_metalfx.h: the FFX upscaler replacement DLL asks for
    it through SetPrivateData on the command list). Texture handles of the resources; 0 = none. */
@@ -701,6 +800,7 @@ struct d3dmtl_cmd_clear_dsv {
 #define D3DMTL_EI_DRAW_INDEXED 1
 #define D3DMTL_EI_DISPATCH 2
 #define D3DMTL_EI_DISPATCH_MESH 3
+#define D3DMTL_EI_DISPATCH_RAYS 4
 #define D3DMTL_MAX_EI_PATCHES 16
 
 struct d3dmtl_ei_patch {

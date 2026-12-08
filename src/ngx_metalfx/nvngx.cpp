@@ -240,6 +240,11 @@ Result __cdecl optimal_settings(Params *p) {
   return kSuccess;
 }
 
+// DLSS ray reconstruction (feature 13) is MetalFX's temporal denoised scaler (D3D12MTL_DLSS_RR=0 turns it off).
+bool dlss_rr_enabled() {
+  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSS_RR"); return !e || e[0] != '0'; }();
+  return on;
+}
 // DLSS frame generation (feature 11) is not offered: frame generation comes from ANR (FSR/XeSS paths, -dxm-fg).
 bool dlssg_explore() {
   static const bool on = [] { const char *e = getenv("D3D12MTL_DLSSG"); return !e || e[0] != '0'; }();
@@ -270,8 +275,14 @@ void populate(Params *p) {
   p->set_ui("SuperSampling.MinDriverVersionMinor", 0);
   p->set_i("SuperSampling.FeatureInitResult", (int)kSuccess);
   // Not provided: ray reconstruction, DLSS frame generation, image super resolution.
-  p->set_i("SuperSamplingDenoising.Available", 0);
-  p->set_i("SuperSamplingDenoising.FeatureInitResult", (int)kFeatureNotSupported);
+  p->set_i("SuperSamplingDenoising.Available", dlss_rr_enabled() ? 1 : 0);
+  p->set_i("SuperSamplingDenoising.FeatureInitResult", dlss_rr_enabled() ? (int)kSuccess : (int)kFeatureNotSupported);
+  if (dlss_rr_enabled()) {
+    p->set_i("SuperSamplingDenoising.NeedsUpdatedDriver", 0);
+    p->set_ui("SuperSamplingDenoising.MinDriverVersionMajor", 0);
+    p->set_ui("SuperSamplingDenoising.MinDriverVersionMinor", 0);
+    p->set_p("DLSSDOptimalSettingsCallback", (void *)optimal_settings);
+  }
   p->set_i("FrameGeneration.Available", dlssg_explore() ? 1 : 0);
   if (dlssg_explore()) p->set_ui("DLSSG.MultiFrameCountMax", getenv("D3D12MTL_DLSSG_MAXFRAMES") ? (unsigned)atoi(getenv("D3D12MTL_DLSSG_MAXFRAMES")) : 2u); // multi-frame generation: up to 2 generated frames (ANR 3x)
   if (dlssg_explore()) {
@@ -292,6 +303,7 @@ void populate(Params *p) {
 struct Feature {
   unsigned w = 0, h = 0, out_w = 0, out_h = 0;
   int flags = 0, quality = 0;
+  int kind = kFeatureSuperSampling;
   uint64_t evaluations = 0;
 };
 std::mutex &g_lock = *new std::mutex;   // immortal: games call in during exit
@@ -457,6 +469,57 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   }
   if (!checked) return kFail;
   if (f.flags == -11) return evaluate_fg(list, p, f.evaluations);
+  if (f.kind == kFeatureRayReconstruction) {
+    auto res = [&](const char *a, const char *b = nullptr) {
+      void *r = p->p(a);
+      return static_cast<ID3D12Resource *>(!r && b ? p->p(b) : r);
+    };
+    d3dmtl_metalfx_denoise_params dp = {};
+    dp.version = D3DMTL_METALFX_VERSION;
+    dp.color = res("Color");
+    dp.output = res("Output");
+    dp.depth = res("Depth");
+    dp.motion = res("MotionVectors");
+    dp.diffuse_albedo = res("DiffuseAlbedo", "GBuffer.DiffuseAlbedo");
+    dp.specular_albedo = res("SpecularAlbedo", "GBuffer.SpecularAlbedo");
+    dp.normal = res("Normals", "GBuffer.Normals");
+    dp.roughness = res("Roughness", "GBuffer.Roughness");
+    dp.exposure = res("ExposureTexture");
+    dp.reactive = res("DLSS.Input.Bias.Current.Color.Mask", "TransparencyMask");
+    if (!dp.color || !dp.output || !dp.depth || !dp.motion || !dp.diffuse_albedo || !dp.specular_albedo || !dp.normal || !dp.roughness) {
+      static int logged;
+      if (logged++ < 5) log("ray reconstruction: missing input (color %p depth %p motion %p diffuse %p specular %p normal %p roughness %p output %p)",
+                            (void *)dp.color, (void *)dp.depth, (void *)dp.motion, (void *)dp.diffuse_albedo, (void *)dp.specular_albedo,
+                            (void *)dp.normal, (void *)dp.roughness, (void *)dp.output);
+      return kInvalidParameter;
+    }
+    dp.render_w = p->ui("DLSS.Render.Subrect.Dimensions.Width", 0);
+    dp.render_h = p->ui("DLSS.Render.Subrect.Dimensions.Height", 0);
+    if (!dp.render_w || !dp.render_h) { dp.render_w = f.w; dp.render_h = f.h; }
+    dp.out_w = f.out_w;
+    dp.out_h = f.out_h;
+    dp.jitter_x = p->f("Jitter.Offset.X");
+    dp.jitter_y = p->f("Jitter.Offset.Y");
+    dp.mv_scale_x = p->f("MV.Scale.X", 1.0f);
+    dp.mv_scale_y = p->f("MV.Scale.Y", 1.0f);
+    if (dp.mv_scale_x == 0.0f) dp.mv_scale_x = 1.0f;
+    if (dp.mv_scale_y == 0.0f) dp.mv_scale_y = 1.0f;
+    dp.pre_exposure = p->f("DLSS.Pre.Exposure", 1.0f);
+    if (dp.pre_exposure == 0.0f) dp.pre_exposure = 1.0f;
+    dp.flags = (p->i("Reset") ? D3DMTL_MFX_RESET : 0) | ((f.flags & kFlagDepthInverted) ? D3DMTL_MFX_DEPTH_REVERSED : 0) |
+               ((f.flags & kFlagAutoExposure) || !dp.exposure ? D3DMTL_MFX_AUTO_EXPOSURE : 0);
+    // NGX hands row-major matrices; MetalFX takes column-major simd ones: transpose. Identity when absent.
+    auto matrix = [&](const char *name, float *out) {
+      const float *m = static_cast<const float *>(p->p(name));
+      for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) out[c * 4 + r] = m ? m[r * 4 + c] : (r == c ? 1.0f : 0.0f);
+    };
+    matrix("WorldToViewMatrix", dp.world_to_view);
+    matrix("ViewToClipMatrix", dp.view_to_clip);
+    if (f.evaluations == 0) log("ray reconstruction: render %ux%u -> %ux%u", dp.render_w, dp.render_h, dp.out_w, dp.out_h);
+    static const GUID record = D3DMTL_METALFX_DENOISE_GUID_INIT;
+    return SUCCEEDED(list->SetPrivateData(record, sizeof(dp), &dp)) ? kSuccess : kFail;
+  }
 
   d3dmtl_metalfx_params m = {};
   m.version = D3DMTL_METALFX_VERSION;
@@ -581,7 +644,8 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_GetFeatureRequirements(IUnknown *adapter, cons
                                                          FeatureRequirement *out) {
   if (!info || !out) return kInvalidParameter;
   memset(out, 0, sizeof(*out));
-  out->FeatureSupported = info->FeatureID == kFeatureSuperSampling || (info->FeatureID == kFeatureFrameGeneration && dlssg_explore())
+  out->FeatureSupported = info->FeatureID == kFeatureSuperSampling || (info->FeatureID == kFeatureRayReconstruction && dlss_rr_enabled()) ||
+                          (info->FeatureID == kFeatureFrameGeneration && dlssg_explore())
                               ? 0 : kSupportAdapterUnsupported;
   out->MinHWArchitecture = 0;
   snprintf(out->MinOSVersion, sizeof(out->MinOSVersion), "10.0.0");
@@ -606,11 +670,12 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *list,
     *out = new Handle{id};
     return kSuccess;
   }
-  if (feature != kFeatureSuperSampling) {
+  if (feature != kFeatureSuperSampling && !(feature == kFeatureRayReconstruction && dlss_rr_enabled())) {
     log("create: feature %d not provided", feature);
     return kFeatureNotSupported;
   }
   Feature f;
+  f.kind = feature;
   f.w = p->ui("Width");
   f.h = p->ui("Height");
   f.out_w = p->ui("OutWidth");

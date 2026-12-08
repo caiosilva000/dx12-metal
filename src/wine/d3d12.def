@@ -9,6 +9,7 @@ EXPORTS
     D3D12GetInterface @106
     D3D12SerializeRootSignature @107
     D3D12SerializeVersionedRootSignature @108
+    D3D12SDKVersion DATA
     d3d12mtl_debug_backend_calls
     d3d12mtl_create_swapchain
     d3d12mtl_adapter_info

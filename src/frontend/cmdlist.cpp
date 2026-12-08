@@ -48,6 +48,33 @@ uint64_t stages_for(D3D12_RESOURCE_STATES s) {
   if (s & D3D12_RESOURCE_STATE_STREAM_OUT) m |= kStageVertex;
   return m ? m : kStageAll;
 }
+
+// ---- enhanced barriers (ID3D12GraphicsCommandList7::Barrier) ----
+uint64_t sync_stages(D3D12_BARRIER_SYNC s) {
+  if (s == D3D12_BARRIER_SYNC_NONE) return 0;
+  uint64_t m = 0;
+  if (s & (D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT)) return kStageAll;
+  if (s & D3D12_BARRIER_SYNC_ALL_SHADING) m |= kShaderStages;
+  if (s & (D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_INDEX_INPUT)) m |= kStageVertex | kStageObject | kStageMesh;
+  if (s & D3D12_BARRIER_SYNC_PIXEL_SHADING) m |= kStageFragment;
+  if (s & D3D12_BARRIER_SYNC_COMPUTE_SHADING) m |= kStageDispatch;
+  if (s & (D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_RESOLVE)) m |= kStageFragment;
+  if (s & D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW) m |= kStageFragment | kStageDispatch;
+  if (s & (D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_RESOLVE)) m |= kStageBlit;
+  if (s & D3D12_BARRIER_SYNC_RAYTRACING) m |= kShaderStages;
+  if (s & (D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE |
+           D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO))
+    m |= mtlstage::AccelerationStructure | kStageDispatch | kStageBlit;
+  return m ? m : kStageAll;
+}
+bool access_writes(D3D12_BARRIER_ACCESS a) {
+  if (a == D3D12_BARRIER_ACCESS_COMMON) return true;
+  constexpr D3D12_BARRIER_ACCESS kWrite = D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
+                                          D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_STREAM_OUTPUT |
+                                          D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_RESOLVE_DEST |
+                                          D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+  return (a & kWrite) != 0;
+}
 } // namespace
 
 HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
@@ -609,6 +636,11 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
                                                     UINT64 args_offset, ID3D12Resource *count, UINT64 count_offset) {
   if (!sig || !args || !max_count) return;
   auto *s = static_cast<CommandSignature *>(sig);
+  if (s->kind == D3DMTL_EI_DISPATCH_RAYS) {
+    static std::atomic<int> logged{0};
+    if (logged++ < 3) D3D12MTL_ERR("ExecuteIndirect: DISPATCH_RAYS not supported (skipped)");
+    return;
+  }
   bool dispatch = s->kind == D3DMTL_EI_DISPATCH;
   flush_root_args(dispatch ? cmp_ : gfx_, dispatch ? D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS : D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_execute_indirect>(D3DMTL_CMD_EXECUTE_INDIRECT);
@@ -730,6 +762,146 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
   c->visibility = vis;
   c->flags = flags;
 }
+
+// D3D12 enhanced barriers reduced like ResourceBarrier: stages that must finish and stages that wait. Metal has no
+// layouts, so layout changes cost nothing; a transition between read-only accesses needs no synchronization at all.
+void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_GROUP *g) {
+  uint64_t after = 0, before = 0;
+  uint32_t vis = 0, flags = 0;
+  auto bound = [&](ID3D12Resource *r) {
+    if (!targets_known_ || !r) return true;
+    const d3dmtl_handle h = static_cast<Resource *>(r)->handle();
+    for (uint32_t k = 0; k < num_bound_targets_; k++)
+      if (bound_targets_[k] == h) return true;
+    return false;
+  };
+  for (UINT32 i = 0; i < groups; i++) {
+    for (UINT32 j = 0; j < g[i].NumBarriers; j++) {
+      switch (g[i].Type) {
+      case D3D12_BARRIER_TYPE_GLOBAL: {
+        const auto &b = g[i].pGlobalBarriers[j];
+        after |= sync_stages(b.SyncBefore);
+        before |= sync_stages(b.SyncAfter);
+        vis |= kVisibilityDevice;
+        flags |= D3DMTL_BARRIER_PASS;
+        break;
+      }
+      case D3D12_BARRIER_TYPE_TEXTURE: {
+        const auto &b = g[i].pTextureBarriers[j];
+        const bool discard = (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) != 0;
+        if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter) && !discard)
+          break;
+        after |= sync_stages(b.SyncBefore);
+        before |= sync_stages(b.SyncAfter);
+        vis |= kVisibilityDevice;
+        if (discard || bound(b.pResource)) flags |= D3DMTL_BARRIER_PASS;
+        break;
+      }
+      case D3D12_BARRIER_TYPE_BUFFER: {
+        const auto &b = g[i].pBufferBarriers[j];
+        if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter)) break;
+        after |= sync_stages(b.SyncBefore);
+        before |= sync_stages(b.SyncAfter);
+        vis |= kVisibilityDevice;
+        break;
+      }
+      }
+    }
+  }
+  if (!after) return;
+  if (!before) before = kStageAll;
+  if (last_ != SIZE_MAX) {
+    auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_[last_]);
+    if (prev->h.op == D3DMTL_CMD_BARRIER) {
+      prev->after_stages |= after;
+      prev->before_stages |= before;
+      prev->visibility |= vis;
+      prev->flags |= flags;
+      return;
+    }
+  }
+  auto *c = emit<d3dmtl_cmd_barrier>(D3DMTL_CMD_BARRIER);
+  c->after_stages = after;
+  c->before_stages = before;
+  c->visibility = vis;
+  c->flags = flags;
+}
+
+// ---- ray tracing (DXR 1.1 on Metal acceleration structures) ----
+void rt_geoms(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in, std::vector<d3dmtl_rt_geom_desc> &out) {
+  out.clear();
+  if (in.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL) return;
+  for (UINT i = 0; i < in.NumDescs; i++) {
+    const D3D12_RAYTRACING_GEOMETRY_DESC &g = in.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY ? in.pGeometryDescs[i] : *in.ppGeometryDescs[i];
+    d3dmtl_rt_geom_desc d = {};
+    d.flags = g.Flags;
+    if (g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) {
+      d.type = 0;
+      d.transform_va = g.Triangles.Transform3x4;
+      d.index_format = g.Triangles.IndexFormat;
+      d.vertex_format = g.Triangles.VertexFormat;
+      d.index_count = g.Triangles.IndexCount;
+      d.vertex_count = g.Triangles.VertexCount;
+      d.index_va = g.Triangles.IndexBuffer;
+      d.vertex_va = g.Triangles.VertexBuffer.StartAddress;
+      d.vertex_stride = g.Triangles.VertexBuffer.StrideInBytes;
+    } else {
+      d.type = 1;
+      d.aabb_count = g.AABBs.AABBCount;
+      d.aabb_va = g.AABBs.AABBs.StartAddress;
+      d.aabb_stride = g.AABBs.AABBs.StrideInBytes;
+    }
+    out.push_back(d);
+  }
+}
+
+void STDMETHODCALLTYPE CommandList::BuildRaytracingAccelerationStructure(
+    const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT num_post,
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *post) {
+  if (!desc) return;
+  const auto &in = desc->Inputs;
+  std::vector<d3dmtl_rt_geom_desc> geoms;
+  rt_geoms(in, geoms);
+  const bool tlas = in.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+  auto *c = emit<d3dmtl_cmd_build_as>(D3DMTL_CMD_BUILD_AS, geoms.size() * sizeof(d3dmtl_rt_geom_desc));
+  if (!geoms.empty()) memcpy(c + 1, geoms.data(), geoms.size() * sizeof(d3dmtl_rt_geom_desc));
+  c->dst_va = desc->DestAccelerationStructureData;
+  c->src_va = desc->SourceAccelerationStructureData;
+  c->scratch_va = desc->ScratchAccelerationStructureData;
+  c->scratch_size = 0; // the backend sizes it from Metal's requirement
+  c->instance_va = tlas ? in.InstanceDescs : 0;
+  c->is_tlas = tlas;
+  c->build_flags = in.Flags;
+  c->count = tlas ? in.NumDescs : (uint32_t)geoms.size();
+  c->flags = ((in.Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) ? D3DMTL_AS_UPDATE : 0) |
+             (tlas && in.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS ? D3DMTL_AS_POINTERS : 0);
+  for (UINT i = 0; i < num_post; i++) {
+    D3D12_GPU_VIRTUAL_ADDRESS src = desc->DestAccelerationStructureData;
+    EmitRaytracingAccelerationStructurePostbuildInfo(&post[i], 1, &src);
+  }
+}
+
+void STDMETHODCALLTYPE CommandList::EmitRaytracingAccelerationStructurePostbuildInfo(
+    const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *desc, UINT n, const D3D12_GPU_VIRTUAL_ADDRESS *srcs) {
+  if (!desc || !n) return;
+  auto *c = emit<d3dmtl_cmd_emit_as_postbuild>(D3DMTL_CMD_EMIT_AS_POSTBUILD, n * sizeof(uint64_t));
+  c->dst_va = desc->DestBuffer;
+  c->info_type = desc->InfoType;
+  c->count = n;
+  memcpy(c + 1, srcs, n * sizeof(uint64_t));
+}
+
+void STDMETHODCALLTYPE CommandList::CopyRaytracingAccelerationStructure(
+    D3D12_GPU_VIRTUAL_ADDRESS dst, D3D12_GPU_VIRTUAL_ADDRESS src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode) {
+  auto *c = emit<d3dmtl_cmd_copy_as>(D3DMTL_CMD_COPY_AS);
+  c->dst_va = dst;
+  c->src_va = src;
+  c->mode = mode;
+}
+
+// Depth bounds testing has no Metal equivalent that every Apple GPU has; the test is accepted and not applied
+// (everything passes), which is what a game that merely enables it for an optimisation expects.
+void STDMETHODCALLTYPE CommandList::OMSetDepthBounds(FLOAT, FLOAT) {}
 
 void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT64 dst_off, ID3D12Resource *pSrc,
                                                      UINT64 src_off, UINT64 bytes) {
@@ -915,8 +1087,27 @@ bool take_skip_present() {
 
 HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, const void *data) {
   static const GUID kRecord = D3DMTL_METALFX_GUID_INIT, kProbe = D3DMTL_METALFX_PROBE_INIT,
-                    kFg = D3DMTL_METALFX_FG_GUID_INIT, kReactive = D3DMTL_METALFX_REACTIVE_GUID_INIT;
+                    kFg = D3DMTL_METALFX_FG_GUID_INIT, kReactive = D3DMTL_METALFX_REACTIVE_GUID_INIT,
+                    kDenoise = D3DMTL_METALFX_DENOISE_GUID_INIT;
   if (guid == kProbe) return D3DMTL_METALFX_PROBE_OK;
+  if (guid == kDenoise) {
+    auto *r = static_cast<const d3dmtl_metalfx_denoise_params *>(data);
+    if (!r || size < sizeof(*r) || r->version != D3DMTL_METALFX_VERSION || !r->color || !r->depth || !r->motion ||
+        !r->diffuse_albedo || !r->specular_albedo || !r->normal || !r->roughness || !r->output)
+      return E_INVALIDARG;
+    auto h = [](ID3D12Resource *x) { return x ? static_cast<Resource *>(x)->handle() : (d3dmtl_handle)0; };
+    auto *c = emit<d3dmtl_cmd_metalfx_denoise>(D3DMTL_CMD_METALFX_DENOISE);
+    c->color = h(r->color); c->depth = h(r->depth); c->motion = h(r->motion);
+    c->diffuse_albedo = h(r->diffuse_albedo); c->specular_albedo = h(r->specular_albedo);
+    c->normal = h(r->normal); c->roughness = h(r->roughness); c->exposure = h(r->exposure);
+    c->reactive = h(r->reactive); c->output = h(r->output);
+    c->render_w = r->render_w; c->render_h = r->render_h; c->out_w = r->out_w; c->out_h = r->out_h;
+    c->jitter_x = r->jitter_x; c->jitter_y = r->jitter_y; c->mv_scale_x = r->mv_scale_x; c->mv_scale_y = r->mv_scale_y;
+    c->pre_exposure = r->pre_exposure; c->flags = r->flags;
+    memcpy(c->world_to_view, r->world_to_view, sizeof(c->world_to_view));
+    memcpy(c->view_to_clip, r->view_to_clip, sizeof(c->view_to_clip));
+    return S_OK;
+  }
   if (guid == kReactive) {
     auto *r = static_cast<const d3dmtl_metalfx_reactive_params *>(data);
     if (!r || size < sizeof(*r) || r->version != D3DMTL_METALFX_VERSION || !r->opaque || !r->pre_upscale || !r->out_reactive)

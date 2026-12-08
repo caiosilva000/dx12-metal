@@ -116,6 +116,10 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
                                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
   memset(d, 0, sizeof(*d)); // null descriptor
+  if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+    d->gpu_va = desc->RaytracingAccelerationStructure.Location; // MSC reads the AS header at this address
+    return;
+  }
   if (!res) return;
   auto *r = static_cast<Resource *>(res);
   const D3D12_RESOURCE_DESC &rd = r->desc();

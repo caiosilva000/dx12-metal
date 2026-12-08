@@ -2,13 +2,16 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <map>
+#include <unordered_map>
 #include <tuple>
 #include <mutex>
 #include <condition_variable>
@@ -57,10 +60,17 @@ struct Device {
   // and depth textures are cleared to zero by the next submit on any queue (before its work).
   std::mutex zero_lock;
   std::vector<id<MTLTexture>> zero_pending;
+  struct A64HeaderInit { id<MTLBuffer> buf; uint32_t pitch; uint64_t size; };
+  std::vector<A64HeaderInit> a64_init_pending; // compact atomic64 vis-buffers needing pitch header + zeroing
+  id<MTLBuffer> a64_hdr_scratch;
   id<MTL4CommandQueue> zero_queue;      // clears them (zero_new_textures), lazily created
   id<MTL4CommandAllocator> zero_alloc;
   id<MTLSharedEvent> zero_event;
   uint64_t zero_serial = 0;
+
+  // Cached memoryless Depth32Float textures for opaque attachment-less Nanite HSR passes (0 bytes RAM).
+  std::mutex hsr_depth_lock;
+  std::unordered_map<uint64_t, id<MTLTexture>> hsr_depth_pool;
 
   // All-zero buffer, the source of zero UAV clears of textures (copies, no upload). It only
   // grows; replaced buffers stay alive (in-flight copies may read them).
@@ -85,6 +95,41 @@ struct Device {
   }
 
   id<MTLBuffer> tess_tables; // MSC's tessellator lookup tables, made with the first tessellation pipeline
+  // Ray tracing: the MTLAccelerationStructure a D3D12 acceleration structure buffer address stands for (the 64-bit id
+  // shaders need is written at that address; see rt_build_as).
+  std::mutex as_lock;
+  std::unordered_map<uint64_t, id<MTLAccelerationStructure>> as_by_va;
+  // Apple9+ uses Metal 4 AS descriptors; Apple7/8 (M1/M2) bridges to Metal 3's AS encoder via MTLSharedEvent.
+  bool has_mtl4_rt = false;
+  id<MTLCommandQueue> rt_m3_queue;
+  id<MTLSharedEvent> rt_m3_event;
+  uint64_t rt_m3_seq = 0;
+  std::mutex buf_va_lock;
+  std::map<uint64_t, id<MTLBuffer>> buf_by_va;
+  void register_buffer(id<MTLBuffer> b) {
+    if (!b || !b.length) return;
+    std::lock_guard<std::mutex> g(buf_va_lock);
+    buf_by_va[b.gpuAddress] = b;
+  }
+  void unregister_buffer(id<MTLBuffer> b) {
+    if (!b) return;
+    std::lock_guard<std::mutex> g(buf_va_lock);
+    buf_by_va.erase(b.gpuAddress);
+  }
+  bool find_buffer(uint64_t va, id<MTLBuffer> *out_buf, uint64_t *out_off) {
+    std::lock_guard<std::mutex> g(buf_va_lock);
+    auto it = buf_by_va.upper_bound(va);
+    if (it == buf_by_va.begin()) return false;
+    --it;
+    if (va >= it->first + it->second.length) return false;
+    *out_buf = it->second;
+    *out_off = va - it->first;
+    return true;
+  }
+  // MetalFX temporal denoised scaler (DLSS ray reconstruction), per configuration
+  std::mutex denoise_lock;
+  std::vector<std::pair<std::array<uint64_t, 12>, id<MTL4FXTemporalDenoisedScaler>>> denoisers;
+  id<MTLFence> denoise_fence;
   void add(id<MTLAllocation> a) {
     std::lock_guard<std::mutex> g(residency_lock);
     [residency addAllocation:a];
@@ -177,6 +222,8 @@ struct Queue {
   QueueMutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
   id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_mesh, write_immediate, resolve_queries;
+  id<MTLComputePipelineState> rt_write_header, rt_convert_instances; // acceleration structure helpers
+  std::atomic<bool> sparse_dirty{false}; // tile mappings changed since an encoder last waited for them
   id<MTL4ArgumentTable> aux_args;
   // ExecuteIndirect statistics (see encode_ei_prepass): per command, the largest work its arguments
   // asked for and the active count, written by the pre-pass kernel; read when the GPU stalls.
@@ -242,6 +289,7 @@ struct Queue {
       uint64_t len = chunks[i].buf.length;
       if (len > kUploadChunk || idle + len > (256ull << 20)) {
         device->remove(chunks[i].buf);
+        device->unregister_buffer(chunks[i].buf);
         chunks.erase(chunks.begin() + i);
       } else {
         idle += len;
@@ -283,6 +331,7 @@ struct Queue {
                                                options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     b.label = @"d3d12mtl upload";
     device->add(b);
+    device->register_buffer(b);
     return b;
   }
 };
@@ -318,6 +367,7 @@ struct Pipeline {
   bool probe = false; // D3D12MTL_PROBE_PSO=h:<DXIL hash> (debugging)
   bool writes_uav = true; // a shader declares a UAV (render passes cannot merge across barriers)
   bool vs_reads = true;   // the vertex stage declares an SRV or UAV (reads more than constant and vertex buffers)
+  bool a64_hsr = false;   // attachment-less Nanite PS with synthetic memoryless Reversed-Z HSR
   // Geometry shader emulated by a mesh pipeline (draws are drawMeshThreadgroups): the vertex
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;
@@ -338,7 +388,13 @@ MTL4CommitOptions *commit_options(Queue *q);
 void flush_queue_waits_now(Queue *q);
 bool trace_sync();
 bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
-uint32_t a64_pitch(); // dxil_patch.cpp: row pitch of emulated 64-bit textures (D3D12MTL_A64_PITCH)
+bool a64_rov();            // D3D12MTL_A64_ROV (default 0, opt-in): pixel shaders use rasterizer-ordered raw buffer
+bool a64_v2();             // D3D12MTL_A64_V2 (default 0, opt-in): branch after depth max + stale-winner re-check
+bool a64_compact();        // D3D12MTL_A64_COMPACT (default 1 unless D3D12MTL_A64_PITCH is set): staggered compact pitch
+bool a64_hsr();            // D3D12MTL_A64_HSR (default 0, opt-in): memoryless Depth32Float HSR for opaque SV_Position.z PS
+uint32_t a64_pitch();      // dxil_patch.cpp: legacy fixed row pitch (D3D12MTL_A64_PITCH)
+uint32_t a64_compact_pitch(uint32_t width); // 256B aligned, non-multiple of 1024B to avoid L1 set aliasing
+constexpr uint32_t kA64HeaderBytes = 256;
 // The emulation is for GPUs without 64-bit atomics (Apple7 = M1). Apple8+ (M2 and later) keep the
 // shaders' own 64-bit atomics; D3D12MTL_ATOMIC64_EMU=2 forces the emulation anyway (testing).
 inline bool emulate_atomic64(const struct Device *d);
@@ -350,10 +406,14 @@ bool dxil_uses_cull_distance(const void *code, size_t size); // dxil_patch.cpp: 
 bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool ps_return_fix(); // dxil_patch.cpp: early returns -> discards in pixel shaders of PSOs that write no attachment
 bool dxil_ps_returns_to_discards(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool vsm_earlyz_enabled(); // dxil_patch.cpp: plain textureLoad check before unused-result 32-bit texture UMax (D3D12MTL_VSM_EARLYZ)
+bool dxil_uses_tex_uav(const void *code, size_t size);
+bool dxil_vsm_earlyz(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte aligned (on unless D3D12MTL_TYPED_OFFSET=0)
 bool dxil_uses_typed_buffers(const void *code, size_t size);
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
-bool dxil_emulate_i64_atomics(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, std::vector<uint8_t> *out,
+                              int *replaced, bool *hsr_enabled, std::string &err);
 // D3D12 logic ops on integer render targets (Metal has none): the pixel shader stores op(value, target),
 // the target read through MSC framebuffer fetch (SRVs in register space kLogicOpSpace). `ops`: per render
 // target 0x100 | D3D12_LOGIC_OP, or 0. D3D12MTL_LOGIC_OPS=0 turns it off (needs libdxcompiler.dylib).

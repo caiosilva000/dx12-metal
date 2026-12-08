@@ -37,6 +37,11 @@ bool native16() {
   }();
   return on;
 }
+// D3D12MTL_TILED_RESOURCES=0 / D3D12MTL_RAYTRACING=0: report none, for a game that breaks when they are exposed.
+bool env_on(const char *name) {
+  const char *v = getenv_any(name);
+  return !v || v[0] != '0';
+}
 template <class T> T *zeroed(void *data, UINT size) {
   if (size != sizeof(T)) return nullptr;
   memset(data, 0, sizeof(T));
@@ -70,7 +75,8 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     o->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
     // Tier 3: the whole heap is reachable (MSC tables and SM 6.6 heap indexing are bindless).
     o->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
-    o->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+    o->TiledResourcesTier = supports_placement_sparse() && env_on("D3D12MTL_TILED_RESOURCES") ? D3D12_TILED_RESOURCES_TIER_4
+                                                                                      : D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
     o->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
     o->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
     o->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
@@ -204,7 +210,15 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   case D3D12_FEATURE_D3D12_OPTIONS5: {
     FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS5, o)
     o->RenderPassesTier = D3D12_RENDER_PASS_TIER_0;
-    o->RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+    // Inline RayQuery + BLAS/TLAS (DXR 1.1) is implemented, but DXR 1.0 raytracing pipelines
+    // (CreateStateObject / DispatchRays) are not yet. Keep opt-in (D3D12MTL_RAYTRACING=1) so games
+    // that initialize DXR 1.0 state objects at startup whenever RaytracingTier >= 1.0 (e.g. Cyberpunk 2077)
+    // do not fail during startup.
+    static const bool rt_opt_in = [] {
+      const char *e = getenv_any("D3D12MTL_RAYTRACING");
+      return e && *e != '0';
+    }();
+    o->RaytracingTier = supports_raytracing() && rt_opt_in ? D3D12_RAYTRACING_TIER_1_1 : D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
     return S_OK;
   }
   case D3D12_FEATURE_D3D12_OPTIONS7: {
@@ -224,6 +238,12 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   }
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS2)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3)
+  case D3D12_FEATURE_D3D12_OPTIONS12: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS12, o)
+    o->EnhancedBarriersSupported = TRUE;      // Barrier() on ID3D12GraphicsCommandList7
+    o->RelaxedFormatCastingSupported = TRUE;  // castable formats make views in other formats
+    return S_OK;
+  }
   case D3D12_FEATURE_D3D12_OPTIONS4: {
     FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS4, o)
     o->Native16BitShaderOpsSupported = native16();
@@ -232,7 +252,6 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS6, D3D12_FEATURE_DATA_D3D12_OPTIONS6)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS8, D3D12_FEATURE_DATA_D3D12_OPTIONS8)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS10, D3D12_FEATURE_DATA_D3D12_OPTIONS10)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS13, D3D12_FEATURE_DATA_D3D12_OPTIONS13)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS14, D3D12_FEATURE_DATA_D3D12_OPTIONS14)
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS15, D3D12_FEATURE_DATA_D3D12_OPTIONS15)

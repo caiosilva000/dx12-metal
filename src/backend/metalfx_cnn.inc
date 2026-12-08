@@ -21,10 +21,30 @@ struct DxmReactiveParams {
 };
 static_assert(sizeof(DxmReactiveParams) == 16, "DxmReactiveParams ABI");
 
+struct DxmSrV2Params {
+  float strength;        // neural dv_detail scale (default 1.0)
+  float temporal_weight; // max temporal accumulation blend (default 0.65)
+  float denoise_weight;  // context-guided spatial denoise scale (default 1.0)
+  float chroma_weight;   // YCoCg temporal chroma stabilization scale (default 0.85)
+  float mv_scale_x;      // motion vector -> normalized UV delta X
+  float mv_scale_y;      // motion vector -> normalized UV delta Y
+  uint32_t color_enc;    // 0 linear, 1 sRGB, 2 PQ10
+  uint32_t flags;        // bit0: history_valid, bit1: has_motion, bit2: deep_reuse, bit3: specular_guard
+};
+static_assert(sizeof(DxmSrV2Params) == 32, "DxmSrV2Params ABI");
+
+static constexpr uint32_t kDxmSrV2FlagHistoryValid = 1u << 0;
+static constexpr uint32_t kDxmSrV2FlagHasMotion    = 1u << 1;
+static constexpr uint32_t kDxmSrV2FlagDeepReuse    = 1u << 2;
+static constexpr uint32_t kDxmSrV2FlagSpecGuard    = 1u << 3;
+static constexpr uint32_t kDxmSrV2FlagHasReactive  = 1u << 4;
+
 // DXM-SR v5 luma CNN (sep8: 3x3 1->8, 2x [dw3x3 + pw 8x8], 1x1 8->1), DxmV5W layout, fp16 bits.
 // Trained with MLX on E33 MetalFX-vs-native pairs with render noise (tools/sr/train5.py); regenerate with
 // tools/sr/gen_v5_weights.py.
 #include "metalfx_v5_weights.inc"
+// DXM-SR Next weights (MS2L-C8 0.65 ms + V2 TNR Context & Temporal Refiner ~0.895 ms).
+#include "metalfx_next_weights.inc"
 
 NSString *const kDxmFastCnnSource = @R"(
 #include <metal_stdlib>
@@ -511,19 +531,499 @@ kernel void dxm_gen_reactive(texture2d<float, access::read> opaque      [[textur
   v = ((R.flags & 4u) != 0u) ? ((v < R.cutoff) ? 0.0f : R.binary_val) : clamp(v * R.scale, 0.0f, 1.0f);
   out_mask.write(float4(v, 0.0f, 0.0f, 0.0f), gid);
 }
+
+// ============================================================================
+// DXM-SR Next: MS2L-C8 (~0.65 ms) & V2 Temporal Neural Refiner + YCoCg (~0.895 ms)
+// ============================================================================
+struct DxmSrMs2lW {
+  half4 c1[9][2];
+  half4 c1b[2];
+  half4 d2[9][2];     // [tap][0] = dil=1 sharp (5x5 RF), [tap][1] = dil=2 context/denoise (7x7 RF)
+  half4 d2b[2];
+  half4 p2_col[8][2]; // column-major vector FMA 8x8
+  half4 p2b[2];
+  half4 hw[2];
+  half4 hb;
+  half4 pad;
+};
+
+struct DxmSrV2CtxW {
+  half4 d1[9];
+  half4 d1b;
+  half4 p1[16];
+  half4 p1b[4];
+  half4 d2[9][4];
+  half4 d2b[4];
+  half4 head[4][4];
+  half4 hb;
+  half4 pad;
+};
+
+struct DxmSrV2TnrW {
+  half4 c1[9][2];
+  half4 c1b[2];
+  half4 d2[9][2];
+  half4 d2b[2];
+  half4 p2_col[8][2];
+  half4 p2b[2];
+  half4 hw_dv[2];
+  half4 hw_den[2];
+  half4 hb;
+  half4 pad;
+};
+
+struct DxmSrV2Params {
+  float strength;
+  float temporal_weight;
+  float denoise_weight;
+  float chroma_weight;
+  float mv_scale_x;
+  float mv_scale_y;
+  uint color_enc;
+  uint flags;
+};
+
+static inline half3 dxm_sanitize_hdr3_h(half3 c) {
+  return select(half3(0.0h), min(c, half3(64000.0h)), c >= half3(0.0h));
+}
+
+static inline half dxm_rgb_to_mulaw_h(half3 rgb) {
+  float yl = 0.25f * float(rgb.r) + 0.5f * float(rgb.g) + 0.25f * float(rgb.b);
+  return half(fast::log2(150.0f * yl + 1.0f) * kLogScale);
+}
+
+static inline half4 dxm_sigmoid4(half4 x) {
+  half4 xc = clamp(x, half4(-10.0h), half4(10.0h));
+  return half4(1.0h) / (half4(1.0h) + exp(-xc));
+}
+
+static inline half dxm_sigmoid1(half x) {
+  half xc = clamp(x, -10.0h, 10.0h);
+  return 1.0h / (1.0h + exp(-xc));
+}
+
+static inline void dxm_rgb_to_ycocg_norm(half3 rgb, thread float &yl_out, thread float &co_out, thread float &cg_out) {
+  float3 c = float3(rgb);
+  float yl = 0.25f * c.r + 0.5f * c.g + 0.25f * c.b;
+  yl_out = yl;
+  float inv_y = (yl > 1e-4f) ? (1.0f / (yl + 0.01f)) : 0.0f;
+  co_out = (c.r - c.b) * inv_y;
+  cg_out = (c.g - 0.5f * (c.r + c.b)) * inv_y;
+}
+
+static inline float3 dxm_ycocg_norm_to_rgb(float yl_new, float co_norm, float cg_norm) {
+  float scale = yl_new + 0.01f;
+  float co = co_norm * scale;
+  float cg = cg_norm * scale;
+  float tmp = yl_new - 0.5f * cg;
+  return clamp(float3(tmp + 0.5f * co, yl_new + 0.5f * cg, tmp - 0.5f * co), 0.0f, 64000.0f);
+}
+
+static inline uint2 dxm_border_coord_22_3(uint b) {
+  if (b < 66u) return uint2(b % 22u, b / 22u);
+  b -= 66u;
+  if (b < 96u) {
+    uint row = b / 6u, col = b % 6u;
+    return uint2(col < 3u ? col : (16u + col), 3u + row);
+  }
+  b -= 96u;
+  return uint2(b % 22u, 19u + b / 22u);
+}
+
+static inline void dxm_pw8_col_lrelu(half4 xl, half4 xh, constant half4 (*w_col)[2], constant half4 *b,
+                                     thread half4 &ol, thread half4 &oh) {
+  half4 al = b[0], ah = b[1];
+  al = fma(half4(xl.x), w_col[0][0], al); ah = fma(half4(xl.x), w_col[0][1], ah);
+  al = fma(half4(xl.y), w_col[1][0], al); ah = fma(half4(xl.y), w_col[1][1], ah);
+  al = fma(half4(xl.z), w_col[2][0], al); ah = fma(half4(xl.z), w_col[2][1], ah);
+  al = fma(half4(xl.w), w_col[3][0], al); ah = fma(half4(xl.w), w_col[3][1], ah);
+  al = fma(half4(xh.x), w_col[4][0], al); ah = fma(half4(xh.x), w_col[4][1], ah);
+  al = fma(half4(xh.y), w_col[5][0], al); ah = fma(half4(xh.y), w_col[5][1], ah);
+  al = fma(half4(xh.z), w_col[6][0], al); ah = fma(half4(xh.z), w_col[6][1], ah);
+  al = fma(half4(xh.w), w_col[7][0], al); ah = fma(half4(xh.w), w_col[7][1], ah);
+  ol = lrelu4(al);
+  oh = lrelu4(ah);
+}
+
+template <bool SpatialEnc>
+static inline void dxm_ms2l_c8_body(texture2d<half, access::sample> src,
+                                    texture2d<half, access::write> dst,
+                                    constant DxmSrMs2lW &V,
+                                    constant DxmCnnParams &P,
+                                    threadgroup half *y_tile,
+                                    threadgroup half4 *f_lo,
+                                    threadgroup half4 *f_hi,
+                                    uint2 tid2, uint2 gid2, uint2 tg2) {
+  const int w = int(src.get_width()), h = int(src.get_height());
+  const int base_x = int(tg2.x * 16u) - 3, base_y = int(tg2.y * 16u) - 3;
+  const uint flat = tid2.y * 16u + tid2.x;
+  const uint enc = SpatialEnc ? P.pad[0] : 0u;
+
+  half4 raw_c = src.read(uint2(clamp(int(gid2.x), 0, w - 1), clamp(int(gid2.y), 0, h - 1)));
+  half3 rgb_lin = SpatialEnc ? half3(decode_color_f(float3(raw_c.rgb), enc)) : dxm_sanitize_hdr3_h(raw_c.rgb);
+  y_tile[(tid2.y + 3u) * 22u + (tid2.x + 3u)] = dxm_rgb_to_mulaw_h(rgb_lin);
+
+  if (flat < 228u) {
+    uint2 bc = dxm_border_coord_22_3(flat);
+    half3 hr = src.read(uint2(clamp(base_x + int(bc.x), 0, w - 1), clamp(base_y + int(bc.y), 0, h - 1))).rgb;
+    half3 hlin = SpatialEnc ? half3(decode_color_f(float3(hr), enc)) : dxm_sanitize_hdr3_h(hr);
+    y_tile[bc.y * 22u + bc.x] = dxm_rgb_to_mulaw_h(hlin);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    uint ty = idx / 20u, tx = idx % 20u, r = ty * 22u + tx;
+    half t0 = y_tile[r + 0u],  t1 = y_tile[r + 1u],  t2 = y_tile[r + 2u];
+    half t3 = y_tile[r + 22u], t4 = y_tile[r + 23u], t5 = y_tile[r + 24u];
+    half t6 = y_tile[r + 44u], t7 = y_tile[r + 45u], t8 = y_tile[r + 46u];
+    half4 sh = V.c1b[1];
+    sh = fma(half4(t0), V.c1[0][1], sh); sh = fma(half4(t1), V.c1[1][1], sh); sh = fma(half4(t2), V.c1[2][1], sh);
+    sh = fma(half4(t3), V.c1[3][1], sh); sh = fma(half4(t4), V.c1[4][1], sh); sh = fma(half4(t5), V.c1[5][1], sh);
+    sh = fma(half4(t6), V.c1[6][1], sh); sh = fma(half4(t7), V.c1[7][1], sh); sh = fma(half4(t8), V.c1[8][1], sh);
+    f_hi[idx] = lrelu4(sh);
+    if (tx >= 1u && tx <= 18u && ty >= 1u && ty <= 18u) {
+      half4 sl = V.c1b[0];
+      sl = fma(half4(t0), V.c1[0][0], sl); sl = fma(half4(t1), V.c1[1][0], sl); sl = fma(half4(t2), V.c1[2][0], sl);
+      sl = fma(half4(t3), V.c1[3][0], sl); sl = fma(half4(t4), V.c1[4][0], sl); sl = fma(half4(t5), V.c1[5][0], sl);
+      sl = fma(half4(t6), V.c1[6][0], sl); sl = fma(half4(t7), V.c1[7][0], sl); sl = fma(half4(t8), V.c1[8][0], sl);
+      f_lo[(ty - 1u) * 18u + (tx - 1u)] = lrelu4(sl);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (int(gid2.x) >= w || int(gid2.y) >= h) return;
+
+  uint rl = tid2.y * 18u + tid2.x;
+  half4 dl = V.d2b[0];
+  dl = fma(f_lo[rl + 0u],  V.d2[0][0], dl); dl = fma(f_lo[rl + 1u],  V.d2[1][0], dl); dl = fma(f_lo[rl + 2u],  V.d2[2][0], dl);
+  dl = fma(f_lo[rl + 18u], V.d2[3][0], dl); dl = fma(f_lo[rl + 19u], V.d2[4][0], dl); dl = fma(f_lo[rl + 20u], V.d2[5][0], dl);
+  dl = fma(f_lo[rl + 36u], V.d2[6][0], dl); dl = fma(f_lo[rl + 37u], V.d2[7][0], dl); dl = fma(f_lo[rl + 38u], V.d2[8][0], dl);
+
+  uint rh = tid2.y * 20u + tid2.x;
+  half4 dh = V.d2b[1];
+  dh = fma(f_hi[rh + 0u],  V.d2[0][1], dh); dh = fma(f_hi[rh + 2u],  V.d2[1][1], dh); dh = fma(f_hi[rh + 4u],  V.d2[2][1], dh);
+  dh = fma(f_hi[rh + 40u], V.d2[3][1], dh); dh = fma(f_hi[rh + 42u], V.d2[4][1], dh); dh = fma(f_hi[rh + 44u], V.d2[5][1], dh);
+  dh = fma(f_hi[rh + 80u], V.d2[6][1], dh); dh = fma(f_hi[rh + 82u], V.d2[7][1], dh); dh = fma(f_hi[rh + 84u], V.d2[8][1], dh);
+
+  half4 ol, oh;
+  dxm_pw8_col_lrelu(dl, dh, V.p2_col, V.p2b, ol, oh);
+  float dv = clamp(float(V.hb.x + dot(ol, V.hw[0]) + dot(oh, V.hw[1])) * P.strength, -0.25f, 0.25f);
+
+  uint cy = tid2.y + 3u, cx = tid2.x + 3u;
+  uint r0 = (cy - 1u) * 22u + (cx - 1u), r1 = cy * 22u + (cx - 1u), r2 = (cy + 1u) * 22u + (cx - 1u);
+  half y_ul = y_tile[r0], y_u = y_tile[r0 + 1u], y_ur = y_tile[r0 + 2u];
+  half y_l  = y_tile[r1], yc  = y_tile[r1 + 1u], y_r  = y_tile[r1 + 2u];
+  half y_dl = y_tile[r2], y_d = y_tile[r2 + 1u], y_dr = y_tile[r2 + 2u];
+  half mn = min(min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(y_r, y_dl), min(y_d, y_dr))), yc);
+  half mx = max(max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(y_r, y_dl), max(y_d, y_dr))), yc);
+  float rng = float(mx) - float(mn);
+  float e = halo_env(rng);
+  float v_new = max(0.0f, clamp(float(yc) + dv, float(mn) - e, float(mx) + e));
+  float yl_new = (fast::exp2(v_new * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+  float3 rgb_f = float3(rgb_lin);
+  float yl_old = 0.25f * rgb_f.r + 0.5f * rgb_f.g + 0.25f * rgb_f.b;
+  float ratio = (yl_old > 1e-5f) ? clamp(yl_new / yl_old, 0.0f, 8.0f) : 1.0f;
+  float3 rgb_out = SpatialEnc ? encode_color_f(rgb_f * ratio, enc) : clamp(rgb_f * ratio, 0.0f, 64000.0f);
+  dst.write(half4(half(rgb_out.r), half(rgb_out.g), half(rgb_out.b), raw_c.a), gid2);
+}
+
+kernel void dxm_sr_next_ms2l_c8(texture2d<half, access::sample> src [[texture(0)]],
+                                texture2d<half, access::write>  dst [[texture(1)]],
+                                constant DxmSrMs2lW &V              [[buffer(0)]],
+                                constant DxmCnnParams &P            [[buffer(1)]],
+                                uint2 tid2 [[thread_position_in_threadgroup]],
+                                uint2 gid2 [[thread_position_in_grid]],
+                                uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half  y_tile[22 * 22];
+  threadgroup half4 f_lo[18 * 18];
+  threadgroup half4 f_hi[20 * 20];
+  dxm_ms2l_c8_body<false>(src, dst, V, P, y_tile, f_lo, f_hi, tid2, gid2, tg2);
+}
+
+kernel void dxm_sr_next_ms2l_c8_spatial(texture2d<half, access::sample> src [[texture(0)]],
+                                        texture2d<half, access::write>  dst [[texture(1)]],
+                                        constant DxmSrMs2lW &V              [[buffer(0)]],
+                                        constant DxmCnnParams &P            [[buffer(1)]],
+                                        uint2 tid2 [[thread_position_in_threadgroup]],
+                                        uint2 gid2 [[thread_position_in_grid]],
+                                        uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half  y_tile[22 * 22];
+  threadgroup half4 f_lo[18 * 18];
+  threadgroup half4 f_hi[20 * 20];
+  dxm_ms2l_c8_body<true>(src, dst, V, P, y_tile, f_lo, f_hi, tid2, gid2, tg2);
+}
+
+// V2.2 Pass 1: Quarter-Res 16-ch Context Mini-UNet (~0.069 ms, 28x28 eff RF). Single curr texture read!
+kernel void dxm_sr_v2_context(texture2d<half, access::sample> curr    [[texture(0)]],
+                              texture2d<half, access::write>  ctx_out [[texture(1)]],
+                              constant DxmSrV2CtxW &W                 [[buffer(0)]],
+                              uint2 tid2 [[thread_position_in_threadgroup]],
+                              uint2 gid2 [[thread_position_in_grid]],
+                              uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half4 q_tile[20 * 20];
+  threadgroup half4 f1_0[18 * 18];
+  threadgroup half4 f1_1[18 * 18];
+  threadgroup half4 f1_2[18 * 18];
+  threadgroup half4 f1_3[18 * 18];
+
+  constexpr sampler lin_smp(coord::normalized, address::clamp_to_edge, filter::linear);
+  const int qw = int(ctx_out.get_width()), qh = int(ctx_out.get_height());
+  const int fw = int(curr.get_width()), fh = int(curr.get_height());
+  const float2 inv_full = float2(1.0f / float(fw), 1.0f / float(fh));
+  const int base_x = int(tg2.x * 16u) - 2, base_y = int(tg2.y * 16u) - 2;
+  const uint flat = tid2.y * 16u + tid2.x;
+
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    int cx = clamp(base_x + int(idx % 20u), 0, qw - 1);
+    int cy = clamp(base_y + int(idx / 20u), 0, qh - 1);
+    float2 base = float2(float(cx * 4), float(cy * 4));
+    half3 s0 = dxm_sanitize_hdr3_h(curr.sample(lin_smp, (base + float2(1.0f, 1.0f)) * inv_full, level(0)).rgb);
+    half3 s1 = dxm_sanitize_hdr3_h(curr.sample(lin_smp, (base + float2(3.0f, 3.0f)) * inv_full, level(0)).rgb);
+    half y0 = dxm_rgb_to_mulaw_h(s0), y1 = dxm_rgb_to_mulaw_h(s1);
+    half mean_y = (y0 + y1) * 0.5h;
+    half contrast_y = abs(y0 - y1);
+    half dark_w = 1.0h - smoothstep(0.20h, 0.55h, mean_y);
+    float yl_a, co_a, cg_a;
+    dxm_rgb_to_ycocg_norm((s0 + s1) * 0.5h, yl_a, co_a, cg_a);
+    half chroma_e = half(clamp(abs(co_a) + abs(cg_a), 0.0f, 4.0f) * 0.25f);
+    q_tile[idx] = half4(mean_y, contrast_y, dark_w, chroma_e);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = flat; idx < 324u; idx += 256u) {
+    uint r0 = (idx / 18u) * 20u + (idx % 18u);
+    half4 d = W.d1b;
+    d = fma(q_tile[r0 + 0u],  W.d1[0], d); d = fma(q_tile[r0 + 1u],  W.d1[1], d); d = fma(q_tile[r0 + 2u],  W.d1[2], d);
+    d = fma(q_tile[r0 + 20u], W.d1[3], d); d = fma(q_tile[r0 + 21u], W.d1[4], d); d = fma(q_tile[r0 + 22u], W.d1[5], d);
+    d = fma(q_tile[r0 + 40u], W.d1[6], d); d = fma(q_tile[r0 + 41u], W.d1[7], d); d = fma(q_tile[r0 + 42u], W.d1[8], d);
+    f1_0[idx] = lrelu4(W.p1b[0] + half4(dot(d, W.p1[0]),  dot(d, W.p1[1]),  dot(d, W.p1[2]),  dot(d, W.p1[3])));
+    f1_1[idx] = lrelu4(W.p1b[1] + half4(dot(d, W.p1[4]),  dot(d, W.p1[5]),  dot(d, W.p1[6]),  dot(d, W.p1[7])));
+    f1_2[idx] = lrelu4(W.p1b[2] + half4(dot(d, W.p1[8]),  dot(d, W.p1[9]),  dot(d, W.p1[10]), dot(d, W.p1[11])));
+    f1_3[idx] = lrelu4(W.p1b[3] + half4(dot(d, W.p1[12]), dot(d, W.p1[13]), dot(d, W.p1[14]), dot(d, W.p1[15])));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (int(gid2.x) >= qw || int(gid2.y) >= qh) return;
+
+  uint r = tid2.y * 18u + tid2.x;
+  half4 d0 = W.d2b[0], d1 = W.d2b[1], d2 = W.d2b[2], d3 = W.d2b[3];
+  const uint offs[9] = {0u, 1u, 2u, 18u, 19u, 20u, 36u, 37u, 38u};
+  for (uint k = 0u; k < 9u; k++) {
+    uint rk = r + offs[k];
+    d0 = fma(f1_0[rk], W.d2[k][0], d0);
+    d1 = fma(f1_1[rk], W.d2[k][1], d1);
+    d2 = fma(f1_2[rk], W.d2[k][2], d2);
+    d3 = fma(f1_3[rk], W.d2[k][3], d3);
+  }
+  d0 = lrelu4(d0); d1 = lrelu4(d1); d2 = lrelu4(d2); d3 = lrelu4(d3);
+
+  half4 logits = W.hb + half4(
+      dot(d0, W.head[0][0]) + dot(d1, W.head[0][1]) + dot(d2, W.head[0][2]) + dot(d3, W.head[0][3]),
+      dot(d0, W.head[1][0]) + dot(d1, W.head[1][1]) + dot(d2, W.head[1][2]) + dot(d3, W.head[1][3]),
+      dot(d0, W.head[2][0]) + dot(d1, W.head[2][1]) + dot(d2, W.head[2][2]) + dot(d3, W.head[2][3]),
+      dot(d0, W.head[3][0]) + dot(d1, W.head[3][1]) + dot(d2, W.head[3][2]) + dot(d3, W.head[3][3]));
+  half4 sig = dxm_sigmoid4(logits);
+  ctx_out.write(half4(0.35h + sig.x, sig.y, sig.z, sig.w), gid2);
+}
+
+// V2 Pass 2: Full-Res Temporal MS2L-C8 + Context + YCoCg Chroma Stabilization (~0.70-0.80 ms).
+// Uses access::read on motion texture so all float formats (RG16F, RG32F, RGBA16F) validate cleanly.
+// Writes directly to dst (output) + compressed RG11B10F hist_out to eliminate extra copy pass and halve history BW.
+kernel void dxm_sr_v2_tnr(texture2d<half, access::sample>  curr     [[texture(0)]],
+                          texture2d<half, access::sample>  prev_out [[texture(1)]],
+                          texture2d<float, access::read>   motion   [[texture(2)]],
+                          texture2d<half, access::sample>  ctx_in   [[texture(3)]],
+                          texture2d<half, access::write>   dst      [[texture(4)]],
+                          texture2d<half, access::write>   hist_out [[texture(5)]],
+                          texture2d<float, access::read>   reactive [[texture(6)]],
+                          constant DxmSrV2TnrW &V                   [[buffer(0)]],
+                          constant DxmSrV2Params &P                 [[buffer(1)]],
+                          uint2 tid2 [[thread_position_in_threadgroup]],
+                          uint2 gid2 [[thread_position_in_grid]],
+                          uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half  y_tile[22 * 22];
+  threadgroup half4 f_lo[18 * 18];
+  threadgroup half4 f_hi[20 * 20];
+
+  const int w = int(curr.get_width()), h = int(curr.get_height());
+  const int base_x = int(tg2.x * 16u) - 3, base_y = int(tg2.y * 16u) - 3;
+  const uint flat = tid2.y * 16u + tid2.x;
+
+  half4 raw_c = curr.read(uint2(clamp(int(gid2.x), 0, w - 1), clamp(int(gid2.y), 0, h - 1)));
+  half3 rgb_curr = dxm_sanitize_hdr3_h(raw_c.rgb);
+  y_tile[(tid2.y + 3u) * 22u + (tid2.x + 3u)] = dxm_rgb_to_mulaw_h(rgb_curr);
+
+  if (flat < 228u) {
+    uint2 bc = dxm_border_coord_22_3(flat);
+    half3 hr = curr.read(uint2(clamp(base_x + int(bc.x), 0, w - 1), clamp(base_y + int(bc.y), 0, h - 1))).rgb;
+    y_tile[bc.y * 22u + bc.x] = dxm_rgb_to_mulaw_h(dxm_sanitize_hdr3_h(hr));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = flat; idx < 400u; idx += 256u) {
+    uint ty = idx / 20u, tx = idx % 20u, r = ty * 22u + tx;
+    half t0 = y_tile[r + 0u],  t1 = y_tile[r + 1u],  t2 = y_tile[r + 2u];
+    half t3 = y_tile[r + 22u], t4 = y_tile[r + 23u], t5 = y_tile[r + 24u];
+    half t6 = y_tile[r + 44u], t7 = y_tile[r + 45u], t8 = y_tile[r + 46u];
+    half4 sh = V.c1b[1];
+    sh = fma(half4(t0), V.c1[0][1], sh); sh = fma(half4(t1), V.c1[1][1], sh); sh = fma(half4(t2), V.c1[2][1], sh);
+    sh = fma(half4(t3), V.c1[3][1], sh); sh = fma(half4(t4), V.c1[4][1], sh); sh = fma(half4(t5), V.c1[5][1], sh);
+    sh = fma(half4(t6), V.c1[6][1], sh); sh = fma(half4(t7), V.c1[7][1], sh); sh = fma(half4(t8), V.c1[8][1], sh);
+    f_hi[idx] = lrelu4(sh);
+    if (tx >= 1u && tx <= 18u && ty >= 1u && ty <= 18u) {
+      half4 sl = V.c1b[0];
+      sl = fma(half4(t0), V.c1[0][0], sl); sl = fma(half4(t1), V.c1[1][0], sl); sl = fma(half4(t2), V.c1[2][0], sl);
+      sl = fma(half4(t3), V.c1[3][0], sl); sl = fma(half4(t4), V.c1[4][0], sl); sl = fma(half4(t5), V.c1[5][0], sl);
+      sl = fma(half4(t6), V.c1[6][0], sl); sl = fma(half4(t7), V.c1[7][0], sl); sl = fma(half4(t8), V.c1[8][0], sl);
+      f_lo[(ty - 1u) * 18u + (tx - 1u)] = lrelu4(sl);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (int(gid2.x) >= w || int(gid2.y) >= h) return;
+
+  uint rl = tid2.y * 18u + tid2.x;
+  half4 dl = V.d2b[0];
+  dl = fma(f_lo[rl + 0u],  V.d2[0][0], dl); dl = fma(f_lo[rl + 1u],  V.d2[1][0], dl); dl = fma(f_lo[rl + 2u],  V.d2[2][0], dl);
+  dl = fma(f_lo[rl + 18u], V.d2[3][0], dl); dl = fma(f_lo[rl + 19u], V.d2[4][0], dl); dl = fma(f_lo[rl + 20u], V.d2[5][0], dl);
+  dl = fma(f_lo[rl + 36u], V.d2[6][0], dl); dl = fma(f_lo[rl + 37u], V.d2[7][0], dl); dl = fma(f_lo[rl + 38u], V.d2[8][0], dl);
+
+  uint rh = tid2.y * 20u + tid2.x;
+  half4 dh = V.d2b[1];
+  dh = fma(f_hi[rh + 0u],  V.d2[0][1], dh); dh = fma(f_hi[rh + 2u],  V.d2[1][1], dh); dh = fma(f_hi[rh + 4u],  V.d2[2][1], dh);
+  dh = fma(f_hi[rh + 40u], V.d2[3][1], dh); dh = fma(f_hi[rh + 42u], V.d2[4][1], dh); dh = fma(f_hi[rh + 44u], V.d2[5][1], dh);
+  dh = fma(f_hi[rh + 80u], V.d2[6][1], dh); dh = fma(f_hi[rh + 82u], V.d2[7][1], dh); dh = fma(f_hi[rh + 84u], V.d2[8][1], dh);
+
+  half4 ol, oh;
+  dxm_pw8_col_lrelu(dl, dh, V.p2_col, V.p2b, ol, oh);
+  float dv_raw = clamp(float(V.hb.x + dot(ol, V.hw_dv[0]) + dot(oh, V.hw_dv[1])), -0.25f, 0.25f);
+  float den_local = float(dxm_sigmoid1(V.hb.y + dot(ol, V.hw_den[0]) + dot(oh, V.hw_den[1])));
+
+  uint cy = tid2.y + 3u, cx = tid2.x + 3u;
+  uint r0 = (cy - 1u) * 22u + (cx - 1u), r1 = cy * 22u + (cx - 1u), r2 = (cy + 1u) * 22u + (cx - 1u);
+  half y_ul = y_tile[r0], y_u = y_tile[r0 + 1u], y_ur = y_tile[r0 + 2u];
+  half y_l  = y_tile[r1], yc  = y_tile[r1 + 1u], y_r  = y_tile[r1 + 2u];
+  half y_dl = y_tile[r2], y_d = y_tile[r2 + 1u], y_dr = y_tile[r2 + 2u];
+  half mn = min(min(min(min(y_ul, y_u), min(y_ur, y_l)), min(min(y_r, y_dl), min(y_d, y_dr))), yc);
+  half mx = max(max(max(max(y_ul, y_u), max(y_ur, y_l)), max(max(y_r, y_dl), max(y_d, y_dr))), yc);
+  float rng = float(mx) - float(mn);
+  // Free SRAM 4-direction edge-aligned anti-aliasing filter (smooths along diagonals/edges, never blurs across!)
+  float g_h  = abs(float(y_l)  - float(y_r));
+  float g_v  = abs(float(y_u)  - float(y_d));
+  float g_d1 = abs(float(y_ul) - float(y_dr));
+  float g_d2 = abs(float(y_ur) - float(y_dl));
+  float wh = 1.0f / (g_h + 0.02f), wv = 1.0f / (g_v + 0.02f);
+  float wd1 = 1.0f / (g_d1 + 0.02f), wd2 = 1.0f / (g_d2 + 0.02f);
+  float y_dir = (wh  * 0.5f * float(y_l  + y_r)  +
+                 wv  * 0.5f * float(y_u  + y_d)  +
+                 wd1 * 0.5f * float(y_ul + y_dr) +
+                 wd2 * 0.5f * float(y_ur + y_dl)) / (wh + wv + wd1 + wd2);
+  float yt = 0.5f * float(yc) + 0.5f * y_dir;
+  float mu = float((y_ul + y_u + y_ur + y_l + yc + y_r + y_dl + y_d + y_dr) * (1.0h / 9.0h));
+  float d0 = float(y_ul) - mu, d1 = float(y_u) - mu, d2 = float(y_ur) - mu;
+  float d3 = float(y_l)  - mu, d4 = float(yc)  - mu, d5 = float(y_r)  - mu;
+  float d6 = float(y_dl) - mu, d7 = float(y_d) - mu, d8 = float(y_dr) - mu;
+  float sigma = sqrt(max((d0*d0 + d1*d1 + d2*d2 + d3*d3 + d4*d4 + d5*d5 + d6*d6 + d7*d7 + d8*d8) * (1.0f / 9.0f), 1e-6f));
+
+  constexpr sampler lin_smp(coord::normalized, address::clamp_to_edge, filter::linear);
+  float2 uv = (float2(gid2) + 0.5f) / float2(float(w), float(h));
+  half4 ctx = ctx_in.sample(lin_smp, uv, level(0));
+  float ctx_detail = float(ctx.x), ctx_den = float(ctx.y), ctx_temp = float(ctx.z), ctx_chroma = float(ctx.w);
+
+  float reactive_val = 0.0f;
+  if ((P.flags & 16u) != 0u) {
+    int rw = (P.color_enc != 0u) ? min(int(P.color_enc & 0xFFFFu), int(reactive.get_width())) : int(reactive.get_width());
+    int rh = (P.color_enc != 0u) ? min(int(P.color_enc >> 16u), int(reactive.get_height())) : int(reactive.get_height());
+    int rx = clamp(int(uv.x * float(rw)), 0, max(rw - 1, 0));
+    int ry = clamp(int(uv.y * float(rh)), 0, max(rh - 1, 0));
+    // 5-tap cross dilation on reactive mask catches animated emissives/hologram fringes cleanly at low cost.
+    reactive_val = max(
+        reactive.read(uint2(rx, ry)).x,
+        max(max(reactive.read(uint2(max(rx - 1, 0), ry)).x, reactive.read(uint2(min(rx + 1, max(rw - 1, 0)), ry)).x),
+            max(reactive.read(uint2(rx, max(ry - 1, 0))).x, reactive.read(uint2(rx, min(ry + 1, max(rh - 1, 0)))).x)));
+  }
+  float reactive_gate = 1.0f - smoothstep(0.05f, 0.35f, reactive_val);
+
+  float yl_c, co_c, cg_c;
+  dxm_rgb_to_ycocg_norm(rgb_curr, yl_c, co_c, cg_c);
+  float y_acc = float(yc), co_acc = co_c, cg_acc = cg_c;
+
+  if ((P.flags & 1u) != 0u && P.temporal_weight > 0.0f && reactive_gate > 0.001f) {
+    float2 uv_prev = uv;
+    if ((P.flags & 2u) != 0u) {
+      int mw = (P.color_enc != 0u) ? min(int(P.color_enc & 0xFFFFu), int(motion.get_width())) : int(motion.get_width());
+      int mh = (P.color_enc != 0u) ? min(int(P.color_enc >> 16u), int(motion.get_height())) : int(motion.get_height());
+      uint2 mc = uint2(clamp(int(uv.x * float(mw)), 0, max(mw - 1, 0)),
+                       clamp(int(uv.y * float(mh)), 0, max(mh - 1, 0)));
+      float2 mv = motion.read(mc).xy;
+      uv_prev = uv + mv * float2(P.mv_scale_x, P.mv_scale_y);
+    }
+    if (uv_prev.x >= 0.0f && uv_prev.x <= 1.0f && uv_prev.y >= 0.0f && uv_prev.y <= 1.0f) {
+      half3 rgb_prev = dxm_sanitize_hdr3_h(prev_out.sample(lin_smp, uv_prev, level(0)).rgb);
+      float y_prev = float(dxm_rgb_to_mulaw_h(rgb_prev));
+      float c_lo = max(float(mn), mu - 1.15f * sigma);
+      float c_hi = min(float(mx), mu + 1.15f * sigma);
+      float y_prev_c = clamp(y_prev, c_lo, c_hi);
+      float disocc = abs(y_prev - float(yc));
+      float rng_c = min(rng, 0.16f);
+      float disocc_gate = 1.0f - smoothstep(0.025f + 0.18f * rng_c, 0.080f + 0.40f * rng_c, disocc);
+      float yl_p, co_p, cg_p;
+      dxm_rgb_to_ycocg_norm(rgb_prev, yl_p, co_p, cg_p);
+      float c_diff = abs(co_p - co_c) + abs(cg_p - cg_c);
+      float chroma_gate = 1.0f - smoothstep(0.15f, 0.45f, c_diff);
+      float emissive_edge = smoothstep(0.56f, 0.76f, max(float(yc), y_prev)) * smoothstep(0.12f, 0.30f, rng);
+      float w_t = clamp(P.temporal_weight * ctx_temp * disocc_gate * chroma_gate * reactive_gate * (1.0f - 0.90f * emissive_edge), 0.0f, 0.85f);
+      y_acc = mix(float(yc), y_prev_c, w_t);
+      if (P.chroma_weight > 0.0f) {
+        float w_c = clamp(w_t * ctx_chroma * P.chroma_weight, 0.0f, 0.85f);
+        co_acc = mix(co_c, co_p, w_c);
+        cg_acc = mix(cg_c, cg_p, w_c);
+      }
+    }
+  }
+
+  float em_spatial = smoothstep(0.56f, 0.76f, float(mx)) * smoothstep(0.12f, 0.30f, rng);
+  float spec_protect = ((P.flags & 8u) != 0u) ? max(smoothstep(0.58f, 0.78f, yt), 0.85f * em_spatial) : 0.0f;
+  float w_den = clamp(P.denoise_weight * (0.5f * ctx_den + 0.5f * den_local), 0.0f, 0.85f) * (1.0f - spec_protect) * reactive_gate;
+  float v_clean = mix(y_acc, yt, w_den);
+  float e = halo_env(rng) * (1.0f - 0.70f * max(em_spatial, 1.0f - reactive_gate));
+  float v_new = max(0.0f, clamp(v_clean + dv_raw * ctx_detail * P.strength, float(mn) - e, float(mx) + e));
+  // Decoupled outputs: hist_out = pure unsharpened temporally accumulated RGB (zero double-sharpening!),
+  // dst = final directionally edge-AA'd + neurally sharpened RGB!
+  float yl_hist = (fast::exp2(max(0.0f, y_acc) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+  float3 rgb_hist = dxm_ycocg_norm_to_rgb(yl_hist, co_acc, cg_acc);
+  hist_out.write(half4(half(rgb_hist.r), half(rgb_hist.g), half(rgb_hist.b), raw_c.a), gid2);
+
+  float yl_new = (fast::exp2(v_new * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
+  float3 rgb_out = dxm_ycocg_norm_to_rgb(yl_new, co_acc, cg_acc);
+  dst.write(half4(half(rgb_out.r), half(rgb_out.g), half(rgb_out.b), raw_c.a), gid2);
+}
 )";
 struct DxmCnnState {
   id<MTLComputePipelineState> pso_v4;
   id<MTLComputePipelineState> pso_v5;
   id<MTLComputePipelineState> pso_v4_spatial;
   id<MTLComputePipelineState> pso_v5_spatial;
+  id<MTLComputePipelineState> pso_ms2l;
+  id<MTLComputePipelineState> pso_ms2l_spatial;
+  id<MTLComputePipelineState> pso_v2_ctx;
+  id<MTLComputePipelineState> pso_v2_tnr;
   id<MTLComputePipelineState> pso_aa;
   id<MTLComputePipelineState> pso_reactive;
   id<MTLBuffer> weights_v5;
+  id<MTLBuffer> weights_ms2l;
+  id<MTLBuffer> weights_v2_ctx;
+  id<MTLBuffer> weights_v2_tnr;
   struct Scratch {
     MTLPixelFormat fmt;
     NSUInteger w, h;
     id<MTLTexture> mfx_out, cnn_out;
+    id<MTLTexture> v2_ctx;
+    id<MTLTexture> v2_hist[2];
+    uint32_t v2_hist_idx = 0;
+    uint32_t v2_frame_idx = 0;
+    bool v2_has_hist = false;
+    bool v2_has_ctx = false;
   };
   std::vector<Scratch> scratch;
   std::unordered_map<Queue *, id<MTL4ArgumentTable>> q_args;
@@ -535,6 +1035,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   static auto &by_dev = *new std::unordered_map<Device *, DxmCnnState *>;
   std::lock_guard<std::mutex> g(lock);
   DxmCnnState *st = by_dev[d];
+  bool need_residency = false;
   if (!st) {
     st = new DxmCnnState{};
     NSError *err = nil;
@@ -560,6 +1061,10 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     st->pso_v5 = make_pso(@"dxm_clean_sr_v5");
     st->pso_v4_spatial = make_pso(@"dxm_clean_sr_v4_spatial");
     st->pso_v5_spatial = make_pso(@"dxm_clean_sr_v5_spatial");
+    st->pso_ms2l = make_pso(@"dxm_sr_next_ms2l_c8");
+    st->pso_ms2l_spatial = make_pso(@"dxm_sr_next_ms2l_c8_spatial");
+    st->pso_v2_ctx = make_pso(@"dxm_sr_v2_context");
+    st->pso_v2_tnr = make_pso(@"dxm_sr_v2_tnr");
     st->pso_aa = make_pso(@"dxm_fxaa");
     st->pso_reactive = make_pso(@"dxm_gen_reactive");
     if (!st->pso_v4) {
@@ -567,19 +1072,29 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
       by_dev[d] = st;
       return nullptr;
     }
-    st->weights_v5 = [d->mtl newBufferWithBytes:kDxmV5WeightsBits
-                                         length:sizeof(kDxmV5WeightsBits)
-                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    d->add(st->weights_v5);
+    auto make_wbuf = [&](const void *bytes, size_t len) -> id<MTLBuffer> {
+      id<MTLBuffer> b = [d->mtl newBufferWithBytes:bytes
+                                            length:len
+                                           options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+      if (b) { d->add(b); need_residency = true; }
+      return b;
+    };
+    st->weights_v5     = make_wbuf(kDxmV5WeightsBits, sizeof(kDxmV5WeightsBits));
+    st->weights_ms2l   = make_wbuf(kDxmSrMs2lC8WeightsBits, sizeof(kDxmSrMs2lC8WeightsBits));
+    st->weights_v2_ctx = make_wbuf(kDxmSrV2CtxWeightsBits, sizeof(kDxmSrV2CtxWeightsBits));
+    st->weights_v2_tnr = make_wbuf(kDxmSrV2TnrWeightsBits, sizeof(kDxmSrV2TnrWeightsBits));
     by_dev[d] = st;
-    BLOG("DXM-SR pipelines ready (v5 %s)", st->pso_v5 ? "ok" : "FAILED");
+    BLOG("DXM-SR pipelines ready (v5 %s, MS2L-C8 %s, V2-TNR %s)",
+         st->pso_v5 ? "ok" : "FAILED",
+         st->pso_ms2l ? "ok" : "FAILED",
+         (st->pso_v2_ctx && st->pso_v2_tnr) ? "ok" : "FAILED");
   }
   if (!st->pso_v4) return nullptr;
 
   id<MTL4ArgumentTable> qa = st->q_args[q];
   if (!qa) {
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-    atd.maxTextureBindCount = 3;
+    atd.maxTextureBindCount = 7;
     atd.maxBufferBindCount = 2;
     NSError *err = nil;
     qa = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
@@ -588,12 +1103,14 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   }
 
   if (!scratch_out) {
+    if (need_residency) d->commit_residency();
     *args_out = qa;
     return st;
   }
 
   for (auto &s : st->scratch) {
     if (s.fmt == fmt && s.w == w && s.h == h) {
+      if (need_residency) d->commit_residency();
       *scratch_out = &s;
       *args_out = qa;
       return st;
@@ -605,11 +1122,36 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
   id<MTLTexture> t_mfx = [d->mtl newTextureWithDescriptor:td];
   id<MTLTexture> t_cnn = [d->mtl newTextureWithDescriptor:td];
-  if (!t_mfx || !t_cnn) return nullptr;
+
+  // Compact 4 B/px RG11B10Float ping-pong history (RGB linear HDR [0..65024], halves history VRAM & bandwidth).
+  MTLTextureDescriptor *htd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
+                                                                                 width:w
+                                                                                height:h
+                                                                             mipmapped:NO];
+  htd.storageMode = MTLStorageModePrivate;
+  htd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  htd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  id<MTLTexture> t_h0  = [d->mtl newTextureWithDescriptor:htd];
+  id<MTLTexture> t_h1  = [d->mtl newTextureWithDescriptor:htd];
+
+  MTLTextureDescriptor *ctd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                 width:(w + 3) / 4
+                                                                                height:(h + 3) / 4
+                                                                             mipmapped:NO];
+  ctd.storageMode = MTLStorageModePrivate;
+  ctd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  ctd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  id<MTLTexture> t_ctx = [d->mtl newTextureWithDescriptor:ctd];
+
+  if (!t_mfx || !t_cnn || !t_h0 || !t_h1 || !t_ctx) return nullptr;
   d->add(t_mfx);
   d->add(t_cnn);
+  d->add(t_h0);
+  d->add(t_h1);
+  d->add(t_ctx);
+  d->commit_residency();
   if (st->scratch.size() >= 4) st->scratch.erase(st->scratch.begin());
-  st->scratch.push_back({fmt, w, h, t_mfx, t_cnn});
+  st->scratch.push_back({fmt, w, h, t_mfx, t_cnn, t_ctx, {t_h0, t_h1}, 0u, 0u, false, false});
   *scratch_out = &st->scratch.back();
   *args_out = qa;
   return st;

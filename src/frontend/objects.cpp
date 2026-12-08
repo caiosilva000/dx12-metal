@@ -83,6 +83,8 @@ HRESULT Resource::texture_args(d3dmtl_texture_create &a, uint32_t storage) {
   // Depth-stencil textures that shaders may read get stencil views (X32_Stencil8, swizzled).
   if (mtl_format_ == mtlfmt::Depth32Float_Stencil8 && !(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
     a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
+  if (force_format_view) a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW; // castable formats (ID3D12Device10)
+  if (sparse) a.usage |= D3DMTL_TEX_USAGE_SPARSE;
   if (!(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) a.usage |= D3DMTL_TEX_USAGE_SHADER_READ;
   if (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) a.usage |= D3DMTL_TEX_USAGE_SHADER_WRITE;
   if (desc_.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -109,6 +111,7 @@ HRESULT Resource::init() {
     a.storage = storage;
     a.heap = place_.heap;
     a.heap_offset = place_.offset;
+    a.sparse = sparse;
     if (backend_call(D3DMTL_CALL_BUFFER_CREATE, &a) != D3DMTL_OK) {
       D3D12MTL_ERR("buffer of %llu bytes (storage %u): backend allocation failed", (unsigned long long)a.size, storage);
       return E_OUTOFMEMORY;
@@ -137,6 +140,8 @@ HRESULT Resource::init() {
   }
   handle_ = a.texture;
   placed_ = a.placed != 0;
+  sparse_tile_w = a.sparse_tile_w; sparse_tile_h = a.sparse_tile_h; sparse_tile_d = a.sparse_tile_d;
+  first_mip_in_tail = a.first_mip_in_tail; tail_size_bytes = a.tail_size_bytes;
   resource_id_ = a.resource_id;
   buffer_va_ = a.buffer_va;
   // D3D12MTL_LOG_TEXTURES=1, or =N: textures at least N wide (default 1024)

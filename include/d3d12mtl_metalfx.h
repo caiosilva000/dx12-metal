@@ -52,3 +52,17 @@ struct d3dmtl_metalfx_reactive_params {
   float scale, cutoff, binary_value;
 };
 
+
+/* DLSS ray reconstruction: list->SetPrivateData(D3DMTL_METALFX_DENOISE_GUID, sizeof(struct d3dmtl_metalfx_denoise_params), &params)
+ * records a MetalFX temporal denoised scale (MTL4FXTemporalDenoisedScaler). */
+/* {6d4e2f95-3b7a-4c55-9e1d-0a8f3c2b7d10} */
+#define D3DMTL_METALFX_DENOISE_GUID_INIT {0x6d4e2f95, 0x3b7a, 0x4c55, {0x9e, 0x1d, 0x0a, 0x8f, 0x3c, 0x2b, 0x7d, 0x10}}
+struct d3dmtl_metalfx_denoise_params {
+  uint32_t version;              /* D3DMTL_METALFX_VERSION */
+  uint32_t flags;                /* D3DMTL_MFX_* */
+  struct ID3D12Resource *color, *depth, *motion, *diffuse_albedo, *specular_albedo, *normal, *roughness, *exposure,
+      *reactive, *output;        /* exposure / reactive optional */
+  uint32_t render_w, render_h, out_w, out_h;
+  float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
+  float world_to_view[16], view_to_clip[16]; /* column-major */
+};

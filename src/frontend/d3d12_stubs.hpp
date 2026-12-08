@@ -128,6 +128,12 @@ template <class T> struct Stub_ID3D12Device9 : Stub_ID3D12Device8<T> {
   HRESULT STDMETHODCALLTYPE CreateCommandQueue1(_In_ const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID CreatorID, REFIID riid, _COM_Outptr_ void **ppCommandQueue) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
 
+template <class T> struct Stub_ID3D12Device10 : Stub_ID3D12Device9<T> {
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource3(_In_ const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags, _In_ const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, _In_opt_ ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats, _In_opt_count_(NumCastableFormats) const DXGI_FORMAT *pCastableFormats, REFIID riidResource, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreatePlacedResource2(_In_ ID3D12Heap *pHeap, UINT64 HeapOffset, _In_ const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, UINT32 NumCastableFormats, _In_opt_count_(NumCastableFormats) const DXGI_FORMAT *pCastableFormats, REFIID riid, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE CreateReservedResource2(_In_ const D3D12_RESOURCE_DESC *pDesc, D3D12_BARRIER_LAYOUT InitialLayout, _In_opt_ const D3D12_CLEAR_VALUE *pOptimizedClearValue, _In_opt_ ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats, _In_opt_count_(NumCastableFormats) const DXGI_FORMAT *pCastableFormats, REFIID riid, _COM_Outptr_opt_ void **ppvResource) override { D3D12MTL_STUB(); return E_NOTIMPL; }
+};
+
 template <class T> struct Stub_ID3D12DeviceChild : Stub_ID3D12Object<T> {
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, _COM_Outptr_opt_ void **ppvDevice) override { D3D12MTL_STUB(); return E_NOTIMPL; }
 };
@@ -251,6 +257,10 @@ template <class T> struct Stub_ID3D12GraphicsCommandList5 : Stub_ID3D12GraphicsC
 
 template <class T> struct Stub_ID3D12GraphicsCommandList6 : Stub_ID3D12GraphicsCommandList5<T> {
   void STDMETHODCALLTYPE DispatchMesh(_In_ UINT ThreadGroupCountX, _In_ UINT ThreadGroupCountY, _In_ UINT ThreadGroupCountZ) override { D3D12MTL_STUB(); }
+};
+
+template <class T> struct Stub_ID3D12GraphicsCommandList7 : Stub_ID3D12GraphicsCommandList6<T> {
+  void STDMETHODCALLTYPE Barrier(UINT32 NumBarrierGroups, _In_reads_(NumBarrierGroups) const D3D12_BARRIER_GROUP *pBarrierGroups) override { D3D12MTL_STUB(); }
 };
 
 template <class T> struct Stub_ID3D12Resource : Stub_ID3D12Pageable<T> {

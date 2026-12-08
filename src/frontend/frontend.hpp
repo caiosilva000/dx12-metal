@@ -218,6 +218,11 @@ class Resource final
 public:
   Resource(Device *device, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC &desc,
            const Placement &place = Placement());
+  // ID3D12Device10: castable formats make views in other formats likely (relaxed format casting); reserved
+  // resources are Metal placement-sparse (tiles mapped by UpdateTileMappings).
+  bool force_format_view = false, sparse = false;
+  // Placement-sparse geometry (textures): tile size in texels at 64 KiB pages, first mip in the tail, tail bytes.
+  uint32_t sparse_tile_w = 0, sparse_tile_h = 0, sparse_tile_d = 0, first_mip_in_tail = 0, tail_size_bytes = 0;
   HRESULT texture_args(d3dmtl_texture_create &a, uint32_t storage); // the backend's texture description
   ~Resource();
   HRESULT init();
@@ -345,8 +350,8 @@ private:
 };
 
 class CommandList final
-    : public ComObject<DeviceChildBase<Stub_ID3D12GraphicsCommandList6<ID3D12GraphicsCommandList6>>,
-                       ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList4,
+    : public ComObject<DeviceChildBase<Stub_ID3D12GraphicsCommandList7<ID3D12GraphicsCommandList7>>,
+                       ID3D12GraphicsCommandList7, ID3D12GraphicsCommandList6, ID3D12GraphicsCommandList5, ID3D12GraphicsCommandList4,
                        ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList1,
                        ID3D12GraphicsCommandList, ID3D12CommandList, ID3D12DeviceChild, ID3D12Object> {
 public:
@@ -445,6 +450,19 @@ public:
   void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount,
                                          ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset,
                                          ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override;
+
+  // Enhanced barriers (ID3D12GraphicsCommandList7), depth bounds, ray tracing (rt.cpp)
+  void STDMETHODCALLTYPE Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) override;
+  void STDMETHODCALLTYPE OMSetDepthBounds(FLOAT Min, FLOAT Max) override;
+  void STDMETHODCALLTYPE BuildRaytracingAccelerationStructure(
+      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs,
+      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs) override;
+  void STDMETHODCALLTYPE EmitRaytracingAccelerationStructurePostbuildInfo(
+      const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures,
+      const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData) override;
+  void STDMETHODCALLTYPE CopyRaytracingAccelerationStructure(
+      D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData,
+      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode) override;
 
   bool closed() const { return closed_; }
   d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
@@ -674,6 +692,7 @@ public:
   HRESULT init();
   const D3D12_HEAP_DESC &desc() const { return desc_; }
   d3dmtl_handle mtl_heap() const { return heap_; } // 0 without D3D12MTL_HEAP_ALIAS
+  d3dmtl_handle ensure_mtl_heap(); // creates the MTLHeap now when there is none (tile mappings need one)
 #if defined(_MSC_VER) || !defined(_WIN32)
   D3D12_HEAP_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
 #else
@@ -709,6 +728,17 @@ public:
   HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence *pFence, UINT64 Value) override;
   HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *pFrequency) override;
   HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64 *pGpuTimestamp, UINT64 *pCpuTimestamp) override;
+  void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource *pResource, UINT NumResourceRegions,
+                                            const D3D12_TILED_RESOURCE_COORDINATE *pResourceRegionStartCoordinates,
+                                            const D3D12_TILE_REGION_SIZE *pResourceRegionSizes, ID3D12Heap *pHeap,
+                                            UINT NumRanges, const D3D12_TILE_RANGE_FLAGS *pRangeFlags,
+                                            const UINT *pHeapRangeStartOffsets, const UINT *pRangeTileCounts,
+                                            D3D12_TILE_MAPPING_FLAGS Flags) override;
+  void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource *pDstResource,
+                                          const D3D12_TILED_RESOURCE_COORDINATE *pDstRegionStartCoordinate,
+                                          ID3D12Resource *pSrcResource,
+                                          const D3D12_TILED_RESOURCE_COORDINATE *pSrcRegionStartCoordinate,
+                                          const D3D12_TILE_REGION_SIZE *pRegionSize, D3D12_TILE_MAPPING_FLAGS Flags) override;
 #if defined(_MSC_VER) || !defined(_WIN32)
   D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
 #else
@@ -721,7 +751,7 @@ private:
 };
 
 class Device final
-    : public ComObject<ObjectBase<Stub_ID3D12Device9<ID3D12Device9>>, ID3D12Device9, ID3D12Device8, ID3D12Device7,
+    : public ComObject<ObjectBase<Stub_ID3D12Device10<ID3D12Device10>>, ID3D12Device10, ID3D12Device9, ID3D12Device8, ID3D12Device7,
                        ID3D12Device6, ID3D12Device5, ID3D12Device4, ID3D12Device3, ID3D12Device2, ID3D12Device1,
                        ID3D12Device, ID3D12Object> {
 public:
@@ -731,6 +761,40 @@ public:
 
   d3dmtl_handle handle() const { return handle_; }
   const char *adapter_name() const { return name_; }
+  bool supports_placement_sparse() const { return caps_sparse_; }
+  bool supports_raytracing() const { return caps_rt_; }
+  bool supports_denoiser() const { return caps_denoiser_; }
+
+  // ID3D12Device10: resource creation with castable formats; reserved (tiled) resources; ray tracing sizes
+  HRESULT STDMETHODCALLTYPE CreateCommittedResource3(const D3D12_HEAP_PROPERTIES *pHeapProperties, D3D12_HEAP_FLAGS HeapFlags,
+                                                     const D3D12_RESOURCE_DESC1 *pDesc, D3D12_BARRIER_LAYOUT InitialLayout,
+                                                     const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                     ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats,
+                                                     const DXGI_FORMAT *pCastableFormats, REFIID riidResource,
+                                                     void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreatePlacedResource2(ID3D12Heap *pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC1 *pDesc,
+                                                  D3D12_BARRIER_LAYOUT InitialLayout, const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                  UINT32 NumCastableFormats, const DXGI_FORMAT *pCastableFormats, REFIID riid,
+                                                  void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreateReservedResource(const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+                                                   const D3D12_CLEAR_VALUE *pOptimizedClearValue, REFIID riid,
+                                                   void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreateReservedResource1(const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+                                                    const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                    ID3D12ProtectedResourceSession *pProtectedSession, REFIID riid,
+                                                    void **ppvResource) override;
+  HRESULT STDMETHODCALLTYPE CreateReservedResource2(const D3D12_RESOURCE_DESC *pDesc, D3D12_BARRIER_LAYOUT InitialLayout,
+                                                    const D3D12_CLEAR_VALUE *pOptimizedClearValue,
+                                                    ID3D12ProtectedResourceSession *pProtectedSession, UINT32 NumCastableFormats,
+                                                    const DXGI_FORMAT *pCastableFormats, REFIID riid, void **ppvResource) override;
+  void STDMETHODCALLTYPE GetResourceTiling(ID3D12Resource *pTiledResource, UINT *pNumTilesForEntireResource,
+                                           D3D12_PACKED_MIP_INFO *pPackedMipDesc,
+                                           D3D12_TILE_SHAPE *pStandardTileShapeForNonPackedMips, UINT *pNumSubresourceTilings,
+                                           UINT FirstSubresourceTilingToGet,
+                                           D3D12_SUBRESOURCE_TILING *pSubresourceTilingsForNonPackedMips) override;
+  void STDMETHODCALLTYPE GetRaytracingAccelerationStructurePrebuildInfo(
+      const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc,
+      D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo) override;
 
   UINT STDMETHODCALLTYPE GetNodeCount() override { return 1; }
   HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid,
@@ -860,7 +924,11 @@ private:
   char name_[128] = {};
   LUID luid_ = {};
   uint32_t argument_buffers_tier_ = 0;
+  bool caps_sparse_ = false, caps_rt_ = false, caps_denoiser_ = false;
 };
+
+// Geometry of a bottom-level build, reduced to the ABI's layout (empty for a top-level input).
+void rt_geoms(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in, std::vector<d3dmtl_rt_geom_desc> &out);
 
 // Fill in D3D12 defaults (MipLevels 0 = full chain, Alignment 0, ...).
 D3D12_RESOURCE_DESC normalize_desc(const D3D12_RESOURCE_DESC &in);

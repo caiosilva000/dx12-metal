@@ -181,6 +181,9 @@ HRESULT Device::init() {
   handle_ = a.device;
   memcpy(name_, a.name, sizeof(name_));
   argument_buffers_tier_ = a.argument_buffers_tier;
+  caps_sparse_ = a.supports_placement_sparse != 0;
+  caps_rt_ = a.supports_raytracing != 0;
+  caps_denoiser_ = a.supports_denoiser != 0;
   luid_.LowPart = 0x4d544c34; // "MTL4"; DXGI's adapter LUID must match this once M1c lands
   D3D12MTL_LOG("device: %s (apple%u, argument buffers tier %u)", name_, a.gpu_family_apple, a.argument_buffers_tier + 1);
   return S_OK;
@@ -405,11 +408,35 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, vo
   return E_NOINTERFACE;
 }
 
-// Agility SDK configuration (ID3D12SDKConfiguration, device factories) and experimental features
-// are not offered: callers then use the plain D3D12CreateDevice path.
+namespace {
+// CLSID_D3D12SDKConfiguration: defined inline so PE builds do not depend on an external GUID archive.
+static constexpr GUID kClsidD3D12SDKConfiguration = {
+    0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
+
+class SDKConfiguration final : public ComObject<ID3D12SDKConfiguration, ID3D12SDKConfiguration> {
+public:
+  HRESULT STDMETHODCALLTYPE SetSDKVersion(UINT version, LPCSTR path) override {
+    D3D12MTL_LOG("ID3D12SDKConfiguration::SetSDKVersion(%u, %s): ok", version, path ? path : "(null)");
+    return S_OK;
+  }
+};
+} // namespace
+
+// Agility SDK version symbol (queried by games such as GTA V Enhanced when probing d3d12.dll).
+extern "C" D3D12MTL_EXPORT const UINT D3D12SDKVersion = 614;
+
+// Agility SDK configuration (ID3D12SDKConfiguration) for games that probe it via D3D12GetInterface;
+// device factories and experimental features remain unoffered so callers use D3D12CreateDevice.
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **ppv) {
-  D3D12MTL_LOG("D3D12GetInterface: not supported");
   if (ppv) *ppv = nullptr;
+  if (clsid == kClsidD3D12SDKConfiguration) {
+    if (!ppv) return E_POINTER;
+    auto *cfg = new SDKConfiguration;
+    HRESULT hr = cfg->QueryInterface(riid, ppv);
+    cfg->Release();
+    return hr;
+  }
+  D3D12MTL_LOG("D3D12GetInterface: not supported");
   return E_NOINTERFACE;
 }
 
