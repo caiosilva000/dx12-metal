@@ -106,9 +106,10 @@ int main() {
   }
   CHECK(bad_hi == 0, "pixel-shader 64-bit InterlockedMax, high word (depth), 20 runs x 128 pixels: %u wrong", bad_hi);
   const bool rov = getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] != '0';
-  if (rov)
-    CHECK(bad_px == 0, "pixel-shader 64-bit InterlockedMax (ROV), exact 64-bit value: %u of %u pixels differ (first got %016llx, want %016llx)",
-          bad_px, 20 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);
+  const bool fbf = getenv("D3D12MTL_A64_FBF") && getenv("D3D12MTL_A64_FBF")[0] != '0';
+  if (rov || fbf)
+    CHECK(bad_px == 0, "pixel-shader 64-bit InterlockedMax (%s), exact 64-bit value: %u of %u pixels differ (first got %016llx, want %016llx)",
+          fbf ? "FBF" : "ROV", bad_px, 20 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);
   else
     printf("info: atomic emulation: %u of %u pixels differ in the low word (first got %016llx, want %016llx)\n", bad_px,
            20 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);

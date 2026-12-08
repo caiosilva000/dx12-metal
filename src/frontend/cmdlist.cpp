@@ -79,7 +79,12 @@ bool access_writes(D3D12_BARRIER_ACCESS a) {
 
 HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
   if (!pAllocator) return E_INVALIDARG;
-  words_.clear();
+  if (words_.capacity() > (256u * 1024u)) { // > 2 MB peak command stream (e.g. level load): release excess heap
+    std::vector<uint64_t>().swap(words_);
+    words_.reserve(4096);
+  } else {
+    words_.clear();
+  }
   last_ = SIZE_MAX;
   targets_known_ = false;
   num_bound_targets_ = 0;
@@ -527,10 +532,15 @@ static void count_hint(const char *what, std::atomic<uint64_t> &n) {
   if (v == 1 || v == 100 || v == 10000 || v == 1000000) D3D12MTL_ERR("hint: %s called %llu times", what, (unsigned long long)v);
 }
 
-void STDMETHODCALLTYPE CommandList::DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *) {
+void STDMETHODCALLTYPE CommandList::DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *reg) {
   static std::atomic<uint64_t> n{0};
   count_hint("DiscardResource", n);
-  (void)r;
+  if (!r || (reg && reg->NumRects > 0)) return;
+  auto *res = static_cast<Resource *>(r);
+  if (res->is_buffer()) return;
+  auto *c = emit<d3dmtl_cmd_discard>(D3DMTL_CMD_DISCARD);
+  c->texture = res->handle();
+  c->pad = 0;
 }
 
 // Render passes (ID3D12GraphicsCommandList4) map onto what the list already does: clears for
@@ -725,9 +735,11 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
           D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
       const D3D12_RESOURCE_STATES sb = b[i].Transition.StateBefore, sa = b[i].Transition.StateAfter;
       if (sb && sa && !(sb & ~kReadOnly) && !(sa & ~kReadOnly)) continue;
+      const uint64_t sa_st = stages_for(sa);
       after |= stages_for(sb);
-      before |= stages_for(sa);
+      before |= sa_st;
       vis |= kVisibilityDevice;
+      if (sa_st & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
       if (bound(b[i].Transition.pResource)) flags |= D3DMTL_BARRIER_PASS;
       break;
     }
@@ -740,7 +752,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       after |= kStageAll;
       before |= kStageAll;
       vis |= kVisibilityDevice | kVisibilityResourceAlias;
-      flags |= D3DMTL_BARRIER_PASS;
+      flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_VS_TRANS;
       break;
     }
   }
@@ -780,10 +792,12 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
       switch (g[i].Type) {
       case D3D12_BARRIER_TYPE_GLOBAL: {
         const auto &b = g[i].pGlobalBarriers[j];
+        const uint64_t bst = sync_stages(b.SyncAfter);
         after |= sync_stages(b.SyncBefore);
-        before |= sync_stages(b.SyncAfter);
+        before |= bst;
         vis |= kVisibilityDevice;
         flags |= D3DMTL_BARRIER_PASS;
+        if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
         break;
       }
       case D3D12_BARRIER_TYPE_TEXTURE: {
@@ -791,18 +805,22 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         const bool discard = (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) != 0;
         if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter) && !discard)
           break;
+        const uint64_t bst = sync_stages(b.SyncAfter);
         after |= sync_stages(b.SyncBefore);
-        before |= sync_stages(b.SyncAfter);
+        before |= bst;
         vis |= kVisibilityDevice;
+        if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
         if (discard || bound(b.pResource)) flags |= D3DMTL_BARRIER_PASS;
         break;
       }
       case D3D12_BARRIER_TYPE_BUFFER: {
         const auto &b = g[i].pBufferBarriers[j];
         if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter)) break;
+        const uint64_t bst = sync_stages(b.SyncAfter);
         after |= sync_stages(b.SyncBefore);
-        before |= sync_stages(b.SyncAfter);
+        before |= bst;
         vis |= kVisibilityDevice;
+        if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
         break;
       }
       }

@@ -133,10 +133,16 @@ bool env_flag_opt_in(const char *name) {
   return v && v[0] != '0';
 }
 
+constexpr uint32_t kLogicOpSpace = 0x4C4F50; // same value as backend.hpp (not included here)
+
 struct A64RewriteOpts {
   bool is_ps = false;
   bool allow_hsr = false;
+  bool allow_fbf = false;
   bool hsr_enabled = false;
+  bool fbf_enabled = false;
+  uint32_t fbf_space = 0;
+  uint32_t fbf_reg = 0;
 };
 thread_local A64RewriteOpts g_a64_opts;
 
@@ -152,14 +158,15 @@ std::vector<std::string> split_lines(const std::string &s) {
   return v;
 }
 
-// Static check: true when the pixel shader has no discard/SV_Depth output and EVERY 64-bit
-// atomicBinOp UMax uses bitcast(SV_Position.z) (with optional saturate) as its high 32-bit word.
-// Only then is a synthetic Reversed-Z memoryless Depth32Float attachment (HSR) guaranteed sound.
-bool analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) {
-  if (ir.find("call void @dx.op.discard(") != std::string::npos) return false;
+// Static check: returns 2 when the pixel shader has no discard/SV_Depth output and EVERY 64-bit
+// atomicBinOp UMax uses bitcast(SV_Position.z) (with optional saturate) as its high 32-bit word
+// (opaque early-Z + write), 1 when the same holds WITH discard (masked early-Z-test + late-Z-write,
+// without DXIL EarlyDepthStencil so discarded pixels never write depth), or 0 when unsafe.
+int analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) {
+  const bool has_discard = ir.find("call void @dx.op.discard(") != std::string::npos;
   std::string low(ir);
   std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)tolower(c); });
-  if (low.find("!\"sv_depth\"") != std::string::npos) return false;
+  if (low.find("!\"sv_depth\"") != std::string::npos) return 0;
 
   std::map<std::string, std::string> def;
   for (const std::string &l : L) {
@@ -187,21 +194,457 @@ bool analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) 
     if (!std::regex_search(l, m, atomic_re)) continue;
     checked++;
     const std::string &orr = rhs_of(m[1]);
-    if (!std::regex_search(orr, m, or_re)) return false;
+    if (!std::regex_search(orr, m, or_re)) return 0;
     std::string a = m[1], b = m[2], hi;
     if (std::regex_search(rhs_of(a), m, shl_re)) hi = m[1];
     else if (std::regex_search(rhs_of(b), m, shl_re)) hi = m[1];
-    else return false;
-    if (!std::regex_search(rhs_of(hi), m, zext_re)) return false;
+    else return 0;
+    if (!std::regex_search(rhs_of(hi), m, zext_re)) return 0;
     std::string w32 = m[1];
-    if (!std::regex_search(rhs_of(w32), m, bc_re)) return false;
+    if (!std::regex_search(rhs_of(w32), m, bc_re)) return 0;
     std::string f = m[1];
     if (std::regex_search(rhs_of(f), m, sat_re)) f = m[1];
-    if (!std::regex_search(rhs_of(f), m, li_re)) return false;
+    if (!std::regex_search(rhs_of(f), m, li_re)) return 0;
     std::string sig = m[1];
-    if (low.find("!{i32 " + sig + ", !\"sv_position\"") == std::string::npos) return false;
+    if (low.find("!{i32 " + sig + ", !\"sv_position\"") == std::string::npos) return 0;
   }
-  return checked > 0;
+  return checked > 0 ? (has_discard ? 1 : 2) : 0;
+}
+
+// Rewrites an eligible attachment-less SM 6.6+ pixel shader from 64-bit UAV atomics on a single
+// RWTexture2D<uint64> (indexed at SV_Position.xy) to tile-local framebuffer fetch (Texture2D<uint2>
+// SRV in register space kLogicOpSpace, reg 0) + SV_Target0 uint2 output. Returns true on success
+// (replacing `ir`), or false to fall back cleanly to the raw-buffer emulation path.
+bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
+                     const std::map<std::string, std::string> &annot_base,
+                     const std::map<std::string, std::pair<std::string, std::string>> &base_bind,
+                     const std::set<std::string> &bases, const std::set<std::string> &handles,
+                     bool use_hsr, uint32_t *out_space, uint32_t *out_reg, std::string *why_not) {
+  auto fail = [&](const std::string &r) -> bool { if (why_not) *why_not = r; return false; };
+  if (bases.size() != 1) return fail("bases=" + std::to_string(bases.size()));
+  const std::string base_name = *bases.begin();
+  auto bbit = base_bind.find(base_name);
+  if (bbit == base_bind.end()) return fail("no base_bind");
+
+  // Require SM 6.6+ pixel shader (createHandleFromBinding).
+  bool sm66_ps = false;
+  static const std::regex sm_re(R"(^!\d+ = !\{!"ps", i32 6, i32 (\d+)\})");
+  for (const std::string &l : L) {
+    std::smatch sm;
+    if (std::regex_search(l, sm, sm_re)) {
+      if (std::stoi(sm[1]) >= 6) sm66_ps = true;
+      break;
+    }
+  }
+  if (!sm66_ps) return fail("not ps_6_6+");
+
+  std::string low(ir);
+  std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)tolower(c); });
+  if (low.find("!\"sv_target\"") != std::string::npos) return fail("has SV_Target");
+
+  // Build SSA def map and metadata node map.
+  std::map<std::string, std::string> def;
+  std::map<std::string, size_t> node;
+  for (size_t i = 0; i < L.size(); i++) {
+    const std::string &l = L[i];
+    if (l.size() > 4 && l[2] == '%') {
+      size_t eq = l.find(" = ");
+      if (eq != std::string::npos) def[l.substr(2, eq - 2)] = l.substr(eq + 3);
+    } else if (l.size() > 1 && l[0] == '!' && isdigit((unsigned char)l[1])) {
+      node[l.substr(0, l.find(' '))] = i;
+    }
+  }
+
+  // Locate SV_Position input signature id.
+  std::string svpos_sig;
+  static const std::regex svpos_re(R"(^!\d+ = !\{i32 (\d+), !"[Ss][Vv]_[Pp]osition",)");
+  for (const std::string &l : L) {
+    std::smatch sm;
+    if (std::regex_search(l, sm, svpos_re)) { svpos_sig = sm[1]; break; }
+  }
+  if (svpos_sig.empty()) return fail("no SV_Position");
+
+  // Locate entry point & verify output signature list is null (attachment-less).
+  auto split_md = [](const std::string &s) -> std::vector<std::string> {
+    std::vector<std::string> f;
+    size_t open = s.find("!{"), close = s.rfind('}');
+    if (open == std::string::npos || close == std::string::npos || close <= open + 2) return f;
+    std::string body = s.substr(open + 2, close - open - 2);
+    for (size_t a = 0;;) {
+      size_t b = body.find(", ", a);
+      f.push_back(body.substr(a, b == std::string::npos ? std::string::npos : b - a));
+      if (b == std::string::npos) break;
+      a = b + 2;
+    }
+    return f;
+  };
+  std::string ep_id;
+  for (const std::string &l : L) {
+    std::smatch em;
+    if (l.rfind("!dx.entryPoints = !{", 0) == 0 && std::regex_search(l, em, std::regex(R"(\{(!\d+)\})"))) {
+      ep_id = em[1];
+      break;
+    }
+  }
+  if (ep_id.empty() || !node.count(ep_id)) return fail("no entryPoint");
+  auto ep_fields = split_md(L[node[ep_id]]);
+  if (ep_fields.size() < 5 || ep_fields[2] == "null" || !node.count(ep_fields[2])) return fail("no sigs");
+  auto sig_fields = split_md(L[node[ep_fields[2]]]);
+  if (sig_fields.size() < 3 || sig_fields[1] != "null") return fail("out_sig=" + (sig_fields.size() >= 2 ? sig_fields[1] : std::string("?")));
+
+  // Verify every access to the 64-bit UAV uses (SV_Position.x, SV_Position.y) and there are no other uses.
+  auto is_svpos_axis = [&](const std::string &v, int col) -> bool {
+    auto it = def.find(v);
+    if (it == def.end()) return false;
+    std::smatch sm;
+    static const std::regex cvt_re(R"(fpto[su]i float (%[\w.]+) to i32)");
+    if (!std::regex_search(it->second, sm, cvt_re)) return false;
+    auto it2 = def.find(sm[1]);
+    if (it2 == def.end()) return false;
+    std::smatch lm;
+    static const std::regex li_re(R"(@dx\.op\.loadInput\.f32\(i32 4, i32 (\d+), i32 \d+, i8 (\d+), )");
+    if (!std::regex_search(it2->second, lm, li_re)) return false;
+    return lm[1] == svpos_sig && std::stoi(lm[2]) == col;
+  };
+  static const std::regex atomic_re(
+      R"(^  (%[\w.]+) = call i64 @dx\.op\.atomicBinOp\.i64\(i32 78, %dx\.types\.Handle (%[\w.]+), i32 (\d+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i64 ([^)]+)\).*)");
+  static const std::regex annot_re(
+      R"(^  (%[\w.]+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle (%[\w.]+), %dx\.types\.ResourceProperties \{ i32 (\d+), i32 (\d+) \}\).*)");
+  static const std::regex bind_re(
+      R"(^  (%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandleFromBinding\(i32 217, %dx\.types\.ResBind \{ i32 (\d+), i32 (\d+), i32 (\d+), i8 1 \}, i32 (\d+), i1 false\).*)");
+  static const std::regex load_re(
+      R"(^  (%[\w.]+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(i32 66, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\).*)");
+  static const std::regex name_re(R"(%[\w.]+)");
+
+  int ret_count = 0;
+  bool found_bind = false;
+  uint32_t static_reg = (uint32_t)std::stoul(bbit->second.second);
+  bool in_fn = false;
+  for (const std::string &l : L) {
+    if (l.compare(0, 12, "define void ") == 0) in_fn = true;
+    else if (in_fn && l == "}") in_fn = false;
+    if (!in_fn) continue;
+    if (l == "  ret void") { ret_count++; continue; }
+
+    std::smatch m;
+    if (std::regex_match(l, m, bind_re) && m[1] == base_name) {
+      static_reg = (uint32_t)std::stoul(m[5]);
+      found_bind = true;
+      continue;
+    }
+    if (std::regex_match(l, m, annot_re) && m[2] == base_name && handles.count(m[1])) continue;
+    if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
+      if (m[6] != "undef" || !is_svpos_axis(m[4], 0) || !is_svpos_axis(m[5], 1))
+        return fail("atomic_xy: " + l.substr(0, 120));
+      continue;
+    }
+    if (std::regex_match(l, m, load_re) && handles.count(m[2])) {
+      if ((m[3] != "0" && m[3] != "undef") || m[6] != "undef" || !is_svpos_axis(m[4], 0) || !is_svpos_axis(m[5], 1))
+        return fail("load_xy(mip=" + m[3].str() + "): " + l.substr(0, 120));
+      continue;
+    }
+    for (auto it = std::sregex_iterator(l.begin(), l.end(), name_re); it != std::sregex_iterator(); ++it) {
+      const std::string tok = it->str();
+      if (tok == base_name || handles.count(tok))
+        return fail("other_use: " + l.substr(0, 140));
+    }
+  }
+  if (!found_bind) return fail("dynamic_or_nonuniform_bind");
+  if (!ret_count) return fail("no_ret");
+
+  // Rewrite function body: FBF load in entry block, branchless 64-bit UMax against allocas,
+  // local load for any textureLoad, and SV_Target0 storeOutput before every ret void.
+  std::vector<std::string> out;
+  out.reserve(L.size() + 64);
+  in_fn = false;
+  bool prologue_pending = false;
+  int ak = 0, lk = 0, rk = 0;
+  auto emit_prologue = [&]() {
+    out.push_back("  %a64f.fx = call float @dx.op.loadInput.f32(i32 4, i32 " + svpos_sig + ", i32 0, i8 0, i32 undef)");
+    out.push_back("  %a64f.fy = call float @dx.op.loadInput.f32(i32 4, i32 " + svpos_sig + ", i32 0, i8 1, i32 undef)");
+    out.push_back("  %a64f.ix = fptosi float %a64f.fx to i32");
+    out.push_back("  %a64f.iy = fptosi float %a64f.fy to i32");
+    out.push_back("  %a64f.b = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, i32 0, i32 " +
+                  std::to_string(kLogicOpSpace) + ", i8 0 }, i32 0, i1 false)");
+    out.push_back("  %a64f.h = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %a64f.b, %dx.types.ResourceProperties { i32 2, i32 517 })");
+    out.push_back("  %a64f.ld = call %dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32 66, %dx.types.Handle %a64f.h, i32 0, i32 %a64f.ix, i32 %a64f.iy, i32 undef, i32 undef, i32 undef, i32 undef)");
+    out.push_back("  %a64f.c0 = extractvalue %dx.types.ResRet.i32 %a64f.ld, 0");
+    out.push_back("  %a64f.c1 = extractvalue %dx.types.ResRet.i32 %a64f.ld, 1");
+    out.push_back("  store i32 %a64f.c0, i32* %a64f.lo, align 4");
+    out.push_back("  store i32 %a64f.c1, i32* %a64f.hi, align 4");
+    prologue_pending = false;
+  };
+
+  for (const std::string &l : L) {
+    if (l.compare(0, 12, "define void ") == 0) {
+      in_fn = true;
+      prologue_pending = true;
+      out.push_back(l);
+      out.push_back("  %a64f.lo = alloca i32, align 4");
+      out.push_back("  %a64f.hi = alloca i32, align 4");
+      continue;
+    }
+    if (in_fn && l == "}") {
+      in_fn = false;
+      out.push_back(l);
+      continue;
+    }
+    if (in_fn) {
+      if (prologue_pending) {
+        if (l.find(" = alloca ") != std::string::npos) { out.push_back(l); continue; }
+        emit_prologue();
+      }
+      std::smatch m;
+      if (std::regex_match(l, m, annot_re) && m[2] == base_name && handles.count(m[1])) {
+        // Keep unnamed SSA numbering intact; matches the patched RawBuffer UAV record (0 runtime uses).
+        out.push_back("  " + m[1].str() + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " +
+                      m[2].str() + ", %dx.types.ResourceProperties { i32 4107, i32 0 })");
+        continue;
+      }
+      if (std::regex_match(l, m, load_re) && handles.count(m[2])) {
+        std::string p = "%a64f.L" + std::to_string(lk++) + ".";
+        out.push_back("  " + p + "lo = load i32, i32* %a64f.lo, align 4");
+        out.push_back("  " + p + "hi = load i32, i32* %a64f.hi, align 4");
+        out.push_back("  " + p + "r0 = insertvalue %dx.types.ResRet.i32 undef, i32 " + p + "lo, 0");
+        out.push_back("  " + p + "r1 = insertvalue %dx.types.ResRet.i32 " + p + "r0, i32 " + p + "hi, 1");
+        out.push_back("  " + p + "r2 = insertvalue %dx.types.ResRet.i32 " + p + "r1, i32 0, 2");
+        out.push_back("  " + p + "r3 = insertvalue %dx.types.ResRet.i32 " + p + "r2, i32 0, 3");
+        out.push_back("  " + m[1].str() + " = insertvalue %dx.types.ResRet.i32 " + p + "r3, i32 0, 4");
+        continue;
+      }
+      if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
+        std::string p = "%a64f.A" + std::to_string(ak++) + ".", v = m[7];
+        out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
+        out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
+        out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
+        out.push_back("  " + p + "cl = load i32, i32* %a64f.lo, align 4");
+        out.push_back("  " + p + "ch = load i32, i32* %a64f.hi, align 4");
+        out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "ch");
+        out.push_back("  " + p + "eq = icmp eq i32 " + p + "vh, " + p + "ch");
+        out.push_back("  " + p + "lg = icmp ugt i32 " + p + "vl, " + p + "cl");
+        out.push_back("  " + p + "ea = and i1 " + p + "eq, " + p + "lg");
+        out.push_back("  " + p + "w = or i1 " + p + "gt, " + p + "ea");
+        out.push_back("  " + p + "nl = select i1 " + p + "w, i32 " + p + "vl, i32 " + p + "cl");
+        out.push_back("  " + p + "nh = select i1 " + p + "w, i32 " + p + "vh, i32 " + p + "ch");
+        out.push_back("  store i32 " + p + "nl, i32* %a64f.lo, align 4");
+        out.push_back("  store i32 " + p + "nh, i32* %a64f.hi, align 4");
+        out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
+        continue;
+      }
+      if (l == "  ret void") {
+        std::string p = "%a64f.R" + std::to_string(rk++) + ".";
+        out.push_back("  " + p + "lo = load i32, i32* %a64f.lo, align 4");
+        out.push_back("  " + p + "hi = load i32, i32* %a64f.hi, align 4");
+        out.push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 0, i32 0, i8 0, i32 " + p + "lo)");
+        out.push_back("  call void @dx.op.storeOutput.i32(i32 5, i32 0, i32 0, i8 1, i32 " + p + "hi)");
+        out.push_back(l);
+        continue;
+      }
+    }
+    out.push_back(l);
+  }
+
+  // Rebuild metadata map on `out`.
+  std::map<std::string, size_t> onode;
+  int max_node = 0;
+  for (size_t i = 0; i < out.size(); i++) {
+    if (out[i].size() > 1 && out[i][0] == '!' && isdigit((unsigned char)out[i][1])) {
+      std::string id = out[i].substr(0, out[i].find(' '));
+      onode[id] = i;
+      max_node = std::max(max_node, atoi(id.c_str() + 1));
+    }
+  }
+
+  // 1. Patch old UAV record to RawBuffer + append FBF Texture2D<uint2> SRV record in !dx.resources.
+  std::string res_node_id;
+  for (const std::string &l : out) {
+    std::smatch rm;
+    if (std::regex_match(l, rm, std::regex(R"(^!dx\.resources = !\{(![\d]+)\}.*)"))) { res_node_id = rm[1]; break; }
+  }
+  if (res_node_id.empty() || !onode.count(res_node_id)) return false;
+  auto res_fields = split_md(out[onode[res_node_id]]);
+  if (res_fields.size() < 4 || res_fields[1] == "null" || !onode.count(res_fields[1])) return false;
+
+  bool patched_uav = false;
+  {
+    const std::string &ul = out[onode[res_fields[1]]];
+    static const std::regex ref_re(R"(![\d]+)");
+    for (auto it = std::sregex_iterator(ul.begin() + ul.find('{'), ul.end(), ref_re); it != std::sregex_iterator(); ++it) {
+      auto rec = onode.find(it->str());
+      if (rec == onode.end()) continue;
+      std::string &r = out[rec->second];
+      auto f = split_md(r);
+      if (f.size() < 11) continue;
+      if (f[3] != "i32 " + bbit->second.first || f[4] != "i32 " + bbit->second.second) continue;
+      f[6] = "i32 11";
+      f[9] = "i1 false";
+      f[10] = "null";
+      size_t open = r.find("!{"), close = r.rfind('}');
+      std::string nb;
+      for (size_t i = 0; i < f.size(); i++) nb += (i ? ", " : "") + f[i];
+      r = r.substr(0, open + 2) + nb + r.substr(close);
+      patched_uav = true;
+      break;
+    }
+  }
+  if (!patched_uav) return false;
+
+  int srv_count = 0;
+  std::string srv_list = res_fields[0] == "null" ? "" : res_fields[0];
+  if (!srv_list.empty()) {
+    if (!onode.count(srv_list)) return false;
+    const std::string &sl = out[onode[srv_list]];
+    for (size_t k = sl.find('{'); (k = sl.find('!', k + 1)) != std::string::npos;) srv_count++;
+  }
+  const std::string tex_type = "%\"class.Texture2D<vector<unsigned int, 2> >\"";
+  const std::string extra_id = "!" + std::to_string(++max_node);
+  const std::string srv_rec_id = "!" + std::to_string(++max_node);
+  std::vector<std::string> new_nodes;
+  new_nodes.push_back(extra_id + " = !{i32 0, i32 5}");
+  new_nodes.push_back(srv_rec_id + " = !{i32 " + std::to_string(srv_count) + ", " + tex_type + "* undef, !\"\", i32 " +
+                      std::to_string(kLogicOpSpace) + ", i32 0, i32 1, i32 2, i32 0, " + extra_id + "}");
+  if (!srv_list.empty()) {
+    std::string &sl = out[onode[srv_list]];
+    sl.insert(sl.rfind('}'), ", " + srv_rec_id);
+  } else {
+    const std::string new_sl = "!" + std::to_string(++max_node);
+    new_nodes.push_back(new_sl + " = !{" + srv_rec_id + "}");
+    std::string &rl = out[onode[res_node_id]];
+    size_t b = rl.find("!{null");
+    if (b == std::string::npos) return false;
+    rl.replace(b, 6, "!{" + new_sl);
+  }
+
+  // 2. Add SV_Target0 uint2 output signature to !dx.entryPoints -> sigs tuple.
+  const std::string idx0_id = "!" + std::to_string(++max_node);
+  const std::string umask_id = "!" + std::to_string(++max_node);
+  const std::string svt_id = "!" + std::to_string(++max_node);
+  const std::string osig_id = "!" + std::to_string(++max_node);
+  new_nodes.push_back(idx0_id + " = !{i32 0}");
+  new_nodes.push_back(umask_id + " = !{i32 3, i32 3}");
+  new_nodes.push_back(svt_id + " = !{i32 0, !\"SV_Target\", i8 5, i8 16, " + idx0_id +
+                      ", i8 0, i32 1, i8 2, i32 0, i8 0, " + umask_id + "}");
+  new_nodes.push_back(osig_id + " = !{" + svt_id + "}");
+  {
+    std::string &sl = out[onode[ep_fields[2]]];
+    auto sf = split_md(sl);
+    if (sf.size() < 3 || sf[1] != "null") return false;
+    sf[1] = osig_id;
+    size_t open = sl.find("!{"), close = sl.rfind('}');
+    std::string nb;
+    for (size_t i = 0; i < sf.size(); i++) nb += (i ? ", " : "") + sf[i];
+    sl = sl.substr(0, open + 2) + nb + sl.substr(close);
+  }
+
+  // 3. Entry-point flags (inspect UsesViewID, optionally OR EarlyDepthStencil = 0x8).
+  uint64_t ep_flags = 0;
+  static const std::regex flag_pair_re(R"((i32 0, i64 )(\d+))");
+  {
+    std::string &e = out[onode[ep_id]];
+    auto ef = split_md(e);
+    if (ef.size() >= 5) {
+      if (ef[4] != "null" && onode.count(ef[4])) {
+        std::smatch fm;
+        if (std::regex_search(out[onode[ef[4]]], fm, flag_pair_re)) ep_flags = std::stoull(fm[2]);
+      }
+      if (use_hsr) {
+        if (ef[4] == "null") {
+          std::string nid = "!" + std::to_string(++max_node);
+          ef[4] = nid;
+          size_t open = e.find("!{"), close = e.rfind('}');
+          std::string nb;
+          for (size_t i = 0; i < ef.size(); i++) nb += (i ? ", " : "") + ef[i];
+          e = e.substr(0, open + 2) + nb + e.substr(close);
+          new_nodes.push_back(nid + " = !{i32 0, i64 8}");
+        } else if (onode.count(ef[4])) {
+          std::string &p = out[onode[ef[4]]];
+          std::smatch fm;
+          if (std::regex_search(p, fm, flag_pair_re)) {
+            uint64_t cur = std::stoull(fm[2]);
+            p.replace((size_t)fm.position(2), (size_t)fm.length(2), std::to_string(cur | 0x8ull));
+          } else if (size_t cl = p.rfind('}'); cl != std::string::npos) {
+            bool empty = p.find("!{}") != std::string::npos;
+            p.insert(cl, (empty ? "" : ", ") + std::string("i32 0, i64 8"));
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Update !dx.viewIdState for the new 2-component SV_Target0 output.
+  for (const std::string &l : out) {
+    std::smatch vm;
+    if (l.rfind("!dx.viewIdState = !{", 0) == 0 && std::regex_search(l, vm, std::regex(R"(\{(!\d+)\})"))) {
+      auto vit = onode.find(vm[1]);
+      if (vit != onode.end()) {
+        std::string &vl = out[vit->second];
+        std::smatch am;
+        if (std::regex_match(vl, am, std::regex(R"(^(!\d+) = !\{\[2 x i32\] \[i32 (\d+), i32 0\]\}$)"))) {
+          int num_in = std::stoi(am[2]);
+          int extra_vid = (ep_flags & 0x1000000ull) ? 1 : 0; // ViewID
+          int nmask = num_in + extra_vid;
+          std::string nv = am[1].str() + " = !{[" + std::to_string(2 + nmask) + " x i32] [i32 " + std::to_string(num_in) + ", i32 2";
+          for (int i = 0; i < nmask; i++) nv += ", i32 3";
+          nv += "]}";
+          vl = nv;
+        }
+      }
+      break;
+    }
+  }
+
+  for (const std::string &nn : new_nodes) out.push_back(nn);
+
+  std::string text;
+  for (const std::string &l : out) text += l + "\n";
+
+  // 5. Types and declarations.
+  auto add_type = [&](const std::string &decl, const std::string &name) {
+    if (text.find(name + " = type") != std::string::npos) return true;
+    size_t at = text.find("\n%");
+    if (at == std::string::npos) at = text.find("\ndefine ");
+    if (at == std::string::npos) return false;
+    text.insert(at + 1, decl + "\n");
+    return true;
+  };
+  if (!add_type("%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }", "%dx.types.ResRet.i32") ||
+      !add_type(tex_type + " = type { <2 x i32>, %\"class.Texture2D<vector<unsigned int, 2> >::mips_type\" }", tex_type) ||
+      !add_type("%\"class.Texture2D<vector<unsigned int, 2> >::mips_type\" = type { i32 }",
+                "%\"class.Texture2D<vector<unsigned int, 2> >::mips_type\""))
+    return false;
+
+  int max_attr = 10;
+  static const std::regex attr_re(R"(attributes #(\d+) =)");
+  for (auto it = std::sregex_iterator(text.begin(), text.end(), attr_re); it != std::sregex_iterator(); ++it)
+    max_attr = std::max(max_attr, std::stoi((*it)[1]));
+  const std::string a_rw = "#" + std::to_string(max_attr + 1);
+  const std::string a_ro = "#" + std::to_string(max_attr + 2);
+  const std::string a_rn = "#" + std::to_string(max_attr + 3);
+
+  std::string decls, attrs;
+  if (text.find("declare %dx.types.ResRet.i32 @dx.op.textureLoad.i32(") == std::string::npos) {
+    decls += "declare %dx.types.ResRet.i32 @dx.op.textureLoad.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32) " + a_ro + "\n";
+    attrs += "attributes " + a_ro + " = { nounwind readonly }\n";
+  }
+  if (text.find("declare void @dx.op.storeOutput.i32(") == std::string::npos) {
+    decls += "declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32) " + a_rw + "\n";
+    attrs += "attributes " + a_rw + " = { nounwind }\n";
+  }
+  if (text.find("declare float @dx.op.loadInput.f32(") == std::string::npos) {
+    decls += "declare float @dx.op.loadInput.f32(i32, i32, i32, i8, i32) " + a_rn + "\n";
+    attrs += "attributes " + a_rn + " = { nounwind readnone }\n";
+  }
+  if (!decls.empty()) {
+    size_t at = text.find("\nattributes ");
+    if (at == std::string::npos) at = text.find("\n!");
+    if (at == std::string::npos) return false;
+    text.insert(at + 1, decls + attrs);
+  }
+
+  ir.swap(text);
+  *out_space = (uint32_t)std::stoul(bbit->second.first);
+  *out_reg = static_reg;
+  return true;
 }
 
 // Rewrites the IR text. Returns the number of atomics replaced, or -1 (with `err`) when the
@@ -259,8 +702,20 @@ int rewrite(std::string &ir, std::string &err) {
   const bool use_v2 = env_flag_opt_in("D3D12MTL_A64_V2");
   const bool use_compact = !getenv("D3D12MTL_A64_PITCH") && env_flag_on("D3D12MTL_A64_COMPACT");
   const bool earlyz = env_flag_on("D3D12MTL_A64_EARLYZ");
-  const bool use_hsr = g_a64_opts.is_ps && g_a64_opts.allow_hsr && env_flag_opt_in("D3D12MTL_A64_HSR") && analyze_hsr_safe(L, ir);
-  g_a64_opts.hsr_enabled = use_hsr;
+  const int hsr_kind = (g_a64_opts.is_ps && g_a64_opts.allow_hsr && env_flag_on("D3D12MTL_A64_HSR")) ? analyze_hsr_safe(L, ir) : 0;
+  const bool use_hsr_early = (hsr_kind == 2);
+  const bool use_hsr_attach = (hsr_kind == 2) || (hsr_kind == 1 && env_flag_on("D3D12MTL_A64_HSR_MASKED"));
+  g_a64_opts.hsr_enabled = use_hsr_attach;
+
+  if (g_a64_opts.is_ps && g_a64_opts.allow_fbf && env_flag_opt_in("D3D12MTL_A64_FBF")) {
+    uint32_t fbf_space = 0, fbf_reg = 0;
+    if (try_rewrite_fbf(ir, L, annot_base, base_bind, bases, handles, use_hsr_early, &fbf_space, &fbf_reg, nullptr)) {
+      g_a64_opts.fbf_enabled = true;
+      g_a64_opts.fbf_space = fbf_space;
+      g_a64_opts.fbf_reg = fbf_reg;
+      return atomics;
+    }
+  }
 
   std::vector<std::string> out;
   out.reserve(L.size() + atomics * 40);
@@ -473,7 +928,7 @@ int rewrite(std::string &ir, std::string &err) {
 
   // Entry-point shader flags: ROVs (0x10) and/or EarlyDepthStencil (0x8).
   // Traced strictly from !dx.entryPoints -> entry tuple -> 5th field (props) so unrelated nodes stay untouched.
-  const uint64_t add_flags = (use_rov ? 0x10ull : 0ull) | (use_hsr ? 0x8ull : 0ull);
+  const uint64_t add_flags = (use_rov ? 0x10ull : 0ull) | (use_hsr_early ? 0x8ull : 0ull);
   if (add_flags) {
     static const std::regex ep_ref_re(R"(![\d]+)");
     static const std::regex flag_pair_re(R"((i32 0, i64 )(\d+))");
@@ -659,7 +1114,6 @@ int rewrite_typed(std::string &ir, std::string &err) {
 // target with a logic op reads the target through Metal Shader Converter's framebuffer fetch (a
 // Texture2D<uint> SRV in register space kLogicOpSpace, register = render target index) and stores
 // op(value, target) instead. SM 6.0-6.5 only (createHandle); i32 stores only.
-constexpr uint32_t kLogicOpSpace = 0x4C4F50; // same value as backend.hpp (not included here)
 thread_local const uint32_t *g_logic_ops; // per render target: 0x100 | D3D12_LOGIC_OP, or 0
 
 std::string logic_expr(std::vector<std::string> &out, const std::string &p, uint32_t op, const std::string &s,
@@ -1112,11 +1566,16 @@ bool dxil_uses_i64_atomics(const void *code, size_t size) {
 static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err,
                       int (*rw)(std::string &, std::string &), const char *dump_env);
 
-bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, std::vector<uint8_t> *out,
-                              int *replaced, bool *hsr_enabled, std::string &err) {
-  g_a64_opts = {is_ps, allow_hsr, false};
+bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, bool allow_fbf,
+                              std::vector<uint8_t> *out, int *replaced, bool *hsr_enabled, bool *fbf_enabled,
+                              uint32_t *fbf_space, uint32_t *fbf_reg, std::string &err) {
+  g_a64_opts = {is_ps, allow_hsr, allow_fbf, false, false, 0, 0};
   bool ok = transform(code, size, out, replaced, err, rewrite, "D3D12MTL_DUMP_A64_IR");
-  if (hsr_enabled) *hsr_enabled = ok && *replaced > 0 && g_a64_opts.hsr_enabled;
+  const bool did = ok && *replaced > 0;
+  if (hsr_enabled) *hsr_enabled = did && g_a64_opts.hsr_enabled;
+  if (fbf_enabled) *fbf_enabled = did && g_a64_opts.fbf_enabled;
+  if (fbf_space) *fbf_space = did && g_a64_opts.fbf_enabled ? g_a64_opts.fbf_space : 0;
+  if (fbf_reg) *fbf_reg = did && g_a64_opts.fbf_enabled ? g_a64_opts.fbf_reg : 0;
   g_a64_opts = {};
   return ok;
 }
@@ -1341,7 +1800,15 @@ bool a64_compact() {
   return on;
 }
 bool a64_hsr() {
-  static const bool on = env_flag_opt_in("D3D12MTL_A64_HSR");
+  static const bool on = env_flag_on("D3D12MTL_A64_HSR");
+  return on;
+}
+bool a64_hsr_masked() {
+  static const bool on = env_flag_on("D3D12MTL_A64_HSR_MASKED");
+  return on;
+}
+bool a64_fbf() {
+  static const bool on = env_flag_opt_in("D3D12MTL_A64_FBF");
   return on;
 }
 bool atomic64_emulation() {

@@ -21,7 +21,8 @@ static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 
 int main() {
   const UINT W = 64, H = 32, N = 32;
-  const bool rov = !getenv("D3D12MTL_A64_ROV") || getenv("D3D12MTL_A64_ROV")[0] != '0';
+  const bool rov = getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] != '0';
+  const bool fbf = getenv("D3D12MTL_A64_FBF") && getenv("D3D12MTL_A64_FBF")[0] != '0';
   Gpu g;
   HR(g.init());
   D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
@@ -132,10 +133,11 @@ int main() {
       }
     readback->Unmap(0, nullptr);
   }
-  CHECK(bad_hi == 0, "HSR+ROV 64-bit InterlockedMax, depth (high word), 10 runs x %u pixels: %u wrong", W * H, bad_hi);
-  if (rov)
-    CHECK(bad_lo == 0, "HSR+ROV 64-bit InterlockedMax, exact 64-bit value: %u of %u pixels differ (first got %016llx, want %016llx)",
-          bad_lo, 10 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);
+  CHECK(bad_hi == 0, "HSR+%s 64-bit InterlockedMax, depth (high word), 10 runs x %u pixels: %u wrong",
+        fbf ? "FBF" : rov ? "ROV" : "EMU", W * H, bad_hi);
+  if (rov || fbf)
+    CHECK(bad_lo == 0, "HSR+%s 64-bit InterlockedMax, exact 64-bit value: %u of %u pixels differ (first got %016llx, want %016llx)",
+          fbf ? "FBF" : "ROV", bad_lo, 10 * W * H, (unsigned long long)first_bad, (unsigned long long)first_want);
   else
     printf("info: atomic mode: %u of %u pixels differ in the low word (first got %016llx, want %016llx)\n", bad_lo, 10 * W * H,
            (unsigned long long)first_bad, (unsigned long long)first_want);

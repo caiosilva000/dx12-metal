@@ -190,13 +190,14 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
       a->placed = 0;
       id<MTLBuffer> buf = [d->mtl newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
       if (!buf) return D3DMTL_E_OUTOFMEMORY;
-      td.usage = usage;
+      td.usage = usage | MTLTextureUsageRenderTarget;
       td.storageMode = MTLStorageModePrivate;
       td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
       id<MTLTexture> t = [buf newTextureWithDescriptor:td offset:offset bytesPerRow:pitch];
       if (!t) return D3DMTL_E_OUTOFMEMORY;
       d->add(buf);
       d->add(t);
+      d->register_a64_texture(buf.gpuAddress, t);
       if (compact) {
         std::lock_guard<std::mutex> g(d->zero_lock);
         d->a64_init_pending.push_back({buf, (uint32_t)pitch, size});
@@ -305,6 +306,14 @@ void reap_graves(Device *d) {
   }
 }
 
+void device_bury(Device *d, id<MTLAllocation> obj) {
+  if (!d || !obj) return;
+  std::lock_guard<std::mutex> g(d->grave_lock);
+  Device::Grave gr{retain(obj), {}};
+  for (Queue *q : d->queues) gr.wait.push_back({q, q->submits + 1});
+  d->graves.push_back(std::move(gr));
+}
+
 uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a) {
   Queue *q = que(a->queue);
   std::lock_guard<QueueMutex> g(q->lock);
@@ -369,9 +378,13 @@ uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a) {
 uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
   if (!a->resource) return D3DMTL_OK;
   Device *d = dev(a->device);
-  if (d->mtl.supportsRaytracing) { // acceleration structures built at addresses inside this buffer
+  {
     id obj = borrow<id>(a->resource);
-    if ([obj conformsToProtocol:@protocol(MTLBuffer)]) {
+    if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
+      id<MTLTexture> t = (id<MTLTexture>)obj;
+      if (t.buffer && t.pixelFormat == MTLPixelFormatRG32Uint) d->unregister_a64_texture(t.buffer.gpuAddress);
+    } else if (d->mtl.supportsRaytracing && [obj conformsToProtocol:@protocol(MTLBuffer)]) {
+      // acceleration structures built at addresses inside this buffer
       id<MTLBuffer> b = (id<MTLBuffer>)obj;
       d->unregister_buffer(b);
       const uint64_t lo = b.gpuAddress, hi = lo + b.length;

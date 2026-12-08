@@ -507,6 +507,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_COPY_AS,              /* struct d3dmtl_cmd_copy_as */
   D3DMTL_CMD_EMIT_AS_POSTBUILD,    /* struct d3dmtl_cmd_emit_as_postbuild + source VAs */
   D3DMTL_CMD_METALFX_DENOISE,      /* struct d3dmtl_cmd_metalfx_denoise */
+  D3DMTL_CMD_DISCARD,              /* struct d3dmtl_cmd_discard */
 };
 
 
@@ -606,6 +607,14 @@ struct d3dmtl_cmd_barrier {
    depth target when it was recorded (or the bound targets were not known: start of a list), or it
    is an aliasing barrier. Without it a barrier cannot affect what the pass's own draws see. */
 #define D3DMTL_BARRIER_PASS 1u
+/* A non-UAV transition/aliasing/enhanced barrier includes Vertex/Object/Mesh in before_stages. */
+#define D3DMTL_BARRIER_VS_TRANS 2u
+
+struct d3dmtl_cmd_discard {
+  struct d3dmtl_cmd_header h;
+  d3dmtl_handle texture;
+  uint32_t pad;
+};
 
 struct d3dmtl_cmd_clear_rtv {
   struct d3dmtl_cmd_header h;

@@ -262,6 +262,13 @@ id<MTLComputePipelineState> probe_pipeline(Device *d);
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples);
 id<MTLRenderPipelineState> clear_pipeline_in_pass(Device *d, const MTLPixelFormat *fmts, uint32_t index, NSUInteger samples);
+id<MTLComputePipelineState> clear_uav_cs_pipeline(Device *d, int type_idx, int elem_idx);
+
+std::atomic<uint64_t> g_cmp_bar_skipped{0}, g_cmp_bar_scoped{0};
+std::atomic<uint64_t> g_stage_bar_overlap{0}, g_stage_bar_frag{0}, g_frag_uav_overlap{0};
+std::atomic<uint64_t> g_clear_uav_cs{0}, g_fill_u64_fast{0};
+std::atomic<uint64_t> g_ei_fused{0}, g_tbdr_load_dc{0}, g_tbdr_store_dc{0};
+std::atomic<uint64_t> g_waits_skipped{0}, g_cb_batches{0}, g_cb_batched_cbs{0};
 
 std::atomic<uint64_t> g_ei_unhoisted{0};
 // Encoders by where they were made (D3D12MTL_PROFILE report): write-immediate, clear-by-pass, resolve,
@@ -332,6 +339,7 @@ public:
   SubmitSummary *sum_;
   uint32_t noattach_w_ = 0, noattach_h_ = 0; // current pass has no attachments: its size
   bool noattach_has_depth_ = false; // attachment-less pass carries a synthetic memoryless Depth32Float for Nanite HSR
+  id<MTLTexture> noattach_fbf_tex_ = nil; // attachment-less Nanite pass bound as colorAttachments[0] for tile-local FBF
 
   // keep_compute: another command list of the same submit follows; a compute encoder still open at
   // the end stays open for it (see below).
@@ -403,7 +411,16 @@ public:
     // (tests/bench/encoder_bench.mm); Expedition 33 starts about 50 lists a frame.
     if (kind_ == Kind::Compute) {
       const MTLStages st = MTLStageDispatch | MTLStageBlit;
+      const MTLStages kComp = st | rt_stages();
+      if (!cmp_synced_queue_) {
+        const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile | kComp;
+        [compute_ barrierAfterQueueStages:kAll beforeStages:kComp visibilityOptions:MTL4VisibilityOptionDevice];
+        sum_->barriers++;
+        unsynced_render_ = false;
+      }
       [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      note_cmp_barrier(st, st);
+      cmp_synced_queue_ = true;
       sum_->barriers++;
       if (g_lists_continued++ == 0) BLOG("command lists now continue a compute encoder across lists of one submit");
     }
@@ -413,7 +430,16 @@ public:
     // correct; refined in M5. Graphics state does not carry over between command lists.
     pending_after_ = MTLStageAll;
     pending_before_ = MTLStageAll;
+    pending_vs_trans_ = true;
     pending_vis_ = MTL4VisibilityOptionDevice;
+    discarded_.clear();
+    if (!cont_render) {
+      list_synced_render_ = prev_list_fenced_;
+      list_synced_compute_ = prev_list_fenced_;
+      unsynced_render_ = false;
+      unsynced_compute_ = false;
+      must_barrier_ = true;
+    }
     gfx_ = {};
     cmp_ = {};
     heaps_ = {};
@@ -465,9 +491,22 @@ public:
       if (kind_ == Kind::Render) end_encoder();
       compute();
       flush_write_immediate();
-      if (keep) return;
+      if (keep) { prev_list_fenced_ = false; return; }
     }
-    if (!keep) end_encoder();
+    if (!keep) {
+      if (stage_barriers_ && (kind_ == Kind::Compute || kind_ == Kind::Render)) {
+        const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile |
+                               MTLStageDispatch | MTLStageBlit | rt_stages();
+        id<MTL4CommandEncoder> enc = kind_ == Kind::Compute ? (id<MTL4CommandEncoder>)compute_ : (id<MTL4CommandEncoder>)render_;
+        [enc barrierAfterStages:kAll beforeQueueStages:kAll visibilityOptions:MTL4VisibilityOptionDevice];
+        prev_list_fenced_ = (kind_ == Kind::Compute) ? (!unsynced_render_ && cmp_synced_queue_) : !unsynced_compute_;
+      } else {
+        prev_list_fenced_ = false;
+      }
+      end_encoder();
+    } else {
+      prev_list_fenced_ = false;
+    }
   }
 
 private:
@@ -481,6 +520,7 @@ private:
     d3dmtl_cmd_set_scissors scs = {};
     uint64_t root_args = 0;     // GPU address of the current top-level argument buffer copy
     uint32_t root_size = 16;
+    std::vector<uint8_t> root_args_cpu; // CPU mirror of root_args (for resolving A64 FBF UAV descriptor)
     bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
     d3dmtl_cmd_set_index_buffer ib = {};
     d3dmtl_vertex_buffer vbs[D3DMTL_MAX_VERTEX_BUFFERS] = {};
@@ -495,8 +535,39 @@ private:
     bool pso_dirty = false;
   };
 
+  static bool keeps_clear_uav_pending(uint16_t op) {
+    switch (op) {
+    case D3DMTL_CMD_CLEAR_UAV: case D3DMTL_CMD_BARRIER:
+    case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
+    case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
+    case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
+    case D3DMTL_CMD_DISCARD:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  void note_cmp_stage(MTLStages st) {
+    cmp_dirty_disp_ |= st;
+    cmp_dirty_blit_ |= st;
+    cmp_dirty_rt_ |= st;
+  }
+
+  void note_cmp_barrier(MTLStages after, MTLStages before) {
+    if (before & MTLStageDispatch) cmp_dirty_disp_ &= ~after;
+    if (before & MTLStageBlit) {
+      cmp_dirty_blit_ &= ~after;
+      cmp_uav_needs_blit_sync_ &= ~after;
+    }
+    if (before & rt_stages()) cmp_dirty_rt_ &= ~after;
+    if ((after & MTLStageBlit) && (before & MTLStageDispatch)) cmp_had_blit_clear_ = false;
+  }
+
   void dispatch(const d3dmtl_cmd_header *h) {
-    if (clear_uav_pending_ && h->op != D3DMTL_CMD_CLEAR_UAV) flush_clear_uav_barrier();
+    if (clear_uav_pending_ && (cmp_barrier_scope_ ? !keeps_clear_uav_pending(h->op) : h->op != D3DMTL_CMD_CLEAR_UAV))
+      flush_clear_uav_barrier();
     switch (h->op) { // work that could read an attachment stored earlier
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT: case D3DMTL_CMD_DISPATCH_MESH:
     case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
@@ -520,21 +591,69 @@ private:
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
       if (!rq_pending_.empty()) flush_resolves(); // the barrier may hand the results to a reader in this pass
       app_barrier_ = true;
+      if (c->flags & D3DMTL_BARRIER_VS_TRANS) pending_vs_trans_ = true;
       // A barrier inside the current encoder orders its earlier and later commands; work of
       // earlier encoders is already ordered by the queue barrier every encoder starts with.
       // Ending the encoder instead (as before) cost a render pass's tile load/store and a full
       // GPU drain per D3D12 barrier.
       if (kind_ == Kind::Compute) {
-        const MTLStages st = MTLStageDispatch | MTLStageBlit | rt_stages();
-        [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-        sum_->barriers++;
-        // An encoder barrier orders this encoder only: later encoders (a render pass sampling
-        // what these dispatches wrote) must still start with a queue barrier. Without it Metal
-        // runs them concurrently and they read the texture before it is written.
-        pending_after_ |= (MTLStages)c->after_stages | st;
-        pending_before_ |= (MTLStages)c->before_stages;
-        pending_vis_ |= (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
-      } else if (kind_ == Kind::Render && !pass_uav_ && !(c->flags & D3DMTL_BARRIER_PASS) && pass_barrier_keep()) {
+        const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
+        const MTL4VisibilityOptions vis = (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
+        const MTLStages q_bb = cmp_barrier_scope_ ? ((MTLStages)c->before_stages & kComp) : kComp;
+        // If this compute encoder skipped a full queue barrier (STAGE_BARRIERS) and now hits a
+        // mid-compute barrier waiting on non-compute work (e.g., Render -> Compute), sync mid-encoder.
+        if (!cmp_synced_queue_ && ((MTLStages)c->after_stages & ~kComp) && q_bb) {
+          const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile | kComp;
+          [compute_ barrierAfterQueueStages:kAll beforeStages:q_bb visibilityOptions:vis];
+          sum_->barriers++;
+          if ((q_bb & (MTLStageDispatch | MTLStageBlit)) == (MTLStageDispatch | MTLStageBlit)) {
+            cmp_synced_queue_ = true;
+            unsynced_render_ = false;
+          }
+        }
+        if (!cmp_barrier_scope_) {
+          [compute_ barrierAfterEncoderStages:kComp beforeEncoderStages:kComp visibilityOptions:vis];
+          note_cmp_barrier(kComp, kComp);
+          sum_->barriers++;
+          pending_after_ |= (MTLStages)c->after_stages | kComp;
+          pending_before_ |= (MTLStages)c->before_stages;
+          pending_vis_ |= vis;
+        } else {
+          // Propagate to later encoders; include Blit if a Blit-backed ClearUAV ran and after names Dispatch.
+          MTLStages prop_after = (MTLStages)c->after_stages;
+          if (cmp_had_blit_clear_ && (prop_after & MTLStageDispatch)) prop_after |= MTLStageBlit;
+          pending_after_ |= prop_after;
+          pending_before_ |= (MTLStages)c->before_stages;
+          pending_vis_ |= vis;
+
+          MTLStages ba = (MTLStages)c->after_stages & kComp;
+          MTLStages bb = (MTLStages)c->before_stages & kComp;
+          if (cmp_had_blit_clear_ && (ba & MTLStageDispatch)) ba |= MTLStageBlit;
+          if (clear_uav_pending_ && (bb & MTLStageDispatch)) {
+            // Fold pending ClearUAV barrier into this barrier (eliminates double GPU drain).
+            ba |= clear_uav_stage_;
+            bb |= MTLStageDispatch | MTLStageBlit;
+            clear_uav_pending_ = false;
+            clear_uav_last_dst_ = 0;
+            clear_uav_stage_ = 0;
+          }
+          MTLStages actual_after = 0;
+          if (bb & MTLStageDispatch) actual_after |= ba & cmp_dirty_disp_;
+          if (bb & MTLStageBlit)     actual_after |= ba & cmp_dirty_blit_;
+          if (bb & rt_stages())      actual_after |= ba & cmp_dirty_rt_;
+          if (actual_after && bb) {
+            [compute_ barrierAfterEncoderStages:actual_after beforeEncoderStages:bb visibilityOptions:vis];
+            sum_->barriers++;
+            g_cmp_bar_scoped++;
+            note_cmp_barrier(actual_after, bb);
+            // WAW guard: a UAV barrier has Dispatch (not Blit) in `bb`; record drained stages so a subsequent
+            // Blit-backed ClearUAV waits for them before overwriting.
+            if ((bb & MTLStageDispatch) && !(bb & MTLStageBlit)) cmp_uav_needs_blit_sync_ |= actual_after;
+          } else {
+            g_cmp_bar_skipped++;
+          }
+        }
+      } else if (kind_ == Kind::Render && !pass_uav_ && !unsynced_compute_ && !(c->flags & D3DMTL_BARRIER_PASS) && pass_barrier_keep()) {
         // A barrier that names none of the pass's targets, in a pass whose draws write no UAV:
         // the pass's draws wrote nothing it orders, and what earlier encoders wrote was complete
         // before the pass began (queue barrier). So the pass goes on; the stages still go to the
@@ -561,6 +680,7 @@ private:
       if (nanite_check()) nanite_note_copy(queue_, borrow<id<MTLBuffer>>(c->dst), c->dst_offset, c->size);
       [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->src) sourceOffset:c->src_offset
                        toBuffer:borrow<id<MTLBuffer>>(c->dst) destinationOffset:c->dst_offset size:c->size];
+      note_cmp_stage(MTLStageBlit);
       break;
     }
     case D3DMTL_CMD_COPY_TEX_TO_BUF: {
@@ -570,27 +690,32 @@ private:
                     sourceOrigin:MTLOriginMake(c->x, c->y, c->z) sourceSize:MTLSizeMake(c->width, c->height, c->depth)
                         toBuffer:borrow<id<MTLBuffer>>(c->buffer) destinationOffset:c->buffer_offset
           destinationBytesPerRow:c->bytes_per_row destinationBytesPerImage:c->bytes_per_image];
+      note_cmp_stage(MTLStageBlit);
       break;
     }
     case D3DMTL_CMD_COPY_BUF_TO_TEX: {
       if (tsprof_ && ts_what_.find("copy buf->tex") == std::string::npos) ts_what_ += " copy buf->tex";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
+      discarded_.erase(c->texture);
       [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->buffer) sourceOffset:c->buffer_offset
               sourceBytesPerRow:c->bytes_per_row sourceBytesPerImage:c->bytes_per_image
                      sourceSize:MTLSizeMake(c->width, c->height, c->depth)
                       toTexture:borrow<id<MTLTexture>>(c->texture) destinationSlice:c->slice
                destinationLevel:c->level destinationOrigin:MTLOriginMake(c->x, c->y, c->z)];
+      note_cmp_stage(MTLStageBlit);
       break;
     }
     case D3DMTL_CMD_COPY_TEX_TO_TEX: {
       if (tsprof_ && ts_what_.find("copy tex->tex") == std::string::npos) ts_what_ += " copy tex->tex";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_tex *>(h);
-      if (copy_bc_reinterpret(c)) break;
+      discarded_.erase(c->dst);
+      if (copy_bc_reinterpret(c)) { note_cmp_stage(MTLStageBlit); break; }
       [compute() copyFromTexture:borrow<id<MTLTexture>>(c->src) sourceSlice:c->src_slice sourceLevel:c->src_level
                     sourceOrigin:MTLOriginMake(c->src_x, c->src_y, c->src_z)
                       sourceSize:MTLSizeMake(c->width, c->height, c->depth)
                        toTexture:borrow<id<MTLTexture>>(c->dst) destinationSlice:c->dst_slice
                 destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, c->dst_z)];
+      note_cmp_stage(MTLStageBlit);
       break;
     }
     case D3DMTL_CMD_RESOLVE: resolve(reinterpret_cast<const d3dmtl_cmd_resolve *>(h)); break;
@@ -615,7 +740,7 @@ private:
     }
     case D3DMTL_CMD_SET_VIEWPORTS:
       gfx_.vps = *reinterpret_cast<const d3dmtl_cmd_set_viewports *>(h);
-      if (noattach_w_) {
+      if (noattach_w_ && !noattach_fbf_tex_) {
         uint32_t w = 0, hh = 0;
         noattach_size(&w, &hh);
         if (w > noattach_w_ || hh > noattach_h_) gfx_.rts_dirty = true;
@@ -633,6 +758,8 @@ private:
       gfx_.root_args = up_.alloc(gfx_.root_size, 16, &cpu);
       memcpy(cpu, c + 1, c->size);
       if (gfx_.root_size > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, gfx_.root_size - c->size);
+      gfx_.root_args_cpu.resize(gfx_.root_size);
+      memcpy(gfx_.root_args_cpu.data(), cpu, gfx_.root_size);
       break;
     }
     case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h), nullptr); break;
@@ -696,17 +823,25 @@ private:
           break;
         }
       }
+      id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
+      const uint64_t total_bytes = (uint64_t)c->count * c->stride;
+      if (c->step == 0 && (c->value == 0 || (c->stride == 8 && c->value == (uint64_t)(uint8_t)c->value * 0x0101010101010101ull))) {
+        [compute() fillBuffer:dst range:NSMakeRange(c->dst_offset, total_bytes) value:(uint8_t)c->value];
+        note_cmp_stage(MTLStageBlit);
+        g_fill_u64_fast++;
+        break;
+      }
       void *cpu = nullptr;
       id<MTLBuffer> buf = nil;
       uint64_t off = 0;
-      up_.alloc_in((uint64_t)c->count * c->stride, 16, &cpu, &buf, &off);
-      if (c->stride > 8) memset(cpu, 0, (size_t)c->count * c->stride);
+      up_.alloc_in(total_bytes, 16, &cpu, &buf, &off);
+      if (c->stride > 8) memset(cpu, 0, (size_t)total_bytes);
       for (uint32_t i = 0; i < c->count; i++) {
         uint64_t v = c->value + i * c->step;
         memcpy(static_cast<uint8_t *>(cpu) + (size_t)i * c->stride, &v, 8);
       }
-      [compute() copyFromBuffer:buf sourceOffset:off toBuffer:borrow<id<MTLBuffer>>(c->dst) destinationOffset:c->dst_offset
-                           size:(uint64_t)c->count * c->stride];
+      [compute() copyFromBuffer:buf sourceOffset:off toBuffer:dst destinationOffset:c->dst_offset size:total_bytes];
+      note_cmp_stage(MTLStageBlit);
       break;
     }
     case D3DMTL_CMD_WRITE_IMMEDIATE: {
@@ -729,6 +864,18 @@ private:
     case D3DMTL_CMD_COPY_AS: copy_as(reinterpret_cast<const d3dmtl_cmd_copy_as *>(h)); break;
     case D3DMTL_CMD_EMIT_AS_POSTBUILD: emit_as_postbuild(reinterpret_cast<const d3dmtl_cmd_emit_as_postbuild *>(h)); break;
     case D3DMTL_CMD_METALFX_DENOISE: metalfx_denoise(reinterpret_cast<const d3dmtl_cmd_metalfx_denoise *>(h)); break;
+    case D3DMTL_CMD_DISCARD: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_discard *>(h);
+      if (c->texture) {
+        discarded_.insert(c->texture);
+        if (!pclears_.empty()) {
+          pclears_.erase(std::remove_if(pclears_.begin(), pclears_.end(), [&](const PendingClear &pc) {
+            return (pc.depth ? pc.dsv.dsv.texture : pc.rtv.texture) == c->texture;
+          }), pclears_.end());
+        }
+      }
+      break;
+    }
     case D3DMTL_CMD_METALFX_FG_PREPARE: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_metalfx_fg_prepare *>(h);
       id<MTLTexture> depth = borrow<id<MTLTexture>>(c->depth), motion = borrow<id<MTLTexture>>(c->motion);
@@ -788,8 +935,10 @@ private:
       pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
       id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
       g_enc_site[1]++;
+      must_barrier_ = true;
       apply_pending_barrier(enc);
       [enc endEncoding];
+      must_barrier_ = true;
     }
     return true;
   }
@@ -804,6 +953,7 @@ private:
       [compute() copyFromTexture:src sourceSlice:c->src_slice sourceLevel:c->src_level sourceOrigin:MTLOriginMake(c->src_x, c->src_y, 0)
                       sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:dst destinationSlice:c->dst_slice
                 destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, 0)];
+      note_cmp_stage(MTLStageBlit);
       return;
     }
     const NSUInteger sw = std::max<NSUInteger>(1, src.width >> c->src_level), sh = std::max<NSUInteger>(1, src.height >> c->src_level);
@@ -847,12 +997,16 @@ private:
     pass.renderTargetHeight = sh;
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[2]++;
+    must_barrier_ = true;
     apply_pending_barrier(enc);
     [enc endEncoding];
-    if (!direct) // the next encoder's queue barrier orders the copy after the pass
+    must_barrier_ = true;
+    if (!direct) { // the next encoder's queue barrier orders the copy after the pass
       [compute() copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(c->src_x, c->src_y, 0)
                       sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:dst destinationSlice:c->dst_slice
                 destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, 0)];
+      note_cmp_stage(MTLStageBlit);
+    }
     static std::atomic<int> logged{0};
     if (logged++ < 5)
       BLOG("resolve: %lux%lu format %lu, %lu samples -> %s", (unsigned long)c->width, (unsigned long)c->height,
@@ -916,7 +1070,14 @@ private:
     void *cpu;
     const uint64_t base = up_.alloc(sizeof(p), 16, &cpu);
     memcpy(cpu, &p, sizeof(p));
+    if (kind_ != Kind::Compute) must_barrier_ = true; // ResolveQueryData reads prior pass's visibility results with no D3D12 barrier
     id<MTL4ComputeCommandEncoder> enc = compute();
+    if (!cmp_synced_queue_) {
+      const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile |
+                             MTLStageDispatch | MTLStageBlit | rt_stages();
+      [enc barrierAfterQueueStages:kAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+      sum_->barriers++;
+    }
     [enc setComputePipelineState:queue_->resolve_queries];
     [queue_->aux_args setAddress:base atIndex:0];
     [enc setArgumentTable:queue_->aux_args];
@@ -924,58 +1085,143 @@ private:
     [enc setArgumentTable:queue_->args];
     const MTLStages st = MTLStageDispatch | MTLStageBlit;
     [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    note_cmp_barrier(MTLStageDispatch, st);
+    must_barrier_ = true; // Next render pass may reuse visibilityResultBuffer with no D3D12 barrier
     cmp_.pso_dirty = true;
   }
 
   void clear_uav(const d3dmtl_cmd_clear_uav *c) {
     if (clear_uav_pending_ && c->dst == clear_uav_last_dst_) flush_clear_uav_barrier();
-    if (!clear_uav_impl(c)) return; // cleared by a render pass: the next encoder's queue barrier orders it
+    MTLStages st = 0;
+    if (!clear_uav_impl(c, &st)) return; // cleared by a render pass: the next encoder's queue barrier orders it
     // Coalesce consecutive clears on distinct resources; barrier before the next dispatch/copy/EI.
     clear_uav_pending_ = true;
     clear_uav_last_dst_ = c->dst;
+    clear_uav_stage_ |= st;
   }
 
   void flush_clear_uav_barrier() {
     if (!clear_uav_pending_) return;
+    const MTLStages after_st = (cmp_barrier_scope_ && clear_uav_stage_) ? clear_uav_stage_ : (MTLStageDispatch | MTLStageBlit);
     clear_uav_pending_ = false;
     clear_uav_last_dst_ = 0;
+    clear_uav_stage_ = 0;
     if (kind_ == Kind::Compute) {
       const MTLStages st = MTLStageDispatch | MTLStageBlit;
-      [compute_ barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      [compute_ barrierAfterEncoderStages:after_st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      sum_->barriers++;
+      note_cmp_barrier(after_st, st);
     }
   }
   bool clear_uav_pending_ = false;
   d3dmtl_handle clear_uav_last_dst_ = 0;
+  MTLStages clear_uav_stage_ = 0;
 
-  // Returns whether the clear went into the compute encoder.
-  bool clear_uav_impl(const d3dmtl_cmd_clear_uav *c) {
+  // Unpack raw D3D12 ClearUnorderedAccessView pattern bytes into uint4/int4/float4 for CS clear.
+  // Returns elem_idx: 0=float, 1=uint, 2=sint, -1=unsupported (fallback to blit).
+  static int unpack_clear_uav_pattern(MTLPixelFormat fmt, const uint8_t pat[16], bool zero, uint32_t uval[4], float fval[4]) {
+    uval[0] = uval[1] = uval[2] = uval[3] = 0;
+    fval[0] = fval[1] = fval[2] = fval[3] = 0.0f;
+    if (zero) {
+      switch (fmt) {
+      case MTLPixelFormatR8Uint: case MTLPixelFormatR16Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatR32Uint:
+      case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA8Uint: case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG32Uint:
+      case MTLPixelFormatRGBA16Uint: case MTLPixelFormatRGBA32Uint:
+        return 1;
+      case MTLPixelFormatR8Sint: case MTLPixelFormatR16Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatR32Sint:
+      case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Sint:
+      case MTLPixelFormatRGBA32Sint:
+        return 2;
+      case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
+      case MTLPixelFormatR8Snorm: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRGBA8Snorm:
+      case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm:
+      case MTLPixelFormatR16Snorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRGBA16Snorm:
+      case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float:
+      case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float:
+      case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB10A2Unorm:
+        return 0;
+      default:
+        return -1;
+      }
+    }
+    auto rd_u16 = [&](int i) { uint16_t v; memcpy(&v, pat + i * 2, 2); return v; };
+    auto rd_u32 = [&](int i) { uint32_t v; memcpy(&v, pat + i * 4, 4); return v; };
+    auto rd_f16 = [&](int i) { _Float16 v; memcpy(&v, pat + i * 2, 2); return (float)v; };
+    auto rd_f32 = [&](int i) { float v; memcpy(&v, pat + i * 4, 4); return v; };
+    switch (fmt) {
+    case MTLPixelFormatR8Uint:      uval[0] = pat[0]; return 1;
+    case MTLPixelFormatRG8Uint:     uval[0] = pat[0]; uval[1] = pat[1]; return 1;
+    case MTLPixelFormatRGBA8Uint:   for (int i = 0; i < 4; i++) uval[i] = pat[i]; return 1;
+    case MTLPixelFormatR16Uint:     uval[0] = rd_u16(0); return 1;
+    case MTLPixelFormatRG16Uint:    uval[0] = rd_u16(0); uval[1] = rd_u16(1); return 1;
+    case MTLPixelFormatRGBA16Uint:  for (int i = 0; i < 4; i++) uval[i] = rd_u16(i); return 1;
+    case MTLPixelFormatR32Uint:     uval[0] = rd_u32(0); return 1;
+    case MTLPixelFormatRG32Uint:    uval[0] = rd_u32(0); uval[1] = rd_u32(1); return 1;
+    case MTLPixelFormatRGBA32Uint:  for (int i = 0; i < 4; i++) uval[i] = rd_u32(i); return 1;
+    case MTLPixelFormatR8Sint:      uval[0] = (uint32_t)(int32_t)(int8_t)pat[0]; return 2;
+    case MTLPixelFormatRG8Sint:     uval[0] = (uint32_t)(int32_t)(int8_t)pat[0]; uval[1] = (uint32_t)(int32_t)(int8_t)pat[1]; return 2;
+    case MTLPixelFormatRGBA8Sint:   for (int i = 0; i < 4; i++) uval[i] = (uint32_t)(int32_t)(int8_t)pat[i]; return 2;
+    case MTLPixelFormatR16Sint:     uval[0] = (uint32_t)(int32_t)(int16_t)rd_u16(0); return 2;
+    case MTLPixelFormatRG16Sint:    uval[0] = (uint32_t)(int32_t)(int16_t)rd_u16(0); uval[1] = (uint32_t)(int32_t)(int16_t)rd_u16(1); return 2;
+    case MTLPixelFormatRGBA16Sint:  for (int i = 0; i < 4; i++) uval[i] = (uint32_t)(int32_t)(int16_t)rd_u16(i); return 2;
+    case MTLPixelFormatR32Sint:     uval[0] = rd_u32(0); return 2;
+    case MTLPixelFormatRG32Sint:    uval[0] = rd_u32(0); uval[1] = rd_u32(1); return 2;
+    case MTLPixelFormatRGBA32Sint:  for (int i = 0; i < 4; i++) uval[i] = rd_u32(i); return 2;
+    case MTLPixelFormatR8Unorm:     fval[0] = pat[0] / 255.0f; return 0;
+    case MTLPixelFormatRG8Unorm:    fval[0] = pat[0] / 255.0f; fval[1] = pat[1] / 255.0f; return 0;
+    case MTLPixelFormatRGBA8Unorm:  for (int i = 0; i < 4; i++) fval[i] = pat[i] / 255.0f; return 0;
+    case MTLPixelFormatR16Unorm:    fval[0] = rd_u16(0) / 65535.0f; return 0;
+    case MTLPixelFormatRG16Unorm:   fval[0] = rd_u16(0) / 65535.0f; fval[1] = rd_u16(1) / 65535.0f; return 0;
+    case MTLPixelFormatRGBA16Unorm: for (int i = 0; i < 4; i++) fval[i] = rd_u16(i) / 65535.0f; return 0;
+    case MTLPixelFormatR16Float:    fval[0] = rd_f16(0); return 0;
+    case MTLPixelFormatRG16Float:   fval[0] = rd_f16(0); fval[1] = rd_f16(1); return 0;
+    case MTLPixelFormatRGBA16Float: for (int i = 0; i < 4; i++) fval[i] = rd_f16(i); return 0;
+    case MTLPixelFormatR32Float:    fval[0] = rd_f32(0); return 0;
+    case MTLPixelFormatRG32Float:   fval[0] = rd_f32(0); fval[1] = rd_f32(1); return 0;
+    case MTLPixelFormatRGBA32Float: for (int i = 0; i < 4; i++) fval[i] = rd_f32(i); return 0;
+    default: return -1;
+    }
+  }
+
+  void sync_before_blit_clear(id<MTL4ComputeCommandEncoder> enc) {
+    if (cmp_barrier_scope_ && cmp_uav_needs_blit_sync_) {
+      [enc barrierAfterEncoderStages:cmp_uav_needs_blit_sync_ beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+      sum_->barriers++;
+      note_cmp_barrier(cmp_uav_needs_blit_sync_, MTLStageBlit);
+    }
+  }
+
+  // Returns whether the clear went into the compute encoder (and sets *stage_out).
+  bool clear_uav_impl(const d3dmtl_cmd_clear_uav *c, MTLStages *stage_out) {
     uint32_t ps = std::max<uint32_t>(1, std::min<uint32_t>(c->pattern_size, 16));
     if (!c->is_texture) {
       if (!c->size) return false;
       id<MTLBuffer> dst = borrow<id<MTLBuffer>>(c->dst);
+      id<MTL4ComputeCommandEncoder> enc = compute();
+      sync_before_blit_clear(enc);
       bool same = true;
       for (uint32_t i = 1; i < ps; i++) same &= c->pattern[i] == c->pattern[0];
       if (same) {
-        [compute() fillBuffer:dst range:NSMakeRange(c->offset, c->size) value:c->pattern[0]];
-        return true;
+        [enc fillBuffer:dst range:NSMakeRange(c->offset, c->size) value:c->pattern[0]];
+      } else {
+        uint64_t block = std::min<uint64_t>(c->size, (1u << 20) / ps * ps);
+        id<MTLBuffer> src = nil;
+        uint64_t off = 0;
+        pattern_block(c, block, &src, &off);
+        for (uint64_t done = 0; done < c->size; done += block)
+          [enc copyFromBuffer:src sourceOffset:off toBuffer:dst destinationOffset:c->offset + done
+                         size:std::min<uint64_t>(block, c->size - done)];
       }
-      uint64_t block = std::min<uint64_t>(c->size, (1u << 20) / ps * ps);
-      id<MTLBuffer> src = nil;
-      uint64_t off = 0;
-      pattern_block(c, block, &src, &off);
-      for (uint64_t done = 0; done < c->size; done += block)
-        [compute() copyFromBuffer:src sourceOffset:off toBuffer:dst destinationOffset:c->offset + done
-                             size:std::min<uint64_t>(block, c->size - done)];
+      note_cmp_stage(MTLStageBlit);
+      cmp_had_blit_clear_ = true;
+      *stage_out = MTLStageBlit;
       return true;
     }
     id<MTLTexture> tex = borrow<id<MTLTexture>>(c->dst);
+    discarded_.erase(c->dst);
     static const bool pass_clear = getenv("D3D12MTL_PASS_CLEAR") != nullptr; // wrong frames with FSR 3 frame generation
     if (pass_clear && clear_texture_by_pass(c, tex)) return false;
     uint64_t row = (uint64_t)c->width * ps, plane = row * c->height;
-    // One depth plane at a time keeps the upload small for 3D textures. Zero clears (most of
-    // them) copy from the device's zero buffer instead: no upload and no CPU fill.
-    id<MTLBuffer> src = nil;
-    uint64_t off = 0;
     bool zero = true;
     for (uint32_t i = 0; i < ps; i++) zero &= c->pattern[i] == 0;
     // Buffer-backed linear textures (emulated 64-bit Nanite visibility buffers): fill the pixel
@@ -983,19 +1229,79 @@ private:
     if (zero && tex.buffer != nil && c->level == 0 && c->first_slice == 0 && c->num_slices <= 1 && c->depth <= 1) {
       const uint64_t bytes = (uint64_t)tex.bufferBytesPerRow * c->height;
       if (tex.bufferOffset + bytes <= tex.buffer.length) {
-        [compute() fillBuffer:tex.buffer range:NSMakeRange(tex.bufferOffset, bytes) value:0];
+        id<MTL4ComputeCommandEncoder> enc = compute();
+        sync_before_blit_clear(enc);
+        [enc fillBuffer:tex.buffer range:NSMakeRange(tex.bufferOffset, bytes) value:0];
+        note_cmp_stage(MTLStageBlit);
+        cmp_had_blit_clear_ = true;
+        *stage_out = MTLStageBlit;
         return true;
       }
     }
+    // Zero-read compute clear (D3D12MTL_CLEAR_UAV_CS, live): avoids reading zero_buf/pattern_block,
+    // eliminates CPU pattern_block doubling memcpy, and stays in MTLStageDispatch.
+    if (clear_uav_cs_ > 0 && c->level == 0 && tex.buffer == nil && (tex.usage & MTLTextureUsageShaderWrite)) {
+      const uint32_t ns = std::max<uint32_t>(1, c->num_slices);
+      const uint32_t nd = std::max<uint32_t>(1, c->depth);
+      const uint64_t texels = (uint64_t)c->width * c->height * nd * ns;
+      int type_idx = -1;
+      if (tex.textureType == MTLTextureType2D && c->first_slice == 0 && ns == 1) type_idx = 0;
+      else if (tex.textureType == MTLTextureType2DArray) type_idx = 1;
+      else if (tex.textureType == MTLTextureType3D) type_idx = 2;
+      if (type_idx >= 0 && (clear_uav_cs_ >= 2 || !zero || texels >= 65536)) {
+        struct ClearUavParams { uint32_t uval[4]; float fval[4]; uint32_t w, h, d, first_slice; };
+        ClearUavParams cp = {};
+        int elem_idx = unpack_clear_uav_pattern(tex.pixelFormat, c->pattern, zero, cp.uval, cp.fval);
+        if (elem_idx >= 0) {
+          id<MTLComputePipelineState> pso = clear_uav_cs_pipeline(queue_->device, type_idx, elem_idx);
+          if (pso) {
+            cp.w = c->width;
+            cp.h = c->height;
+            cp.d = (type_idx == 1) ? ns : nd;
+            cp.first_slice = c->first_slice;
+            void *pcpu = nullptr;
+            uint64_t pva = up_.alloc(sizeof(cp), 16, &pcpu);
+            memcpy(pcpu, &cp, sizeof(cp));
+            id<MTL4ComputeCommandEncoder> enc = compute();
+            [enc setComputePipelineState:pso];
+            [queue_->aux_args setTexture:tex.gpuResourceID atIndex:0];
+            [queue_->aux_args setAddress:pva atIndex:0];
+            [enc setArgumentTable:queue_->aux_args];
+            if (type_idx == 2) {
+              [enc dispatchThreadgroups:MTLSizeMake((c->width + 7) / 8, (c->height + 7) / 8, (nd + 3) / 4)
+                  threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
+            } else {
+              [enc dispatchThreadgroups:MTLSizeMake((c->width + 15) / 16, (c->height + 7) / 8, type_idx == 1 ? ns : 1)
+                  threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            }
+            [enc setArgumentTable:queue_->args];
+            cmp_.pso_dirty = true;
+            note_cmp_stage(MTLStageDispatch);
+            g_clear_uav_cs++;
+            *stage_out = MTLStageDispatch;
+            return true;
+          }
+        }
+      }
+    }
+    // One depth plane at a time keeps the upload small for 3D textures. Zero clears (most of
+    // them) copy from the device's zero buffer instead: no upload and no CPU fill.
+    id<MTLBuffer> src = nil;
+    uint64_t off = 0;
     if (zero)
       src = queue_->device->zeros(plane);
     else
       pattern_block(c, plane, &src, &off);
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    sync_before_blit_clear(enc);
     for (uint32_t s = 0; s < std::max<uint32_t>(1, c->num_slices); s++)
       for (uint32_t z = 0; z < c->depth; z++)
-        [compute() copyFromBuffer:src sourceOffset:off sourceBytesPerRow:row sourceBytesPerImage:plane
-                       sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:tex
-                 destinationSlice:c->first_slice + s destinationLevel:c->level destinationOrigin:MTLOriginMake(0, 0, z)];
+        [enc copyFromBuffer:src sourceOffset:off sourceBytesPerRow:row sourceBytesPerImage:plane
+                 sourceSize:MTLSizeMake(c->width, c->height, 1) toTexture:tex
+           destinationSlice:c->first_slice + s destinationLevel:c->level destinationOrigin:MTLOriginMake(0, 0, z)];
+    note_cmp_stage(MTLStageBlit);
+    cmp_had_blit_clear_ = true;
+    *stage_out = MTLStageBlit;
     return true;
   }
 
@@ -1026,7 +1332,7 @@ private:
     case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
-    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
+    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_DISCARD:
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: // begin_render_pass takes or flushes them
       return true;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
@@ -1083,8 +1389,10 @@ private:
       id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
       g_enc_site[3]++;
       if (profile_on()) g_clears_batched += n - 1;
+      must_barrier_ = true;
       apply_pending_barrier(enc);
       [enc endEncoding];
+      must_barrier_ = true;
     }
   }
   // D3D12MTL_CLEAR_BATCH (live, default 1): 0 = as before 2026-12-05: a pass per flushed clear, whole-rect clears not
@@ -1211,9 +1519,11 @@ private:
                           (unsigned long)tex.pixelFormat);
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[3]++;
+    must_barrier_ = true;
     apply_pending_barrier(enc);
     if (!whole && pso) draw_clear_rects(enc, pso, tex, c->level, c->color, rects, c->num_rects);
     [enc endEncoding];
+    must_barrier_ = true;
   }
 
   void clear_dsv(const d3dmtl_cmd_clear_dsv *c) {
@@ -1259,8 +1569,10 @@ private:
     }
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[4]++;
+    must_barrier_ = true;
     apply_pending_barrier(enc);
     [enc endEncoding];
+    must_barrier_ = true;
   }
 
   // Size of the first bound render target, for default viewports and scissor clamping.
@@ -1274,6 +1586,26 @@ private:
     }
     *w = std::min<uint32_t>(*w, 16384);
     *h = std::min<uint32_t>(*h, 16384);
+  }
+
+  id<MTLTexture> resolve_a64_fbf_texture() {
+    if (!gfx_.pso || !gfx_.pso->a64_fbf) return nil;
+    if (gfx_.pso->a64_fbf_top + 8 > gfx_.root_args_cpu.size()) return nil;
+    uint64_t entry_va = 0;
+    memcpy(&entry_va, gfx_.root_args_cpu.data() + gfx_.pso->a64_fbf_top, 8);
+    if (!entry_va) return nil;
+    uint64_t uav_va = entry_va;
+    if (gfx_.pso->a64_fbf_index >= 0) {
+      uint64_t desc_va = entry_va + (uint64_t)gfx_.pso->a64_fbf_index * D3DMTL_DESCRIPTOR_SIZE;
+      id<MTLBuffer> heap_buf = nil;
+      uint64_t off = 0;
+      if (!queue_->device->find_buffer(desc_va, &heap_buf, &off)) return nil;
+      if (!heap_buf || heap_buf.storageMode != MTLStorageModeShared || off + sizeof(d3dmtl_descriptor) > heap_buf.length)
+        return nil;
+      const auto *desc = reinterpret_cast<const d3dmtl_descriptor *>(static_cast<const uint8_t *>(heap_buf.contents) + off);
+      uav_va = desc->gpu_va;
+    }
+    return queue_->device->find_a64_texture(uav_va);
   }
 
   bool rt_size(uint32_t *w, uint32_t *h) {
@@ -1316,6 +1648,7 @@ private:
   bool late_ready_ = false;  // the encoder just ended was such a render pass and updated the fence
   const int late_force_ = (int)live_value("D3D12MTL_LATE_FORCE", 1); // 2 = no mid-pass barrier (tests only: must fail)
   bool late_vs_barrier_ = false;
+  bool late_vs_synced_ = true;
   bool late_vs_owed_ = false; // the late pass just ended still owed its mid-pass barrier
   const bool late_chain_ = live_value("D3D12MTL_LATE_CHAIN", 1) != 0; // a late pass whose barrier ordered vertex work: owed before a draw reading resources
   bool late_pass_ = false;   // the open render pass started late
@@ -1326,6 +1659,66 @@ private:
     for (uint32_t i = 0; i < a.num_rts && i < D3DMTL_MAX_RTS; i++)
       if (memcmp(&a.rt[i], &b.rt[i], sizeof(a.rt[i]))) return false;
     return true;
+  }
+
+  // Conservative same-list look-ahead for Track D (D3D12MTL_TBDR_DONTCARE): returns true only if
+  // `tex` is guaranteed to be discarded or whole-view cleared after this render pass ends and
+  // before any GPU command that could read it (or before the command list ends).
+  bool will_be_overwritten_before_read(d3dmtl_handle tex, bool is_depth, uint32_t level, uint32_t slice) const {
+    if (!tex || !next_ || !end_) return false;
+    bool in_cur_pass = true;
+    for (const uint8_t *p = next_; p < end_;) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(*h) || p + h->size > end_) return false;
+      if (in_cur_pass) {
+        bool stays = false;
+        switch (h->op) {
+        case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH:
+        case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
+        case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_INDEX_BUFFER:
+        case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
+        case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
+          stays = true; break;
+        case D3DMTL_CMD_EXECUTE_INDIRECT:
+          stays = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind != D3DMTL_EI_DISPATCH; break;
+        case D3DMTL_CMD_FILL_U64:
+          stays = is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h)); break;
+        default: break;
+        }
+        if (stays) { p += h->size; continue; }
+        in_cur_pass = false;
+      }
+      switch (h->op) {
+      case D3DMTL_CMD_DISCARD:
+        if (reinterpret_cast<const d3dmtl_cmd_discard *>(h)->texture == tex) return true;
+        break;
+      case D3DMTL_CMD_CLEAR_RTV: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h);
+        if (!is_depth && c->texture == tex && c->level == level && c->slice == slice && c->num_rects == 0) return true;
+        break;
+      }
+      case D3DMTL_CMD_CLEAR_DSV: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h);
+        if (is_depth && c->dsv.texture == tex && c->dsv.level == level && c->dsv.slice == slice &&
+            (c->flags & D3DMTL_CLEAR_DEPTH))
+          return true;
+        break;
+      }
+      case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_RENDER_TARGETS:
+      case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
+      case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+      case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
+      case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
+        break;
+      case D3DMTL_CMD_FILL_U64:
+        if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) return false;
+        break;
+      default:
+        return false; // any draw, dispatch, copy, resolve, clear_uav, metalfx, etc. could read tex
+      }
+      p += h->size;
+    }
+    return false;
   }
 
   bool begin_render_pass() {
@@ -1398,7 +1791,15 @@ private:
         const float *col = rt_clear[i]->rtv.color;
         pass.colorAttachments[i].loadAction = MTLLoadActionClear;
         pass.colorAttachments[i].clearColor = clear_color(t.pixelFormat, col);
+      } else if (tbdr_dontcare_ && discarded_.count(b.texture)) {
+        pass.colorAttachments[i].loadAction = MTLLoadActionDontCare;
+        g_tbdr_load_dc++;
       }
+      if (tbdr_dontcare_ && b.layers <= 1 && will_be_overwritten_before_read(b.texture, false, b.level, b.slice)) {
+        pass.colorAttachments[i].storeAction = MTLStoreActionDontCare;
+        g_tbdr_store_dc++;
+      }
+      discarded_.erase(b.texture);
       any = true;
     }
     if (gfx_.rts.dsv.texture) {
@@ -1411,6 +1812,14 @@ private:
       if (ds_clear && (ds_clear->dsv.flags & D3DMTL_CLEAR_DEPTH)) {
         pass.depthAttachment.loadAction = MTLLoadActionClear;
         pass.depthAttachment.clearDepth = ds_clear->dsv.depth;
+      } else if (tbdr_dontcare_ && discarded_.count(gfx_.rts.dsv.texture)) {
+        pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+        g_tbdr_load_dc++;
+      }
+      if (tbdr_dontcare_ && gfx_.rts.dsv.layers <= 1 &&
+          will_be_overwritten_before_read(gfx_.rts.dsv.texture, true, gfx_.rts.dsv.level, gfx_.rts.dsv.slice)) {
+        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+        g_tbdr_store_dc++;
       }
       if (gfx_.rts.dsv_has_stencil) {
         pass.stencilAttachment.texture = t;
@@ -1421,8 +1830,11 @@ private:
         if (ds_clear && (ds_clear->dsv.flags & D3DMTL_CLEAR_STENCIL) && ds_clear->dsv.has_stencil) {
           pass.stencilAttachment.loadAction = MTLLoadActionClear;
           pass.stencilAttachment.clearStencil = ds_clear->dsv.stencil;
+        } else if (tbdr_dontcare_ && discarded_.count(gfx_.rts.dsv.texture)) {
+          pass.stencilAttachment.loadAction = MTLLoadActionDontCare;
         }
       }
+      discarded_.erase(gfx_.rts.dsv.texture);
       any = true;
     }
     // Profile: depth-only passes that load their depth (D3D12MTL_PROFILE): attachment and viewport sizes
@@ -1449,17 +1861,32 @@ private:
     if (layers > 1) pass.renderTargetArrayLength = layers;
     if (!any) {
       // UAV-only rasterization (no render targets, no depth): an attachment-less pass sized by
-      // the viewports, at the pipeline's sample count. For opaque Nanite PSOs whose 64-bit depth
-      // word equals SV_Position.z (Pipeline::a64_hsr), attach a 0-byte memoryless Depth32Float
-      // cleared to 0 (Reversed-Z) so Apple TBDR HSR culls occluded fragments in tile memory.
+      // the viewports, at the pipeline's sample count. For FBF-rewritten Nanite PSOs (Pipeline::a64_fbf),
+      // attach the buffer-backed RG32Uint texture as colorAttachments[0] (tile-local SRAM RMW).
+      // For opaque Nanite PSOs whose 64-bit depth word equals SV_Position.z (Pipeline::a64_hsr),
+      // attach a 0-byte memoryless Depth32Float cleared to 0 (Reversed-Z) for Apple TBDR HSR.
+      id<MTLTexture> fbf_tex = (gfx_.pso && gfx_.pso->a64_fbf) ? resolve_a64_fbf_texture() : nil;
       uint32_t w = 0, h = 0;
-      noattach_size(&w, &h);
+      if (fbf_tex) {
+        w = (uint32_t)fbf_tex.width;
+        h = (uint32_t)fbf_tex.height;
+        pass.colorAttachments[0].texture = fbf_tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        noattach_fbf_tex_ = fbf_tex;
+      } else {
+        noattach_size(&w, &h);
+        noattach_fbf_tex_ = nil;
+      }
       if (!w || !h) {
         BERR("draw without render targets, depth or viewport");
         return false;
       }
-      const uint32_t samples = gfx_.pso ? std::max<uint32_t>(1, gfx_.pso->samples) : 1;
-      const bool want_hsr = gfx_.pso && gfx_.pso->a64_hsr && live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0;
+      const uint32_t samples = fbf_tex ? (uint32_t)fbf_tex.sampleCount
+                                       : (gfx_.pso ? std::max<uint32_t>(1, gfx_.pso->samples) : 1);
+      const bool want_hsr = gfx_.pso && live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0 &&
+                            (gfx_.pso->a64_hsr || fbf_tex != nil);
+      noattach_has_depth_ = false;
       if (want_hsr) {
         id<MTLTexture> dt = nil;
         {
@@ -1486,23 +1913,19 @@ private:
           pass.depthAttachment.clearDepth = 0.0;
           pass.depthAttachment.storeAction = MTLStoreActionDontCare;
           noattach_has_depth_ = true;
-        } else {
-          pass.renderTargetWidth = w;
-          pass.renderTargetHeight = h;
-          pass.defaultRasterSampleCount = samples;
-          noattach_has_depth_ = false;
         }
-      } else {
+      }
+      if (!fbf_tex && !noattach_has_depth_) {
         pass.renderTargetWidth = w;
         pass.renderTargetHeight = h;
         pass.defaultRasterSampleCount = samples;
-        noattach_has_depth_ = false;
       }
       noattach_w_ = w;
       noattach_h_ = h;
     } else {
       noattach_w_ = noattach_h_ = 0;
       noattach_has_depth_ = false;
+      noattach_fbf_tex_ = nil;
     }
     peek_tex_ = nil;
     if (peek_active && gfx_.rts.num_rts && gfx_.rts.rt[0].texture) {
@@ -1540,6 +1963,13 @@ private:
     g_enc_site[5]++;
     sum_->render_encoders++;
     kind_ = Kind::Render;
+    if (noattach_fbf_tex_) {
+      // Order any prior compute/UAV writes to the backing buffer before FBF tile load (even without a D3D12 UAV barrier).
+      pending_after_ |= MTLStageAll;
+      pending_before_ |= MTLStageFragment | MTLStageTile;
+      pending_vis_ |= MTL4VisibilityOptionDevice;
+      must_barrier_ = true;
+    }
     apply_pending_barrier(render_);
     bool vis_off = false; // clear draws must not count in an occlusion query
     for (auto &pc : taken) {
@@ -1571,15 +2001,28 @@ private:
 
   // Render pass, pipeline and fixed-function state, heaps, vertex buffers, root arguments: all
   // a draw needs except its parameters.
-  bool prepare_draw() {
+  bool prepare_draw(bool force_vs_barrier = false) {
     if (!gfx_.pso) { BERR("draw without a pipeline state"); return false; }
     if (gfx_.pso->async) { // a skipped proxy (mode 2): the real pipeline may be ready by now
       if (Pipeline *r = gfx_.pso->async->ready()) { gfx_.pso = r; gfx_.pso_dirty = true; }
     }
     if (gfx_.pso->placeholder || skipped(gfx_.pso)) return false;
-    if (kind_ == Kind::Render && noattach_w_ && !noattach_has_depth_ && !pass_drew_ && gfx_.pso->a64_hsr &&
-        live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0)
-      gfx_.rts_dirty = true;
+    const bool no_rt = !gfx_.rts.num_rts && !gfx_.rts.dsv.texture;
+    id<MTLTexture> want_fbf = (no_rt && gfx_.pso->a64_fbf) ? resolve_a64_fbf_texture() : nil;
+    if (no_rt && gfx_.pso->a64_fbf && !want_fbf) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20)
+        BERR("64-bit atomic FBF: could not resolve target texture for PSO #%u (%s, top=%u idx=%d)",
+             gfx_.pso->id, gfx_.pso->name.c_str(), gfx_.pso->a64_fbf_top, gfx_.pso->a64_fbf_index);
+      return false;
+    }
+    if (kind_ == Kind::Render && noattach_w_) {
+      if (want_fbf != noattach_fbf_tex_)
+        gfx_.rts_dirty = true;
+      else if (!noattach_has_depth_ && !pass_drew_ && gfx_.pso->a64_hsr &&
+               live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0)
+        gfx_.rts_dirty = true;
+    }
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
     uint32_t w = 1, h = 1;
     if (gfx_.vps_dirty || gfx_.scs_dirty) rt_size(&w, &h);
@@ -1639,8 +2082,10 @@ private:
       if (gfx_.vbs[i].va)
         [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
     // queue_->zero_vb is permanently bound at kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS in queue_create.
-    if (late_vs_barrier_ && (gfx_.pso->vs_reads || gfx_.pso->gs || gfx_.pso->tess || gfx_.pso->mesh)) {
+    if (late_pass_ && !late_vs_synced_ &&
+        (force_vs_barrier || (late_vs_barrier_ && (gfx_.pso->vs_reads || gfx_.pso->gs || gfx_.pso->tess || gfx_.pso->mesh)))) {
       late_vs_barrier_ = false;
+      late_vs_synced_ = true;
       g_late_vs_barriers++;
       [render_ barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageVertex | MTLStageObject | MTLStageMesh
                      visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1896,6 +2341,28 @@ private:
   const bool fill_cpu_ = live_value("D3D12MTL_FILL_CPU", 1) != 0;
   const bool cross_list_clear_ = live_value("D3D12MTL_CROSS_LIST_CLEAR", 1) != 0;
   const bool ei_cbatch_ = live_value("D3D12MTL_EI_COMPUTE_BATCH", 1) != 0;
+  // Direct zero-prepass ExecuteIndirect (D3D12MTL_EI_DIRECT, live, default 1): when no count buffer,
+  // no root patches, 4-byte aligned args/stride, and not GS/tess emulation, pass args_va + action_offset
+  // directly to Metal's indirect dispatch/draw calls, skipping ei_prepare_batch, its barriers, and the
+  // hoisted EI pre-pass compute encoders (preserving late_vertex chaining across render passes).
+  const bool ei_direct_ = live_value("D3D12MTL_EI_DIRECT", 1) != 0;
+  const bool cmp_barrier_scope_ = live_value("D3D12MTL_CMP_BARRIER_SCOPE", 1) != 0;
+  // Cross-encoder stage-scoped queue barriers (D3D12MTL_STAGE_BARRIERS, live, default 1):
+  // overlaps barrier-free Render<->Compute and Fragment-only Compute->Render transitions.
+  const bool stage_barriers_ = live_value("D3D12MTL_STAGE_BARRIERS", 1) != 0;
+  const int clear_uav_cs_ = (int)live_value("D3D12MTL_CLEAR_UAV_CS", 1);
+  // Phase 4 live switches: FRAG_ONLY_FIX & FUSE_EI_PREPASS promoted to default 1 (verified on E33);
+  // TBDR_DONTCARE stays opt-in (0) for titles that use DiscardResource or same-list attachment overwrites.
+  const bool frag_only_fix_ = live_value("D3D12MTL_FRAG_ONLY_FIX", 1) != 0;
+  const bool fuse_ei_prepass_ = live_value("D3D12MTL_FUSE_EI_PREPASS", 1) != 0;
+  const bool tbdr_dontcare_ = live_value("D3D12MTL_TBDR_DONTCARE", 0) != 0;
+  bool can_ei_direct(const d3dmtl_cmd_execute_indirect *c, bool emulated_mesh) const {
+    if (!ei_direct_ || queue_->ei_stats) return false;
+    if (c->count_va || c->num_patches || !c->max_count || !c->args_va) return false;
+    if (emulated_mesh) return false; // execute_indirect_mesh requires 32-byte packed stride
+    if (((c->args_va + c->action_offset) & 3u) != 0 || (c->stride & 3u) != 0) return false;
+    return true;
+  }
   void hoist_ei_dispatches(const d3dmtl_cmd_execute_indirect *first) {
     hoisted_c_.clear();
     hoisted_c_pos_ = 0;
@@ -1904,25 +2371,32 @@ private:
     std::vector<Item> items;
     uint64_t root = cmp_.root_args;
     uint32_t rsize = cmp_.root_size;
-    if (first->max_count && first->args_va) items.push_back({first, root, rsize});
+    const d3dmtl_cmd_set_root_args *pending_root = nullptr;
+    auto materialize_root = [&]() {
+      if (!pending_root) return;
+      void *cpu = nullptr;
+      rsize = (std::max<uint32_t>(pending_root->size, 16) + 15) & ~15u;
+      root = up_.alloc(rsize, 16, &cpu);
+      memcpy(cpu, pending_root + 1, pending_root->size);
+      if (rsize > pending_root->size) memset(static_cast<uint8_t *>(cpu) + pending_root->size, 0, rsize - pending_root->size);
+      pending_root = nullptr;
+    };
+    if (first->max_count && first->args_va && !can_ei_direct(first, false)) items.push_back({first, root, rsize});
     bool stop = false;
     for (const uint8_t *p = next_; p < end_ && !stop;) {
       auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
       if (h->size < sizeof(*h) || p + h->size > end_) break;
       switch (h->op) {
-      case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: {
-        auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
-        void *cpu = nullptr;
-        rsize = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
-        root = up_.alloc(rsize, 16, &cpu);
-        memcpy(cpu, c + 1, c->size);
-        if (rsize > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, rsize - c->size);
+      case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+        pending_root = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
         break;
-      }
       case D3DMTL_CMD_EXECUTE_INDIRECT: {
         auto *c = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
         if (c->kind != D3DMTL_EI_DISPATCH) { stop = true; break; }
-        if (c->max_count && c->args_va) items.push_back({c, root, rsize});
+        if (c->max_count && c->args_va && !can_ei_direct(c, false)) {
+          if (c->num_patches) materialize_root();
+          items.push_back({c, root, rsize});
+        }
         break;
       }
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_DISPATCH:
@@ -1940,8 +2414,18 @@ private:
     const bool was_compute = kind_ == Kind::Compute;
     id<MTL4ComputeCommandEncoder> enc = compute();
     const MTLStages st = MTLStageDispatch | MTLStageBlit;
-    if (was_compute)
-      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    if (was_compute) {
+      if (cmp_barrier_scope_) {
+        if (cmp_dirty_disp_) {
+          [enc barrierAfterEncoderStages:cmp_dirty_disp_ beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+          note_cmp_barrier(cmp_dirty_disp_, MTLStageDispatch);
+          sum_->barriers++;
+        }
+      } else {
+        [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        note_cmp_barrier(st, st);
+      }
+    }
     EiParams *arr;
     uint64_t base = up_.alloc(sizeof(EiParams) * items.size(), 16, (void **)&arr);
     uint32_t widest = 1;
@@ -1956,7 +2440,15 @@ private:
     [enc setArgumentTable:queue_->aux_args];
     const NSUInteger tx = std::min<NSUInteger>(widest, 64);
     [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
-    [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+    if (cmp_barrier_scope_) {
+      note_cmp_stage(MTLStageDispatch);
+      [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+      note_cmp_barrier(MTLStageDispatch, MTLStageDispatch);
+      sum_->barriers++;
+    } else {
+      [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+      note_cmp_barrier(st, st);
+    }
     [enc setArgumentTable:queue_->args];
     cmp_.pso_dirty = true;
   }
@@ -1967,33 +2459,48 @@ private:
     if (!next_ || !end_) return;
     uint64_t root = gfx_.root_args;
     uint32_t rsize = gfx_.root_size;
+    const d3dmtl_cmd_set_root_args *pending_root = nullptr;
+    auto materialize_root = [&]() {
+      if (!pending_root) return;
+      void *cpu = nullptr;
+      rsize = (std::max<uint32_t>(pending_root->size, 16) + 15) & ~15u;
+      root = up_.alloc(rsize, 16, &cpu);
+      memcpy(cpu, pending_root + 1, pending_root->size);
+      if (rsize > pending_root->size) memset(static_cast<uint8_t *>(cpu) + pending_root->size, 0, rsize - pending_root->size);
+      pending_root = nullptr;
+    };
+    bool cur_emulated = gfx_.pso && (gfx_.pso->gs || gfx_.pso->tess || gfx_.pso->async);
     struct Item { const d3dmtl_cmd_execute_indirect *c; uint64_t root; uint32_t rsize; };
     std::vector<Item> items;
-    if (hoist_first_ && hoist_first_->max_count && hoist_first_->args_va) items.push_back({hoist_first_, root, rsize});
+    if (hoist_first_ && hoist_first_->max_count && hoist_first_->args_va && !can_ei_direct(hoist_first_, cur_emulated))
+      items.push_back({hoist_first_, root, rsize});
     bool stop = false;
     for (const uint8_t *p = next_; p < end_ && !stop;) {
       auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
       if (h->size < sizeof(*h) || p + h->size > end_) break;
       switch (h->op) {
-      case D3DMTL_CMD_SET_ROOT_ARGS: {
-        auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
-        void *cpu = nullptr;
-        rsize = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
-        root = up_.alloc(rsize, 16, &cpu);
-        memcpy(cpu, c + 1, c->size);
-        if (rsize > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, rsize - c->size);
+      case D3DMTL_CMD_SET_ROOT_ARGS:
+        pending_root = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+        break;
+      case D3DMTL_CMD_SET_PSO: {
+        auto *sp = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
+        auto *ps = reinterpret_cast<Pipeline *>((uintptr_t)sp->pso);
+        cur_emulated = ps && (ps->gs || ps->tess || ps->async);
         break;
       }
       case D3DMTL_CMD_EXECUTE_INDIRECT: {
         auto *c = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
         if (c->kind == D3DMTL_EI_DISPATCH) { stop = true; break; }
-        if (c->max_count && c->args_va) items.push_back({c, root, rsize});
+        if (c->max_count && c->args_va && !can_ei_direct(c, cur_emulated)) {
+          if (c->num_patches) materialize_root();
+          items.push_back({c, root, rsize});
+        }
         break;
       }
       case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_SET_RENDER_TARGETS:
         stop = true;
         break;
-      case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: case D3DMTL_CMD_SET_VIEWPORTS:
+      case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: case D3DMTL_CMD_SET_VIEWPORTS:
       case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_QUERY:
@@ -2008,10 +2515,38 @@ private:
       p += h->size;
     }
     if (items.empty()) return;
-    end_encoder();
-    id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
-    g_enc_site[6]++;
-    apply_pending_barrier(enc);
+    const bool fuse = fuse_ei_prepass_ && kind_ == Kind::Compute;
+    id<MTL4ComputeCommandEncoder> enc = nil;
+    if (fuse) {
+      enc = compute_;
+      if (!cmp_synced_queue_) {
+        const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile |
+                               MTLStageDispatch | MTLStageBlit | rt_stages();
+        [enc barrierAfterQueueStages:kAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        sum_->barriers++;
+        cmp_synced_queue_ = true;
+        unsynced_render_ = false;
+      }
+      const MTLStages st = MTLStageDispatch | MTLStageBlit;
+      if (cmp_barrier_scope_) {
+        if (cmp_dirty_disp_) {
+          [enc barrierAfterEncoderStages:cmp_dirty_disp_ beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+          note_cmp_barrier(cmp_dirty_disp_, MTLStageDispatch);
+          sum_->barriers++;
+        }
+      } else {
+        [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        note_cmp_barrier(st, st);
+        sum_->barriers++;
+      }
+      g_ei_fused++;
+    } else {
+      end_encoder();
+      enc = [cb_ computeCommandEncoder];
+      g_enc_site[6]++;
+      must_barrier_ = true;
+      apply_pending_barrier(enc);
+    }
     // One dispatch for all of them: a dispatch per ExecuteIndirect (UE issues one per mesh draw,
     // ~16,000 a frame in Expedition 33's busy views) cost ~4 us each on the M1 Pro.
     EiParams *arr;
@@ -2028,7 +2563,14 @@ private:
     [enc setArgumentTable:queue_->aux_args];
     const NSUInteger tx = std::min<NSUInteger>(widest, 64);
     [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
-    [enc endEncoding];
+    if (fuse) {
+      [enc setArgumentTable:queue_->args];
+      cmp_.pso_dirty = true;
+      note_cmp_stage(MTLStageDispatch);
+    } else {
+      [enc endEncoding];
+    }
+    must_barrier_ = true;
   }
 
   // Indirect draws through emulated geometry/tessellation: a compute pass (it ends the render pass) turns each
@@ -2047,12 +2589,14 @@ private:
     *mp = {act_base, out, c->max_count, info.objectThreadgroupVertexStride, overlap, gfx_.pso->gs ? 1u : 0u, info};
     end_encoder();
     id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+    must_barrier_ = true;
     apply_pending_barrier(enc);
     [enc setComputePipelineState:queue_->ei_mesh];
     [queue_->aux_args setAddress:params atIndex:0];
     [enc setArgumentTable:queue_->aux_args];
     [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding]; // apply_pending_barrier of the render pass orders it after this one
+    must_barrier_ = true;
     if (!prepare_draw()) return;
     if (gfx_.pso->writes_uav) pass_uav_ = true;
     bind_mesh_draw(info, 0); // the vertex buffer table; draw info and arguments are set per command
@@ -2074,6 +2618,8 @@ private:
     sum_->ei_commands += c->max_count;
     sum_->use(c->kind == D3DMTL_EI_DISPATCH ? cmp_.pso : gfx_.pso);
     bool dispatch = c->kind == D3DMTL_EI_DISPATCH;
+    const bool emulated = !dispatch && gfx_.pso && (gfx_.pso->gs || gfx_.pso->tess || gfx_.pso->async);
+    const bool direct = can_ei_direct(c, emulated);
     if (!dispatch && peek_tex_ && gfx_.pso && peek_names_.size() < 300)
       peek_names_ += "EI#" + std::to_string(gfx_.pso->id) + " " + gfx_.pso->name + " ";
     uint64_t root_src = dispatch ? cmp_.root_args : gfx_.root_args;
@@ -2081,76 +2627,83 @@ private:
     uint64_t act_base = c->args_va + c->action_offset, act_stride = c->stride;
     uint64_t root_base = 0;
 
-    const HoistedEi *pre = nullptr;
-    // An indirect draw that begins a render pass: begin it now, with this draw's pre-pass hoisted
-    // with the others (D3D12MTL_EI_HOIST_FIRST, live, default 1). Before, its pre-pass got a compute
-    // encoder of its own (~100 a frame in Expedition 33).
-    if (!dispatch && ei_hoist_first_ && (kind_ != Kind::Render || gfx_.rts_dirty) && gfx_.pso && !gfx_.pso->async &&
-        !gfx_.pso->placeholder && !skipped(gfx_.pso)) {
-      hoist_first_ = c;
-      begin_render_pass();
-      hoist_first_ = nullptr;
-    }
-    // Hoisted pre-passes are met in order: a cursor, not a search (a search per ExecuteIndirect was
-    // quadratic: ~3 us of CPU per command with 20,000 in a pass).
-    if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty) {
-      while (hoisted_pos_ < hoisted_.size() && hoisted_[hoisted_pos_].cmd != c) hoisted_pos_++;
-      if (hoisted_pos_ < hoisted_.size()) pre = &hoisted_[hoisted_pos_++];
-    }
-    if (dispatch && ei_cbatch_) {
-      while (hoisted_c_pos_ < hoisted_c_.size() && hoisted_c_[hoisted_c_pos_].cmd != c) hoisted_c_pos_++;
-      if (hoisted_c_pos_ >= hoisted_c_.size()) {
-        hoist_ei_dispatches(c);
+    if (!direct) {
+      const HoistedEi *pre = nullptr;
+      // An indirect draw that begins a render pass: begin it now, with this draw's pre-pass hoisted
+      // with the others (D3D12MTL_EI_HOIST_FIRST, live, default 1). Before, its pre-pass got a compute
+      // encoder of its own (~100 a frame in Expedition 33).
+      if (!dispatch && ei_hoist_first_ && (kind_ != Kind::Render || gfx_.rts_dirty) && gfx_.pso && !gfx_.pso->async &&
+          !gfx_.pso->placeholder && !skipped(gfx_.pso)) {
+        hoist_first_ = c;
+        begin_render_pass();
+        hoist_first_ = nullptr;
+      }
+      // Hoisted pre-passes are met in order: a cursor, not a search (a search per ExecuteIndirect was
+      // quadratic: ~3 us of CPU per command with 20,000 in a pass).
+      if (!dispatch && kind_ == Kind::Render && !gfx_.rts_dirty) {
+        while (hoisted_pos_ < hoisted_.size() && hoisted_[hoisted_pos_].cmd != c) hoisted_pos_++;
+        if (hoisted_pos_ < hoisted_.size()) pre = &hoisted_[hoisted_pos_++];
+      }
+      if (dispatch && ei_cbatch_) {
         while (hoisted_c_pos_ < hoisted_c_.size() && hoisted_c_[hoisted_c_pos_].cmd != c) hoisted_c_pos_++;
+        if (hoisted_c_pos_ >= hoisted_c_.size()) {
+          hoist_ei_dispatches(c);
+          while (hoisted_c_pos_ < hoisted_c_.size() && hoisted_c_[hoisted_c_pos_].cmd != c) hoisted_c_pos_++;
+        }
+        if (hoisted_c_pos_ < hoisted_c_.size()) pre = &hoisted_c_[hoisted_c_pos_++];
       }
-      if (hoisted_c_pos_ < hoisted_c_.size()) pre = &hoisted_c_[hoisted_c_pos_++];
-    }
-    if (pre) {
-      act_base = pre->act;
-      act_stride = 32;
-      root_base = pre->root_base;
-    } else {
-      // GPU pre-pass: per command i, copy (or zero, past the count, or when out of D3D12's limits)
-      // the action arguments into a packed array, and build its top-level argument buffer from
-      // the current one + patches.
-      if (!root_src) {
-        void *cpu = nullptr;
-        root_src = up_.alloc(16, 16, &cpu);
-        memset(cpu, 0, 16);
-      }
-      EiParams *pp;
-      uint64_t params = up_.alloc(sizeof(EiParams), 16, (void **)&pp);
-      fill_ei_params(pp, c, root_src, root_size, &act_base, &root_base);
-      if (dispatch) {
-        // Indirect dispatches: the pre-pass runs in the same compute encoder, ordered by
-        // in-encoder barriers (an encoder of its own per ExecuteIndirect was the costliest
-        // thing in a UE frame).
-        const bool was_compute = kind_ == Kind::Compute;
-        id<MTL4ComputeCommandEncoder> enc = compute();
-        const MTLStages st = MTLStageDispatch | MTLStageBlit;
-        if (was_compute)
-          [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-        [enc setComputePipelineState:queue_->ei_prepare];
-        [queue_->aux_args setAddress:params atIndex:0];
-        [enc setArgumentTable:queue_->aux_args];
-        [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-        [enc setArgumentTable:queue_->args];
-        cmp_.pso_dirty = true;
+      if (pre) {
+        act_base = pre->act;
+        act_stride = 32;
+        root_base = pre->root_base;
       } else {
-        g_ei_unhoisted++;
-        end_encoder();
-        id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
-        g_enc_site[7]++;
-        apply_pending_barrier(enc);
-        [enc setComputePipelineState:queue_->ei_prepare];
-        [queue_->aux_args setAddress:params atIndex:0];
-        [enc setArgumentTable:queue_->aux_args];
-        [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc endEncoding];
-        // apply_pending_barrier of the next encoder orders it after this one.
+        // GPU pre-pass: per command i, copy (or zero, past the count, or when out of D3D12's limits)
+        // the action arguments into a packed array, and build its top-level argument buffer from
+        // the current one + patches.
+        if (!root_src) {
+          void *cpu = nullptr;
+          root_src = up_.alloc(16, 16, &cpu);
+          memset(cpu, 0, 16);
+        }
+        EiParams *pp;
+        uint64_t params = up_.alloc(sizeof(EiParams), 16, (void **)&pp);
+        fill_ei_params(pp, c, root_src, root_size, &act_base, &root_base);
+        if (dispatch) {
+          // Indirect dispatches: the pre-pass runs in the same compute encoder, ordered by
+          // in-encoder barriers (an encoder of its own per ExecuteIndirect was the costliest
+          // thing in a UE frame).
+          const bool was_compute = kind_ == Kind::Compute;
+          id<MTL4ComputeCommandEncoder> enc = compute();
+          const MTLStages st = MTLStageDispatch | MTLStageBlit;
+          if (was_compute) {
+            [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+            note_cmp_barrier(st, st);
+          }
+          [enc setComputePipelineState:queue_->ei_prepare];
+          [queue_->aux_args setAddress:params atIndex:0];
+          [enc setArgumentTable:queue_->aux_args];
+          [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+          [enc barrierAfterEncoderStages:st beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+          note_cmp_barrier(st, st);
+          [enc setArgumentTable:queue_->args];
+          cmp_.pso_dirty = true;
+        } else {
+          g_ei_unhoisted++;
+          end_encoder();
+          id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
+          g_enc_site[7]++;
+          must_barrier_ = true;
+          apply_pending_barrier(enc);
+          [enc setComputePipelineState:queue_->ei_prepare];
+          [queue_->aux_args setAddress:params atIndex:0];
+          [enc setArgumentTable:queue_->aux_args];
+          [enc dispatchThreads:MTLSizeMake(c->max_count, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+          [enc endEncoding];
+          must_barrier_ = true;
+          // apply_pending_barrier of the next encoder orders it after this one.
+        }
+        act_stride = 32;
       }
-      act_stride = 32;
     }
 
     if (dispatch) {
@@ -2161,20 +2714,26 @@ private:
         [enc setComputePipelineState:cmp_.pso->compute];
         cmp_.pso_dirty = false;
       }
+      if (!root_src) {
+        void *cpu = nullptr;
+        root_src = cmp_.root_args = up_.alloc(16, 16, &cpu);
+        memset(cpu, 0, 16);
+      }
       bind_heaps();
       const bool dprof = tsprof_ && dispatch_prof_;
       if (dprof) ts_mark_enc(enc, "(before indirect)");
       for (uint32_t i = 0; i < c->max_count; i++) {
-        [queue_->args setAddress:root_base ? root_base + (uint64_t)i * root_size : (root_src ? root_src : 0)
+        [queue_->args setAddress:root_base ? root_base + (uint64_t)i * root_size : root_src
                          atIndex:kIRArgumentBufferBindPoint];
         [enc dispatchThreadgroupsWithIndirectBuffer:act_base + i * act_stride threadsPerThreadgroup:cmp_.pso->threads];
       }
+      note_cmp_stage(MTLStageDispatch);
       if (dprof) ts_mark_enc(enc, "DI #" + std::to_string(cmp_.pso->id) + " " + cmp_.pso->name.substr(0, 40));
       return;
     }
 
     if (gfx_.pso && (gfx_.pso->gs || gfx_.pso->tess)) { execute_indirect_mesh(c, act_base, act_stride, root_base); return; }
-    if (!prepare_draw()) return;
+    if (!prepare_draw(/*force_vs_barrier=*/direct)) return;
     if (gfx_.pso->writes_uav) pass_uav_ = true;
     if (c->kind == D3DMTL_EI_DISPATCH_MESH || gfx_.pso->mesh) {
       if (c->kind != D3DMTL_EI_DISPATCH_MESH || !gfx_.pso->mesh) { BERR("ExecuteIndirect: mesh dispatch and pipeline do not match (skipped)"); return; }
@@ -2249,9 +2808,13 @@ private:
   id<MTL4ComputeCommandEncoder> compute() {
     if (kind_ != Kind::Compute) {
       end_encoder();
+      if (!rq_pending_.empty()) must_barrier_ = true;
       compute_ = [cb_ computeCommandEncoder];
       g_enc_site[8]++;
       kind_ = Kind::Compute;
+      cmp_dirty_disp_ = cmp_dirty_blit_ = cmp_dirty_rt_ = 0;
+      cmp_had_blit_clear_ = false;
+      cmp_uav_needs_blit_sync_ = 0;
       apply_pending_barrier(compute_);
       [compute_ setArgumentTable:queue_->args];
       cmp_.pso_dirty = true; // pipeline state does not survive encoders
@@ -2281,6 +2844,7 @@ private:
     [queue_->aux_args setAddress:base + sizeof(d3dmtl_write_immediate) * n atIndex:1];
     [compute_ setArgumentTable:queue_->aux_args];
     [compute_ dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    note_cmp_stage(MTLStageDispatch);
     [compute_ setArgumentTable:queue_->args];
     cmp_.pso_dirty = true;
   }
@@ -2313,6 +2877,7 @@ private:
     const bool dprof = tsprof_ && dispatch_prof_;
     if (dprof) ts_mark_enc(enc, "(before a dispatch)");
     [enc dispatchThreadgroups:MTLSizeMake(c->x, c->y, c->z) threadsPerThreadgroup:cmp_.pso->threads];
+    note_cmp_stage(MTLStageDispatch);
     if (dprof) ts_mark_enc(enc, "D #" + std::to_string(cmp_.pso->id) + " " + cmp_.pso->name.substr(0, 40));
     if (peek_active && cmp_.pso->probe) probe(enc, c);
     if (sync_all())
@@ -2358,9 +2923,11 @@ private:
       end_encoder();
       id<MTL4ComputeCommandEncoder> before = [cb_ computeCommandEncoder];
       if (count_site) g_enc_site[9]++;
+      must_barrier_ = true;
       apply_pending_barrier(before);
       [before updateFence:fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
       [before endEncoding];
+      must_barrier_ = true;
     }
   }
 
@@ -2374,6 +2941,7 @@ private:
     sum_->encoders += r.extra_encoders;
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
+    must_barrier_ = true;
   }
 
   // ---- ray tracing ----
@@ -2390,15 +2958,18 @@ private:
     [queue_->aux_args setAddress:base atIndex:0];
     [enc setArgumentTable:queue_->aux_args];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    note_cmp_stage(MTLStageDispatch);
     [enc setArgumentTable:queue_->args];
     cmp_.pso_dirty = true;
   }
   void rt_barrier(id<MTL4ComputeCommandEncoder> enc) {
     const MTLStages all = MTLStageDispatch | MTLStageBlit | rt_stages();
     [enc barrierAfterEncoderStages:all beforeEncoderStages:all visibilityOptions:MTL4VisibilityOptionDevice];
+    note_cmp_barrier(all, all);
     pending_after_ |= all;
     pending_before_ |= all;
     pending_vis_ |= MTL4VisibilityOptionDevice;
+    must_barrier_ = true;
   }
 
   void run_m3_rt(void (^encode)(id<MTLAccelerationStructureCommandEncoder> ae)) {
@@ -2433,11 +3004,12 @@ private:
     [cb3 commit];
     [queue_->mtl waitForEvent:d->rt_m3_event value:v2];
     id<MTL4CommandAllocator> next_alloc = queue_->acquire_allocator();
-    queue_->allocators.push_back({next_alloc, queue_->submits + 1});
+    queue_->release_allocator(next_alloc, queue_->submits + 1);
     cb_ = [d->mtl newCommandBuffer];
     [cb_ beginCommandBufferWithAllocator:next_alloc];
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
+    must_barrier_ = true;
     sum_->encoders++;
   }
 
@@ -2619,48 +3191,82 @@ private:
     sum_->encoders++;
     pending_after_ = pending_before_ = MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
+    must_barrier_ = true;
   }
 
   void apply_pending_barrier(id<MTL4CommandEncoder> enc) {
+    const bool render = [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)];
+    const bool prev_render = last_render_;
+    const bool had_app_barrier = app_barrier_;
     {
-      const bool render = [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)];
       int why = !encoders_ ? 0 : app_barrier_ ? 1 : 2 + (last_render_ ? 0 : 2) + (render ? 0 : 1);
       g_enc_start[why]++;
       app_barrier_ = false;
       last_render_ = render;
     }
-    // Before every encoder is made to wait for all stages (below): what the application's barriers
-    // and our own pending orders asked for.
     const MTLStages asked_before = pending_before_;
-    // A barrier that orders vertex work too (Elden Ring: most, its barriers name ALL_SHADER_RESOURCE) still makes a
-    // late pass (D3D12MTL_LATE_FORCE, live, default 1): the first draw whose vertex stage reads an SRV or UAV
-    // (Pipeline::vs_reads) gets a queue barrier on all earlier work for the vertex stages first (prepare_draw).
-    // Vertex and constant buffers a render pass's fragments could have written need a UAV (no late pass then).
     const bool frag_only = !(asked_before & ~(MTLStages)(MTLStageFragment | MTLStageTile));
-    const bool late = std::exchange(late_ready_, false) && late_vertex_ &&
-                      [enc conformsToProtocol:@protocol(MTL4RenderCommandEncoder)] && (frag_only || late_force_);
+    const bool late = std::exchange(late_ready_, false) && late_vertex_ && render && (frag_only || late_force_);
     late_pass_ = late;
+    pass_from_late_ = late;
+    late_vs_synced_ = !late;
     late_vs_barrier_ = late && ((!frag_only && late_force_ != 2) || late_vs_owed_);
     late_vs_owed_ = false;
-    // Metal 4 runs encoders concurrently, across command buffers of the queue too, unless a
-    // barrier orders them. D3D12 orders some work without an application barrier (a clear and the
-    // draws that follow on the same render target, render-target writes between passes), and work
-    // of an earlier ExecuteCommandLists (or an earlier list of the same call) is complete before the
-    // next one starts: resources decay to COMMON and are promoted again without barriers, which
-    // Unreal relies on. So every encoder waits for all earlier work of the queue, the first of a
-    // command list included (it did not until 2026-11-27: intermittent GPU timeouts and garbage
-    // in Expedition 33 that went away whenever the GPU ran slower). Coarse; refined in M5.
-    {
-      const MTLStages all = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageDispatch | MTLStageBlit | rt_stages();
-      pending_after_ |= all;
-      pending_before_ |= all;
-      pending_vis_ |= MTL4VisibilityOptionDevice;
-      // UpdateTileMappings / CopyTileMappings ran on the queue since: "you are responsible for issuing a barrier against
-      // stage MTLStageResourceState" (MTL4CommandQueue.h).
-      if (queue_->sparse_dirty.exchange(false, std::memory_order_acquire)) pending_after_ |= MTLStageResourceState;
-    }
+
+    const MTLStages kRender = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile;
+    const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
+    const MTLStages kAll = kRender | kComp;
+    const bool sparse = queue_->sparse_dirty.exchange(false, std::memory_order_acquire);
+    const bool need_full = !stage_barriers_ || encoders_ == 0 || must_barrier_ || sparse ||
+                           (render ? !list_synced_render_ : !list_synced_compute_);
     encoders_++;
     sum_->encoders++;
+
+    if (!need_full && !late) {
+      if (!had_app_barrier && !pending_after_ && render != prev_render) {
+        // Barrier-free Render <-> Compute transition inside a command list: keep intra-domain ordering
+        // (kRender->kRender or kComp->kComp) while letting Render and Compute overlap concurrently.
+        const MTLStages dom = render ? kRender : kComp;
+        sum_->barriers++;
+        g_stage_bar_overlap++;
+        [enc barrierAfterQueueStages:dom beforeStages:dom visibilityOptions:MTL4VisibilityOptionDevice];
+        if (render) {
+          unsynced_render_ = true;
+        } else {
+          unsynced_compute_ = true;
+          cmp_synced_queue_ = false;
+        }
+        return;
+      }
+      const bool allow_frag_overlap = frag_only || (frag_only_fix_ && !pending_vs_trans_);
+      if (render && !prev_render && !unsynced_render_ && !late_vs_owed_ && pending_after_ && asked_before && allow_frag_overlap) {
+        // Compute -> Render with a Fragment-only D3D12 barrier (or only intra-compute UAV barriers,
+        // with no non-UAV transition to Vertex/Object/Mesh): overlap Render's Vertex/Object/Mesh stages
+        // with preceding Compute; block Fragment/Tile, and sync mid-pass if any VS/MS reads SRV/UAV.
+        const MTL4VisibilityOptions vis = pending_vis_ | MTL4VisibilityOptionDevice;
+        sum_->barriers++;
+        g_stage_bar_frag++;
+        if (!frag_only) g_frag_uav_overlap++;
+        [enc barrierAfterQueueStages:kAll beforeStages:MTLStageFragment | MTLStageTile visibilityOptions:vis];
+        pending_after_ = 0;
+        pending_before_ = 0;
+        pending_vs_trans_ = false;
+        pending_vis_ = MTL4VisibilityOptionNone;
+        late_pass_ = true;
+        pass_from_late_ = false;
+        late_vs_synced_ = false;
+        late_vs_barrier_ = !frag_only;
+        unsynced_render_ = true;
+        return;
+      }
+    }
+
+    {
+      pending_after_ |= kAll;
+      pending_before_ |= kAll;
+      pending_vis_ |= MTL4VisibilityOptionDevice;
+      if (sparse) pending_after_ |= MTLStageResourceState;
+    }
     if (late) {
       g_late_passes++;
       static std::atomic<bool> logged{false};
@@ -2668,35 +3274,73 @@ private:
       if (late_vertex_ != 2)
         [enc waitForFence:queue_->late_fence beforeEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
       pending_before_ = MTLStageFragment | MTLStageTile;
+      unsynced_render_ = true;
+      list_synced_render_ = true;
+    } else {
+      unsynced_render_ = render;
+      unsynced_compute_ = !render;
+      cmp_synced_queue_ = true;
+      if (render) list_synced_render_ = true;
+      else list_synced_compute_ = true;
     }
+    must_barrier_ = false;
     if (pending_after_) {
       sum_->barriers++;
       [enc barrierAfterQueueStages:pending_after_ beforeStages:pending_before_ visibilityOptions:pending_vis_];
       pending_after_ = 0;
       pending_before_ = 0;
+      pending_vs_trans_ = false;
       pending_vis_ = MTL4VisibilityOptionNone;
     }
   }
 
   uint16_t cur_op_ = 0;
   void end_encoder() {
-    if (clear_uav_pending_) { clear_uav_pending_ = false; clear_uav_last_dst_ = 0; }
+    if (clear_uav_pending_) {
+      const MTLStages st = clear_uav_stage_ ? clear_uav_stage_ : (MTLStageDispatch | MTLStageBlit);
+      pending_after_ |= st;
+      pending_before_ |= MTLStageAll;
+      pending_vis_ |= MTL4VisibilityOptionDevice;
+      must_barrier_ = true;
+      clear_uav_pending_ = false;
+      clear_uav_last_dst_ = 0;
+      clear_uav_stage_ = 0;
+    }
     if (kind_ == Kind::Render) g_pass_end_by[cur_op_ < 63 ? cur_op_ : 63]++;
     if (kind_ != Kind::None && sync_all()) {
       pending_after_ = pending_before_ = MTLStageAll;
       pending_vis_ = MTL4VisibilityOptionDevice;
+      must_barrier_ = true;
     }
-    if (kind_ == Kind::Compute) [compute_ endEncoding];
+    if (kind_ == Kind::Compute) {
+      [compute_ endEncoding];
+      cmp_dirty_disp_ = cmp_dirty_blit_ = cmp_dirty_rt_ = 0;
+      cmp_had_blit_clear_ = false;
+      cmp_uav_needs_blit_sync_ = 0;
+    }
     if (kind_ != Kind::None) late_ready_ = false;
     // A late pass may make the next one late too (D3D12MTL_LATE_CHAIN, live, default 1): its vertex stage waited for
     // the pass before's, and so on back to a pass that waited for all work. A mid-pass barrier the pass still owed
     // (no draw read resources in its vertex stage) is owed by the next pass.
     if (kind_ == Kind::Render) late_vs_owed_ = late_pass_ && late_vs_barrier_; // end_encoder also runs with no encoder open
-    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ && (!late_pass_ || late_chain_) && queue_->late_fence) {
+    if (kind_ == Kind::Render && late_vertex_ && pass_drew_ && !pass_uav_ &&
+        (!late_pass_ || (pass_from_late_ && late_chain_)) && queue_->late_fence) {
       [render_ updateFence:queue_->late_fence afterEncoderStages:MTLStageVertex | MTLStageObject | MTLStageMesh];
       late_ready_ = true;
     }
-    if (kind_ == Kind::Render) [render_ endEncoding];
+    if (kind_ == Kind::Render) {
+      [render_ endEncoding];
+      if (noattach_fbf_tex_) {
+        // Ensure FBF tile stores to the backing buffer are visible to any subsequent compute/UAV pass.
+        pending_after_ |= MTLStageFragment;
+        pending_before_ |= MTLStageAll;
+        pending_vis_ |= MTL4VisibilityOptionDevice;
+        must_barrier_ = true;
+        noattach_fbf_tex_ = nil;
+      }
+      noattach_w_ = noattach_h_ = 0;
+      noattach_has_depth_ = false;
+    }
     if (tsprof_ && kind_ != Kind::None) {
       const Pipeline *ps = kind_ == Kind::Compute ? cmp_.pso : gfx_.pso;
       std::string ops;
@@ -2748,6 +3392,7 @@ private:
     pending_after_ |= MTLStageBlit; // the next pass may overwrite the target
     pending_before_ |= MTLStageAll;
     pending_vis_ = MTL4VisibilityOptionDevice;
+    must_barrier_ = true;
     peek_push(queue_, queue_->submits + 1, b, t.pixelFormat, w, h, bpr, fw, fh, peek_names_);
   }
 
@@ -2763,6 +3408,7 @@ private:
       pending_after_ |= MTLStageAll;
       pending_before_ |= MTLStageAll;
       pending_vis_ |= MTL4VisibilityOptionDevice;
+      must_barrier_ = true;
       compute();
       gfx_.rts_dirty = true;
     }
@@ -2817,6 +3463,19 @@ private:
   std::unordered_map<void *, uint64_t> stored_;
   MTLStages pending_after_ = 0, pending_before_ = 0;
   MTL4VisibilityOptions pending_vis_ = MTL4VisibilityOptionNone;
+  // Track 1A (CMP_BARRIER_SCOPE): per-consumer dirty stages inside the open compute encoder.
+  MTLStages cmp_dirty_disp_ = 0, cmp_dirty_blit_ = 0, cmp_dirty_rt_ = 0;
+  MTLStages cmp_uav_needs_blit_sync_ = 0;
+  bool cmp_had_blit_clear_ = false;
+  // Track 1B (STAGE_BARRIERS): cross-encoder overlap and list-boundary producer barrier state.
+  bool must_barrier_ = true;
+  bool unsynced_render_ = false, unsynced_compute_ = false;
+  bool cmp_synced_queue_ = true;
+  bool prev_list_fenced_ = false;
+  bool list_synced_render_ = false, list_synced_compute_ = false;
+  bool pass_from_late_ = false;
+  bool pending_vs_trans_ = true;
+  std::unordered_set<d3dmtl_handle> discarded_;
 };
 
 // ---- calls ----
@@ -3004,6 +3663,69 @@ static bool is_sint_format(MTLPixelFormat f) {
   case MTLPixelFormatRGBA32Sint: return true;
   default: return false;
   }
+}
+
+NSString *const kClearUavCsSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct ClearUavParams { uint4 uval; float4 fval; uint w, h, d, first_slice; };\n"
+"kernel void clear_uav_2d_f(texture2d<float, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h) t.write(p.fval, g);\n"
+"}\n"
+"kernel void clear_uav_2d_u(texture2d<uint, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h) t.write(p.uval, g);\n"
+"}\n"
+"kernel void clear_uav_2d_i(texture2d<int, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h) t.write(as_type<int4>(p.uval), g);\n"
+"}\n"
+"kernel void clear_uav_2da_f(texture2d_array<float, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h && g.z < p.d) t.write(p.fval, g.xy, g.z + p.first_slice);\n"
+"}\n"
+"kernel void clear_uav_2da_u(texture2d_array<uint, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h && g.z < p.d) t.write(p.uval, g.xy, g.z + p.first_slice);\n"
+"}\n"
+"kernel void clear_uav_2da_i(texture2d_array<int, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h && g.z < p.d) t.write(as_type<int4>(p.uval), g.xy, g.z + p.first_slice);\n"
+"}\n"
+"kernel void clear_uav_3d_f(texture3d<float, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h && g.z < p.d) t.write(p.fval, g);\n"
+"}\n"
+"kernel void clear_uav_3d_u(texture3d<uint, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h && g.z < p.d) t.write(p.uval, g);\n"
+"}\n"
+"kernel void clear_uav_3d_i(texture3d<int, access::write> t [[texture(0)]], constant ClearUavParams &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+"  if (g.x < p.w && g.y < p.h && g.z < p.d) t.write(as_type<int4>(p.uval), g);\n"
+"}\n";
+
+id<MTLComputePipelineState> clear_uav_cs_pipeline(Device *d, int type_idx, int elem_idx) {
+  const int idx = type_idx * 3 + elem_idx;
+  if (idx < 0 || idx >= 9) return nil;
+  std::lock_guard<std::mutex> g(d->clear_uav_pso_lock);
+  if (d->clear_uav_psos[idx]) return d->clear_uav_psos[idx];
+  static id<MTLLibrary> lib; // under clear_uav_pso_lock
+  NSError *err = nil;
+  if (!lib) {
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kClearUavCsSource;
+    ld.name = @"clear_uav_cs";
+    lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (!lib) { BERR("clear_uav_cs kernel: %s", err.localizedDescription.UTF8String); return nil; }
+  }
+  static NSString *const kNames[9] = {
+    @"clear_uav_2d_f",  @"clear_uav_2d_u",  @"clear_uav_2d_i",
+    @"clear_uav_2da_f", @"clear_uav_2da_u", @"clear_uav_2da_i",
+    @"clear_uav_3d_f",  @"clear_uav_3d_u",  @"clear_uav_3d_i",
+  };
+  MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+  fd.library = lib;
+  fd.name = kNames[idx];
+  MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+  cpd.computeFunctionDescriptor = fd;
+  cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+  id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+  if (!pso) BERR("clear_uav_cs pipeline (%s): %s", kNames[idx].UTF8String, err.localizedDescription.UTF8String);
+  d->clear_uav_psos[idx] = pso;
+  return pso;
 }
 
 id<MTLRenderPipelineState> clear_pipeline(Device *d, MTLPixelFormat format, NSUInteger samples) {
@@ -3217,8 +3939,14 @@ bool is_event_queued_or_signaled(id<MTLSharedEvent> ev, uint64_t val) {
   return it != g_queued_signals.end() && it->second >= val;
 }
 
+void flush_batched_cbs_locked(Queue *q);
+inline bool skip_met_waits_on() { return live_value("D3D12MTL_SKIP_MET_WAITS", 1) != 0; }
+inline int cb_batch_limit() { return (int)live_value("D3D12MTL_CB_BATCH", 0); }
+
 bool flush_queue_deferred_locked(Queue *q, bool force_all = false) {
+  if (force_all) flush_batched_cbs_locked(q);
   bool woke_signal = false;
+  const bool skip_met = skip_met_waits_on();
   while (!q->deferred.empty()) {
     auto &op = q->deferred.front();
     if (!force_all) {
@@ -3227,7 +3955,11 @@ bool flush_queue_deferred_locked(Queue *q, bool force_all = false) {
         if (!is_event_queued_or_signaled(w.ev, w.val)) { ready = false; break; }
       if (!ready) break;
     }
-    for (const auto &w : op.waits) [q->mtl waitForEvent:w.ev value:w.val];
+    flush_batched_cbs_locked(q);
+    for (const auto &w : op.waits) {
+      if (skip_met && w.ev.signaledValue >= w.val) { g_waits_skipped++; continue; }
+      [q->mtl waitForEvent:w.ev value:w.val];
+    }
     if (op.cb) {
       q->device->commit_residency();
       id<MTL4CommandBuffer> cbs[] = {op.cb};
@@ -3243,7 +3975,10 @@ bool flush_queue_deferred_locked(Queue *q, bool force_all = false) {
     g_deferred_items.fetch_sub(1, std::memory_order_release);
   }
   if (force_all && !q->pending_waits.empty()) {
-    for (const auto &w : q->pending_waits) [q->mtl waitForEvent:w.ev value:w.val];
+    for (const auto &w : q->pending_waits) {
+      if (skip_met && w.ev.signaledValue >= w.val) { g_waits_skipped++; continue; }
+      [q->mtl waitForEvent:w.ev value:w.val];
+    }
     q->pending_waits.clear();
   }
   return woke_signal;
@@ -3294,6 +4029,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!(Q->rt_convert_instances = ei_prepare_pipeline(d, @"rt_convert_instances"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;
+  aux.maxTextureBindCount = 1;
   Q->aux_args = [d->mtl newArgumentTableWithDescriptor:aux error:&err];
   if (getenv("D3D12MTL_EI_STATS")) {
     Q->ei_stats = [d->mtl newBufferWithLength:Queue::kEiSlots * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
@@ -3422,6 +4158,19 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
          g_render_kept.exchange(0), g_render_not_kept_uav.exchange(0), blocked.c_str());
     BLOG("profile: attachments stored %u; cleared later in the same list with no work in between %u, with work in between %u",
          g_att_stored.exchange(0), g_att_store_then_clear.exchange(0), g_att_store_then_clear_later.exchange(0));
+    {
+      uint64_t cs = g_cmp_bar_skipped.exchange(0), cc = g_cmp_bar_scoped.exchange(0);
+      uint64_t so = g_stage_bar_overlap.exchange(0), sf = g_stage_bar_frag.exchange(0), fu = g_frag_uav_overlap.exchange(0);
+      uint64_t cu = g_clear_uav_cs.exchange(0), ff = g_fill_u64_fast.exchange(0);
+      uint64_t ef = g_ei_fused.exchange(0), ld = g_tbdr_load_dc.exchange(0), sd = g_tbdr_store_dc.exchange(0);
+      uint64_t ws = g_waits_skipped.exchange(0), cb = g_cb_batches.exchange(0), ccbs = g_cb_batched_cbs.exchange(0);
+      if (cs || cc || so || sf || cu || ff || ef || ld || sd || ws || cb)
+        BLOG("profile: phase3/4 opts: cmp_bar skipped=%llu scoped=%llu; stage_bar overlap=%llu frag_only=%llu (uav=%llu); "
+             "clear_uav_cs=%llu fill_u64_fast=%llu; ei_fused=%llu; tbdr_dc load=%llu store=%llu; waits_skipped=%llu; cb_batch=%llu (%llu cbs)",
+             (unsigned long long)cs, (unsigned long long)cc, (unsigned long long)so, (unsigned long long)sf, (unsigned long long)fu,
+             (unsigned long long)cu, (unsigned long long)ff, (unsigned long long)ef, (unsigned long long)ld, (unsigned long long)sd,
+             (unsigned long long)ws, (unsigned long long)cb, (unsigned long long)ccbs);
+    }
   }
   BLOG("profile %.1fs: %llu submits, GPU %.1f ms busy (%.0f%%), %llu encoders (%llu render), %llu barriers, %llu draws, "
        "%llu dispatches, %llu ExecuteIndirect (%llu commands), %llu clears as load actions; slowest submit %.1f ms: %s",
@@ -4007,7 +4756,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   q->throttle();
   uint64_t stream_bytes = 1;
   for (uint32_t i = 0; i < a->count; i++) stream_bytes += reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams)[i].size;
-  id<MTL4CommandAllocator> alloc = q->acquire_allocator(stream_bytes);
+  uint64_t alloc_peak = 0;
+  id<MTL4CommandAllocator> alloc = q->acquire_allocator(stream_bytes, &alloc_peak);
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
   zero_new_textures(q->device, q); // ordered on the GPU before this submit commits
@@ -4036,7 +4786,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
         [q->mtl commit:cbs count:1 options:commit_options_impl(q)];
         g_chunks++;
         id<MTL4CommandAllocator> next_alloc = q->acquire_allocator();
-        q->allocators.push_back({next_alloc, q->submits + 1}); // free once this whole submit is done
+        q->release_allocator(next_alloc, q->submits + 1); // free once this whole submit is done
         id<MTL4CommandBuffer> next = [q->device->mtl newCommandBuffer];
         [next beginCommandBufferWithAllocator:next_alloc];
         return next;
@@ -4051,23 +4801,42 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   double tc = CACurrentMediaTime();
   [cb endCommandBuffer];
   q->device->commit_residency(); // after replay: upload chunks may have been created
-  MTL4CommitOptions *opts = commit_options_impl(q, &sum);
   q->submits++;
-  q->allocators.push_back({alloc, q->submits});
+  q->release_allocator(alloc, q->submits, alloc_peak);
   flush_queue_deferred_locked(q, false);
   bool waits_ready = q->deferred.empty();
   if (waits_ready) {
     for (const auto &w : q->pending_waits)
       if (!is_event_queued_or_signaled(w.ev, w.val)) { waits_ready = false; break; }
   }
+  const bool skip_met = skip_met_waits_on();
+  const int batch_max = cb_batch_limit();
+  const bool has_pass_prof = !t_ts_pending.empty();
   if (waits_ready || sync_all()) {
-    for (const auto &w : q->pending_waits) [q->mtl waitForEvent:w.ev value:w.val];
+    bool emitted_wait = false;
+    for (const auto &w : q->pending_waits) {
+      if (skip_met && !sync_all() && w.ev.signaledValue >= w.val) { g_waits_skipped++; continue; }
+      if (!emitted_wait) { flush_batched_cbs_locked(q); emitted_wait = true; }
+      [q->mtl waitForEvent:w.ev value:w.val];
+    }
     q->pending_waits.clear();
-    id<MTL4CommandBuffer> cbs[] = {cb};
-    [q->mtl commit:cbs count:1 options:opts];
-    [q->mtl signalEvent:q->timeline value:q->submits];
-    note_mtl_signal(q->timeline, q->submits);
+    if (batch_max > 1 && !sync_all() && !has_pass_prof && !nanite_pending(q)) {
+      q->batched_cbs.push_back({cb, q->submits});
+      q->batched_draws += sum.draws;
+      q->batched_dispatches += sum.dispatches;
+      q->batched_encoders += sum.encoders;
+      if ((int)q->batched_cbs.size() >= batch_max) flush_batched_cbs_locked(q);
+    } else {
+      flush_batched_cbs_locked(q);
+      MTL4CommitOptions *opts = commit_options_impl(q, &sum);
+      id<MTL4CommandBuffer> cbs[] = {cb};
+      [q->mtl commit:cbs count:1 options:opts];
+      [q->mtl signalEvent:q->timeline value:q->submits];
+      note_mtl_signal(q->timeline, q->submits);
+    }
   } else {
+    flush_batched_cbs_locked(q);
+    MTL4CommitOptions *opts = commit_options_impl(q, &sum);
     static std::atomic<int> def_logged{0};
     if (def_logged++ < 20)
       BLOG("queue %p deferring submit %llu until un-queued fence wait is signalled", (void *)q, (unsigned long long)q->submits);
@@ -4182,6 +4951,7 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
         return D3DMTL_OK;
       }
     }
+    flush_batched_cbs_locked(q);
     flush_queue_deferred_locked(q, false);
     bool waits_ready = q->deferred.empty();
     if (waits_ready) {
@@ -4189,7 +4959,11 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
         if (!is_event_queued_or_signaled(w.ev, w.val)) { waits_ready = false; break; }
     }
     if (waits_ready) {
-      for (const auto &w : q->pending_waits) [q->mtl waitForEvent:w.ev value:w.val];
+      const bool skip_met = skip_met_waits_on();
+      for (const auto &w : q->pending_waits) {
+        if (skip_met && w.ev.signaledValue >= w.val) { g_waits_skipped++; continue; }
+        [q->mtl waitForEvent:w.ev value:w.val];
+      }
       q->pending_waits.clear();
       [q->mtl signalEvent:ev value:a->value];
       note_mtl_signal(ev, a->value);
@@ -4205,6 +4979,27 @@ uint32_t queue_signal(d3dmtl_queue_event *a) {
   return D3DMTL_OK;
 }
 
+void flush_batched_cbs_locked(Queue *q) {
+  if (q->batched_cbs.empty()) return;
+  std::vector<id<MTL4CommandBuffer>> cbs;
+  cbs.reserve(q->batched_cbs.size());
+  for (const auto &b : q->batched_cbs) cbs.push_back(b.cb);
+  const uint64_t last_id = q->batched_cbs.back().submit_id;
+  SubmitSummary agg;
+  agg.draws = (uint32_t)q->batched_draws;
+  agg.dispatches = (uint32_t)q->batched_dispatches;
+  agg.encoders = (uint32_t)q->batched_encoders;
+  q->device->commit_residency();
+  MTL4CommitOptions *opts = commit_options_impl(q, &agg);
+  [q->mtl commit:cbs.data() count:cbs.size() options:opts];
+  [q->mtl signalEvent:q->timeline value:last_id];
+  note_mtl_signal(q->timeline, last_id);
+  g_cb_batches++;
+  g_cb_batched_cbs += cbs.size();
+  q->batched_cbs.clear();
+  q->batched_draws = q->batched_dispatches = q->batched_encoders = 0;
+}
+
 uint32_t queue_wait(d3dmtl_queue_event *a) {
   Queue *q = que(a->queue);
   std::lock_guard<QueueMutex> g(q->lock);
@@ -4217,7 +5012,15 @@ uint32_t queue_wait(d3dmtl_queue_event *a) {
            (unsigned long long)a->event, (unsigned long long)a->value, (unsigned long long)ev.signaledValue,
            (unsigned long long)q->submits + 1);
   }
-  (ev.signaledValue >= a->value ? g_waits_met : g_waits_pending)++;
+  const bool met = ev.signaledValue >= a->value;
+  (met ? g_waits_met : g_waits_pending)++;
+  if (met && q->deferred.empty() && skip_met_waits_on()) {
+    g_waits_skipped++;
+    if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (already met %llu, skipped)", (void *)q,
+                                (unsigned long long)a->event, (unsigned long long)a->value, (unsigned long long)ev.signaledValue);
+    return D3DMTL_OK;
+  }
+  flush_batched_cbs_locked(q);
   q->pending_waits.push_back({ev, a->value});
   q->waited_since_commit = true;
   if (trace_sync_impl()) BLOG("queue %p wait event %llx >= %llu (now %llu)", (void *)q, (unsigned long long)a->event, (unsigned long long)a->value,
@@ -4278,6 +5081,7 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
 namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_allocators_dropped{0};
 uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 32) * 1048576.0); }
+uint64_t allocator_pool_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_POOL_MB", 64) * 1048576.0); }
 bool allocator_fit() { return live_value_impl("D3D12MTL_ALLOC_FIT", 1) != 0; }
 std::atomic<uint64_t> g_mem_lib_bytes{0}, g_mem_lib_evicted{0};
 uint64_t lib_cache_cap() { return (uint64_t)(live_value_impl("D3D12MTL_LIB_CACHE_MB", 32) * 1048576.0); }

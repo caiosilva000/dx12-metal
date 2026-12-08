@@ -179,7 +179,7 @@ struct RootSignature {
   // Where each register lives in the root arguments: range type (D3DMTL_RANGE_*), registers [reg, reg + count) of `space`, the
   // root parameter's top-level offset and the first register's descriptor index in its table
   // (-1: a root descriptor).
-  struct Bind { uint32_t type, reg, count, space, top; int32_t index; };
+  struct Bind { uint32_t type, reg, count, space, top; int32_t index; uint32_t vis; };
   std::vector<Bind> binds;
   ~RootSignature() {
     if (ir) msc().IRRootSignatureDestroy(ir);
@@ -302,12 +302,12 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
       uint32_t next = 0;
       for (auto &r : ranges[i]) {
         uint32_t start = r.OffsetInDescriptorsFromTableStart == 0xffffffffu ? next : r.OffsetInDescriptorsFromTableStart;
-        R->binds.push_back({(uint32_t)r.RangeType, r.BaseShaderRegister, r.NumDescriptors, r.RegisterSpace, a->param_offset[i], (int32_t)start});
+        R->binds.push_back({(uint32_t)r.RangeType, r.BaseShaderRegister, r.NumDescriptors, r.RegisterSpace, a->param_offset[i], (int32_t)start, p.visibility});
         next = start + r.NumDescriptors;
       }
     } else if (p.type == D3DMTL_ROOT_PARAM_CBV || p.type == D3DMTL_ROOT_PARAM_SRV || p.type == D3DMTL_ROOT_PARAM_UAV) {
       uint32_t t = p.type == D3DMTL_ROOT_PARAM_CBV ? D3DMTL_RANGE_CBV : p.type == D3DMTL_ROOT_PARAM_SRV ? D3DMTL_RANGE_SRV : D3DMTL_RANGE_UAV;
-      R->binds.push_back({t, p.shader_register, 1, p.register_space, a->param_offset[i], -1});
+      R->binds.push_back({t, p.shader_register, 1, p.register_space, a->param_offset[i], -1, p.visibility});
     }
   }
   if (static_table) {
@@ -607,10 +607,11 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false) {
   // - position invariance: a depth pre-pass and the base pass compute identical positions;
   // - NaN to zero on sampling, +-Inf positions to NaN (D3D hardware behaviour).
   // D3D12MTL_COMPAT=<hex mask> replaces the set (experiments).
+  static const bool no_sample_nan0 = getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '1';
   static const uint32_t compat = getenv("D3D12MTL_COMPAT") ? (uint32_t)strtoul(getenv("D3D12MTL_COMPAT"), nullptr, 16)
       : (getenv("D3D12MTL_NO_BOUNDS_CHECK") ? 0u : (uint32_t)IRCompatibilityFlagBoundsCheck) |
         IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
-        IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagSampleNanToZero;
+        IRCompatibilityFlagPositionInvariance | (no_sample_nan0 ? 0u : (uint32_t)IRCompatibilityFlagSampleNanToZero);
   m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)((no_bounds ? compat & ~(uint32_t)IRCompatibilityFlagBoundsCheck : compat) |
                                                                     IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
@@ -626,6 +627,8 @@ struct MemLib {
   uint32_t threads[3] = {};
   std::vector<std::pair<std::string, uint32_t>> vin;
   bool a64_hsr = false;
+  bool a64_fbf = false;
+  uint32_t a64_fbf_space = 0, a64_fbf_reg = 0;
 };
 std::mutex &mem_lib_lock() { static auto *m = new std::mutex; return *m; }
 std::unordered_map<std::string, MemLib> &mem_lib_cache() {
@@ -652,35 +655,58 @@ void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) { // under m
 
 constexpr uint32_t kCacheStageMask = 0xFFu;
 constexpr uint32_t kCacheStageA64Hsr = 0x100u;
+constexpr uint32_t kCacheStageA64Fbf = 0x200u;
+
+bool find_fbf_uav_bind(const RootSignature *rs, uint32_t space, uint32_t reg, uint32_t *out_top, int32_t *out_idx) {
+  if (!rs) return false;
+  for (const auto &b : rs->binds) {
+    if (b.type == D3DMTL_RANGE_UAV && b.space == space && (b.vis == 0 || b.vis == 5) &&
+        reg >= b.reg && (uint64_t)(reg - b.reg) < (uint64_t)b.count) {
+      *out_top = b.top;
+      *out_idx = b.index >= 0 ? b.index + (int32_t)(reg - b.reg) : -1;
+      return true;
+    }
+  }
+  return false;
+}
 
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
              const uint32_t *logic_ops = nullptr, bool writes_no_attachment = false,
-             bool dual_source = false, bool *out_a64_hsr = nullptr) {
+             bool dual_source = false, bool *out_a64_hsr = nullptr,
+             bool allow_a64_fbf = false, bool *out_a64_fbf = nullptr,
+             uint32_t *out_a64_fbf_space = nullptr, uint32_t *out_a64_fbf_reg = nullptr) {
   if (out_a64_hsr) *out_a64_hsr = false;
+  if (out_a64_fbf) *out_a64_fbf = false;
+  if (out_a64_fbf_space) *out_a64_fbf_space = 0;
+  if (out_a64_fbf_reg) *out_a64_fbf_reg = 0;
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
+  static const bool no_sample_nan0 = getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '1';
   static const std::string compat_env = getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-";
   std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(d->apple_family) +
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
                      (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
+                     (no_sample_nan0 ? "|nonan0" : "") +
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
   // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits).
   if (is_dxbc_sm5(dxil, size)) head += "dxbc 2|";
   if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) {
     const bool is_ps = want == IRShaderStageFragment;
-    const bool use_rov = is_ps && a64_rov();
+    const bool use_fbf = is_ps && allow_a64_fbf && rs != nullptr && a64_fbf();
+    const bool use_rov = !use_fbf && is_ps && a64_rov();
     const bool use_hsr = is_ps && writes_no_attachment && a64_hsr();
     head += "a64emu 7";
-    if (use_rov) head += " rov";
+    if (use_fbf) head += " fbf2";
+    else if (use_rov) head += " rov";
     else {
       if (a64_v2()) head += " v2";
       if (!getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0') head += " earlyz";
     }
-    if (use_hsr) head += " hsr";
+    if (use_hsr) head += a64_hsr_masked() ? " hsrm" : " hsr";
     if (a64_compact()) head += " compact";
     else if (a64_pitch() != 32768) head += " pitch " + std::to_string(a64_pitch());
     head += "|";
@@ -712,6 +738,9 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       if (threads) for (int i = 0; i < 3; i++) threads[i] = it->second.threads[i];
       if (vertex_inputs) *vertex_inputs = it->second.vin;
       if (out_a64_hsr) *out_a64_hsr = it->second.a64_hsr;
+      if (out_a64_fbf) *out_a64_fbf = it->second.a64_fbf;
+      if (out_a64_fbf_space) *out_a64_fbf_space = it->second.a64_fbf_space;
+      if (out_a64_fbf_reg) *out_a64_fbf_reg = it->second.a64_fbf_reg;
       g_msc_hits++;
       return true;
     }
@@ -727,13 +756,20 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       *lib = [d->mtl newLibraryWithData:data error:&nserr];
       if (*lib) {
         const bool cached_hsr = (e.stage & kCacheStageA64Hsr) != 0;
+        const bool cached_fbf = (e.stage & kCacheStageA64Fbf) != 0;
+        const uint32_t cached_fbf_space = cached_fbf ? e.threads[0] : 0;
+        const uint32_t cached_fbf_reg = cached_fbf ? e.threads[1] : 0;
         *fn = @(e.fn.c_str());
         if (threads) for (int i = 0; i < 3; i++) threads[i] = e.threads[i];
         if (vertex_inputs) *vertex_inputs = e.vin;
         if (out_a64_hsr) *out_a64_hsr = cached_hsr;
+        if (out_a64_fbf) *out_a64_fbf = cached_fbf;
+        if (out_a64_fbf_space) *out_a64_fbf_space = cached_fbf_space;
+        if (out_a64_fbf_reg) *out_a64_fbf_reg = cached_fbf_reg;
         {
           std::lock_guard<std::mutex> g(mem_lib_lock());
-          MemLib ml{*lib, *fn, (uint32_t)want, {e.threads[0], e.threads[1], e.threads[2]}, e.vin, cached_hsr};
+          MemLib ml{*lib, *fn, (uint32_t)want, {e.threads[0], e.threads[1], e.threads[2]}, e.vin,
+                    cached_hsr, cached_fbf, cached_fbf_space, cached_fbf_reg};
           mem_lib_put(mem_key, std::move(ml), e.lib.size());
         }
         g_msc_hits++;
@@ -749,22 +785,46 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     dxil = converted.data();
     size = converted.size();
   }
-  // D3D12MTL_ATOMIC64_EMU=1: 64-bit atomics (Nanite) rewritten as ROV (PS) or branch-after-max (CS) (dxil_patch.cpp).
-  std::vector<uint8_t> emulated;
-  bool a64_hsr_used = false;
-  if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) {
+  // D3D12MTL_ATOMIC64_EMU=1: 64-bit atomics (Nanite) rewritten as FBF / ROV (PS) or atomic/early-z (CS/PS) (dxil_patch.cpp).
+  // For FBF candidates, convert early returns to discards BEFORE adding SV_Target0 storeOutput so masked shaders
+  // keep accurate quad derivatives while FBF's storeOutput before ret void stays intact.
+  const bool want_a64 = emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size);
+  const bool allow_fbf_here = want == IRShaderStageFragment && allow_a64_fbf && rs != nullptr && a64_fbf();
+  std::vector<uint8_t> rd_pre;
+  bool ret_disc_done = false;
+  if (ret_disc && want_a64 && (allow_fbf_here || (want == IRShaderStageFragment && writes_no_attachment && a64_hsr()))) {
     int replaced = 0;
     std::string why;
-    if (!dxil_emulate_i64_atomics(dxil, size, want == IRShaderStageFragment, writes_no_attachment && a64_hsr(), &emulated, &replaced,
-                                  &a64_hsr_used, why)) {
+    if (!dxil_ps_returns_to_discards(dxil, size, &rd_pre, &replaced, why)) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BERR("pixel shader returns as discards: %s", why.c_str());
+    } else if (replaced) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BLOG("pixel shader returns as discards: %d branches rewritten in a %zu-byte shader (pre-FBF)", replaced, size);
+      dxil = rd_pre.data();
+      size = rd_pre.size();
+    }
+    ret_disc_done = true;
+  }
+  std::vector<uint8_t> emulated;
+  bool a64_hsr_used = false, a64_fbf_used = false;
+  uint32_t a64_fbf_space = 0, a64_fbf_reg = 0;
+  if (want_a64) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_emulate_i64_atomics(dxil, size, want == IRShaderStageFragment, writes_no_attachment && a64_hsr(), allow_fbf_here,
+                                  &emulated, &replaced, &a64_hsr_used, &a64_fbf_used, &a64_fbf_space, &a64_fbf_reg, why)) {
       BERR("64-bit atomic emulation: %s", why.c_str());
     } else if (replaced) {
       static std::atomic<int> logged{0};
       if (logged++ < 20)
         BLOG("64-bit atomic emulation: %d atomics rewritten in a %zu-byte %s shader%s", replaced, size,
-             want == IRShaderStageFragment ? (a64_rov() ? "PS (ROV)" : "PS") : "CS", a64_hsr_used ? " + HSR" : "");
+             want == IRShaderStageFragment ? (a64_fbf_used ? "PS (FBF)" : a64_rov() ? "PS (ROV)" : "PS") : "CS",
+             a64_hsr_used ? " + HSR" : "");
       dxil = emulated.data();
       size = emulated.size();
+      if (a64_fbf_used && m.IRCompilerSetFramebufferFetchResourceSpace)
+        m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
     }
   }
   // Typed buffer views not 16-byte aligned: index + (width & 15), see dxil_patch.cpp.
@@ -799,7 +859,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   }
   // Early returns as discards (attachment-less PSOs: implicit derivatives after a return), see dxil_patch.cpp.
   std::vector<uint8_t> rd;
-  if (ret_disc) {
+  if (ret_disc && !ret_disc_done && !a64_fbf_used) {
     int replaced = 0;
     std::string why;
     if (!dxil_ps_returns_to_discards(dxil, size, &rd, &replaced, why)) {
@@ -938,9 +998,10 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
 
   if (!cpath.empty()) {
     CacheEntry e;
-    e.stage = (uint32_t)want | (a64_hsr_used ? kCacheStageA64Hsr : 0u);
+    e.stage = (uint32_t)want | (a64_hsr_used ? kCacheStageA64Hsr : 0u) | (a64_fbf_used ? kCacheStageA64Fbf : 0u);
     e.fn = (*fn).UTF8String;
     if (threads) for (int i = 0; i < 3; i++) e.threads[i] = threads[i];
+    if (a64_fbf_used && want == IRShaderStageFragment) { e.threads[0] = a64_fbf_space; e.threads[1] = a64_fbf_reg; }
     if (vertex_inputs) e.vin = *vertex_inputs;
     std::vector<uint8_t> *out = &e.lib;
     dispatch_data_apply(data, ^bool(dispatch_data_t, size_t, const void *buf, size_t len) {
@@ -958,6 +1019,9 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     return false;
   }
   if (out_a64_hsr) *out_a64_hsr = a64_hsr_used;
+  if (out_a64_fbf) *out_a64_fbf = a64_fbf_used;
+  if (out_a64_fbf_space) *out_a64_fbf_space = a64_fbf_space;
+  if (out_a64_fbf_reg) *out_a64_fbf_reg = a64_fbf_reg;
   {
     std::lock_guard<std::mutex> g(mem_lib_lock());
     MemLib ml;
@@ -965,6 +1029,9 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     ml.fn = *fn;
     ml.stage = (uint32_t)want;
     ml.a64_hsr = a64_hsr_used;
+    ml.a64_fbf = a64_fbf_used;
+    ml.a64_fbf_space = a64_fbf_space;
+    ml.a64_fbf_reg = a64_fbf_reg;
     if (threads) for (int i = 0; i < 3; i++) ml.threads[i] = threads[i];
     if (vertex_inputs) ml.vin = *vertex_inputs;
     mem_lib_put(mem_key, std::move(ml), dispatch_data_get_size(data));
@@ -1417,10 +1484,18 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) mesh_writes_rt |= a->rt_write_mask[i] != 0;
   const d3dmtl_depth_stencil &mds = a->depth_stencil;
   const bool mesh_writes_none = !mesh_writes_rt && !(mds.depth_enable && mds.depth_write) && !(mds.stencil_enable && mds.stencil_write_mask);
-  bool mesh_a64_hsr = false;
+  const bool mesh_allow_fbf = mesh_writes_none && !mds.depth_enable && !mds.stencil_enable && a->num_rts == 0 && rs != nullptr && a64_fbf();
+  bool mesh_a64_hsr = false, mesh_a64_fbf = false;
+  uint32_t mesh_fbf_space = 0, mesh_fbf_reg = 0, mesh_fbf_top = 0;
+  int32_t mesh_fbf_idx = -1;
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error,
-                        nullptr, nullptr, nullptr, mesh_writes_none, uses_single_target_dual_source(a), &mesh_a64_hsr))
+                        nullptr, nullptr, nullptr, mesh_writes_none, uses_single_target_dual_source(a), &mesh_a64_hsr,
+                        mesh_allow_fbf, &mesh_a64_fbf, &mesh_fbf_space, &mesh_fbf_reg))
     return placeholder_pso(&a->pso, "pixel shader: " + error, "graphics (mesh)");
+  if (mesh_a64_fbf) {
+    if (!mesh_allow_fbf || !find_fbf_uav_bind(rs, mesh_fbf_space, mesh_fbf_reg, &mesh_fbf_top, &mesh_fbf_idx))
+      return placeholder_pso(&a->pso, "64-bit atomic FBF: UAV binding not found in root signature", "graphics (mesh)");
+  }
   auto info = [](const std::vector<std::pair<std::string, uint32_t>> &v, const char *k) -> uint32_t {
     for (auto &[n, x] : v) if (n == k) return x;
     return 0;
@@ -1435,10 +1510,14 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   if (asLib) {
     mpd.objectFunctionDescriptor = fn(asLib, asName);
     mpd.requiredThreadsPerObjectThreadgroup = MTLSizeMake(as_threads[0], as_threads[1], as_threads[2]);
+    const uint64_t as_n = (uint64_t)as_threads[0] * as_threads[1] * as_threads[2];
+    if (as_n > 0 && (as_n % 32) == 0) mpd.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
     if (uint32_t payload = info(as_info, "#payload")) mpd.payloadMemoryLength = payload;
   }
   mpd.meshFunctionDescriptor = fn(msLib, msName);
   mpd.requiredThreadsPerMeshThreadgroup = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
+  const uint64_t ms_n = (uint64_t)ms_threads[0] * ms_threads[1] * ms_threads[2];
+  if (ms_n > 0 && (ms_n % 32) == 0) mpd.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
   if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
     auto *ca = mpd.colorAttachments[i];
@@ -1455,6 +1534,10 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
       ca.alphaBlendOperation = blend_op(b.op_alpha);
     }
   }
+  if (mesh_a64_fbf) {
+    mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint;
+    mpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+  }
   if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
   mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
   dual_source_single_target(mpd);
@@ -1470,6 +1553,15 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   P->writes_uav = true;
   P->samples = mpd.rasterSampleCount;
   finish_graphics(d, a, P, asLib ? [NSString stringWithFormat:@"%@+%@", asName, msName] : msName, psName);
+  if (mesh_a64_fbf) {
+    P->a64_fbf = true;
+    P->a64_fbf_top = mesh_fbf_top;
+    P->a64_fbf_index = mesh_fbf_idx;
+    static std::atomic<int> logged{0};
+    if (logged++ < 20)
+      BLOG("64-bit atomic FBF enabled on mesh PSO #%u (%s, u%u/s%u top=%u idx=%d)",
+           P->id, P->name.c_str(), mesh_fbf_reg, mesh_fbf_space, mesh_fbf_top, mesh_fbf_idx);
+  }
   if (mesh_a64_hsr && mesh_writes_none && !mds.depth_enable && !mds.stencil_enable) {
     P->a64_hsr = true;
     MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
@@ -1477,7 +1569,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
     dsd.depthWriteEnabled = YES;
     P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
     static std::atomic<int> logged{0};
-    if (logged++ < 20) BLOG("64-bit atomic HSR enabled on mesh PSO #%u (%s)", P->id, P->name.c_str());
+    if (logged++ < 120) BLOG("64-bit atomic HSR enabled on mesh PSO #%u (%s)", P->id, P->name.c_str());
   }
   BLOG("mesh PSO #%u %s: mesh numthreads %u,%u,%u (%u vertices, %u primitives, topology %u), amplification %u,%u,%u payload %u B",
        P->id, P->name.c_str(), ms_threads[0], ms_threads[1], ms_threads[2], info(ms_info, "#vertices"), info(ms_info, "#primitives"),
@@ -1519,12 +1611,22 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
   const bool writes_none = !writes_rt && !(ds.depth_enable && ds.depth_write) && !(ds.stencil_enable && ds.stencil_write_mask);
   const bool dual_src = uses_single_target_dual_source(a);
-  bool ps_a64_hsr = false;
+  const bool ps_allow_fbf = writes_none && !ds.depth_enable && !ds.stencil_enable && a->num_rts == 0 && rs != nullptr && a64_fbf();
+  bool ps_a64_hsr = false, ps_a64_fbf = false;
+  uint32_t ps_fbf_space = 0, ps_fbf_reg = 0, ps_fbf_top = 0;
+  int32_t ps_fbf_idx = -1;
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
-                        nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr)) {
+                        nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr,
+                        ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
+  }
+  if (ps_a64_fbf) {
+    if (!ps_allow_fbf || !find_fbf_uav_bind(rs, ps_fbf_space, ps_fbf_reg, &ps_fbf_top, &ps_fbf_idx)) {
+      set_error(a->error, sizeof(a->error), "64-bit atomic FBF: UAV binding not found in root signature");
+      return D3DMTL_E_INVALIDARG;
+    }
   }
 
   NSError *nserr = nil;
@@ -1536,6 +1638,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     // IRRuntimeNewGeometryTessellationEmulationPipeline: the hull shader is linked to the object stage,
     // the tessellator and the domain shader to the mesh stage (MSC's passthrough geometry shader).
     MTL4MeshRenderPipelineDescriptor *mpd = [MTL4MeshRenderPipelineDescriptor new];
+    if (gsc.max_prims > 0 && (gsc.max_prims % 32) == 0)
+      mpd.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
     auto fn = [](id<MTLLibrary> lib, NSString *name) {
       MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new];
       f.library = lib;
@@ -1589,6 +1693,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         ca.alphaBlendOperation = blend_op(b.op_alpha);
       }
     }
+    if (ps_a64_fbf) {
+      mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint;
+      mpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    }
     if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
     mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
     dual_source_single_target(mpd);
@@ -1621,6 +1729,18 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     P->writes_uav = true;
     P->samples = mpd.rasterSampleCount;
     finish_graphics(d, a, P, vsName, psName);
+    if (ps_a64_fbf) {
+      P->a64_fbf = true;
+      P->a64_fbf_top = ps_fbf_top;
+      P->a64_fbf_index = ps_fbf_idx;
+    }
+    if (ps_a64_hsr && writes_none && !ds.depth_enable && !ds.stencil_enable) {
+      P->a64_hsr = true;
+      MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+      dsd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
+      dsd.depthWriteEnabled = YES;
+      P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
+    }
     return D3DMTL_OK;
   }
 
@@ -1649,6 +1769,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
       ca.alphaBlendOperation = blend_op(b.op_alpha);
     }
+  }
+  if (ps_a64_fbf) {
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint;
+    rpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
   }
   if (a->alpha_to_coverage) rpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
 
@@ -1721,6 +1845,15 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   P->vs_reads = dxil_declares_resource((const void *)(uintptr_t)a->vs, a->vs_size);
   P->samples = rpd.rasterSampleCount;
   finish_graphics(d, a, P, vsName, psName);
+  if (ps_a64_fbf) {
+    P->a64_fbf = true;
+    P->a64_fbf_top = ps_fbf_top;
+    P->a64_fbf_index = ps_fbf_idx;
+    static std::atomic<int> logged{0};
+    if (logged++ < 20)
+      BLOG("64-bit atomic FBF enabled on graphics PSO #%u (%s, u%u/s%u top=%u idx=%d)",
+           P->id, P->name.c_str(), ps_fbf_reg, ps_fbf_space, ps_fbf_top, ps_fbf_idx);
+  }
   if (ps_a64_hsr && writes_none && !ds.depth_enable && !ds.stencil_enable) {
     P->a64_hsr = true;
     MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];

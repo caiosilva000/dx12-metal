@@ -34,7 +34,9 @@ inline void release(d3dmtl_handle h) { if (h) (void)(__bridge_transfer id)(void 
 
 // CPU time counters for the fps log (backend.mm, cpu_stats).
 extern std::atomic<uint64_t> g_residency_us, g_residency_commits, g_throttle_us, g_replay_us, g_commit_us;
+struct Device;
 struct Queue;
+void device_bury(Device *d, id<MTLAllocation> obj);
 
 // A queue's lock that remembers its holder (thread and caller), so a stall can say who holds it.
 struct QueueMutex {
@@ -72,26 +74,55 @@ struct Device {
   std::mutex hsr_depth_lock;
   std::unordered_map<uint64_t, id<MTLTexture>> hsr_depth_pool;
 
+  // Buffer-backed RG32Uint textures (64-bit atomic emulation) indexed by their backing buffer's gpuAddress,
+  // so attachment-less Nanite HW raster passes can bind them as colorAttachments[0] for tile-local FBF.
+  std::mutex a64_tex_lock;
+  std::unordered_map<uint64_t, id<MTLTexture>> a64_tex_by_va;
+  void register_a64_texture(uint64_t buf_va, id<MTLTexture> t) {
+    if (!buf_va || !t) return;
+    std::lock_guard<std::mutex> g(a64_tex_lock);
+    a64_tex_by_va[buf_va] = t;
+  }
+  void unregister_a64_texture(uint64_t buf_va) {
+    if (!buf_va) return;
+    std::lock_guard<std::mutex> g(a64_tex_lock);
+    a64_tex_by_va.erase(buf_va);
+  }
+  id<MTLTexture> find_a64_texture(uint64_t buf_va) {
+    if (!buf_va) return nil;
+    std::lock_guard<std::mutex> g(a64_tex_lock);
+    auto it = a64_tex_by_va.find(buf_va);
+    return it == a64_tex_by_va.end() ? nil : it->second;
+  }
+
   // All-zero buffer, the source of zero UAV clears of textures (copies, no upload). It only
   // grows; replaced buffers stay alive (in-flight copies may read them).
   // Rect clears of render targets: a draw per rect with this pipeline (per format and samples)
   std::mutex clear_pso_lock;
   std::unordered_map<uint64_t, id<MTLRenderPipelineState>> clear_psos;
+  // Compute ClearUAV pipelines (D3D12MTL_CLEAR_UAV_CS): [type 0=2D,1=2DArray,2=3D]*3 + [elem 0=float,1=uint,2=sint]
+  std::mutex clear_uav_pso_lock;
+  id<MTLComputePipelineState> clear_uav_psos[9] = {};
 
   std::mutex zero_buf_lock;
   id<MTLBuffer> zero_buf;
-  std::vector<id<MTLBuffer>> zero_bufs_old;
   id<MTLBuffer> zeros(uint64_t bytes) {
-    std::lock_guard<std::mutex> g(zero_buf_lock);
-    if (!zero_buf || zero_buf.length < bytes) {
-      if (zero_buf) zero_bufs_old.push_back(zero_buf);
-      uint64_t size = std::max<uint64_t>(bytes, 1u << 20);
-      size = (size + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
-      zero_buf = [mtl newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
-      memset(zero_buf.contents, 0, size);
-      add(zero_buf);
+    id<MTLBuffer> old = nil;
+    id<MTLBuffer> cur = nil;
+    {
+      std::lock_guard<std::mutex> g(zero_buf_lock);
+      if (!zero_buf || zero_buf.length < bytes) {
+        old = zero_buf;
+        uint64_t size = std::max<uint64_t>(bytes, 1u << 20);
+        size = (size + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
+        zero_buf = [mtl newBufferWithLength:size options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined];
+        memset(zero_buf.contents, 0, size);
+        add(zero_buf);
+      }
+      cur = zero_buf;
     }
-    return zero_buf;
+    if (old) device_bury(this, old);
+    return cur;
   }
 
   id<MTLBuffer> tess_tables; // MSC's tessellator lookup tables, made with the first tessellation pipeline
@@ -170,7 +201,8 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 // FXAA (D3D12MTL_AA, live) in -> out, same size and format: false when off
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted; // shader.mm
-uint64_t allocator_cap(); // bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live)
+uint64_t allocator_cap();      // per-allocator cap in bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live, default 16)
+uint64_t allocator_pool_cap(); // total idle allocator pool cap in bytes, 0 = legacy 64-count cap (D3D12MTL_ALLOC_POOL_MB, live, default 64)
 extern std::atomic<uint64_t> g_allocators_dropped;
 // A finished allocator ready for reuse: reset, or a new one in its place when it has grown past the cap.
 inline id<MTL4CommandAllocator> recycle_allocator(id<MTLDevice> dev, id<MTL4CommandAllocator> a) {
@@ -202,6 +234,13 @@ struct Queue {
   };
   std::vector<PendingWait> pending_waits;
   std::deque<DeferredOp> deferred;
+  // Track B (D3D12MTL_CB_BATCH): coalesce consecutive ready CBs into multi-CB commits.
+  struct BatchedCb {
+    id<MTL4CommandBuffer> cb = nil;
+    uint64_t submit_id = 0;
+  };
+  std::vector<BatchedCb> batched_cbs;
+  uint64_t batched_draws = 0, batched_dispatches = 0, batched_encoders = 0;
   // Command buffers committed and finished (feedback) on this queue: how much work the GPU has queued.
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
   std::atomic<bool> waited_since_commit{false};
@@ -211,7 +250,12 @@ struct Queue {
   std::vector<std::string> ts_labels;
   uint32_t ts_next = 0;
   bool ts_failed = false; // a GPU event wait (queue_wait) was queued since the last commit
-  struct Pooled { id<MTL4CommandAllocator> alloc; uint64_t done_at; };
+  struct Pooled {
+    id<MTL4CommandAllocator> alloc;
+    uint64_t done_at;
+    uint64_t peak_stream = 0;
+    double last_used = 0.0;
+  };
   std::vector<Pooled> allocators;
   struct Chunk { id<MTLBuffer> buf; uint64_t done_at; };
   std::vector<Chunk> chunks;
@@ -235,59 +279,87 @@ struct Queue {
   EiSlot ei_info[kEiSlots] = {};
   uint32_t ei_next = 0;
 
+  void release_allocator(id<MTL4CommandAllocator> alloc, uint64_t done_at, uint64_t peak_stream = 0) {
+    allocators.push_back({alloc, done_at, peak_stream, CACurrentMediaTime()});
+  }
+
   // A command allocator keeps the memory it has ever encoded into: reset marks it for reuse but never gives it back,
   // and over minutes of play it kept growing (Elden Ring: 57 allocators, 4.4 GB after load, +0.5 GB a minute).
   // One that has grown past D3D12MTL_ALLOC_CAP_MB (default 32) is dropped once finished, freeing its memory.
-  // `bytes`: the size of the D3D12 command streams to encode (0: unknown). An allocator keeps every byte it ever
-  // encoded into, so taking any finished one let every allocator grow to the biggest submit's size (Elden Ring: 54
-  // allocators, 858 MB). Submits above the running average take the largest finished allocator, the others the
-  // smallest (D3D12MTL_ALLOC_FIT, live, default 1): the big ones stay few.
-  double avg_bytes = 0;
-  id<MTL4CommandAllocator> acquire_allocator(uint64_t bytes = 0) {
+  // `bytes`: the size of the D3D12 command streams to encode (0: tiny/unknown). Size-tiered best-fit with MRU
+  // tie-breaking keeps small/medium/large allocators isolated (preventing small submits from stealing large
+  // allocators or bloating small ones), while letting unused surplus allocators age out after 5 s in trim_chunks.
+  id<MTL4CommandAllocator> acquire_allocator(uint64_t bytes = 0, uint64_t *out_peak = nullptr) {
     uint64_t completed = timeline.signaledValue;
     const uint64_t cap = allocator_cap();
-    if (bytes && allocator_fit()) {
-      const bool big = bytes > avg_bytes;
-      avg_bytes += ((double)bytes - avg_bytes) * 0.05;
-      size_t best = SIZE_MAX;
-      uint64_t best_size = 0;
+    if (allocator_fit()) {
+      size_t best_fit = SIZE_MAX, best_grow = SIZE_MAX, best_small = SIZE_MAX;
+      uint64_t best_fit_sz = UINT64_MAX, best_grow_sz = 0, best_small_sz = UINT64_MAX;
+      double best_fit_ts = -1.0, best_grow_ts = -1.0, best_small_ts = -1.0;
       for (size_t i = 0; i < allocators.size(); i++) {
         if (allocators[i].done_at > completed) continue;
         const uint64_t sz = allocators[i].alloc.allocatedSize;
-        if (best == SIZE_MAX || (big ? sz > best_size : sz < best_size)) { best = i; best_size = sz; }
+        if (cap && sz > cap) continue;
+        const double ts = allocators[i].last_used;
+        const uint64_t sz_bucket = sz >> 18; // 256 KB buckets for MRU tie-break
+        if (bytes == 0) {
+          const uint64_t cur_bucket = best_small_sz >> 18;
+          if (best_small == SIZE_MAX || sz_bucket < cur_bucket || (sz_bucket == cur_bucket && ts > best_small_ts)) {
+            best_small = i; best_small_sz = sz; best_small_ts = ts;
+          }
+        } else if (allocators[i].peak_stream >= bytes) {
+          if ((sz > (4ull << 20)) && (allocators[i].peak_stream > bytes * 4)) continue;
+          const uint64_t cur_bucket = best_fit_sz >> 18;
+          if (best_fit == SIZE_MAX || sz_bucket < cur_bucket || (sz_bucket == cur_bucket && ts > best_fit_ts)) {
+            best_fit = i; best_fit_sz = sz; best_fit_ts = ts;
+          }
+        } else {
+          const uint64_t cur_bucket = best_grow_sz >> 18;
+          if (best_grow == SIZE_MAX || sz_bucket > cur_bucket || (sz_bucket == cur_bucket && ts > best_grow_ts)) {
+            best_grow = i; best_grow_sz = sz; best_grow_ts = ts;
+          }
+        }
       }
-      if (best != SIZE_MAX) {
-        id<MTL4CommandAllocator> a = allocators[best].alloc;
-        allocators.erase(allocators.begin() + best);
-        if (!(cap && best_size > cap)) { [a reset]; return a; }
-        g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+      const size_t pick = (bytes == 0) ? best_small : (best_fit != SIZE_MAX ? best_fit : best_grow);
+      if (pick != SIZE_MAX) {
+        id<MTL4CommandAllocator> a = allocators[pick].alloc;
+        const uint64_t pk = allocators[pick].peak_stream;
+        allocators.erase(allocators.begin() + pick);
+        if (out_peak) *out_peak = bytes > pk ? bytes : pk;
+        [a reset];
+        return a;
       }
+      if (out_peak) *out_peak = bytes;
       return [device->mtl newCommandAllocator];
     }
     for (size_t i = 0; i < allocators.size();) {
       if (allocators[i].done_at <= completed) {
         id<MTL4CommandAllocator> a = allocators[i].alloc;
+        const uint64_t pk = allocators[i].peak_stream;
         allocators.erase(allocators.begin() + i);
         if (cap && a.allocatedSize > cap) {
           g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
           continue; // released here
         }
+        if (out_peak) *out_peak = bytes > pk ? bytes : pk;
         [a reset];
         return a;
       }
       i++;
     }
+    if (out_peak) *out_peak = bytes;
     return [device->mtl newCommandAllocator];
   }
 
-  // Frees finished upload chunks beyond what steady state needs: every oversized one (a big
-  // one-off upload) and the rest once more than 256 MB sit idle. Called after each submit.
+  // Frees finished upload chunks beyond what steady state needs (oversized one-off uploads and
+  // idle chunks past 64 MB) and reclaims command allocators that either exceed D3D12MTL_ALLOC_CAP_MB
+  // or have sat unused for >= 5 s past D3D12MTL_ALLOC_POOL_MB (avoiding steady-state churn).
   void trim_chunks() {
     uint64_t completed = timeline.signaledValue, idle = 0;
     for (size_t i = chunks.size(); i-- > 0;) {
       if (chunks[i].done_at > completed) continue;
       uint64_t len = chunks[i].buf.length;
-      if (len > kUploadChunk || idle + len > (256ull << 20)) {
+      if (len > kUploadChunk || idle + len > (64ull << 20)) {
         device->remove(chunks[i].buf);
         device->unregister_buffer(chunks[i].buf);
         chunks.erase(chunks.begin() + i);
@@ -295,7 +367,41 @@ struct Queue {
         idle += len;
       }
     }
-    if (allocators.size() > 64) {
+    const uint64_t cap = allocator_cap();
+    if (cap) {
+      for (size_t i = allocators.size(); i-- > 0;) {
+        if (allocators[i].done_at <= completed && allocators[i].alloc.allocatedSize > cap) {
+          allocators.erase(allocators.begin() + i);
+          g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+    const uint64_t pool_cap = allocator_pool_cap();
+    if (pool_cap) {
+      const double now = CACurrentMediaTime();
+      constexpr double kStaleSec = 5.0;
+      size_t idle_cnt = 0;
+      uint64_t total_bytes = 0;
+      for (const auto &a : allocators) {
+        total_bytes += a.alloc.allocatedSize;
+        if (a.done_at <= completed) idle_cnt++;
+      }
+      while (idle_cnt > 2 && (total_bytes > pool_cap || allocators.size() > 16)) {
+        size_t victim = SIZE_MAX;
+        uint64_t victim_sz = 0;
+        for (size_t i = 0; i < allocators.size(); i++) {
+          if (allocators[i].done_at > completed) continue;
+          if (now - allocators[i].last_used < kStaleSec) continue;
+          const uint64_t sz = allocators[i].alloc.allocatedSize;
+          if (victim == SIZE_MAX || sz > victim_sz) { victim = i; victim_sz = sz; }
+        }
+        if (victim == SIZE_MAX) break;
+        total_bytes -= victim_sz;
+        idle_cnt--;
+        allocators.erase(allocators.begin() + victim);
+        g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else if (allocators.size() > 64) {
       for (size_t i = allocators.size(); i-- > 0 && allocators.size() > 64;)
         if (allocators[i].done_at <= completed) allocators.erase(allocators.begin() + i);
     }
@@ -368,6 +474,9 @@ struct Pipeline {
   bool writes_uav = true; // a shader declares a UAV (render passes cannot merge across barriers)
   bool vs_reads = true;   // the vertex stage declares an SRV or UAV (reads more than constant and vertex buffers)
   bool a64_hsr = false;   // attachment-less Nanite PS with synthetic memoryless Reversed-Z HSR
+  bool a64_fbf = false;   // attachment-less Nanite PS rewritten to tile-local framebuffer fetch (colorAttachments[0])
+  uint32_t a64_fbf_top = 0;   // byte offset in graphics root arguments for the FBF target's root parameter
+  int32_t a64_fbf_index = -1; // descriptor table index (>=0), or -1 for a root descriptor
   // Geometry shader emulated by a mesh pipeline (draws are drawMeshThreadgroups): the vertex
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;
@@ -391,7 +500,9 @@ bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 bool a64_rov();            // D3D12MTL_A64_ROV (default 0, opt-in): pixel shaders use rasterizer-ordered raw buffer
 bool a64_v2();             // D3D12MTL_A64_V2 (default 0, opt-in): branch after depth max + stale-winner re-check
 bool a64_compact();        // D3D12MTL_A64_COMPACT (default 1 unless D3D12MTL_A64_PITCH is set): staggered compact pitch
-bool a64_hsr();            // D3D12MTL_A64_HSR (default 0, opt-in): memoryless Depth32Float HSR for opaque SV_Position.z PS
+bool a64_hsr();            // D3D12MTL_A64_HSR (default 1, live): memoryless Depth32Float HSR for SV_Position.z PS
+bool a64_hsr_masked();     // D3D12MTL_A64_HSR_MASKED (default 1): early-Z-test + late-Z-write for masked discard PS
+bool a64_fbf();            // D3D12MTL_A64_FBF (default 0, opt-in): tile-local framebuffer fetch for attachment-less 64-bit PS
 uint32_t a64_pitch();      // dxil_patch.cpp: legacy fixed row pitch (D3D12MTL_A64_PITCH)
 uint32_t a64_compact_pitch(uint32_t width); // 256B aligned, non-multiple of 1024B to avoid L1 set aliasing
 constexpr uint32_t kA64HeaderBytes = 256;
@@ -412,8 +523,9 @@ bool dxil_vsm_earlyz(const void *code, size_t size, std::vector<uint8_t> *out, i
 bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte aligned (on unless D3D12MTL_TYPED_OFFSET=0)
 bool dxil_uses_typed_buffers(const void *code, size_t size);
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
-bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, std::vector<uint8_t> *out,
-                              int *replaced, bool *hsr_enabled, std::string &err);
+bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, bool allow_fbf,
+                              std::vector<uint8_t> *out, int *replaced, bool *hsr_enabled, bool *fbf_enabled,
+                              uint32_t *fbf_space, uint32_t *fbf_reg, std::string &err);
 // D3D12 logic ops on integer render targets (Metal has none): the pixel shader stores op(value, target),
 // the target read through MSC framebuffer fetch (SRVs in register space kLogicOpSpace). `ops`: per render
 // target 0x100 | D3D12_LOGIC_OP, or 0. D3D12MTL_LOGIC_OPS=0 turns it off (needs libdxcompiler.dylib).
