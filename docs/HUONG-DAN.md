@@ -138,6 +138,13 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây; hỗ trợ cả `fsync` lẫn `DXMsync`) |
 | `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*`, `WINE_FSYNC_*`, `WINE_DXMSYNC_*`, `WINEDXMSYNC`, `WINE_THREAD_INFO_CACHE`, `WINE_THREAD_PRIO_*` hoặc `WINE_YIELD_COALESCE` bất kỳ (ví dụ `-dxm-env:WINE_THREAD_INFO_CACHE=0`, `-dxm-env:WINE_FSYNC_PRECACHE=0`, `-dxm-env:WINE_YIELD_COALESCE=0`, `-dxm-env:WINE_THREAD_PRIO_COALESCE_US=0` để tắt thử từng tối ưu Wine CPU/RPC). Biến tên khác sẽ bị từ chối. |
 | `-dxm-linux` / `-dxm-no-linux` | Chạy game bằng engine Linux (game có Easy Anti-Cheat như Elden Ring) / giữ cách chạy thường. Mặc định: mọi game chạy cách thường; muốn dùng engine Linux thì thêm `-dxm-linux` |
+| `-dxm-fps=<N>` / `-dxm-bg-fps=<N>` / `-dxm-chill` | Giới hạn FPS (hoạt động cả khi bật tearing) / giới hạn FPS khi ở nền (mặc định 15) / chế độ tiết kiệm pin 40 fps |
+| `-dxm-power=<eco\|balanced\|perf\|auto>` / `-dxm-battery-hdr=<cap\|sdr\|off>` | Hồ sơ điện năng pin/nhiệt (tự bảo vệ quá nhiệt và chống tụt pin khi cắm sạc USB-C nhỏ) / giới hạn sáng XDR khi dùng pin |
+| `-dxm-af=<1..16>` / `-dxm-gamma`/`-contrast`/`-vibrance=<N>` / `-dxm-lut=<file.cube>` | Ép lọc vân bề mặt 16× AF / chỉnh màu, hỗ trợ mù màu (`-dxm-colorblind=protan\|deutan\|tritan`) và nạp 3D LUT `.cube` (0 pass phụ) |
+| `-dxm-scale-mode=<fit\|fill\|integer\|stretch>` / `-dxm-stream-safe` | Giữ tỉ lệ khung hình hoặc phóng nguyên điểm ảnh (`integer`) / tắt capture màn hình khi quay OBS, Moonlight, Sunshine (tự phát hiện) |
+| `-dxm-ime-abc` / `-dxm-no-ime-abc` | Tự chuyển bộ gõ tiếng Việt/CJK sang ABC khi vào game và khôi phục khi Alt-Tab/thoát (mặc định bật) |
+| `-dxm-dx9` / `-dxm-lossy-rt` | Chạy game Direct3D 9 qua Vulkan Metal 4 / nén lossy render target tiết kiệm VRAM (chỉ áp dụng M2 trở lên) |
+| `-dxm-cache-max-gb=<N>` | Tự dọn cache shader/PSO vượt quá `<N>` GB sau khi thoát game (mặc định 4 GB; chạy thủ công `python3 ~/dx12-metal/tools/cache_gc.py`) |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 
 **msync/fsync/DXMsync:** Wine của Protium có sẵn **fsync** và Tessera bật mặc định **DXMsync v3.3**
@@ -168,6 +175,11 @@ trong log rồi bỏ qua. Muốn quay về như cũ thì xoá trống ô Launch 
 - **Chạy thử không cần bấm Play** (Steam vẫn phải đang mở và đăng nhập):
   ```bash
   ~/tessera-macos/tools/run_game.sh 1903340
+  ```
+- **Kiểm tra sức khoẻ môi trường & bộ nhớ đệm (không cần `sudo`):**
+  ```bash
+  python3 ~/dx12-metal/tools/doctor.py
+  python3 ~/dx12-metal/tools/cache_gc.py --dry-run
   ```
 - **Cài lại công cụ** (ví dụ sau khi Steam cập nhật):
   ```bash

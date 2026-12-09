@@ -90,6 +90,9 @@ void write_screenshot(const char *dir, uint64_t n, id<MTLBuffer> buf, MTLPixelFo
                       uint32_t scale = 4);
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable);
 void update_hdr_params(SwapChain *S);
+id<MTLTexture> present_lut_texture(SwapChain *S);
+MTLViewport present_prepare_pass(SwapChain *S, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                 MTLPixelFormat dst_fmt, bool *out_need_clear);
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 bool present_fg_allowed();
 bool present_app_active();

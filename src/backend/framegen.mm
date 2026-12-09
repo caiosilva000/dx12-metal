@@ -708,7 +708,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       A->slot_done[i] = 0;
     }
     MTL4ArgumentTableDescriptor *patd = [MTL4ArgumentTableDescriptor new];
-    patd.maxTextureBindCount = 1;
+    patd.maxTextureBindCount = 2;
     patd.maxBufferBindCount = 1;
     for (int s = 0; s < 2; s++) {
       for (int k = 0; k < 4; k++) {
@@ -1122,17 +1122,23 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
           [be barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
           [be endEncoding];
         }
+        bool need_clear = false;
+        MTLViewport vp = present_prepare_pass(S, (uint32_t)tex.width, (uint32_t)tex.height,
+                                              (uint32_t)drw.texture.width, (uint32_t)drw.texture.height,
+                                              drw.texture.pixelFormat, &need_clear);
         MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
         pass.colorAttachments[0].texture = drw.texture;
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].loadAction = need_clear ? MTLLoadActionClear : MTLLoadActionDontCare;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTL4RenderCommandEncoder> renc = [pcb renderCommandEncoderWithDescriptor:pass];
         [renc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
         [renc setRenderPipelineState:rpso];
         [arg_tbl setTexture:tex.gpuResourceID atIndex:0];
+        if (id<MTLTexture> lt = present_lut_texture(S)) [arg_tbl setTexture:lt.gpuResourceID atIndex:1];
         if (S->hdr_params) [arg_tbl setAddress:S->hdr_params.gpuAddress atIndex:0];
         [renc setArgumentTable:arg_tbl atStages:MTLRenderStageFragment];
-        [renc setViewport:(MTLViewport){0, 0, (double)drw.texture.width, (double)drw.texture.height, 0, 1}];
+        [renc setViewport:vp];
         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         draw_fg_osd(d, renc, drw.texture.pixelFormat, (uint32_t)drw.texture.width, (uint32_t)drw.texture.height);
         [renc endEncoding];

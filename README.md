@@ -31,10 +31,10 @@ Select **`Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)`** once in Steam. At l
 
 | Game Graphics API | Runtime Path in Tessera-macos | Key Capabilities |
 |---|---|---|
-| **Direct3D 12** | Native **`d3d12mtl`** → **Metal 4** (`d3d12.dll` + `dxgi.dll` + `d3d12.so`) | Enhanced Barriers, Tiled Resources Tier 4, opt-in DXR 1.1 Inline RayQuery, Mesh/GS/Tess pipelines, Apple7 64-bit atomic emulation (UE5 Nanite), `DXM-SR Next`, `MTL4FX` Ray Reconstruction, `ANR 2x/3x` FG |
-| **Direct3D 10 / 11** | Native **`d3d11-d3d10`** → **Metal 4** (`winemetal.so`, derived from [3Shain/dxmt](https://github.com/3Shain/dxmt)) | `MTL4CommandQueue`, pooled `MTL4CommandAllocator`s, `MTL4Compiler`, `MTL4ArgumentTable`, stage-scoped hazard barriers (`~3.1×` faster CPU draw encode vs Metal 3); instant Metal 3 fallback (`-dxm-d3d11-metal3`) |
-| **Vulkan** | **KosmicKrisp** (Vulkan → Metal, bundled runtime) | Automatic routing for Vulkan-native Windows titles |
-| **Direct3D 8 / 9, OpenGL** | Wine **`wined3d`** (bundled runtime) | Legacy Direct3D & OpenGL compatibility |
+| **Direct3D 12** | Native **`d3d12mtl`** → **Metal 4** (`d3d12.dll` + `d3d12core.dll` 619 + `dxgi.dll` + `d3d12.so`) | Agility SDK 619, persistent `.mtlar` `MTL4Archive`, Enhanced Barriers, Tiled Tier 4, real `MTL4CounterHeap` GPU timestamps, opt-in DXR 1.1 Inline RayQuery, Apple7 64-bit atomic emulation, BT.2390 Display P3 HDR10, `DXM-SR Next`, `MTL4FX` RR, `DXM-FG Next v3.2` `2x/3x` |
+| **Direct3D 10 / 11** | Native **`d3d11-d3d10`** → **Metal 4** (`winemetal.so`, derived from [3Shain/dxmt](https://github.com/3Shain/dxmt)) | `MTL4CommandQueue`, MRU pooled `MTL4CommandAllocator`s, shared `MTL4Compiler`, zero-stall 3-slot snap ring + GPU `waitForEvent` post-chain, stage-scoped hazard barriers (`~3.1×` faster CPU draw encode vs Metal 3); instant Metal 3 fallback (`-dxm-d3d11-metal3`) |
+| **Vulkan** | **KosmicKrisp** + **`VK_LAYER_TESSERA_metal4`** | Metal 4 post-chain (`DXM-SR`, `DXM-FG Next`, BT.2390 P3 HDR10), async pipeline cache flush, P-core QoS |
+| **Direct3D 8 / 9** | **WineD3D-Vulkan → KosmicKrisp → Metal 4** + **`VK_LAYER_TESSERA_metal4`** | Routes DX8/DX9 off legacy OpenGL 4.1 onto Vulkan Metal 4 by default (`-dxm-no-dx9-vulkan` / `-dxm-no-dx8-vulkan` for OpenGL) |
 
 - **Override or auto-recover:** pass `-dxm-api=dx12|dx11|vulkan|dx9|auto` (or `-dxm-dx11`) to force a path. If a D3D12 launch crashes within `30 s`, the next launch automatically falls back to D3D11 (`<prefix>/tessera-api`).
 - **Apple Silicon scaling:** detects GPU families from **Apple7 (M1)** through **Apple12**; 64-bit texture atomics are automatically emulated below Apple9 (`M1`/`M2`) and native from `M3+`. Developed and measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 26/27+)**.
@@ -73,15 +73,15 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `ARM64X` Windo
 
 | Subsystem | Technical Design | Measured Impact / Status |
 |---|---|---|
-| **HDR10 EDR, AGS HDR & Lifecycle** (`present.mm`, `pacing.mm`, `ags.cpp`) | Keeps 10-bit SDR (`R10G10B10A2_UNORM` + `G22_P709`) on integer `BGR10A2Unorm + sRGB` (zero double-gamma washout). Decodes HDR10 PQ (`G2084_P2020`) via `present_pq_edr_fs` (`ST.2084 PQ + BT.2020 → Extended Linear sRGB`) on `RGBA16Float` EDR. Drop-in `amd_ags_x64.dll` unlocks HDR10 in AGS-only titles (*ELDEN RING*). Passive `NSNotificationCenter` observers + `1 s` present watchdog prevent `Cmd+Tab` hangs. | Pure `0-nit` mini-LED blacks and `1000-nit` XDR peaks in both Direct-to-Display and Composited modes; freeze-free `Cmd+Tab`. |
-| **P-Core QoS & Unprivileged Hardware HUD** (`backend.mm`, `hud.mm`) | Two-tier Mach/pthread QoS steering pins Game/Present/Submit/ANR threads to Tier-1 `USER_INTERACTIVE` (`prio 47`) and sweeps Wine/FEX/UE TaskGraph workers to Tier-2 `USER_INITIATED` (`prio >= 37`) on P-cores off M1's 2 E-cores. Custom `MTLHUDService` metrics show live FEX JIT `ms/s`, unprivileged **CPU/GPU `%`, `MHz` & `Watts`** (`pmgr` + `IOReport` + `AppleSMC`), `DXM-SR`, and `ANR 2x/3x` base → output FPS. | **`96%` P-core residency** in *Expedition 33*; full hardware telemetry without `sudo`. |
+| **HDR10 EDR (BT.2390 P3), Post-FX & Power/IME** (`present.mm`, `pacing.mm`, `ags.cpp`) | Decodes HDR10 PQ via **ITU-R BT.2390 Hermite EETF** directly into `kCGColorSpaceExtendedLinearDisplayP3` using real `SetHDRMetaData` MaxCLL/Mastering nits; fuses TPDF dithering, gamma/contrast/vibrance, LMS colorblind Daltonization, 33³ `.cube` 3D LUT, and aspect/integer scaling with 0 extra passes. Includes `IOPMAssertion` display sleep guard, battery EDR cap (`~1.85×`), thermal/low-battery/low-wattage USB-C charger drain guard, OBS/Moonlight `-dxm-stream-safe`, and Carbon TIS auto-ABC Vietnamese/CJK IME guard. | Wide-gamut XDR HDR with pure 0-nit blacks, 0-pass visual tuning, freeze-free `Cmd+Tab` (`BG_FPS=15` + P-core demotion), and no IME key hijacking. |
+| **P-Core QoS, E-Core Compiler, UMA MRU & HUD** (`backend.mm`, `shader.mm`, `hud.mm`) | Two-tier Mach/pthread QoS steering with dead-TID pruning pins Game/Present/Submit threads to P-cores while pinning background `PsoPool` compilation (`<=4` workers on `<=16 GB`) to E-cores (`QOS_CLASS_UTILITY`) and blacklisting shader/audio threads from P-core sweeps. Reverse-MRU staging/upload pools + 10 s idle & memory-pressure reclamation prevent 16 GB UMA bloat. Unprivileged HUD adds live **1% Low FPS** and **Thermal/Power** status alongside CPU/GPU telemetry. | **`96%` P-core residency**, stutter-free background shader compiles, bounded 16 GB UMA usage, and zero-`sudo` diagnostics (`tools/doctor.py`, `tools/cache_gc.py`). |
 
 ### Wine 11 Platform, DualSense, Modding & Optional Linux Engine
 
 | Subsystem | Technical Design | Key Capabilities |
 |---|---|---|
 | **DualSense / Edge Full Stack** (`patches/dualsense/`, 16 patches + `pad_config.sh`) | Ported from [MacGameFix](https://github.com/MathiasKowoll/MacGameFix) + Tessera integration (`0017`). Shows Bluetooth DualSense/Edge as a wired USB pad (`-dxm-pad-bt-wired`, default on) with virtual 4-channel audio endpoint and **3 kHz Bluetooth haptics** (`257-tap` windowed-sinc filter), adaptive trigger presets (`-dxm-trigger-l2`/`r2`), DualShock 4 emulation (`-dxm-pad-ds4`), rumble-to-haptics synth, XInput bridge modes, quiet stick deadzone, and `in^N` rumble gamma (`-dxm-rumble`). | Native PlayStation prompts, 3 kHz haptics, and adaptive triggers over both USB and Bluetooth; live `pad.conf` reload. |
-| **18 Wine Engine Patches + Recall Mouselook** (`patches/wine-engine/`, `build_wine_patches.sh`) | Ported from [Recall](https://github.com/AsherJN/recall), [MacGameFix](https://github.com/MathiasKowoll/MacGameFix), and [MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine): raw `GCMouse` mouselook without cursor-warp stalls, HAGS (`HwSchMode=2`), MacBook notch safe area, `posix_spawn` (eliminating 4–14 s subprocess freezes), ARM64 unaligned `IO_STATUS_BLOCK` fix, dual-stack IPv4 socket options & `TCP_NOOPT` (`-dxm-tcp-noopt`), Apple Silicon display modes, 8.3 short-name skip, USB vendor HID passthrough. | Single-command rebuild & verify via `tools/build_wine_patches.sh`. |
+| **23 Wine Engine Patches + Recall Mouselook** (`patches/wine-engine/`, `build_wine_patches.sh`) | Ported from [Recall](https://github.com/AsherJN/recall), [MacGameFix](https://github.com/MathiasKowoll/MacGameFix), and [MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine) plus Tessera's **DXMsync v3.3** (`0019`–`0021`), **CoreAudio HQ/BT-HFP/BS.775/async hot-plug** (`0022`), and **BSD Socket QoS `SO_NET_SERVICE_TYPE`** (`0023`): raw `GCMouse` mouselook, HAGS, notch safe area, `posix_spawn`, unaligned `IO_STATUS_BLOCK`, dual-stack IPv4 & `TCP_NOOPT`, 8.3 short-name skip, USB vendor HID passthrough. | Single-command dry-run verify (`--check`) and rebuild via `tools/build_wine_patches.sh` (41 patches total). |
 | **Auto Proxy-DLL Mod Loader & HW Identity** (`mods_hw.sh`, `apple_hw.py`) | Automatically scans game directories for drop-in proxy mods (`dinput8.dll`, `winmm.dll`, `version.dll`, `dwmapi.dll`, etc. — e.g. translations, CET, REFramework) and registers Wine `n,b` overrides (`-dxm-dll=` to add more, `-dxm-no-mods` to disable). Auto-reports real Apple Silicon GPU/CPU names and clocks in DXGI and Wine Registry/WMI (`-dxm-gpu-name`, `-dxm-cpu-name`, `-dxm-no-hw-id`). | Zero-config mod loading and accurate system info out of the box. |
 | **Optional Linux Engine** (`src/linux_engine/`, `tools/linux-engine/`, `-dxm-linux`) | Runs `x86-64` Linux Wine on `voile-lkd`/FEX with our D3D12 backend as a FEX thunk plugin (`libtessera_bridge.dylib`), presenting through `wsd` memfd frames and Valve's Linux `steamclient.so` bridged to Mac Steam. | Enables games whose **Easy Anti-Cheat** ships a Linux module (*ELDEN RING* reaches title screen at 60 fps with EAC on). |
 
@@ -328,7 +328,15 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"). Place `-dxm-…` fla
 |---|---|
 | `-dxm-profile` / `-dxm-profile-ms=<ms>` | Logs GPU utilization every `2 s` and submits slower than `<ms>` with shader names. |
 | `-dxm-no-shader-cache` / `-dxm-skip=<names>` | Recompiles all shaders / skips passes matching shader entry names. |
-| `-dxm-no-fsync` / `-dxm-fsync-stats[=s]` | Disables Wine `fsync` / logs thread wake statistics every `s` seconds. |
+| `-dxm-no-fsync` / `-dxm-fsync-stats[=s]` | Disables Wine `fsync`/`dxmsync` / logs thread wake statistics every `s` seconds. |
+| `-dxm-fps=<N>` / `-dxm-bg-fps=<N>` / `-dxm-chill` | Unified tearing-safe FPS limiter (`mach_wait_until`) / background FPS cap (default 15) / 40 fps eco preset. |
+| `-dxm-power=<eco\|balanced\|perf\|auto>` / `-dxm-battery-hdr=<cap\|sdr\|off>` | Battery/thermal power profile / mini-LED EDR cap on battery (default `cap` ~1.85×). |
+| `-dxm-af=<1..16>` / `-dxm-lod-bias=<N>` / `-dxm-lossy-rt` | Driver-level anisotropic filtering override (D3D12 & D3D11) / LOD clamp bias / opt-in lossy RT compression (M2+/Apple8+ only). |
+| `-dxm-gamma`/`-contrast`/`-vibrance=<N>`, `-dxm-colorblind=<mode>`, `-dxm-lut=<file.cube>` | Zero-pass fused color grading, LMS Daltonization (`protan`/`deutan`/`tritan`), and 33³ 3D `.cube` LUT (`-dxm-no-dither` disables TPDF dither). |
+| `-dxm-scale-mode=<fit\|fill\|integer\|stretch>` / `-dxm-stream-safe` | Aspect-preserving / pixel-perfect integer scaling / disables display capture for OBS/Moonlight/Sunshine (also auto-detected). |
+| `-dxm-ime-abc` / `-dxm-no-ime-abc` / `-dxm-dx9` | Auto-switches Vietnamese/CJK IME to ABC in-game (default on) / routes DX9 via WineD3D-Vulkan Metal 4. |
+| `-dxm-audio-quality`, `-dxm-no-bt-hfp`, `-dxm-audio-downmix`, `-dxm-net-qos` | Controls CoreAudio Mastering SRC + limiter, BT HFP mic guard, BS.775 stereo downmix, and `SO_NET_SERVICE_TYPE` socket QoS (all default on; `-dxm-no-*` disables). |
+| `-dxm-cache-max-gb=<N>` | Automatically trims shader/PSO caches LRU after exit via `tools/cache_gc.py` (default `4` GB; `0` disables). |
 | `-dxm-env:KEY=VALUE` | Passes any `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `FSR4_*`, `MTL_*`, `WINE_*`, `WINEBUS_*`, `TESSERA_PAD_*`, or `FEX_*` variable. |
 | `-dxm-print` | Dry-run: writes resolved launch environment to `logs/steam-tool.log` without starting the game. |
 
@@ -381,11 +389,12 @@ tessera-macos/
 │   ├── ags_metal/              # Drop-in amd_ags_x64.dll (AGS 5.0.x HDR detection for ELDEN RING)
 │   ├── wine/                   # Wine PE entry points & __wine_unix_call dispatch tables
 │   └── linux_engine/           # Optional Linux engine bridge (guest d3d12.so + host FEX thunk plugin)
-├── patches/                    # 16 DualSense patches, 18 Wine engine patches, Recall mouselook, DXC dxilconv port
-├── tests/                      # 42+ native/Wine Metal 4 validation tests (m1..m4_*, m4_d3d11.c) + benchmarks
+├── patches/                    # 16 DualSense patches, 23 Wine engine patches, Recall mouselook, DXC dxilconv port
+├── tests/                      # 44+ native/Wine Metal 4 validation tests (m1..m4_*, m4_constdiv, m4_p2_checks, m4_d3d11.c)
 ├── tools/
 │   ├── steam-tool/             # Modular Steam Play tool (run, ue_config.sh, pad_config.sh, mods_hw.sh, detect_api.py, apple_hw.py)
 │   ├── linux-engine/           # Build & run scripts for the optional Linux EAC engine
+│   ├── doctor.py, cache_gc.py  # Zero-sudo environment health checker & LRU/OS-build shader/PSO cache GC
 │   └── *.sh                    # install.sh, uninstall.sh, package.sh, build_wine_patches.sh, update_upstream.sh
 ├── Makefile, d3d11.mk, wine.mk, x64.mk
 └── docs/                       # HUONG-DAN.md (Vietnamese guide), NOTES.md (lab notebook), comparison captures

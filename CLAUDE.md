@@ -37,7 +37,8 @@ bottom). Open NOTES only for the history of a specific subsystem.
 ## Layout
 - `include/d3d12mtl_abi.h`: frontend ↔ backend command stream and calls.
 - `include/d3d12mtl_metalfx.h`: the private MetalFX commands (via `SetPrivateData` GUIDs).
-- `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll`).
+- `src/frontend/`: D3D12 COM objects, command-list recording (ARM64X PE DLL `d3d12.dll` + Agility SDK `619` real-thunk `d3d12core.dll`, `ID3D12SDKConfiguration1` / `ID3D12DeviceFactory`, LUID singleton `Device`, real `MTL4CounterHeap` GPU timestamps).
+- `src/common/`: shared headers (`formats.hpp`, `stages.hpp`, `metal4_safety.h` `archiveUsage.db` cleanup, `flight_recorder.h` lock-free ARM64 `cntvct_el0` TLS Flight Recorder).
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, queue sync, cross-queue `zero_new_textures` sync, Apple Silicon P-core QoS steering, dispatch (`d3d12mtl_backend_call`).
@@ -45,16 +46,15 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `raytracing.mm`: DXR 1.1 BLAS/TLAS descriptors (Metal 4 + Metal 3 bridge), AS graveyard, `rt_prebuild_info`.
   - `resources.mm`: heaps, buffers, textures, tiled resources (Tier 4 sparse), views, samplers, resource graveyard.
   - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX shaders: Next V2 TNR DeepReuse / MS2L-C8 (`metalfx_next_weights.inc`), v5 sep8 luma CNN (`metalfx_v5_weights.inc`), and v4 analytical landing + shadow stipple denoiser.
-  - `shader.mm`: MSC, root signatures, PSOs, shader cache.
-  - `present.mm` / `present_internal.hpp`: swap chain, HDR10 PQ → Extended Linear EDR shader (`present_pq_edr_fs`), Cmd+Tab app-lifecycle guard, screenshots, display capture guard, top-left FG OSD badge (`present_osd_fs`), safe drawable teardown.
-  - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x` (`MetalFX 2x` FG and hotkey `Off` state removed per user choice).
+  - `shader.mm`: MSC 4.0.3 (optional flags, `Apple10` clamp, thread-local `dxbc_to_dxil`), persistent `.mtlar` `MTL4Archive` + `MTL4PipelineDataSetSerializer`, root signatures, GS/Tess->Mesh pipelines, E-core `QOS_CLASS_UTILITY` `PsoPool` (`<=4` workers on `<=16 GB`), pressure-evicted `MTLLibrary` cache.
+  - `present.mm` / `present_internal.hpp`: swap chain, real `SetHDRMetaData` + **ITU-R BT.2390 Hermite EETF** + `ExtendedLinearDisplayP3` HDR10 shader (`present_pq_edr_fs`), zero-pass fused Post-FX (TPDF dithering, gamma/contrast/vibrance, LMS Daltonization, 33³ `.cube` 3D LUT), aspect/integer scale modes, `DXM`/`ANR` OSD badge, Cmd+Tab background P-core demotion + `BG_FPS=15`, Flight Recorder `stall_dump()`, safe drawable teardown.
+  - `framegen.mm` + `anr_runtime.hpp` / `anr_runtime.mm`: **`DXM-FG Next v3.2` (default) & legacy `ANR FG-V.B20` neural multi-frame generation (`2x` & `3x`)**, async drawable presenter, live `Option+G` / `F9` hotkey toggling `2x ↔ 3x`.
   - present watchdog (`present.mm`): normal presents run on their own queue (`D3D12MTL_PRESENT_QUEUE`, default 1); if it makes no progress for 1 s (a drawable macOS never hands back, seen after Cmd+Tab), its event is signalled from the CPU so the game queue never hits a GPU timeout; `D3D12MTL_TEST_PQ_STALL=N` tests it.
-  - `pacing.mm`: presentation pacing: app/window state (active, minimized, hidden by Mission Control/Spaces → presents skip drawables), display sync always on (`D3D12MTL_ALLOW_TEARING=1` / `-dxm-allow-tearing` follows the game's VSync off), frame latency limit (`D3D12MTL_MAX_FRAME_LATENCY`, `-dxm-low-latency`), display capture guard.
-  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`: shader tasks, FEX, CPU % + live `MHz` / `W`, GPU passes/% + live `MHz` / `W`, `DXM-SR` `Active`/`Off` + `in -> out` resolution, `ANR 2x/3x Frame Gen` `Active`/`Inactive` + `Base -> Output` fps).
+  - `pacing.mm`: presentation pacing, PE↔Unix Reflex latency bridge, unified tearing-safe `mach_wait_until` FPS cap, `IOPMAssertion` display sleep guard, thermal/battery/low-wattage USB-C charger drain guard, battery EDR headroom cap, Carbon TIS auto-ABC Vietnamese/CJK IME guard + process-local `ApplePressAndHoldEnabled=NO`, display capture guard.
+  - `hud.mm`: Metal Performance HUD custom metrics (`MTL_HUD_ENABLED=1`: shader tasks, FEX, CPU/GPU `%` + optional `MHz`/`W`, `DXM-SR`, `DXM-FG`/`ANR 2x/3x` base → output FPS, live **1% Low FPS**, and **Thermal / Power** status).
   - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
-  - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets),
-    with per-thread DXC instances.
+  - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets, `MUL-03` 32-bit constant-dividend `Bfrev × 2` fix for macOS 27.3).
 - `src/d3d11-d3d10/` (+ `d3d11.mk`, `tests/m4_d3d11.c`): **Direct3D 11 / 10 → Metal 4** unix library (`winemetal.so`, Objective-C MRC, derived from 3Shain/dxmt LGPL-2.1+): `unix/winemetal_metal4.{h,m}` implements the Metal 4 backend (`DXMT_METAL4=1` default, `DXMT_METAL4=0` falls back to Metal 3 in `unix/winemetal_unix.c`); `airconv_dlopen.c` forwards `SM50*` shader conversion to `winemetal.so.protium` (or `DXMT_AIRCONV_PATH`). Installed into both `runtime-d3d12mtl` and `runtime-stock` by `make -f x64.mk install`.
 - `src/ags_metal/ags.cpp`: drop-in `amd_ags_x64.dll` (AMD AGS 5.0.x) → HDR10 display + `agsSetDisplayMode` → swap chain colour space
   (Elden Ring offers HDR only through AGS on an AMD GPU; the tool swaps it in and reports vendor AMD).
@@ -75,7 +75,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `tools/update_upstream.sh [--check] [--no-push] [source…]`: new releases of Protium's launcher, DirectX-Headers,
   DXC (DXMT reported only) → pins moved, rebuilt, both test suites, commit + push only if all pass.
 - `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,
-  `tools/fetch_deps.sh`.
+  `tools/fetch_deps.sh`, `tools/doctor.py` (zero-sudo health check), `tools/cache_gc.py` (LRU/OS-build shader/PSO cache GC).
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test

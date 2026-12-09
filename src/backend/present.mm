@@ -625,6 +625,20 @@ void update_hdr_params(SwapChain *S) {
   write_present_params(S, vp, false, S->layer ? S->layer.pixelFormat : MTLPixelFormatBGRA8Unorm);
 }
 
+id<MTLTexture> present_lut_texture(SwapChain *S) {
+  if (!S) return nil;
+  return S->lut_tex ? S->lut_tex : dummy_lut_texture(S->device);
+}
+
+MTLViewport present_prepare_pass(SwapChain *S, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                 MTLPixelFormat dst_fmt, bool *out_need_clear) {
+  bool scale_nearest = false, need_clear = false;
+  MTLViewport vp = compute_present_viewport(src_w, src_h, dst_w, dst_h, &scale_nearest, &need_clear);
+  write_present_params(S, vp, scale_nearest, dst_fmt);
+  if (out_need_clear) *out_need_clear = need_clear;
+  return vp;
+}
+
 static void sync_swapchain_hdr10_mode(SwapChain *S, id<MTLTexture> src) {
   const bool want_hdr10 = swapchain_is_hdr10_pq(S, src);
   if (want_hdr10 == S->hdr10_active) return;
