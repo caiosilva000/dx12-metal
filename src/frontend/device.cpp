@@ -457,24 +457,66 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, vo
 }
 
 namespace {
-// CLSID_D3D12SDKConfiguration: defined inline so PE builds do not depend on an external GUID archive.
+// CLSID_D3D12SDKConfiguration & CLSID_D3D12DeviceFactory: defined inline so PE builds do not depend on an external GUID archive.
 static constexpr GUID kClsidD3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
+static constexpr GUID kClsidD3D12DeviceFactory = {
+    0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
 
-class SDKConfiguration final : public ComObject<ID3D12SDKConfiguration, ID3D12SDKConfiguration> {
+class DeviceFactory final : public ComObject<ID3D12DeviceFactory, ID3D12DeviceFactory> {
+public:
+  HRESULT STDMETHODCALLTYPE InitializeFromGlobalState() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE ApplyToGlobalState() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE SetFlags(D3D12_DEVICE_FACTORY_FLAGS flags) override {
+    flags_ = flags;
+    return S_OK;
+  }
+  D3D12_DEVICE_FACTORY_FLAGS STDMETHODCALLTYPE GetFlags() override { return flags_; }
+  HRESULT STDMETHODCALLTYPE GetConfigurationInterface(REFCLSID clsid, REFIID iid, void **ppv) override {
+    return D3D12GetInterface(clsid, iid, ppv);
+  }
+  HRESULT STDMETHODCALLTYPE EnableExperimentalFeatures(UINT n, const IID *iids, void *configs, UINT *sizes) override {
+    return D3D12EnableExperimentalFeatures(n, iids, configs, sizes);
+  }
+  HRESULT STDMETHODCALLTYPE CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL feature_level, REFIID riid,
+                                         void **ppvDevice) override {
+    if (ppvDevice) *ppvDevice = nullptr;
+    if (feature_level > kMaxFeatureLevel) return E_INVALIDARG;
+    if (!ppvDevice) return S_FALSE;
+    if (flags_ & D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON) {
+      return create_object<Device>(riid, ppvDevice);
+    }
+    return D3D12CreateDevice(adapter, feature_level, riid, ppvDevice);
+  }
+
+private:
+  D3D12_DEVICE_FACTORY_FLAGS flags_ = D3D12_DEVICE_FACTORY_FLAG_NONE;
+};
+
+class SDKConfiguration final
+    : public ComObject<ID3D12SDKConfiguration1, ID3D12SDKConfiguration1, ID3D12SDKConfiguration> {
 public:
   HRESULT STDMETHODCALLTYPE SetSDKVersion(UINT version, LPCSTR path) override {
     D3D12MTL_LOG("ID3D12SDKConfiguration::SetSDKVersion(%u, %s): ok", version, path ? path : "(null)");
     return S_OK;
   }
+  HRESULT STDMETHODCALLTYPE CreateDeviceFactory(UINT version, LPCSTR path, REFIID riid, void **ppvFactory) override {
+    if (ppvFactory) *ppvFactory = nullptr;
+    if (!ppvFactory) return E_POINTER;
+    D3D12MTL_LOG("ID3D12SDKConfiguration1::CreateDeviceFactory(%u, %s): ok", version, path ? path : "(null)");
+    auto *fac = new DeviceFactory;
+    HRESULT hr = fac->QueryInterface(riid, ppvFactory);
+    fac->Release();
+    return hr;
+  }
+  void STDMETHODCALLTYPE FreeUnusedSDKs() override {}
 };
 } // namespace
 
-// Agility SDK version symbol (queried by games such as GTA V Enhanced when probing d3d12.dll).
-extern "C" D3D12MTL_EXPORT const UINT D3D12SDKVersion = 614;
+// Agility SDK version symbol (619 matches GPTK 4.0b3 d3d12core.dll).
+extern "C" D3D12MTL_EXPORT const UINT D3D12SDKVersion = 619;
 
-// Agility SDK configuration (ID3D12SDKConfiguration) for games that probe it via D3D12GetInterface;
-// device factories and experimental features remain unoffered so callers use D3D12CreateDevice.
+// Agility SDK configuration (ID3D12SDKConfiguration1) & ID3D12DeviceFactory via D3D12GetInterface.
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **ppv) {
   if (ppv) *ppv = nullptr;
   if (clsid == kClsidD3D12SDKConfiguration) {
@@ -482,6 +524,13 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFI
     auto *cfg = new SDKConfiguration;
     HRESULT hr = cfg->QueryInterface(riid, ppv);
     cfg->Release();
+    return hr;
+  }
+  if (clsid == kClsidD3D12DeviceFactory) {
+    if (!ppv) return E_POINTER;
+    auto *fac = new DeviceFactory;
+    HRESULT hr = fac->QueryInterface(riid, ppv);
+    fac->Release();
     return hr;
   }
   D3D12MTL_LOG("D3D12GetInterface: not supported");

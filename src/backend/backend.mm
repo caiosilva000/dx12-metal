@@ -17,6 +17,8 @@
 #include <vector>
 #include <string>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,6 +37,17 @@
 #include <sys/ucontext.h>
 
 using namespace d3d12mtl::backend;
+
+@interface TesseraSharedCompilerBox : NSObject {
+@public
+  id<MTL4Compiler> compiler;
+  id<MTL4Archive> archive;
+  id<MTL4PipelineDataSetSerializer> serializer;
+  std::string archive_path;
+}
+@end
+@implementation TesseraSharedCompilerBox
+@end
 
 // ---- the PE side's Metal numbers must equal the SDK's ----
 #define D3DMTL_CHECK_FMT(name, value) static_assert(value == MTLPixelFormat##name, #name);
@@ -4152,6 +4165,30 @@ void install_fault_log() {
 
 static char kTesseraSharedCompilerKey = 0;
 
+static std::string build_pso_archive_path(uint32_t apple_family) {
+  if (getenv("D3D12MTL_NO_SHADER_CACHE")) return {};
+  if (const char *e = getenv("D3D12MTL_NO_PSO_ARCHIVE"); e && e[0] != '0') return {};
+  std::string base;
+  if (const char *e = getenv("D3D12MTL_CACHE_DIR")) base = e;
+  else if (const char *h = getenv("HOME")) base = std::string(h) + "/Library/Caches/d3d12mtl";
+  else return {};
+  std::string dir = base + "/archives";
+  [[NSFileManager defaultManager] createDirectoryAtPath:@(dir.c_str())
+                            withIntermediateDirectories:YES attributes:nil error:nil];
+  const char *prog = getprogname();
+  if (!prog || !*prog) prog = "d3d12mtl";
+  char os_ver[64] = "macos";
+  size_t os_len = sizeof(os_ver) - 1;
+  if (sysctlbyname("kern.osversion", os_ver, &os_len, nullptr, 0) != 0) snprintf(os_ver, sizeof(os_ver), "macos");
+  os_ver[sizeof(os_ver) - 1] = 0;
+  std::string id_str = std::string(prog) + "|apple" + std::to_string(apple_family) + "|" + os_ver;
+  unsigned char md[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(id_str.data(), (CC_LONG)id_str.size(), md);
+  char hex[17];
+  for (int i = 0; i < 8; i++) snprintf(hex + i * 2, 3, "%02x", md[i]);
+  return dir + "/pso_" + hex + "_a" + std::to_string(apple_family) + "_" + os_ver + ".mtlar";
+}
+
 uint32_t device_create(d3dmtl_device_create *a) {
   if (a->abi_version != D3DMTL_ABI_VERSION) return D3DMTL_E_INVALIDARG;
   install_fault_log();
@@ -4163,6 +4200,9 @@ uint32_t device_create(d3dmtl_device_create *a) {
     BERR("device %s does not support MTLGPUFamilyMetal4", mtl.name.UTF8String);
     return D3DMTL_E_FAIL;
   }
+  uint32_t gpu_fam = 0;
+  for (int n = 12; n >= 1; n--)
+    if ([mtl supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) { gpu_fam = (uint32_t)n; break; }
   // As MoltenVK's MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION: let Metal compile pipelines
   // on as many threads as it can (games create tens of thousands at first launch).
   // D3D12MTL_MAX_COMPILE=0: the system default.
@@ -4177,25 +4217,50 @@ uint32_t device_create(d3dmtl_device_create *a) {
     BERR("newResidencySet: %s", err.localizedDescription.UTF8String);
     return D3DMTL_E_FAIL;
   }
-  // MUL-04: share one MTL4Compiler per MTLDevice to avoid macOS 26 multi-compiler heap corruption (FB22683138).
+  // MUL-04 + P1.1: share one MTL4Compiler per MTLDevice with persistent MTL4Archive + serializer.
   static std::mutex &comp_lock = *new std::mutex;
-  id<MTL4Compiler> compiler = nil;
+  TesseraSharedCompilerBox *box = nil;
   {
     std::lock_guard<std::mutex> cg(comp_lock);
-    compiler = objc_getAssociatedObject(mtl, &kTesseraSharedCompilerKey);
-    if (!compiler) {
-      compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
-      if (compiler) objc_setAssociatedObject(mtl, &kTesseraSharedCompilerKey, compiler, OBJC_ASSOCIATION_RETAIN);
+    box = objc_getAssociatedObject(mtl, &kTesseraSharedCompilerKey);
+    if (!box) {
+      box = [TesseraSharedCompilerBox new];
+      box->archive_path = build_pso_archive_path(gpu_fam);
+      MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+      if (!box->archive_path.empty()) {
+        NSURL *url = [NSURL fileURLWithPath:@(box->archive_path.c_str())];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+          NSError *ignore = nil;
+          box->archive = [mtl newArchiveWithURL:url error:&ignore];
+          if (box->archive) BLOG("MTL4Archive loaded: %s", box->archive_path.c_str());
+        }
+        MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
+        sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        box->serializer = [mtl newPipelineDataSetSerializerWithDescriptor:sd];
+        if (box->serializer) cd.pipelineDataSetSerializer = box->serializer;
+      }
+      box->compiler = [mtl newCompilerWithDescriptor:cd error:&err];
+      if (!box->compiler && box->serializer) {
+        // Fallback without serializer if Metal refuses it.
+        box->serializer = nil;
+        err = nil;
+        box->compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+      }
+      if (box->compiler) objc_setAssociatedObject(mtl, &kTesseraSharedCompilerKey, box, OBJC_ASSOCIATION_RETAIN);
     }
   }
-  if (!compiler) {
-    BERR("newCompiler: %s", err.localizedDescription.UTF8String);
+  if (!box || !box->compiler) {
+    BERR("newCompiler: %s", err ? err.localizedDescription.UTF8String : "unknown");
     return D3DMTL_E_FAIL;
   }
   auto *d = new Device{};
   d->mtl = mtl;
   d->residency = rs;
-  d->compiler = compiler;
+  d->compiler = box->compiler;
+  d->pso_archive = box->archive;
+  d->pso_serializer = box->serializer;
+  d->pso_archive_path = box->archive_path;
+  d->pso_archive_last_flush.store(CACurrentMediaTime(), std::memory_order_relaxed);
   d->start_residency_heartbeat();
   a->device = (d3dmtl_handle)(uintptr_t)d;
   snprintf(a->name, sizeof(a->name), "%s", mtl.name.UTF8String);
@@ -6242,6 +6307,68 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
       fprintf(stderr, "%.*s\n", (int)sizeof(((d3dmtl_log *)params)->text), ((d3dmtl_log *)params)->text);
       return D3DMTL_OK;
     default: BERR("unknown call %u", code); return D3DMTL_E_INVALIDARG;
+    }
+  }
+}
+
+void d3d12mtl::backend::Device::flush_pso_archive(bool force) {
+  if (!pso_serializer || pso_archive_path.empty()) return;
+  const uint64_t dirty = pso_archive_dirty.load(std::memory_order_acquire);
+  if (dirty == 0) return;
+  const double now = CACurrentMediaTime();
+  if (!force) {
+    if (dirty < 32) return;
+    double prev = pso_archive_last_flush.load(std::memory_order_relaxed);
+    if (now - prev < 10.0 || !pso_archive_last_flush.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+      return;
+  }
+  id<MTL4PipelineDataSetSerializer> ser = pso_serializer;
+  std::string path = pso_archive_path;
+  auto do_flush = [this, ser, path, dirty]() {
+    @autoreleasepool {
+      std::lock_guard<std::mutex> g(pso_archive_lock);
+      if (pso_archive_dirty.load(std::memory_order_acquire) == 0) return;
+      std::string tmp = path + ".tmp." + std::to_string((long)getpid());
+      NSURL *tmpUrl = [NSURL fileURLWithPath:@(tmp.c_str())];
+      NSError *err = nil;
+      if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
+        if (rename(tmp.c_str(), path.c_str()) == 0) {
+          pso_archive_dirty.store(0, std::memory_order_release);
+          BLOG("MTL4Archive flushed (%llu new PSOs): %s", (unsigned long long)dirty, path.c_str());
+        } else {
+          unlink(tmp.c_str());
+        }
+      } else {
+        unlink(tmp.c_str());
+      }
+    }
+  };
+  if (force) {
+    do_flush();
+  } else {
+    // Capture ObjC/string values only (safe if Device outlives or syncs on force flush).
+    static std::mutex &async_flush_lock = *new std::mutex;
+    static std::atomic<bool> flush_busy{false};
+    if (!flush_busy.exchange(true, std::memory_order_acq_rel)) {
+      pso_archive_dirty.store(0, std::memory_order_release);
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+          std::lock_guard<std::mutex> g(async_flush_lock);
+          std::string tmp = path + ".tmp." + std::to_string((long)getpid());
+          NSURL *tmpUrl = [NSURL fileURLWithPath:@(tmp.c_str())];
+          NSError *err = nil;
+          if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
+            if (rename(tmp.c_str(), path.c_str()) == 0) {
+              BLOG("MTL4Archive async flushed (%llu PSOs): %s", (unsigned long long)dirty, path.c_str());
+            } else {
+              unlink(tmp.c_str());
+            }
+          } else {
+            unlink(tmp.c_str());
+          }
+          flush_busy.store(false, std::memory_order_release);
+        }
+      });
     }
   }
 }

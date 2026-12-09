@@ -53,6 +53,14 @@ struct QueueMutex {
 struct Device {
   id<MTLDevice> mtl;
   id<MTL4Compiler> compiler;
+  // P1.1 (GAP-B-08): persistent Metal 4 binary PSO archive + serializer per game/GPU/OS.
+  id<MTL4Archive> pso_archive = nil;
+  id<MTL4PipelineDataSetSerializer> pso_serializer = nil;
+  std::string pso_archive_path;
+  std::mutex pso_archive_lock;
+  std::atomic<uint64_t> pso_archive_dirty{0};
+  std::atomic<double> pso_archive_last_flush{0.0};
+  void flush_pso_archive(bool force = false);
   uint32_t apple_family = 0;
   // One residency set holds every resource of the device; it is attached to every queue.
   // Metal 4 has no per-encoder useResource, so this is what keeps resources resident.
@@ -72,7 +80,10 @@ struct Device {
   dispatch_source_t mem_pressure_src = nil;
   void start_residency_heartbeat();
   void stop_residency_heartbeat();
-  ~Device() { stop_residency_heartbeat(); }
+  ~Device() {
+    flush_pso_archive(true);
+    stop_residency_heartbeat();
+  }
   // D3D12 committed resources start zeroed; Metal textures start with old memory. Render-target
   // and depth textures are cleared to zero by the next submit on any queue (before its work).
   std::mutex zero_lock;

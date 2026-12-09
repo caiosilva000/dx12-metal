@@ -33,17 +33,23 @@ BACKEND_SRC := src/backend/backend.mm src/backend/metalfx.mm src/backend/raytrac
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc src/dxgi/*.hpp)
 
 DLL := $(B)/aarch64-windows/d3d12.dll
+CORE_DLL := $(B)/aarch64-windows/d3d12core.dll
 SO := $(B)/aarch64-unix/d3d12.so
 DXGI := $(B)/aarch64-windows/dxgi.dll
 TESTS := $(B)/tests/m1a_clear_readback.exe $(B)/tests/m1_triangle.exe $(B)/tests/m1c_window.exe \
          $(B)/tests/m2_compute.exe $(B)/tests/m2_texture.exe $(B)/tests/m2_mesh.exe $(B)/tests/m3_compat.exe $(B)/tests/m3_indirect.exe $(B)/tests/m3_formats.exe
 
-all: $(DLL) $(SO) $(DXGI) $(TESTS)
+all: $(DLL) $(CORE_DLL) $(SO) $(DXGI) $(TESTS)
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
 	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(FRONTEND_SRC) src/wine/d3d12.def $(WINELIBS) \
 	  -Wl,--out-implib,$(B)/libd3d12.a
+	$(WINEBUILD) --builtin $@
+
+$(CORE_DLL): src/wine/d3d12core.cpp src/wine/d3d12core.def
+	@mkdir -p $(dir $@)
+	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/wine/d3d12core.cpp src/wine/d3d12core.def
 	$(WINEBUILD) --builtin $@
 
 $(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
@@ -68,14 +74,14 @@ $(B)/tests/%.exe: tests/%.cpp $(DLL) $(SHADER_HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(SO) $(DXGI)
+install: $(DLL) $(CORE_DLL) $(SO) $(DXGI)
 	@test -f $(WINE_INSTALL)/lib/wine/aarch64-unix/ntdll.so || PATH="$(TOOLCHAIN)/bin:$$PATH" $(MAKE) -C $(WINE_BUILD) install
 	@lib=$(WINE_INSTALL)/lib/wine; \
 	  test -f $$lib/aarch64-windows/d3d12.dll.wine || cp $$lib/aarch64-windows/d3d12.dll $$lib/aarch64-windows/d3d12.dll.wine; \
 	  test -f $$lib/aarch64-windows/dxgi.dll.wine || cp $$lib/aarch64-windows/dxgi.dll $$lib/aarch64-windows/dxgi.dll.wine; \
-	  cp $(DLL) $$lib/aarch64-windows/d3d12.dll && cp $(SO) $$lib/aarch64-unix/d3d12.so && \
+	  cp $(DLL) $$lib/aarch64-windows/d3d12.dll && cp $(CORE_DLL) $$lib/aarch64-windows/d3d12core.dll && cp $(SO) $$lib/aarch64-unix/d3d12.so && \
 	  cp $(DXGI) $$lib/aarch64-windows/dxgi.dll && \
-	  echo "installed d3d12mtl into $$lib"
+	  echo "installed d3d12mtl + d3d12core into $$lib"
 
 # Mono and Gecko are off: their install prompt cannot show here and stalls wineboot for minutes.
 PREFIX := $(abspath $(B)/prefix)

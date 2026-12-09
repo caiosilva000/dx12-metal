@@ -122,6 +122,29 @@ int main() {
         "Flip Metering V2 caps supported (flags %#x)", fc.flags);
   CHECK(qi(0x12345678) == nullptr, "unknown function: null");
 
+  // 2b. GAP-A-13: Display HDR capabilities & DRS session stubs
+  {
+    typedef int(__cdecl *PFN_GetDispId)(unsigned *);
+    typedef int(__cdecl *PFN_GetHdr)(unsigned, void *);
+    typedef int(__cdecl *PFN_DrsCreate)(void **);
+    typedef int(__cdecl *PFN_DrsSess)(void *);
+    typedef int(__cdecl *PFN_DrsBase)(void *, void **);
+    auto get_disp = (PFN_GetDispId)qi(0x1e9d8a31);
+    auto get_hdr = (PFN_GetHdr)qi(0x84f2a8df);
+    auto drs_new = (PFN_DrsCreate)qi(0x0694d52e);
+    auto drs_load = (PFN_DrsSess)qi(0x375dbd6b);
+    auto drs_base = (PFN_DrsBase)qi(0xda8466a0);
+    auto drs_del = (PFN_DrsSess)qi(0xdad9cff8);
+    unsigned did = 0;
+    struct { unsigned version; unsigned flags; unsigned char rest[48]; } hdr = {};
+    hdr.version = (unsigned)(sizeof(hdr) | (2u << 16));
+    CHECK(get_disp && get_disp(&did) == 0 && did != 0 && get_hdr && get_hdr(did, &hdr) == 0 && (hdr.flags & 1u) == 1u,
+          "NVAPI HDR capabilities reported (disp=%#x flags=%#x)", did, hdr.flags);
+    void *sess = nullptr, *prof = nullptr;
+    CHECK(drs_new && drs_new(&sess) == 0 && sess && drs_load && drs_load(sess) == 0 && drs_base && drs_base(sess, &prof) == 0 && prof && drs_del && drs_del(sess) == 0,
+          "NVAPI DRS session + base profile ok");
+  }
+
   // 3.
   HMODULE gdi = LoadLibraryW(L"gdi32.dll");
   auto enum2 = (LONG(WINAPI *)(KmtEnumAdapters2 *))(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");

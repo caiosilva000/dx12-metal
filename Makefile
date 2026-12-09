@@ -122,7 +122,7 @@ $(B)/m1_triangle: tests/m1_triangle.cpp $(B)/shaders/triangle_vs.h $(B)/shaders/
 	$(CXX) $(CXXFLAGS) -I$(B)/shaders $< $(B)/obj/dxguids.o -L$(B) -ld3d12mtl -Wl,-rpath,@executable_path -o $@
 
 # The front end marks its exports with default visibility through this list.
-EXPORTS := _D3D12CreateDevice _D3D12GetDebugInterface _D3D12GetInterface _D3D12EnableExperimentalFeatures _D3D12CreateRootSignatureDeserializer _D3D12CreateVersionedRootSignatureDeserializer _D3D12SerializeRootSignature _D3D12SerializeVersionedRootSignature _d3d12mtl_debug_backend_calls
+EXPORTS := _D3D12CreateDevice _D3D12GetDebugInterface _D3D12GetInterface _D3D12EnableExperimentalFeatures _D3D12CreateRootSignatureDeserializer _D3D12CreateVersionedRootSignatureDeserializer _D3D12SerializeRootSignature _D3D12SerializeVersionedRootSignature _D3D12SDKVersion _d3d12mtl_debug_backend_calls
 
 $(B)/libd3d12mtl.dylib: $(FRONTEND) $(BACKEND)
 	$(CXX) -dynamiclib -install_name @rpath/libd3d12mtl.dylib $(addprefix -Wl$(comma)-exported_symbol$(comma),$(EXPORTS)) \

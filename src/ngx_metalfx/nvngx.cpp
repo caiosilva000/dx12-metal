@@ -26,6 +26,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "d3d12mtl_abi.h"
 // llvm-mingw's d3d12.h declares no __uuidof for these

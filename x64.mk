@@ -37,6 +37,7 @@ FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cm
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/dxgi/*.hpp tests/*.hpp)
 
 DLL := $(B)/d3d12.dll
+CORE_DLL := $(B)/d3d12core.dll
 # HDR for games that ask AMD's AGS 5.0.x (Elden Ring) instead of DXGI
 AGS_MTL := $(B)/ags_metal/amd_ags_x64.dll
 # MetalFX behind the DLSS settings: an NGX core (nvngx.dll) for games built with the DLSS SDK (Super Resolution only)
@@ -61,11 +62,16 @@ SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/
                   build/shaders/dualsrc_vs.h build/shaders/dualsrc_ps.h build/shaders/dualsrc_ps1.h \
                   build/shaders/fullscreen_vs.h build/shaders/fullscreen_ps.h build/shaders/listinc_cs.h build/shaders/rayquery_cs65.h
 
-all: $(DLL) $(DXGI) $(TESTS) $(RT_TEST) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(D3D11_SO) $(VK_SO) $(B)/tests/m4_ngx.exe
+all: $(DLL) $(CORE_DLL) $(DXGI) $(TESTS) $(RT_TEST) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(D3D11_SO) $(VK_SO) $(B)/tests/m4_ngx.exe
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
 	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(FRONTEND_SRC) src/wine/d3d12.def $(WINELIBS)
+	$(WINEBUILD) --builtin $@
+
+$(CORE_DLL): src/wine/d3d12core.cpp src/wine/d3d12core.def
+	@mkdir -p $(dir $@)
+	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/wine/d3d12core.cpp src/wine/d3d12core.def
 	$(WINEBUILD) --builtin $@
 
 $(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
@@ -90,11 +96,11 @@ $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(DXGI) $(SO) $(D3D11_SO) $(VK_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
+install: $(DLL) $(CORE_DLL) $(DXGI) $(SO) $(D3D11_SO) $(VK_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
-	  for f in d3d12 dxgi; do test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
-	  cp $(DLL) $(DXGI) $$lib/aarch64-windows/ && rm -f $$lib/aarch64-unix/d3d12.so && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X) into $$lib"; \
+	  for f in d3d12 d3d12core dxgi; do [ ! -f $$lib/aarch64-windows/$$f.dll ] || test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
+	  cp $(DLL) $(CORE_DLL) $(DXGI) $$lib/aarch64-windows/ && rm -f $$lib/aarch64-unix/d3d12.so && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl + d3d12core (ARM64X) into $$lib"; \
 	  if [ -f build/dxc/lib/libdxilconv.dylib ]; then rm -f $$lib/aarch64-unix/libdxilconv.dylib && cp build/dxc/lib/libdxilconv.dylib $$lib/aarch64-unix/ && echo "installed libdxilconv.dylib (DXBC -> DXIL)"; fi; \
 	  if [ -f build/dxc/lib/libdxcompiler.dylib ]; then rm -f $$lib/aarch64-unix/libdxcompiler.dylib && cp build/dxc/lib/libdxcompiler.dylib $$lib/aarch64-unix/ && echo "installed libdxcompiler.dylib (64-bit atomic emulation)"; fi; \
 	  rm -rf $$lib/ffx_metalfx $$lib/xess_metalfx; \

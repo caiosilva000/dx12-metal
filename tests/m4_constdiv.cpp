@@ -27,6 +27,34 @@ int main() {
   CHECK(dev2 == g.dev, "MUL-01: second D3D12CreateDevice returns live singleton (%p == %p)", (void *)dev2, (void *)g.dev);
   if (dev2) dev2->Release();
 
+  // 1b. P1.2 (GAP-A-02): Agility SDK 619 + ID3D12SDKConfiguration1 + ID3D12DeviceFactory
+  {
+    static constexpr GUID kClsidSdk = {0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
+    static constexpr GUID kClsidFac = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
+    ID3D12SDKConfiguration1 *cfg1 = nullptr;
+    HRESULT hr_cfg = D3D12GetInterface(kClsidSdk, __uuidof(ID3D12SDKConfiguration1), (void **)&cfg1);
+    CHECK(SUCCEEDED(hr_cfg) && cfg1 != nullptr, "P1.2: D3D12GetInterface(ID3D12SDKConfiguration1) ok (%#x)", (unsigned)hr_cfg);
+    ID3D12DeviceFactory *fac = nullptr;
+    if (cfg1) {
+      CHECK(cfg1->SetSDKVersion(619, ".\\D3D12\\") == S_OK, "P1.2: SetSDKVersion(619) ok");
+      HRESULT hr_f = cfg1->CreateDeviceFactory(619, ".\\D3D12\\", __uuidof(ID3D12DeviceFactory), (void **)&fac);
+      CHECK(SUCCEEDED(hr_f) && fac != nullptr, "P1.2: CreateDeviceFactory ok (%#x)", (unsigned)hr_f);
+      cfg1->FreeUnusedSDKs();
+      cfg1->Release();
+    }
+    if (fac) {
+      ID3D12Device *fdev = nullptr;
+      CHECK(fac->CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void **)&fdev) == S_OK && fdev == g.dev,
+            "P1.2: ID3D12DeviceFactory::CreateDevice returns singleton (%p == %p)", (void *)fdev, (void *)g.dev);
+      if (fdev) fdev->Release();
+      fac->Release();
+    }
+    ID3D12DeviceFactory *fac2 = nullptr;
+    CHECK(D3D12GetInterface(kClsidFac, __uuidof(ID3D12DeviceFactory), (void **)&fac2) == S_OK && fac2 != nullptr,
+          "P1.2: D3D12GetInterface(CLSID_D3D12DeviceFactory) ok");
+    if (fac2) fac2->Release();
+  }
+
   // 2. MUL-03: 32-bit constant dividends
   const UINT N = 4096;
   D3D12_DESCRIPTOR_RANGE ranges[2] = {};

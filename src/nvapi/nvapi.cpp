@@ -29,8 +29,10 @@ typedef int32_t NvAPI_Status;
 typedef uint32_t NvU32;
 typedef char NvAPI_ShortString[64];
 constexpr NvAPI_Status NVAPI_OK = 0, NVAPI_ERROR = -1, NVAPI_INVALID_ARGUMENT = -5, NVAPI_NVIDIA_DEVICE_NOT_FOUND = -6,
-                       NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE = -101, NVAPI_EXPECTED_LOGICAL_GPU_HANDLE = -100,
-                       NVAPI_NOT_SUPPORTED = -104, NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9;
+                       NVAPI_END_ENUMERATION = -7, NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE = -101,
+                       NVAPI_EXPECTED_LOGICAL_GPU_HANDLE = -100, NVAPI_NOT_SUPPORTED = -104,
+                       NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9, NVAPI_SETTING_NOT_FOUND = -161,
+                       NVAPI_PROFILE_NOT_FOUND = -162, NVAPI_EXECUTABLE_NOT_FOUND = -164;
 constexpr NvU32 kMaxGpus = 64;
 
 // The one GPU: fake handles, as NVAPI's are opaque.
@@ -363,6 +365,116 @@ NvAPI_Status __cdecl D3D12_IsNvShaderExtnOpCodeSupported(void *dev, NvU32 opcode
   return NVAPI_OK;
 }
 
+// ---- Display / HDR (GAP-A-13) ----
+void *const kDisplay = (void *)(uintptr_t)0x10de0201;
+constexpr NvU32 kPrimaryDisplayId = 0x80000001u;
+
+bool hdr_allowed() {
+  char v[8] = {};
+  DWORD n = GetEnvironmentVariableA("D3D12MTL_HDR", v, sizeof(v));
+  return !(n && v[0] == '0');
+}
+NvAPI_Status __cdecl EnumNvidiaDisplayHandle(NvU32 thisEnum, void **pNvDispHandle) {
+  if (!pNvDispHandle) return NVAPI_INVALID_ARGUMENT;
+  if (thisEnum > 0) return NVAPI_END_ENUMERATION;
+  *pNvDispHandle = kDisplay;
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl GetAssociatedNvidiaDisplayName(void *hDisp, NvAPI_ShortString name) {
+  if (!hDisp || !name) return NVAPI_INVALID_ARGUMENT;
+  snprintf(name, sizeof(NvAPI_ShortString), "\\\\.\\DISPLAY1");
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl DISP_GetGDIPrimaryDisplayId(NvU32 *displayId) {
+  if (!displayId) return NVAPI_INVALID_ARGUMENT;
+  *displayId = kPrimaryDisplayId;
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl DISP_GetDisplayIdByDisplayName(const char *displayName, NvU32 *displayId) {
+  if (!displayName || !displayId) return NVAPI_INVALID_ARGUMENT;
+  *displayId = kPrimaryDisplayId;
+  return NVAPI_OK;
+}
+// NV_HDR_CAPABILITIES_V2 (version + bitflags + static metadata mastering display + nits).
+struct HdrCapabilities {
+  NvU32 version;
+  NvU32 flags; // bit 0: isST2084EotfSupported, bit 1: isTraditionalHdrGammaSupported, bit 2: isEdrSupported, ...
+  uint16_t maxSwitchNits;
+  uint16_t minSwitchNits;
+  uint16_t displayPrimaryX[3];
+  uint16_t displayPrimaryY[3];
+  uint16_t whitePointX;
+  uint16_t whitePointY;
+  uint16_t maxMasteringLuminance;
+  uint16_t minMasteringLuminance;
+  uint16_t maxContentLightLevel;
+  uint16_t maxFrameAverageLightLevel;
+};
+NvAPI_Status __cdecl Disp_GetHdrCapabilities(NvU32 displayId, void *pHdrCaps) {
+  if (!pHdrCaps) return NVAPI_INVALID_ARGUMENT;
+  NvU32 v = 0;
+  memcpy(&v, pHdrCaps, 4);
+  const NvU32 sz = v & 0xffffu;
+  if (sz < 8 || (v >> 16) < 1) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  memset((char *)pHdrCaps + 4, 0, sz - 4);
+  if (hdr_allowed() && sz >= 8) {
+    NvU32 flags = (1u << 0) | (1u << 2) | (1u << 4); // ST.2084 + EDR + driver-expand-default-gamut
+    memcpy((char *)pHdrCaps + 4, &flags, 4);
+    if (sz >= sizeof(HdrCapabilities)) {
+      auto *hc = static_cast<HdrCapabilities *>(pHdrCaps);
+      // DCI-P3 / Rec.709 primaries in 0.00002 units, 1000 nit peak / 0.005 nit min (50 * 0.0001).
+      hc->displayPrimaryX[0] = 34000; hc->displayPrimaryY[0] = 16000;
+      hc->displayPrimaryX[1] = 13250; hc->displayPrimaryY[1] = 34500;
+      hc->displayPrimaryX[2] = 7500;  hc->displayPrimaryY[2] = 3000;
+      hc->whitePointX = 15635;        hc->whitePointY = 16450;
+      hc->maxMasteringLuminance = 1000;
+      hc->minMasteringLuminance = 50;
+      hc->maxContentLightLevel = 1000;
+      hc->maxFrameAverageLightLevel = 400;
+    }
+  }
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl Disp_HdrColorControl(NvU32 displayId, void *pHdrColorData) {
+  if (!pHdrColorData) return NVAPI_INVALID_ARGUMENT;
+  return NVAPI_OK;
+}
+
+// ---- DRS (Driver Settings) profile stubs (GAP-A-13) ----
+void *const kDrsSession = (void *)(uintptr_t)0x10de0301;
+void *const kDrsProfile = (void *)(uintptr_t)0x10de0302;
+NvAPI_Status __cdecl DRS_CreateSession(void **hSession) {
+  if (!hSession) return NVAPI_INVALID_ARGUMENT;
+  *hSession = kDrsSession;
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl DRS_DestroySession(void *hSession) { return hSession ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
+NvAPI_Status __cdecl DRS_LoadSettings(void *hSession) { return hSession ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
+NvAPI_Status __cdecl DRS_GetBaseProfile(void *hSession, void **hProfile) {
+  if (!hSession || !hProfile) return NVAPI_INVALID_ARGUMENT;
+  *hProfile = kDrsProfile;
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl DRS_GetNumProfiles(void *hSession, NvU32 *numProfiles) {
+  if (!hSession || !numProfiles) return NVAPI_INVALID_ARGUMENT;
+  *numProfiles = 1;
+  return NVAPI_OK;
+}
+NvAPI_Status __cdecl DRS_FindProfileByName(void *hSession, void *profileName, void **hProfile) {
+  if (!hSession || !profileName || !hProfile) return NVAPI_INVALID_ARGUMENT;
+  *hProfile = nullptr;
+  return NVAPI_PROFILE_NOT_FOUND;
+}
+NvAPI_Status __cdecl DRS_FindApplicationByName(void *hSession, void *appName, void **hProfile, void *pApp) {
+  if (!hSession || !appName || !hProfile) return NVAPI_INVALID_ARGUMENT;
+  *hProfile = nullptr;
+  return NVAPI_EXECUTABLE_NOT_FOUND;
+}
+NvAPI_Status __cdecl DRS_GetSetting(void *hSession, void *hProfile, NvU32 settingId, void *pSetting) {
+  if (!hSession || !hProfile || !pSetting) return NVAPI_INVALID_ARGUMENT;
+  return NVAPI_SETTING_NOT_FOUND;
+}
+
 struct Entry { NvU32 id; const char *name; void *fn; };
 #define F(name, id, fn) {id, #name, (void *)(fn)}
 const Entry kTable[] = {
@@ -399,8 +511,20 @@ const Entry kTable[] = {
     F(NvAPI_D3D12_GetGraphicsCapabilities, 0x01e87354, NotSupported),
     F(NvAPI_D3D_GetCurrentSLIState, 0x4b708b54, NotSupported),
     F(NvAPI_D3D_ImplicitSLIControl, 0x2aede111, NotSupported),
-    F(NvAPI_DISP_GetDisplayIdByDisplayName, 0xae457190, NotSupported),
-    F(NvAPI_Disp_GetHdrCapabilities, 0x84f2a8df, NotSupported),
+    F(NvAPI_EnumNvidiaDisplayHandle, 0x9abdd40d, EnumNvidiaDisplayHandle),
+    F(NvAPI_GetAssociatedNvidiaDisplayName, 0x22a78b05, GetAssociatedNvidiaDisplayName),
+    F(NvAPI_DISP_GetGDIPrimaryDisplayId, 0x1e9d8a31, DISP_GetGDIPrimaryDisplayId),
+    F(NvAPI_DISP_GetDisplayIdByDisplayName, 0xae457190, DISP_GetDisplayIdByDisplayName),
+    F(NvAPI_Disp_GetHdrCapabilities, 0x84f2a8df, Disp_GetHdrCapabilities),
+    F(NvAPI_Disp_HdrColorControl, 0x351da224, Disp_HdrColorControl),
+    F(NvAPI_DRS_CreateSession, 0x0694d52e, DRS_CreateSession),
+    F(NvAPI_DRS_DestroySession, 0xdad9cff8, DRS_DestroySession),
+    F(NvAPI_DRS_LoadSettings, 0x375dbd6b, DRS_LoadSettings),
+    F(NvAPI_DRS_GetBaseProfile, 0xda8466a0, DRS_GetBaseProfile),
+    F(NvAPI_DRS_GetNumProfiles, 0x1dae4fbc, DRS_GetNumProfiles),
+    F(NvAPI_DRS_FindProfileByName, 0x7e4a9a0b, DRS_FindProfileByName),
+    F(NvAPI_DRS_FindApplicationByName, 0xeee566b2, DRS_FindApplicationByName),
+    F(NvAPI_DRS_GetSetting, 0x73bf8338, DRS_GetSetting),
 };
 #undef F
 

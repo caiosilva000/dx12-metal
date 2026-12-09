@@ -48,6 +48,9 @@ fsrc=(); for s in $FRONTEND; do fsrc+=("$ROOT/src/frontend/$s.cpp"); done
   "${fsrc[@]}" "$ROOT/src/wine/pe_main.cpp" "$ROOT/src/wine/d3d12.def" \
   -L"$WOBJ/dlls/winecrt0/x86_64-windows" -L"$WOBJ/dlls/ntdll/x86_64-windows" -lwinecrt0 -lntdll
 "$WOBJ/../wine-tools/tools/winebuild/winebuild" --builtin "$OUT/x86_64-windows/d3d12.dll"
+"$MINGW/bin/x86_64-w64-mingw32-clang++" "${PEF[@]}" -shared -static -o "$OUT/x86_64-windows/d3d12core.dll" \
+  "$ROOT/src/wine/d3d12core.cpp" "$ROOT/src/wine/d3d12core.def"
+"$WOBJ/../wine-tools/tools/winebuild/winebuild" --builtin "$OUT/x86_64-windows/d3d12core.dll"
 "$MINGW/bin/x86_64-w64-mingw32-clang++" "${PEF[@]}" -shared -static -o "$OUT/x86_64-windows/dxgi.dll" \
   "$ROOT/src/dxgi/dxgi.cpp" "$ROOT/src/dxgi/dxgi.def"
 "$WOBJ/../wine-tools/tools/winebuild/winebuild" --builtin "$OUT/x86_64-windows/dxgi.dll"
