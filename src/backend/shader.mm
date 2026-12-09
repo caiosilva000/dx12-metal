@@ -19,6 +19,7 @@ typedef id<MTLBuffer> buffer_t;
 #undef IR_PRIVATE_IMPLEMENTATION
 
 #include <dlfcn.h>
+#include <malloc/malloc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -511,12 +512,73 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
 }
 
 std::atomic<uint64_t> g_msc_hits{0}, g_msc_misses{0}, g_msc_us{0}, g_pso_us{0}, g_pso_n{0};
-// Time spent in Metal's pipeline compiler (back-end GPU compile of the metallib).
-template <class F> auto timed_pso(F f) {
+static bool is_serializer_db_error(NSError *err) {
+  if (!err || !err.localizedDescription) return false;
+  const char *s = err.localizedDescription.UTF8String;
+  if (!s) return false;
+  return strstr(s, "MDB_MAP_FULL") != nullptr || strstr(s, "MDB_BAD_TXN") != nullptr ||
+         strstr(s, "UNITSMAPPINGS") != nullptr || strstr(s, "PersistentState") != nullptr ||
+         strstr(s, "gpuarchiver") != nullptr || strstr(s, "cannot commit transaction") != nullptr ||
+         strstr(s, "cannot open 'META'") != nullptr;
+}
+
+// Compile a Metal 4 PSO through the bounded archive_compiler while under max_psos, with instant
+// fallback to the plain (serializer-free) d->compiler if the cap is reached or Apple's gpuarchiver
+// LMDB hits MDB_MAP_FULL/MDB_BAD_TXN. Never calls flush_pso_archive() while holding shared_lock.
+template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
+  auto st = d ? d->pso_archive_state : nullptr;
+  if (st && st->capture_enabled.load(std::memory_order_acquire)) {
+    if (st->captured.load(std::memory_order_relaxed) >= st->max_psos) {
+      if (st->capture_enabled.exchange(false, std::memory_order_acq_rel))
+        BLOG("MTL4Archive capture cap reached (%llu PSOs); switching remaining pipelines to plain MTL4Compiler",
+             (unsigned long long)st->max_psos);
+      d->flush_pso_archive(false);
+    } else {
+      decltype(fn(d->compiler, out_err)) r = nil;
+      NSError *local_err = nil;
+      bool tried_archive = false;
+      {
+        std::shared_lock<std::shared_mutex> rl(pso_compiler_rwlock());
+        if (st->capture_enabled.load(std::memory_order_acquire) && st->archive_compiler) {
+          id<MTL4Compiler> ac = st->archive_compiler;
+          tried_archive = true;
+          double t0 = CACurrentMediaTime();
+          r = fn(ac, &local_err);
+          g_pso_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+          g_pso_n++;
+        }
+      }
+      if (tried_archive) {
+        if (r != nil) {
+          uint64_t n = st->captured.fetch_add(1, std::memory_order_relaxed) + 1;
+          st->dirty.fetch_add(1, std::memory_order_release);
+          if (n >= st->max_psos && st->capture_enabled.exchange(false, std::memory_order_acq_rel))
+            BLOG("MTL4Archive capture cap reached (%llu PSOs); switching remaining pipelines to plain MTL4Compiler",
+                 (unsigned long long)st->max_psos);
+          d->flush_pso_archive(false);
+          if (out_err) *out_err = nil;
+          return r;
+        }
+        if (is_serializer_db_error(local_err)) {
+          st->serializer_poisoned.store(true, std::memory_order_release);
+          if (st->capture_enabled.exchange(false, std::memory_order_acq_rel))
+            BERR("MTL4Archive serializer hit LMDB/archiver limit (%s); disabling serializer capture and retrying on plain MTL4Compiler",
+                 local_err && local_err.localizedDescription ? local_err.localizedDescription.UTF8String : "unknown");
+          d->flush_pso_archive(false);
+          // Fall through immediately to plain d->compiler below.
+        } else {
+          if (out_err) *out_err = local_err;
+          return r;
+        }
+      }
+    }
+  }
+  NSError *plain_err = nil;
   double t0 = CACurrentMediaTime();
-  auto r = f();
+  auto r = fn(d->compiler, &plain_err);
   g_pso_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
   g_pso_n++;
+  if (out_err) *out_err = r ? nil : plain_err;
   return r;
 }
 // Shader cache counters (cumulative): served from the on-disk cache, converted by MSC, MSC time.
@@ -748,14 +810,23 @@ uint64_t dxil_sfi0(const void *ptr, uint64_t size) {
 }
 // D3D12MTL_NO_BOUNDS_NATIVE16=1 (measurement): no bounds checks in shaders that use native 16-bit
 // types (none of Expedition 33's; HelixSR's FSR 4 kernels all do).
-// D3D12MTL_RO_NOBOUNDS=1: drop buffer bounds checks on read-only shaders (no UAVs declared), where
-// out-of-range writes cannot happen.
-bool no_bounds_for(const void *dxil, size_t size) {
+// D3D12MTL_RO_NOBOUNDS: 0 = off, 1 = default (read-only fragment shaders with no UAVs — keeps
+// robust OOB zero reads on UE5 vertex/compute shaders such as VSM), 2 = all read-only stages.
+bool no_bounds_for(const void *dxil, size_t size, IRShaderStage want) {
   static const bool on16 = getenv("D3D12MTL_NO_BOUNDS_NATIVE16") && getenv("D3D12MTL_NO_BOUNDS_NATIVE16")[0] == '1';
-  static const bool on_ro = getenv("D3D12MTL_RO_NOBOUNDS") && getenv("D3D12MTL_RO_NOBOUNDS")[0] == '1';
+  static const int ro_mode = [] {
+    const char *e = getenv("D3D12MTL_RO_NOBOUNDS");
+    return e ? atoi(e) : 1;
+  }();
   if (on16 && (dxil_sfi0(dxil, size) & 0x40000)) return true;
-  if (on_ro && !::d3d12mtl::backend::dxil_declares_uav(dxil, size)) return true;
+  if (ro_mode >= 2 && !::d3d12mtl::backend::dxil_declares_uav(dxil, size)) return true;
+  if (ro_mode == 1 && want == IRShaderStageFragment && !::d3d12mtl::backend::dxil_declares_uav(dxil, size)) return true;
   return false;
+}
+
+static bool no_sample_nan0_on() {
+  static const bool on = !(getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '0');
+  return on;
 }
 
 CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, uint8_t int_rt_mask = 0) {
@@ -792,7 +863,7 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, u
   // - position invariance: a depth pre-pass and the base pass compute identical positions;
   // - NaN to zero on sampling, +-Inf positions to NaN (D3D hardware behaviour).
   // D3D12MTL_COMPAT=<hex mask> replaces the set (experiments).
-  static const bool no_sample_nan0 = getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '1';
+  static const bool no_sample_nan0 = no_sample_nan0_on();
   static const uint32_t compat = getenv("D3D12MTL_COMPAT") ? (uint32_t)strtoul(getenv("D3D12MTL_COMPAT"), nullptr, 16)
       : (getenv("D3D12MTL_NO_BOUNDS_CHECK") ? 0u : (uint32_t)IRCompatibilityFlagBoundsCheck) |
         IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
@@ -830,16 +901,10 @@ static uint8_t compute_int_rt_mask(const d3dmtl_graphics_pso_create *a) {
 }
 
 static MTL4CompilerTaskOptions *pso_task_options(Device *d) {
-  if (!d || !d->pso_archive) return nil;
+  if (!d || !d->pso_archive_state || !d->pso_archive_state->archive) return nil;
   MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
-  opts.lookupArchives = @[d->pso_archive];
+  opts.lookupArchives = @[d->pso_archive_state->archive];
   return opts;
-}
-
-static void note_pso_archived(Device *d, id pso) {
-  if (!d || !pso || !d->pso_serializer) return;
-  d->pso_archive_dirty.fetch_add(1, std::memory_order_release);
-  d->flush_pso_archive(false);
 }
 
 // DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
@@ -930,14 +995,14 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
-  static const bool no_sample_nan0 = getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '1';
+  static const bool no_sample_nan0 = no_sample_nan0_on();
   static const bool disable_nan_inf = getenv("D3D12MTL_DISABLE_NAN_INF_OPT") && getenv("D3D12MTL_DISABLE_NAN_INF_OPT")[0] == '1';
   static const bool fp64_emu = getenv("D3D12MTL_FP64_EMU") && getenv("D3D12MTL_FP64_EMU")[0] == '1';
   static const bool dxbc_minprec = getenv("D3D12MTL_DXBC_MINPREC") && getenv("D3D12MTL_DXBC_MINPREC")[0] != '0';
   static const std::string compat_env = getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-";
   std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(std::clamp<uint32_t>(d->apple_family, 7u, 10u)) +
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
-                     (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
+                     (no_bounds_for(dxil, size, want) ? "|nobounds16" : "") +
                      (no_sample_nan0 ? "|nonan0" : "") +
                      (disable_nan_inf ? "|nonaninf" : "") +
                      (fp64_emu ? "|fp64" : "") +
@@ -1031,7 +1096,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     }
   }
   struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
-  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size), want == IRShaderStageFragment ? int_rt_mask : 0);
+  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size, want), want == IRShaderStageFragment ? int_rt_mask : 0);
 
   if (is_dxbc_sm5(dxil, size)) {
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
@@ -1814,9 +1879,9 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   dual_source_single_target(mpd);
   NSError *nserr = nil;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
-  id<MTLRenderPipelineState> pso =
-      timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:task_opts error:&nserr]; });
-  note_pso_archived(d, pso);
+  id<MTLRenderPipelineState> pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+    return [c newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:task_opts error:e];
+  });
   if (!pso) return placeholder_pso(&a->pso, std::string("mesh pipeline: ") + (nserr ? nserr.localizedDescription.UTF8String : "unknown error"), "graphics (mesh)");
   auto *P = new GraphicsPipeline;
   P->pso = pso;
@@ -2138,8 +2203,9 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
     dual_source_single_target(mpd);
     MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
-    pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:task_opts error:&nserr]; });
-    note_pso_archived(d, pso);
+    pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+      return [c newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:task_opts error:e];
+    });
     if (!pso) {
       std::string e = nserr ? nserr.localizedDescription.UTF8String : "unknown error";
       return placeholder_pso(&a->pso, (tess ? "tessellation pipeline: " : "geometry shader pipeline: ") + e, "graphics");
@@ -2265,23 +2331,28 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
 
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
-  pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:&nserr]; });
+  pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+    return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
+  });
   // A vertex shader with no outputs (it only writes UAVs): D3D12 just runs it, Metal wants
   // rasterization off for that.
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "return type is void")) {
     rpd.rasterizationEnabled = NO;
     nserr = nil;
-    pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:&nserr]; });
+    pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+      return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
+    });
   }
   // Dual-source blend factors with a pixel shader that writes no second output: D3D12 accepts
   // the pipeline (UE with virtual shadow maps off, Cyberpunk's mirror glass), Metal refuses it.
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "required for blending")) {
     fallback_source1_all(rpd, 0);
     nserr = nil;
-    pso = timed_pso([&] { return [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:&nserr]; });
+    pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+      return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
+    });
     if (pso) BLOG("graphics pipeline: dual-source blend factors without a second output (source 1 read as 1)");
   }
-  note_pso_archived(d, pso);
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
     dump_i64(e, "gfx", {{a->vs, a->vs_size}, {a->ps, a->ps_size}});
@@ -2514,8 +2585,9 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
     cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
   NSError *nserr = nil;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
-  id<MTLComputePipelineState> pso = timed_pso([&] { return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:task_opts error:&nserr]; });
-  note_pso_archived(d, pso);
+  id<MTLComputePipelineState> pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+    return [c newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:task_opts error:e];
+  });
   if (!pso) {
     std::string e = nserr.localizedDescription.UTF8String;
     dump_i64(e, "cs", {{a->cs, a->cs_size}});
@@ -2590,6 +2662,161 @@ std::atomic<uint32_t> g_pso_in_flight{0}; // pipelines queued or compiling in th
 uint32_t pso_in_flight() { return g_pso_in_flight.load(); }
 
 namespace {
+// Dedicated malloc zone for temporary async PSO job payloads and deduplicated in-flight DXIL blobs.
+// Keeping short-lived startup shader compile bursts out of DefaultMallocZone prevents permanent
+// Pipeline / AsyncPso / MTL*PipelineState objects from pinning gigabytes of fragmented small slabs.
+malloc_zone_t *pso_job_zone() {
+  static malloc_zone_t *z = []() -> malloc_zone_t * {
+    malloc_zone_t *zone = malloc_create_zone(0, 0);
+    if (zone) malloc_set_zone_name(zone, "d3d12mtl.pso_jobs");
+    return zone;
+  }();
+  return z;
+}
+
+void *pso_zone_alloc(size_t n) {
+  malloc_zone_t *z = pso_job_zone();
+  return z ? malloc_zone_malloc(z, n ? n : 1) : std::malloc(n ? n : 1);
+}
+
+void pso_zone_free(void *p) {
+  if (!p) return;
+  malloc_zone_t *z = pso_job_zone();
+  if (z) malloc_zone_free(z, p);
+  else std::free(p);
+}
+
+template <class T>
+struct PsoZoneAllocator {
+  using value_type = T;
+  PsoZoneAllocator() noexcept = default;
+  template <class U>
+  constexpr PsoZoneAllocator(const PsoZoneAllocator<U> &) noexcept {}
+  T *allocate(std::size_t n) {
+    if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
+    void *p = pso_zone_alloc(n * sizeof(T));
+    if (!p) throw std::bad_alloc();
+    return static_cast<T *>(p);
+  }
+  void deallocate(T *p, std::size_t) noexcept { pso_zone_free(p); }
+  template <class U>
+  bool operator==(const PsoZoneAllocator<U> &) const noexcept { return true; }
+  template <class U>
+  bool operator!=(const PsoZoneAllocator<U> &) const noexcept { return false; }
+};
+
+struct SharedShaderBlob;
+using ShaderInternMap = std::unordered_multimap<
+    uint64_t, std::weak_ptr<SharedShaderBlob>,
+    std::hash<uint64_t>, std::equal_to<uint64_t>,
+    PsoZoneAllocator<std::pair<const uint64_t, std::weak_ptr<SharedShaderBlob>>>>;
+
+std::mutex &shader_intern_lock() { static auto *m = new std::mutex; return *m; }
+ShaderInternMap &shader_intern_table() { static auto *t = new ShaderInternMap; return *t; }
+std::atomic<uint32_t> g_pso_burst_peak{0};
+std::atomic<uint64_t> g_shader_intern_hits{0}, g_shader_intern_misses{0};
+
+uint64_t hash_shader_blob(const void *ptr, size_t size) {
+  const auto *p = static_cast<const uint8_t *>(ptr);
+  uint64_t h = 14695981039346656037ull ^ (uint64_t)size;
+  size_t i = 0;
+  for (; i + 8 <= size; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 1099511628211ull;
+  }
+  for (; i < size; i++) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return h;
+}
+
+struct SharedShaderBlob {
+  uint8_t *data = nullptr;
+  size_t size = 0;
+  uint64_t hash = 0;
+  bool in_table = false;
+
+  SharedShaderBlob(const void *src, size_t sz, uint64_t h) : size(sz), hash(h) {
+    if (sz) {
+      data = static_cast<uint8_t *>(pso_zone_alloc(sz));
+      if (!data) throw std::bad_alloc();
+      std::memcpy(data, src, sz);
+    }
+  }
+  ~SharedShaderBlob() {
+    if (in_table) {
+      std::lock_guard<std::mutex> g(shader_intern_lock());
+      auto &t = shader_intern_table();
+      auto range = t.equal_range(hash);
+      for (auto it = range.first; it != range.second; ) {
+        if (it->second.expired()) it = t.erase(it);
+        else ++it;
+      }
+    }
+    pso_zone_free(data);
+  }
+  SharedShaderBlob(const SharedShaderBlob &) = delete;
+  SharedShaderBlob &operator=(const SharedShaderBlob &) = delete;
+};
+
+std::shared_ptr<SharedShaderBlob> intern_shader_blob(const void *ptr, size_t size) {
+  if (!ptr || !size) return {};
+  const uint64_t h = hash_shader_blob(ptr, size);
+  {
+    std::lock_guard<std::mutex> g(shader_intern_lock());
+    auto &t = shader_intern_table();
+    auto range = t.equal_range(h);
+    for (auto it = range.first; it != range.second; ) {
+      if (auto sp = it->second.lock()) {
+        if (sp->size == size && std::memcmp(sp->data, ptr, size) == 0) {
+          g_shader_intern_hits.fetch_add(1, std::memory_order_relaxed);
+          return sp;
+        }
+        ++it;
+      } else {
+        it = t.erase(it);
+      }
+    }
+  }
+  auto fresh = std::allocate_shared<SharedShaderBlob>(PsoZoneAllocator<SharedShaderBlob>{}, ptr, size, h);
+  {
+    std::lock_guard<std::mutex> g(shader_intern_lock());
+    auto &t = shader_intern_table();
+    auto range = t.equal_range(h);
+    for (auto it = range.first; it != range.second; ) {
+      if (auto sp = it->second.lock()) {
+        if (sp->size == size && std::memcmp(sp->data, ptr, size) == 0) {
+          g_shader_intern_hits.fetch_add(1, std::memory_order_relaxed);
+          return sp;
+        }
+        ++it;
+      } else {
+        it = t.erase(it);
+      }
+    }
+    fresh->in_table = true;
+    t.emplace(h, fresh);
+    g_shader_intern_misses.fetch_add(1, std::memory_order_relaxed);
+  }
+  return fresh;
+}
+
+void on_pso_job_finished(bool drained) {
+  static std::atomic<uint64_t> completed{0};
+  const uint64_t n = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (drained) {
+    reclaim_pso_memory(true);
+  } else if ((n & 4095u) == 0) {
+    reclaim_pso_memory(false);
+  }
+}
+
 void run_async_job(const std::shared_ptr<AsyncPso> &st) {
   std::function<Pipeline *()> fn;
   {
@@ -2599,7 +2826,13 @@ void run_async_job(const std::shared_ptr<AsyncPso> &st) {
     fn = std::move(st->create);
   }
   Pipeline *real = nullptr;
-  @autoreleasepool { real = fn(); }
+  try {
+    @autoreleasepool { real = fn(); }
+  } catch (const std::exception &e) {
+    BERR("async PSO exception: %s", e.what());
+  } catch (...) {
+    BERR("async PSO unknown exception");
+  }
   fn = nullptr; // release copied shader bytecode immediately
   bool kill = false;
   {
@@ -2612,8 +2845,9 @@ void run_async_job(const std::shared_ptr<AsyncPso> &st) {
     st->state = AsyncPso::Done;
     st->cv.notify_all();
   }
-  g_pso_in_flight.fetch_sub(1, std::memory_order_relaxed);
+  const uint32_t prev_in_flight = g_pso_in_flight.fetch_sub(1, std::memory_order_acq_rel);
   if (kill) delete real;
+  on_pso_job_finished(prev_in_flight == 1);
 }
 
 class PsoPool;
@@ -2623,8 +2857,8 @@ class PsoPool {
 public:
   bool is_stopping() const { return stopping_.load(std::memory_order_acquire); }
   void shutdown() {
-    std::vector<std::thread> to_join;
-    std::deque<std::shared_ptr<AsyncPso>> dropped;
+    std::vector<pthread_t> to_join;
+    std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> dropped;
     {
       std::lock_guard<std::mutex> g(m_);
       if (stopping_.load(std::memory_order_relaxed)) return;
@@ -2642,8 +2876,7 @@ public:
       }
     }
     cv_.notify_all();
-    for (auto &t : to_join)
-      if (t.joinable()) t.join();
+    for (pthread_t t : to_join) pthread_join(t, nullptr);
   }
   uint32_t enqueue(std::shared_ptr<AsyncPso> st) {
     // Ensure libmetalirconverter is initialized before registering our LIFO atexit shutdown hook.
@@ -2661,38 +2894,62 @@ public:
       unsigned n = std::max(2u, std::min(max_workers, std::thread::hardware_concurrency() / 2));
       if (const char *e = getenv("D3D12MTL_PSO_THREADS")) n = std::max(1, atoi(e));
       num_workers_ = n;
-      for (unsigned i = 0; i < n; i++)
-        threads_.emplace_back([this] {
-          // ECORE-01: keep background shader/PSO compilation on Apple Silicon E-cores so
-          // game render/simulation threads keep uncontested P-cores and L2 cache.
-          pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-          pthread_setname_np("d3d12mtl.pso");
-          for (;;) {
-            std::shared_ptr<AsyncPso> job;
-            {
-              std::unique_lock<std::mutex> l(m_);
-              cv_.wait(l, [&] { return stopping_.load(std::memory_order_relaxed) || !jobs_.empty(); });
-              if (stopping_.load(std::memory_order_relaxed)) break;
-              job = std::move(jobs_.front());
-              jobs_.pop_front();
-            }
-            run_async_job(job);
-          }
-        });
+      // macOS defaults secondary pthreads (std::thread) to a 512 KB stack, which overflows inside
+      // DXC / Metal Shader Converter LLVM codegen on large (~50 KB) UE5 SM 6.6 shaders (e.g.
+      // Black Myth: Wukong). Give compiler workers an 8 MB demand-paged stack.
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+      for (unsigned i = 0; i < n; i++) {
+        pthread_t tid{};
+        if (pthread_create(&tid, &attr, &PsoPool::worker_entry, this) == 0)
+          threads_.push_back(tid);
+      }
+      pthread_attr_destroy(&attr);
       static std::once_flag atexit_once;
       std::call_once(atexit_once, [] { std::atexit([] { pso_pool().shutdown(); }); });
     }
     uint32_t in_flight = ++g_pso_in_flight;
+    uint32_t pk = g_pso_burst_peak.load(std::memory_order_relaxed);
+    while (in_flight > pk && !g_pso_burst_peak.compare_exchange_weak(pk, in_flight, std::memory_order_relaxed)) {}
     jobs_.push_back(std::move(st));
     cv_.notify_one();
     return in_flight;
   }
+  void shrink_if_empty() {
+    std::lock_guard<std::mutex> g(m_);
+    if (jobs_.empty()) {
+      decltype(jobs_) empty;
+      jobs_.swap(empty);
+    }
+  }
   unsigned worker_count() const { return num_workers_; }
 private:
+  static void *worker_entry(void *arg) {
+    static_cast<PsoPool *>(arg)->worker_loop();
+    return nullptr;
+  }
+  void worker_loop() {
+    // ECORE-01: keep background shader/PSO compilation on Apple Silicon E-cores so
+    // game render/simulation threads keep uncontested P-cores and L2 cache.
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pthread_setname_np("d3d12mtl.pso");
+    for (;;) {
+      std::shared_ptr<AsyncPso> job;
+      {
+        std::unique_lock<std::mutex> l(m_);
+        cv_.wait(l, [&] { return stopping_.load(std::memory_order_relaxed) || !jobs_.empty(); });
+        if (stopping_.load(std::memory_order_relaxed)) break;
+        job = std::move(jobs_.front());
+        jobs_.pop_front();
+      }
+      run_async_job(job);
+    }
+  }
   std::mutex m_;
   std::condition_variable cv_;
-  std::deque<std::shared_ptr<AsyncPso>> jobs_;
-  std::vector<std::thread> threads_;
+  std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> jobs_;
+  std::vector<pthread_t> threads_;
   std::atomic<bool> stopping_{false};
   unsigned num_workers_ = 0;
 };
@@ -2725,6 +2982,41 @@ Pipeline *start_async(std::function<Pipeline *()> create, bool writes_uav) {
 }
 } // namespace
 
+void reclaim_pso_memory(bool drained) {
+  if (pso_pool().is_stopping()) return;
+  bool should_relief = !drained;
+  if (drained) {
+    {
+      std::lock_guard<std::mutex> g(shader_intern_lock());
+      auto &t = shader_intern_table();
+      for (auto it = t.begin(); it != t.end(); ) {
+        if (it->second.expired()) it = t.erase(it);
+        else ++it;
+      }
+      if (t.empty()) ShaderInternMap().swap(t);
+    }
+    pso_pool().shrink_if_empty();
+    const uint32_t peak = g_pso_burst_peak.exchange(0, std::memory_order_acq_rel);
+    if (peak >= 512) {
+      evict_mem_lib_cache_pressure();
+      const uint64_t hits = g_shader_intern_hits.exchange(0, std::memory_order_relaxed);
+      const uint64_t misses = g_shader_intern_misses.exchange(0, std::memory_order_relaxed);
+      BLOG("PSO burst drained (peak %u in-flight; shader intern %llu hits / %llu unique); reclaiming memory",
+           peak, (unsigned long long)hits, (unsigned long long)misses);
+    }
+    should_relief = (peak >= 64);
+  }
+  if (!should_relief) return;
+  static std::atomic<bool> trim_busy{false};
+  if (!trim_busy.exchange(true, std::memory_order_acq_rel)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      if (malloc_zone_t *z = pso_job_zone()) malloc_zone_pressure_relief(z, 0);
+      malloc_zone_pressure_relief(nullptr, 0);
+      trim_busy.store(false, std::memory_order_release);
+    });
+  }
+}
+
 Pipeline *AsyncPso::wait() {
   std::function<Pipeline *()> fn;
   {
@@ -2740,7 +3032,13 @@ Pipeline *AsyncPso::wait() {
     }
   }
   Pipeline *r = nullptr;
-  @autoreleasepool { r = fn(); }
+  try {
+    @autoreleasepool { r = fn(); }
+  } catch (const std::exception &e) {
+    BERR("inline PSO exception: %s", e.what());
+  } catch (...) {
+    BERR("inline PSO unknown exception");
+  }
   fn = nullptr;
   bool kill = false;
   {
@@ -2753,7 +3051,8 @@ Pipeline *AsyncPso::wait() {
     state = Done;
     cv.notify_all();
   }
-  g_pso_in_flight.fetch_sub(1, std::memory_order_relaxed);
+  const uint32_t prev_in_flight = g_pso_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+  on_pso_job_finished(prev_in_flight == 1);
   if (kill) { delete r; return nullptr; }
   return r;
 }
@@ -2788,18 +3087,19 @@ Pipeline *resolve_pso(Pipeline *p, bool can_skip) {
 
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   if (!async_pso_mode()) return pso_create_graphics_now(a);
-  // Copies of everything the game may free once the call returns.
+  // Copies of everything the game may free once the call returns, kept in the dedicated PSO job zone
+  // and deduplicated across queued PSOs sharing identical DXIL shader bytecode.
   struct Job {
     d3dmtl_graphics_pso_create args;
-    std::vector<uint8_t> vs, ps, gs, hs, ds, as, ms;
-    std::vector<d3dmtl_input_element> elems;
+    std::shared_ptr<SharedShaderBlob> vs, ps, gs, hs, ds, as, ms;
+    std::vector<d3dmtl_input_element, PsoZoneAllocator<d3dmtl_input_element>> elems;
   };
-  auto job = std::make_shared<Job>();
+  auto job = std::allocate_shared<Job>(PsoZoneAllocator<Job>{});
   job->args = *a;
-  auto take = [](uint64_t ptr, uint64_t size, std::vector<uint8_t> &v) -> uint64_t {
+  auto take = [](uint64_t ptr, uint64_t size, std::shared_ptr<SharedShaderBlob> &b) -> uint64_t {
     if (!ptr || !size) return 0;
-    v.assign((const uint8_t *)(uintptr_t)ptr, (const uint8_t *)(uintptr_t)ptr + size);
-    return (uint64_t)(uintptr_t)v.data();
+    b = intern_shader_blob((const void *)(uintptr_t)ptr, (size_t)size);
+    return b ? (uint64_t)(uintptr_t)b->data : 0;
   };
   job->args.vs = take(a->vs, a->vs_size, job->vs);
   job->args.ps = take(a->ps, a->ps_size, job->ps);
@@ -2833,12 +3133,15 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
 
 uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
   if (!async_pso_mode()) return pso_create_compute_now(a);
-  struct Job { d3dmtl_compute_pso_create args; std::vector<uint8_t> cs; };
-  auto job = std::make_shared<Job>();
+  struct Job {
+    d3dmtl_compute_pso_create args;
+    std::shared_ptr<SharedShaderBlob> cs;
+  };
+  auto job = std::allocate_shared<Job>(PsoZoneAllocator<Job>{});
   job->args = *a;
   if (a->cs && a->cs_size) {
-    job->cs.assign((const uint8_t *)(uintptr_t)a->cs, (const uint8_t *)(uintptr_t)a->cs + a->cs_size);
-    job->args.cs = (uint64_t)(uintptr_t)job->cs.data();
+    job->cs = intern_shader_blob((const void *)(uintptr_t)a->cs, (size_t)a->cs_size);
+    job->args.cs = job->cs ? (uint64_t)(uintptr_t)job->cs->data : 0;
   }
   Pipeline *P = start_async([job]() -> Pipeline * {
     if (pso_create_compute_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);

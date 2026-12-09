@@ -32,8 +32,80 @@ configure_auto_mods() {
             done
         done
     fi
-    if [ -n "$mod_overrides" ] || [ -n "${DXM_EXTRA_DLLS:-}" ]; then
-        wdo="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+    # Games whose executable statically imports mscoree.dll (e.g. Black Myth: Wukong USharp
+    # CLRCreateInstance) or has a CLR header fail with STATUS_DLL_NOT_FOUND (0xc0000135) if
+    # steamplay-run.sh disables mscoree via its default WINEDLLOVERRIDES=mscoree,mshtml=.
+    # Seek-only PE header check (~0.5 ms even on 700+ MB binaries) keeps mscoree enabled for them
+    # while leaving mshtml= disabled.
+    mscoree_hit=""
+    local pe_cands=() pe_big base_wdo
+    [ -f "$launch_exe" ] && pe_cands+=("$launch_exe")
+    [ -n "${game_exe:-}" ] && [ -f "$game_exe" ] && [ "$game_exe" != "$launch_exe" ] && pe_cands+=("$game_exe")
+    if { [ -z "${game_exe:-}" ] || [ "${game_exe:-}" = "$launch_exe" ]; } && [ -d "$exe_dir" ]; then
+        pe_big=$(find "$exe_dir" -maxdepth 4 -iname "*.exe" -size +1M -print0 2>/dev/null | xargs -0 ls -S 2>/dev/null | head -1)
+        [ -n "${pe_big:-}" ] && [ -f "$pe_big" ] && [ "$pe_big" != "$launch_exe" ] && pe_cands+=("$pe_big")
+    fi
+    if [ "${#pe_cands[@]}" -gt 0 ] && [ -n "${PY:-}" ]; then
+        mscoree_hit=$("$PY" -I -c '
+import os, struct, sys
+for p in sys.argv[1:]:
+    try:
+        with open(p, "rb") as f:
+            if f.read(2) != b"MZ": continue
+            f.seek(0x3c)
+            pe = struct.unpack("<I", f.read(4))[0]
+            f.seek(pe)
+            if f.read(4) != b"PE\0\0": continue
+            hdr = f.read(20)
+            if len(hdr) < 20: continue
+            _, nsec, _, _, _, optsz, _ = struct.unpack("<HHIIIHH", hdr)
+            opt = f.read(optsz)
+            if len(opt) < 112: continue
+            magic = struct.unpack_from("<H", opt, 0)[0]
+            if magic == 0x20b: dd_off, ndd_off = 112, 108
+            elif magic == 0x10b: dd_off, ndd_off = 96, 92
+            else: continue
+            num_dd = struct.unpack_from("<I", opt, ndd_off)[0]
+            imp_rva = struct.unpack_from("<I", opt, dd_off + 8)[0] if num_dd > 1 and dd_off + 16 <= len(opt) else 0
+            clr_rva = struct.unpack_from("<I", opt, dd_off + 14 * 8)[0] if num_dd > 14 and dd_off + 15 * 8 <= len(opt) else 0
+            if clr_rva:
+                print(os.path.basename(p)); break
+            if not imp_rva: continue
+            secs = []
+            for _ in range(nsec):
+                sh = f.read(40)
+                if len(sh) < 40: break
+                vsz, va, rsz, raw = struct.unpack_from("<IIII", sh, 8)
+                secs.append((va, vsz, raw, rsz))
+            def r2o(rva):
+                for va, vsz, raw, rsz in secs:
+                    if va <= rva < va + max(vsz, rsz): return raw + (rva - va)
+                return None
+            off = r2o(imp_rva)
+            if off is None: continue
+            hit = False
+            for i in range(512):
+                f.seek(off + i * 20)
+                desc = f.read(20)
+                if len(desc) < 20: break
+                name_rva = struct.unpack_from("<I", desc, 12)[0]
+                if not name_rva: break
+                noff = r2o(name_rva)
+                if noff is None: continue
+                f.seek(noff)
+                name = f.read(64).split(b"\0", 1)[0].decode("latin1", "ignore").lower()
+                if name == "mscoree.dll":
+                    hit = True; break
+            if hit:
+                print(os.path.basename(p)); break
+    except Exception:
+        pass
+' "${pe_cands[@]}" 2>/dev/null || true)
+    fi
+    base_wdo="mscoree,mshtml="
+    [ -n "$mscoree_hit" ] && base_wdo="mshtml="
+    if [ -n "$mod_overrides" ] || [ -n "${DXM_EXTRA_DLLS:-}" ] || [ -n "$mscoree_hit" ]; then
+        wdo="${WINEDLLOVERRIDES:-$base_wdo}"
         [ -n "$mod_overrides" ] && wdo="${wdo};${mod_overrides}"
         [ -n "${DXM_EXTRA_DLLS:-}" ] && wdo="${wdo};${DXM_EXTRA_DLLS}"
         export WINEDLLOVERRIDES="$wdo"

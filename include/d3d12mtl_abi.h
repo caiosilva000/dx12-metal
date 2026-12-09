@@ -625,6 +625,8 @@ struct d3dmtl_cmd_barrier {
 #define D3DMTL_BARRIER_END_RT_ONLY 4u
 /* Every transition in this barrier moves a resource into RENDER_TARGET / DEPTH_WRITE only. */
 #define D3DMTL_BARRIER_BEGIN_RT_ONLY 8u
+/* The barrier involves a buffer, global, or aliasing synchronization (may consume resolved query buffers). */
+#define D3DMTL_BARRIER_BUFFER 16u
 
 struct d3dmtl_cmd_discard {
   struct d3dmtl_cmd_header h;

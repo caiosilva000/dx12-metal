@@ -28,15 +28,21 @@ configure_ue_engine_ini() {
 
     # UE5's executable names its UE5 archive versions; UE4 (Lies of P) has none of the
     # UE5-only settings below (Nanite, Lumen/SSGI choice, virtual shadow maps).
-    # Cache the probe per (mtime, size) so we don't scan a ~200 MB .exe on every Play click.
+    # Cache the probe per (v2, mtime, size) so we don't scan a ~200 MB .exe on every Play click.
+    # Denuvo-encrypted UE5 executables (e.g. Black Myth: Wukong) hide "ArchiveVersionUE5" in the
+    # encrypted binary, so also detect UE5 via its Win64 D3D12 Agility SDK directory or Saved/Config/Windows.
     local ue5=0 ue_sig ue_cache ini local_cfg kvs def_sharp nanite gi skin refl kv key
-    ue_sig=$(stat -f '%m:%z' "$ue_exe" 2>/dev/null || echo "")
+    ue_sig="v2:$(stat -f '%m:%z' "$ue_exe" 2>/dev/null || echo "")"
     ue_cache="$data/.ue5_probe"
-    if [ -n "$ue_sig" ] && [ -f "$ue_cache" ] && [ "$(sed -n '1p' "$ue_cache")" = "$ue_sig" ]; then
+    if [ "$ue_sig" != "v2:" ] && [ -f "$ue_cache" ] && [ "$(sed -n '1p' "$ue_cache")" = "$ue_sig" ]; then
         ue5=$(sed -n '2p' "$ue_cache")
     else
-        LC_ALL=C grep -F -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null && ue5=1
-        [ -n "$ue_sig" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
+        if LC_ALL=C grep -F -q -a "ArchiveVersionUE5" "$ue_exe" 2>/dev/null || \
+           [ -f "$(dirname "$ue_exe")/D3D12/D3D12Core.dll" ] || \
+           [ -f "$data/pfx/drive_c/users/steamuser/AppData/Local/$ue_project/Saved/Config/Windows/GameUserSettings.ini" ]; then
+            ue5=1
+        fi
+        [ "$ue_sig" != "v2:" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
     fi
     # UE4 games start in D3D11 unless asked (Lies of P): D3D12 needs -dx12 on their command line.
     if [ "$ue5" = 0 ]; then
@@ -56,6 +62,9 @@ configure_ue_engine_ini() {
     kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0"
     # Restrict PreferCompute=1 to UE5 only (UE4.27 SubsurfaceProfile skin scattering uses PS SSS).
     [ "$ue5" = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
+    # Also enforce r.RDG.TransientAllocator=0 in Engine.ini when D3D12METAL_TRANSIENT!=1 so Steam
+    # wrapper launchers (e.g. b1.exe) that drop CLI flags still disable RDG transient aliasing.
+    [ "$ue5" = 1 ] && [ "${D3D12METAL_TRANSIENT:-0}" != 1 ] && kvs="$kvs r.RDG.TransientAllocator=0"
     # Sharpening after the upscale: DXM-SR already restores gated detail, so none on top; 0.5 when off.
     def_sharp=0
     [ "${D3D12METAL_DLSS:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5

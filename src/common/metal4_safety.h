@@ -67,10 +67,23 @@ static inline void tessera_cleanup_metal_archive_usage_db_once(void) {
         tessera_rmdir_recursive(db_dir);
       }
     }
-    // Remove orphaned gpuarchiver-* temp dirs older than 1 hour.
+    // Remove orphaned gpuarchiver-* temp dirs. Top-level cache/metal dirs use a 1-hour age guard;
+    // com.apple.gpuarchiver subdirs use a 60s guard since LOCK_EX proves no other Tessera/Wine
+    // Metal process is active.
     const time_t now = time(NULL);
-    const char *dirs[2] = {metal_dir, cache_dir};
-    for (int i = 0; i < 2; i++) {
+    char archiver_dir[PATH_MAX], wine_archiver_dir[PATH_MAX];
+    const int has_arch = snprintf(archiver_dir, sizeof(archiver_dir), "%s/com.apple.gpuarchiver", cache_dir) < (int)sizeof(archiver_dir);
+    const int has_wine_arch = snprintf(wine_archiver_dir, sizeof(wine_archiver_dir),
+                                       "%s/com.redshot.proton.wine/com.apple.gpuarchiver", cache_dir) < (int)sizeof(wine_archiver_dir);
+    const char *dirs[4] = {
+        metal_dir,
+        cache_dir,
+        has_arch ? archiver_dir : NULL,
+        has_wine_arch ? wine_archiver_dir : NULL,
+    };
+    const time_t max_ages[4] = {3600, 3600, 60, 60};
+    for (int i = 0; i < 4; i++) {
+      if (!dirs[i]) continue;
       DIR *d = opendir(dirs[i]);
       if (!d) continue;
       struct dirent *de;
@@ -79,7 +92,7 @@ static inline void tessera_cleanup_metal_archive_usage_db_once(void) {
         if (strncmp(de->d_name, "gpuarchiver-", 12) != 0) continue;
         if (snprintf(p, sizeof(p), "%s/%s", dirs[i], de->d_name) >= (int)sizeof(p)) continue;
         struct stat st;
-        if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode) && now - st.st_mtime > 3600) {
+        if (lstat(p, &st) == 0 && S_ISDIR(st.st_mode) && now - st.st_mtime > max_ages[i]) {
           tessera_rmdir_recursive(p);
         }
       }

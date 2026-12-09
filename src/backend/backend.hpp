@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <tuple>
 #include <mutex>
+#include <shared_mutex>
 #include <condition_variable>
 #include <memory>
 #include <string>
@@ -50,16 +51,25 @@ struct QueueMutex {
   bool try_lock();
   void unlock() { owner = 0; owner_pc = nullptr; m.unlock(); }
 };
+struct PsoArchiveState {
+  id<MTL4Compiler> archive_compiler = nil;
+  id<MTL4Archive> archive = nil;
+  id<MTL4PipelineDataSetSerializer> serializer = nil;
+  std::string path;
+  std::mutex flush_lock;
+  std::atomic<bool> capture_enabled{false};
+  std::atomic<bool> serializer_alive{false};
+  std::atomic<bool> serializer_poisoned{false};
+  std::atomic<uint64_t> captured{0};
+  std::atomic<uint64_t> dirty{0};
+  std::atomic<double> last_flush{0.0};
+  uint64_t max_psos = 4096;
+};
 struct Device {
   id<MTLDevice> mtl;
-  id<MTL4Compiler> compiler;
-  // P1.1 (GAP-B-08): persistent Metal 4 binary PSO archive + serializer per game/GPU/OS.
-  id<MTL4Archive> pso_archive = nil;
-  id<MTL4PipelineDataSetSerializer> pso_serializer = nil;
-  std::string pso_archive_path;
-  std::mutex pso_archive_lock;
-  std::atomic<uint64_t> pso_archive_dirty{0};
-  std::atomic<double> pso_archive_last_flush{0.0};
+  id<MTL4Compiler> compiler; // plain MTL4Compiler (no serializer; immune to gpuarchiver LMDB limits)
+  // P1.1 (GAP-B-08): bounded persistent Metal 4 binary PSO archive + serializer per game/GPU/OS.
+  std::shared_ptr<PsoArchiveState> pso_archive_state;
   void flush_pso_archive(bool force = false);
   uint32_t apple_family = 0;
   // One residency set holds every resource of the device; it is attached to every queue.
@@ -109,10 +119,14 @@ struct Device {
     std::lock_guard<std::mutex> g(a64_tex_lock);
     a64_tex_by_va[buf_va] = t;
   }
-  void unregister_a64_texture(uint64_t buf_va) {
-    if (!buf_va) return;
+  bool unregister_a64_texture(uint64_t buf_va, id<MTLTexture> t = nil) {
+    if (!buf_va) return false;
     std::lock_guard<std::mutex> g(a64_tex_lock);
-    a64_tex_by_va.erase(buf_va);
+    auto it = a64_tex_by_va.find(buf_va);
+    if (it == a64_tex_by_va.end()) return false;
+    if (t && it->second != t) return false;
+    a64_tex_by_va.erase(it);
+    return true;
   }
   id<MTLTexture> find_a64_texture(uint64_t buf_va) {
     if (!buf_va) return nil;
@@ -260,9 +274,10 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted; // shader.mm
 void evict_mem_lib_cache_pressure(); // shader.mm: drop in-memory MTLLibrary cache on macOS memory pressure
+void reclaim_pso_memory(bool drained); // shader.mm: reclaim temporary PSO job zone + idle malloc pages
 void demote_pcore_overrides();       // backend.mm: release P-core QoS overrides on background/eco mode
-uint64_t allocator_cap();      // per-allocator cap in bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live, default 16)
-uint64_t allocator_pool_cap(); // total idle allocator pool cap in bytes, 0 = legacy 64-count cap (D3D12MTL_ALLOC_POOL_MB, live, default 64)
+uint64_t allocator_cap();      // per-allocator cap in bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live, default 96)
+uint64_t allocator_pool_cap(); // total idle allocator pool cap in bytes, 0 = legacy 64-count cap (D3D12MTL_ALLOC_POOL_MB, live, default 128 on <=16 GB Macs, 256 on >16 GB)
 extern std::atomic<uint64_t> g_allocators_dropped;
 // A finished allocator ready for reuse: reset, or a new one in its place when it has grown past the cap.
 inline id<MTL4CommandAllocator> recycle_allocator(id<MTLDevice> dev, id<MTL4CommandAllocator> a) {
@@ -338,7 +353,7 @@ struct Queue {
   id<MTLFence> late_fence; // D3D12MTL_LATE_VERTEX: updated after a render pass's vertex stage
   QueueMutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
-  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_mesh, write_immediate, resolve_queries;
+  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_mesh, write_immediate, resolve_queries, resolve_queries_batch;
   id<MTLComputePipelineState> eval_predication;
   id<MTLComputePipelineState> rt_write_header, rt_convert_instances; // acceleration structure helpers
   std::atomic<bool> sparse_dirty{false}; // tile mappings changed since an encoder last waited for them
@@ -497,7 +512,7 @@ struct Queue {
         if (a.done_at <= completed) idle_cnt++;
       }
       while (idle_cnt > 2 && (total_bytes > pool_cap || allocators.size() > 64)) {
-        const double stale = (allocators.size() > 64 && idle_cnt > 8) ? 2.0 : kStaleSec;
+        const double stale = (pressure >= 1u || (allocators.size() > 64 && idle_cnt > 8)) ? 2.0 : kStaleSec;
         size_t victim = SIZE_MAX;
         uint64_t victim_sz = 0;
         for (size_t i = 0; i < allocators.size(); i++) {
@@ -731,6 +746,7 @@ void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);
 void pso_stats(uint64_t *pipelines, uint64_t *compile_us);
 uint32_t pso_in_flight();
+std::shared_mutex &pso_compiler_rwlock();
 // Work since the last call (HUD): draws, dispatches, encoders, GPU busy time of all submits (µs).
 // GPU idle gaps since the last call (µs), the part where the next work was committed late (µs), count.
 uint64_t gpu_chunks(); // early commits of submits being encoded, since the last call

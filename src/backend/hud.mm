@@ -491,7 +491,10 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   std::vector<HudLine> lines;
   // Shader tasks: pipelines waiting for or in background compilation (hitches in new places).
   const uint32_t compiling = pso_in_flight();
-  snprintf(b, sizeof(b), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
+  if (compiling >= 10000)
+    snprintf(b, sizeof(b), "%u tasks", compiling);
+  else
+    snprintf(b, sizeof(b), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
   lines.push_back({"io.github.tessera-macos.api", "D3D12 -> Metal 4", b, compiling ? kHudOrange : UINT32_MAX});
   // FEX: time spent translating x86 code to ARM, per second.
   FexStats fx;

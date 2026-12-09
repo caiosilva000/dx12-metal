@@ -248,7 +248,15 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     return S_OK;                                                                                   \
   }
     NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS2)
-    NOT_SUPPORTED(D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3)
+  case D3D12_FEATURE_D3D12_OPTIONS3: {
+    FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS3, o)
+    o->CopyQueueTimestampQueriesSupported = TRUE;
+    o->CastingFullyTypedFormatSupported = TRUE;
+    o->WriteBufferImmediateSupportFlags = D3D12_COMMAND_LIST_SUPPORT_FLAG_NONE;
+    o->ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
+    o->BarycentricsSupported = FALSE;
+    return S_OK;
+  }
   case D3D12_FEATURE_D3D12_OPTIONS12: {
     FEATURE(D3D12_FEATURE_DATA_D3D12_OPTIONS12, o)
     o->EnhancedBarriersSupported = TRUE;      // Barrier() on ID3D12GraphicsCommandList7

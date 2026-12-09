@@ -940,6 +940,9 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       if (sa == D3D12_RESOURCE_STATE_COMMON || (sa & kVsInputStates)) flags |= D3DMTL_BARRIER_VS_TRANS;
       const bool is_bound = bound(b[i].Transition.pResource, b[i].Transition.Subresource);
       if (is_bound) flags |= D3DMTL_BARRIER_PASS;
+      if (!b[i].Transition.pResource ||
+          static_cast<Resource *>(b[i].Transition.pResource)->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        flags |= D3DMTL_BARRIER_BUFFER;
       const d3dmtl_handle rh = b[i].Transition.pResource ? static_cast<Resource *>(b[i].Transition.pResource)->handle() : 0;
       const bool out_rt = rh && sb && !(sb & ~kRtBound) && !(sa & kRtBound) && targets_known_ && is_bound;
       const bool in_rt = rh && sa && !(sa & ~kRtBound) && !(sb & kRtBound);
@@ -957,13 +960,16 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       after |= kShaderStages;
       before |= kShaderStages;
       vis |= kVisibilityDevice;
+      if (!b[i].UAV.pResource ||
+          static_cast<Resource *>(b[i].UAV.pResource)->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        flags |= D3DMTL_BARRIER_BUFFER;
       all_end_rt = all_begin_rt = false;
       break;
     case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
       after |= kStageAll;
       before |= kStageAll;
       vis |= kVisibilityDevice | kVisibilityResourceAlias;
-      flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_VS_TRANS;
+      flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_VS_TRANS | D3DMTL_BARRIER_BUFFER;
       all_end_rt = all_begin_rt = false;
       break;
     }
@@ -1050,7 +1056,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         after |= sync_stages(b.SyncBefore);
         before |= bst;
         vis |= kVisibilityDevice;
-        flags |= D3DMTL_BARRIER_PASS;
+        flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_BUFFER;
         if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
         break;
       }
@@ -1075,6 +1081,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         after |= sync_stages(b.SyncBefore);
         before |= bst;
         vis |= kVisibilityDevice;
+        flags |= D3DMTL_BARRIER_BUFFER;
         constexpr D3D12_BARRIER_ACCESS kVsBufAccess =
             D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
             D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |

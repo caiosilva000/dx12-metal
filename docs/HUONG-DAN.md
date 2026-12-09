@@ -74,9 +74,12 @@ mặc định thì xoá trống ô Launch Options.
 
 | Game | Kết quả |
 |---|---|
-| Clair Obscur: Expedition 33 | Chơi được. Đo ngày 30/11/2026, FSR chế độ 6 (MetalFX, 576×373 → 1728×1117), Nanite bật, cảnh nhà kính: **38.3 fps**; bật frame gen FSR của AMD: **~64 fps hiển thị**. |
-| Lies of P | Chơi được. **~26–31 fps**; bật frame generation (FSR 3) thì **45–50 fps** hiển thị. |
-| Cyberpunk 2077 | Chơi được: New Game vào game. Chọn *DLSS Super Resolution* để upscale bằng MetalFX + DXM-SR và *DLSS Frame Generation* để chạy ANR 2x / 3x của ta (`nvngx.dll` + `nvapi64.dll`); FSR và XeSS chạy DLL gốc của game. Gương phòng tắm cảnh đầu đã có hình phản chiếu. |
+| **Clair Obscur: Expedition 33** (`1903340`) | Chơi được (`0` lỗi GPU). `16.80 fps` Native AA (`1728×1117`, `+22.8%`); bật DLSS/`DXM-SR Next`: **32–38 fps** gốc; bật **ANR 2x / 3x**: **~57 / 77–99 fps** hiển thị. |
+| **Lies of P** (`1627720`) | Chơi được (`0` lỗi GPU). Native `1728×1080` High (`+85.8%`): **33.3 fps** không giới hạn / khóa **30.0 fps** mượt tuyệt đối (`sd 0.00 ms`); bật Frame Gen: **48–58+ fps**. |
+| **Cyberpunk 2077** (`1091500`) | Chơi được (`0` lỗi GPU). `1728×1117` DLSS Quality (`DXM-SR Next`): **~30–40 fps** gốc → **~56+ fps (`2x`) / 75+ fps (`3x`)** qua `nvngx.dll` + `nvapi64.dll`; FSR và XeSS chạy DLL gốc. |
+| **ELDEN RING** (`1245620`) | Chơi được (`0` lỗi GPU). Native `1728×1117` Limgrave: **33.5–34.4 fps** (`+25%`); `-dxm-upscale`: **36.8+ fps**; `-dxm-fg`: **56.8 (`2x`) / 79.6+ fps (`3x`)**. Chơi offline hoặc thêm `-dxm-linux` cho EAC Linux. |
+| **Stellar Blade** (`3489700`) | Chơi được (`0` lỗi GPU, tự né lỗi địa chỉ Denuvo). Eidos 7 Beach Native AA `1728×1117`: **23.1–23.6 fps** (`+69–73%`); tăng mượt khi bật DLSS/MetalFX hoặc ANR FG. |
+| **Black Myth: Wukong** (`2358720`) | Chơi được (`0` lỗi GPU, tự xử lý PE cố định `707.8 MB` bằng patch `0024` + tự bật `mscoree.dll` cho USharp + chống tràn stack/LMDB khi biên dịch `65k` PSO). Native `1728×1117` Low không FG: **17.7–18.3 fps** (`1% Low 16 fps`, giảm **34.8%** frametime trung bình, giảm **53.6%** CPU submit; `76 fps` Main Menu); mượt hơn khi bật DLSS/MetalFX + ANR FG. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
 
@@ -232,10 +235,9 @@ Cách dùng: trong menu đồ hoạ chọn **DLSS** làm upscaler (Tessera-macos
 
 ## Giới hạn hiện tại
 
-- Chưa có ray tracing (DXR).
-- Nanite trên M1 chỉ chạy qua giả lập. Từ M2 trở lên GPU có sẵn atomic 64-bit.
-- Frame generation của Expedition 33 cần `-dxm-vendor-amd`. Lần đầu đổi GPU, game có thể tự đặt lại
-  đồ hoạ (Epic, 1280×800): hãy chọn lại Low trong menu.
+- Ray tracing (DXR 1.1 Inline RayQuery) ở chế độ tuỳ chọn (`-dxm-rt`, cần chip hỗ trợ RT phần cứng như M3/Apple9+ để đạt hiệu năng tốt).
+- Nanite trên M1/M2 (Apple7/8) chạy qua giả lập atomic 64-bit (`A64_FBF`, `A64_HSR`, `A64_V2`, `VSM_EARLYZ` đã bật mặc định); từ M3 (Apple9+) trở lên dùng atomic 64-bit phần cứng.
+- Trên Mac `<= 16 GB` UMA, các bản sao shader tạm khi biên dịch PSO được tách sang malloc zone riêng `d3d12mtl.pso_jobs` (kèm deduplication DXIL + xả nền tự động) và giới hạn pool allocator mặc định ở `128 MB` (`256 MB` trên máy `> 16 GB`) để giảm phân mảnh RAM mà không làm chậm tốc độ tải shader.
 
 **Cập nhật các phần lấy từ dự án khác:** chạy `tools/update_upstream.sh --check` để xem có bản mới không
 (launcher của Protium, DirectX-Headers, DXC; DXMT chỉ báo). Chạy `tools/update_upstream.sh` (không có

@@ -555,6 +555,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         fi
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
+          [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (PE imports mscoree.dll: $mscoree_hit)";
           [ -n "${mc_hit:-}" ] && echo "malloc: MallocSpaceEfficient=1 (fixed-base PE: $mc_hit)";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then

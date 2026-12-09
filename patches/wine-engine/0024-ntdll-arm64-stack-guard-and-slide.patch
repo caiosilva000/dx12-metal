@@ -1,0 +1,147 @@
+# Tessera ARM64 macOS stack-guard trim & ASLR slide retry for large fixed-base PEs
+# Fixes STATUS_CONFLICTING_ADDRESSES (0xc0000018) on >600 MB RELOCS_STRIPPED executables
+# such as Black Myth: Wukong (b1-Win64-Shipping.exe, 0x140000000..0x16c3d0000 = 707.8 MB).
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -71,7 +71,9 @@
+ # include <pthread.h>
+ # include <mach/mach.h>
+ # include <mach/mach_error.h>
++# include <mach/mach_vm.h>
+ # include <mach-o/getsect.h>
++# include <mach-o/dyld.h>
+ # include <crt_externs.h>
+ # ifndef _POSIX_SPAWN_DISABLE_ASLR
+ #  define _POSIX_SPAWN_DISABLE_ASLR 0x0100
+@@ -3045,13 +3047,130 @@
+ }
+ 
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++/* On macOS ARM64, XNU places thread 0's 8 MB stack at USRSTACK64 - slide (~0x16fe00000 - slide)
++ * with a 56 MB PROT_NONE Stack Guard directly below it (~0x167200000..0x169e00000).
++ * Large fixed-base / RELOCS_STRIPPED x64 executables (e.g. Black Myth: Wukong
++ * b1-Win64-Shipping.exe, 0x140000000..0x16c3d0000 = 707.8 MB) collide with both the
++ * 56 MB Stack Guard (always) and, when XNU's ASLR slide lands in the upper ~64-80 MB band
++ * (~50% of starts), with thread 0's active 8 MB stack itself, causing
++ * STATUS_CONFLICTING_ADDRESSES (0xc0000018).
++ *
++ * 1) When WINEPRELOADRESERVE requests an image range ending near/above thread 0's stack
++ *    bottom (and <= 0x16d580000, reachable in XNU's lower 32-48 MB slide band), re-exec
++ *    the loader with 4K pages for a fresh ASLR slide (up to 24 retries) until
++ *    stack_bot - 64 KB >= res_end. Also set MallocSpaceEfficient=1 for large >= 16 MB PEs
++ *    above 4 GB if not already set.
++ * 2) Trim XNU's 56 MB PROT_NONE Stack Guard below thread 0's 8 MB stack down to 64 KB
++ *    so [0x140000000, stack_bot - 0x10000) is contiguously free. */
++static void apple_arm64_make_room_for_pe( char *argv[] )
++{
++    static const char retry_env[] = "__WINE_STACK_SLIDE_RETRY";
++    const char *trim_opt = getenv( "WINE_ARM64_TRIM_STACK_GUARD" );
++    const char *preload = getenv( "WINEPRELOADRESERVE" );
++    const char *retry_str = getenv( retry_env );
++    int retries = retry_str ? atoi( retry_str ) : 0;
++    uintptr_t stack_top, stack_bot;
++    size_t stack_size;
++    unsigned long res_start = 0, res_end = 0;
++
++    unsetenv( retry_env );
++    if (trim_opt && trim_opt[0] == '0' && trim_opt[1] == '\0') return;
++    if (!pthread_main_np()) return;
++
++    stack_top = (uintptr_t)pthread_get_stackaddr_np( pthread_self() );
++    stack_size = pthread_get_stacksize_np( pthread_self() );
++    if (!stack_top || !stack_size || stack_top <= stack_size) return;
++    stack_bot = stack_top - stack_size;
++
++    if (preload && sscanf( preload, "%lx-%lx", &res_start, &res_end ) == 2 &&
++        res_start >= 0x100000000UL && res_end > res_start && res_end <= 0x16d580000UL)
++    {
++        const uintptr_t guard_keep = 0x10000;
++        int need_reexec = 0;
++
++        if (res_end - res_start >= 16UL * 1024 * 1024 && !getenv( "MallocSpaceEfficient" ))
++        {
++            setenv( "MallocSpaceEfficient", "1", 1 );
++            need_reexec = 1;
++        }
++        if (stack_bot < guard_keep || stack_bot - guard_keep < (uintptr_t)res_end)
++            need_reexec = 1;
++
++        if (need_reexec && retries < 24)
++        {
++            char exe[PATH_MAX];
++            uint32_t exe_size = sizeof(exe);
++
++            if (!_NSGetExecutablePath( exe, &exe_size ))
++            {
++                posix_spawnattr_t attr;
++                char buf[16];
++
++                snprintf( buf, sizeof(buf), "%d", retries + 1 );
++                if (!posix_spawnattr_init( &attr ))
++                {
++                    int err = posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
++
++                    if (!err && sysconf( _SC_PAGESIZE ) == 0x1000)
++                        err = posix_spawnattr_set_4k_page_size_np( &attr );
++                    if (!err && !setenv( retry_env, buf, 1 ))
++                    {
++                        posix_spawn( NULL, exe, NULL, &attr, argv, environ );
++                        unsetenv( retry_env );
++                    }
++                    posix_spawnattr_destroy( &attr );
++                }
++            }
++        }
++    }
++
++    if (stack_bot > 0x140000000UL && stack_bot < 0x170000000UL)
++    {
++        const mach_vm_size_t guard_keep = 0x10000;
++        mach_vm_address_t addr = 0x140000000ULL;
++        mach_vm_size_t size = 0;
++        vm_region_basic_info_data_64_t info;
++        mach_msg_type_number_t count;
++        mach_port_t obj = MACH_PORT_NULL;
++
++        while (addr < (mach_vm_address_t)stack_bot)
++        {
++            count = VM_REGION_BASIC_INFO_COUNT_64;
++            if (mach_vm_region( mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
++                                (vm_region_info_t)&info, &count, &obj ) != KERN_SUCCESS)
++                break;
++            if (obj != MACH_PORT_NULL)
++            {
++                mach_port_deallocate( mach_task_self(), obj );
++                obj = MACH_PORT_NULL;
++            }
++            if (addr >= (mach_vm_address_t)stack_bot) break;
++            if (info.protection == VM_PROT_NONE &&
++                addr + size == (mach_vm_address_t)stack_bot &&
++                size > guard_keep)
++            {
++                munmap( (void *)(uintptr_t)addr, (size_t)(size - guard_keep) );
++                break;
++            }
++            if (!size) break;
++            addr += size;
++        }
++    }
++}
++#endif
++
++
+ /***********************************************************************
+  *           __wine_main
+  *
+  * Main entry point called by the wine loader.
+  */
+ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+ {
++#if defined(__APPLE__) && defined(__aarch64__)
++    apple_arm64_make_room_for_pe( argv );
++#endif
+     main_argc = argc;
+     main_argv = argv;
+ 

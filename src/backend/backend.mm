@@ -42,10 +42,8 @@ using namespace d3d12mtl::backend;
 
 @interface TesseraSharedCompilerBox : NSObject {
 @public
-  id<MTL4Compiler> compiler;
-  id<MTL4Archive> archive;
-  id<MTL4PipelineDataSetSerializer> serializer;
-  std::string archive_path;
+  id<MTL4Compiler> compiler; // plain MTL4Compiler (no serializer; immune to gpuarchiver LMDB limits)
+  std::shared_ptr<d3d12mtl::backend::PsoArchiveState> archive_state;
 }
 @end
 @implementation TesseraSharedCompilerBox
@@ -629,7 +627,7 @@ public:
         }
       }
     }
-    if (!rq_pending_.empty()) flush_resolves();
+    if (!rq_pending_.empty() && (!keep_compute || !list_merge())) flush_resolves();
     if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears(61);
     if (profile_on()) {
       last_list_render_ = kind_ == Kind::Render;
@@ -638,14 +636,14 @@ public:
     const bool keep = keep_compute && list_merge() &&
                       (kind_ == Kind::Compute ||
                        (kind_ == Kind::Render && render_list_merge() &&
-                        (!pass_uav_ || live_value("D3D12MTL_RENDER_LIST_UAV", 1) != 0) &&
+                        (!pass_uav_ || render_list_uav_) &&
                         (gfx_.rts.num_rts || gfx_.rts.dsv.texture)));
     if (profile_on() && kind_ == Kind::Render && keep_compute) (keep ? g_render_kept : g_render_not_kept_uav)++;
     // Markers still pending: written now unless a render pass goes on into the next list. Crash-report markers
     // only (MARKER_IN/OUT; Cyberpunk 2077: ~21 lists a frame end with some) wait for the next compute encoder,
     // in this submit or a later one on the queue (wi_carry), instead of an encoder that waits for all earlier
     // work to write them (1.4 ms of GPU a frame). D3D12MTL_MARKER_CARRY=0 (live): written at every list end.
-    bool markers_only = wi_pending_.size() < 4096 && live_value("D3D12MTL_MARKER_CARRY", 1) != 0;
+    bool markers_only = wi_pending_.size() < 4096 && marker_carry_;
     for (size_t i = 0; i < wi_pending_.size() && markers_only; i++) markers_only = wi_pending_[i].mode != 0;
     if (!wi_pending_.empty() && !markers_only && (!keep || kind_ != Kind::Render)) {
       if (kind_ == Kind::Render) end_encoder();
@@ -682,7 +680,8 @@ private:
     d3dmtl_cmd_set_scissors scs = {};
     uint64_t root_args = 0;     // GPU address of the current top-level argument buffer copy
     uint32_t root_size = 16;
-    const uint8_t *root_args_cpu = nullptr; // CPU pointer into up_ (for resolving A64 FBF UAV descriptor)
+    uint32_t root_raw_size = 0;
+    const uint8_t *root_args_cpu = nullptr; // CPU pointer into up_ (for resolving A64 FBF UAV descriptor & dedup)
     bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
     d3dmtl_cmd_set_index_buffer ib = {};
     d3dmtl_vertex_buffer vbs[D3DMTL_MAX_VERTEX_BUFFERS] = {};
@@ -698,6 +697,8 @@ private:
     Pipeline *pso = nullptr;
     uint64_t root_args = 0;
     uint32_t root_size = 16;
+    uint32_t root_raw_size = 0;
+    const uint8_t *root_args_cpu = nullptr;
     bool pso_dirty = false;
   };
   uint64_t bound_res_heap_ = 0, bound_smp_heap_ = 0, bound_root_args_ = 0;
@@ -818,9 +819,31 @@ private:
     if ((after & MTLStageBlit) && (before & MTLStageDispatch)) cmp_had_blit_clear_ = false;
   }
 
+  static bool keeps_resolve_pending_in_compute(uint16_t op) {
+    switch (op) {
+    case D3DMTL_CMD_RESOLVE_QUERIES:
+    case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+    case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_PSO:
+    case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
+    case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+    case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
+    case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
+      return true;
+    default: return false;
+    }
+  }
+
   void dispatch(const d3dmtl_cmd_header *h) {
     if (clear_uav_pending_ && (cmp_barrier_scope_ ? !keeps_clear_uav_pending(h->op) : h->op != D3DMTL_CMD_CLEAR_UAV))
       flush_clear_uav_barrier();
+    if (!rq_pending_.empty()) {
+      if (kind_ == Kind::Compute && !keeps_resolve_pending_in_compute(h->op)) {
+        flush_resolves();
+      } else if (pred_enabled_ && (h->op == D3DMTL_CMD_DRAW || h->op == D3DMTL_CMD_DRAW_INDEXED ||
+                                   h->op == D3DMTL_CMD_DISPATCH_MESH || h->op == D3DMTL_CMD_EXECUTE_INDIRECT)) {
+        flush_resolves();
+      }
+    }
     switch (h->op) { // work that could read an attachment stored earlier
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH: case D3DMTL_CMD_EXECUTE_INDIRECT: case D3DMTL_CMD_DISPATCH_MESH:
     case D3DMTL_CMD_COPY_BUFFER: case D3DMTL_CMD_COPY_TEX_TO_BUF: case D3DMTL_CMD_COPY_BUF_TO_TEX:
@@ -846,7 +869,7 @@ private:
         skip_leading_begin_bars_--;
         break;
       }
-      if (!rq_pending_.empty()) flush_resolves(); // the barrier may hand the results to a reader in this pass
+      if (!rq_pending_.empty() && (c->flags & D3DMTL_BARRIER_BUFFER)) flush_resolves(/*defer_bar=*/kind_ == Kind::Compute);
       if (kind_ == Kind::Render && !pass_uav_ && !unsynced_compute_ && pass_merge_barrier_ && render_list_merge() &&
           stream_keep_open_ && (c->flags & D3DMTL_BARRIER_END_RT_ONLY) && is_only_trailing_end_rt(next_, end_)) {
         if (!deferred_rt_end_bar_) {
@@ -1051,12 +1074,16 @@ private:
     }
     case D3DMTL_CMD_SET_ROOT_ARGS: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+      if (gfx_.root_args_cpu && c->size == gfx_.root_raw_size &&
+          (c->size == 0 || memcmp(gfx_.root_args_cpu, c + 1, c->size) == 0))
+        break;
       void *cpu = nullptr;
       gfx_.root_size = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
       gfx_.root_args = up_.alloc(gfx_.root_size, 16, &cpu);
       memcpy(cpu, c + 1, c->size);
       if (gfx_.root_size > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, gfx_.root_size - c->size);
       gfx_.root_args_cpu = static_cast<const uint8_t *>(cpu);
+      gfx_.root_raw_size = c->size;
       break;
     }
     case D3DMTL_CMD_DRAW: draw(reinterpret_cast<const d3dmtl_cmd_draw *>(h), nullptr); break;
@@ -1064,18 +1091,26 @@ private:
     case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       heaps_ = *reinterpret_cast<const d3dmtl_cmd_set_descriptor_heaps *>(h);
       break;
-    case D3DMTL_CMD_SET_COMPUTE_PSO:
-      cmp_.pso = reinterpret_cast<Pipeline *>((uintptr_t)reinterpret_cast<const d3dmtl_cmd_set_compute_pso *>(h)->pso);
-      if (cmp_.pso && cmp_.pso->async) cmp_.pso = resolve_pso(cmp_.pso, false); // dispatches are never skipped
+    case D3DMTL_CMD_SET_COMPUTE_PSO: {
+      Pipeline *next_pso = reinterpret_cast<Pipeline *>((uintptr_t)reinterpret_cast<const d3dmtl_cmd_set_compute_pso *>(h)->pso);
+      if (next_pso && next_pso->async) next_pso = resolve_pso(next_pso, false); // dispatches are never skipped
+      if (next_pso == cmp_.pso && !cmp_.pso_dirty) break;
+      cmp_.pso = next_pso;
       cmp_.pso_dirty = true;
       break;
+    }
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+      if (cmp_.root_args_cpu && c->size == cmp_.root_raw_size &&
+          (c->size == 0 || memcmp(cmp_.root_args_cpu, c + 1, c->size) == 0))
+        break;
       void *cpu = nullptr;
       cmp_.root_size = (std::max<uint32_t>(c->size, 16) + 15) & ~15u;
       cmp_.root_args = up_.alloc(cmp_.root_size, 16, &cpu);
       memcpy(cpu, c + 1, c->size);
       if (cmp_.root_size > c->size) memset(static_cast<uint8_t *>(cpu) + c->size, 0, cmp_.root_size - c->size);
+      cmp_.root_args_cpu = static_cast<const uint8_t *>(cpu);
+      cmp_.root_raw_size = c->size;
       break;
     }
     case D3DMTL_CMD_DISPATCH: dispatch_compute(reinterpret_cast<const d3dmtl_cmd_dispatch *>(h)); break;
@@ -1425,40 +1460,62 @@ private:
     }
   }
 
-  // Resolves in an open render pass wait (D3D12MTL_QUERY_DEFER, live, default 1) for the next compute
-  // encoder, a barrier, a query begun on a slot they read, or the list's end, instead of ending the pass
-  // (Elden Ring: ~80 passes a frame split, each a tile store/load and two encoders). Their counts are then
-  // complete: the visibility results of a pass are written when it ends.
+  // Resolves wait (D3D12MTL_QUERY_DEFER, live, default 1) across render passes, idle gaps, and
+  // consecutive ResolveQueryData calls until the next compute encoder, a barrier, an overlapping
+  // BeginQuery, predication, or command list/batch end. Pending items are batched into a single
+  // resolve_queries_batch dispatch with one post-batch barrier instead of N dispatches + N barriers.
   std::vector<d3dmtl_cmd_resolve_queries> rq_pending_;
-  void flush_resolves() {
+  struct ResolveItem {
+    uint64_t src, dst;
+    uint32_t n, binary, freq_lo, freq_hi;
+  };
+  static bool ranges_overlap(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
+    return a0 < b0 + blen && b0 < a0 + alen;
+  }
+  void flush_resolves(bool defer_bar = false) {
+    if (rq_pending_.empty()) return;
     std::vector<d3dmtl_cmd_resolve_queries> v;
     v.swap(rq_pending_);
-    for (auto &c : v) resolve_now(&c);
+    resolve_batch(v.data(), v.size(), defer_bar);
   }
   void resolve_queries(const d3dmtl_cmd_resolve_queries *c) {
     if (!c->count) return;
-    if (kind_ == Kind::Render && live_value("D3D12MTL_QUERY_DEFER", 1) != 0) { rq_pending_.push_back(*c); return; }
-    resolve_now(c);
+    if (query_defer_) {
+      if ((c->binary & D3DMTL_RESOLVE_TIMESTAMP) && !ts_resolve_pending_.empty() && kind_ != Kind::None)
+        end_encoder();
+      rq_pending_.push_back(*c);
+      return;
+    }
+    resolve_batch(c, 1, false);
   }
-  void resolve_now(const d3dmtl_cmd_resolve_queries *c) {
-    id<MTLBuffer> src = borrow<id<MTLBuffer>>(c->src), dst = borrow<id<MTLBuffer>>(c->dst);
-    if (!src || !dst || c->dst_offset + (uint64_t)c->count * 8 > dst.length) return;
-    // MUL-12: flush any pending encoder-level timestamp counter resolves before reading src on the GPU.
-    if ((c->binary & D3DMTL_RESOLVE_TIMESTAMP) && !ts_resolve_pending_.empty()) end_encoder();
-    g_query_resolves++;
+  void resolve_batch(const d3dmtl_cmd_resolve_queries *cmds, size_t count, bool defer_bar = false) {
     static const uint64_t gpu_ts_freq = [queue_->device->mtl queryTimestampFrequency];
-    struct { uint64_t src, dst; uint32_t n, binary, freq_lo, freq_hi; } p = {
-        src.gpuAddress + c->src_offset, dst.gpuAddress + c->dst_offset,
-        c->count,
-        (c->binary & D3DMTL_RESOLVE_TIMESTAMP) ? D3DMTL_RESOLVE_TIMESTAMP : (c->binary ? 1u : 0u),
-        (uint32_t)(gpu_ts_freq & 0xffffffffu),
-        (uint32_t)(gpu_ts_freq >> 32)};
-    // D3D12MTL_OCCLUSION_FAKE (live; at start the front end then makes no visibility buffers): every
-    // query reads as fully visible, the queries still counted (fast A/B of occlusion culling in a game).
-    if (!(c->binary & D3DMTL_RESOLVE_TIMESTAMP) && live_value("D3D12MTL_OCCLUSION_FAKE", 0) != 0) p.binary |= 2;
-    void *cpu;
-    const uint64_t base = up_.alloc(sizeof(p), 16, &cpu);
-    memcpy(cpu, &p, sizeof(p));
+    const uint32_t freq_lo = (uint32_t)(gpu_ts_freq & 0xffffffffu);
+    const uint32_t freq_hi = (uint32_t)(gpu_ts_freq >> 32);
+    struct Prepared {
+      ResolveItem item;
+      bool is_ts;
+    };
+    std::vector<Prepared> prep;
+    prep.reserve(count);
+    bool any_ts = false;
+    bool any_occ = false;
+    for (size_t k = 0; k < count; k++) {
+      const auto &c = cmds[k];
+      if (!c.count) continue;
+      id<MTLBuffer> src = borrow<id<MTLBuffer>>(c.src), dst = borrow<id<MTLBuffer>>(c.dst);
+      if (!src || !dst || c.dst_offset + (uint64_t)c.count * 8 > dst.length) continue;
+      const bool is_ts = (c.binary & D3DMTL_RESOLVE_TIMESTAMP) != 0;
+      any_ts |= is_ts;
+      any_occ |= !is_ts;
+      uint32_t bin = is_ts ? D3DMTL_RESOLVE_TIMESTAMP : (c.binary ? 1u : 0u);
+      if (!is_ts && occ_fake_) bin |= 2u;
+      prep.push_back({{src.gpuAddress + c.src_offset, dst.gpuAddress + c.dst_offset, c.count, bin, freq_lo, freq_hi}, is_ts});
+    }
+    if (prep.empty()) return;
+    g_query_resolves += prep.size();
+    // MUL-12: flush any pending encoder-level timestamp counter resolves before reading src on the GPU.
+    if (any_ts && !ts_resolve_pending_.empty()) end_encoder();
     if (kind_ != Kind::Compute) must_barrier_ = true; // ResolveQueryData reads prior pass's visibility results with no D3D12 barrier
     id<MTL4ComputeCommandEncoder> enc = compute();
     if (!cmp_synced_queue_) {
@@ -1466,16 +1523,62 @@ private:
                              MTLStageDispatch | MTLStageBlit | rt_stages();
       [enc barrierAfterQueueStages:kAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
       sum_->barriers++;
+      cmp_synced_queue_ = true;
+      unsynced_render_ = false;
     }
-    [enc setComputePipelineState:queue_->resolve_queries];
-    [queue_->aux_args setAddress:base atIndex:0];
-    [enc setArgumentTable:queue_->aux_args];
-    [enc dispatchThreads:MTLSizeMake(c->count, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(c->count, 64), 1, 1)];
-    [enc setArgumentTable:queue_->args];
     const MTLStages st = MTLStageDispatch | MTLStageBlit;
-    [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
-    note_cmp_barrier(MTLStageDispatch, st);
-    must_barrier_ = true; // Next render pass may reuse visibilityResultBuffer with no D3D12 barrier
+    size_t pos = 0;
+    while (pos < prep.size()) {
+      size_t end = pos + 1;
+      // Group consecutive non-overlapping resolves into one parallel GPU dispatch.
+      while (end < prep.size() && (end - pos) < 256) {
+        const auto &cur = prep[end];
+        const uint64_t c_len = (uint64_t)cur.item.n * 8;
+        bool clash = false;
+        for (size_t j = pos; j < end; j++) {
+          const auto &prev = prep[j];
+          const uint64_t p_len = (uint64_t)prev.item.n * 8;
+          // Dst overlaps any prior src/dst, or prior occlusion zeroing of src overlaps cur src/dst.
+          if (ranges_overlap(cur.item.dst, c_len, prev.item.dst, p_len) ||
+              ranges_overlap(cur.item.dst, c_len, prev.item.src, p_len) ||
+              ranges_overlap(cur.item.src, c_len, prev.item.dst, p_len) ||
+              ((!prev.is_ts || !cur.is_ts) && ranges_overlap(cur.item.src, c_len, prev.item.src, p_len))) {
+            clash = true;
+            break;
+          }
+        }
+        if (clash) break;
+        end++;
+      }
+      const size_t n = end - pos;
+      void *cpu = nullptr;
+      const uint64_t base = up_.alloc(sizeof(ResolveItem) * n, 16, &cpu);
+      auto *out = static_cast<ResolveItem *>(cpu);
+      for (size_t j = 0; j < n; j++) out[j] = prep[pos + j].item;
+      [queue_->aux_args setAddress:base atIndex:0];
+      [enc setArgumentTable:queue_->aux_args];
+      if (n == 1 && prep[pos].item.n <= 64) {
+        [enc setComputePipelineState:queue_->resolve_queries];
+        [enc dispatchThreads:MTLSizeMake(prep[pos].item.n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(prep[pos].item.n, 1, 1)];
+      } else {
+        [enc setComputePipelineState:queue_->resolve_queries_batch];
+        [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      }
+      if (defer_bar && end == prep.size()) {
+        note_cmp_stage(MTLStageDispatch);
+        clear_uav_pending_ = true;
+        clear_uav_last_dst_ = 0;
+        clear_uav_stage_ |= MTLStageDispatch;
+      } else {
+        [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:st visibilityOptions:MTL4VisibilityOptionDevice];
+        sum_->barriers++;
+        note_cmp_barrier(MTLStageDispatch, st);
+      }
+      pos = end;
+    }
+    [enc setArgumentTable:queue_->args];
+    if (any_occ) must_barrier_ = true; // Next render pass may reuse visibilityResultBuffer with no D3D12 barrier
     cmp_.pso_dirty = true;
   }
 
@@ -1722,9 +1825,11 @@ private:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_DISCARD:
-    case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
+    case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION: case D3DMTL_CMD_WRITE_IMMEDIATE:
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: // begin_render_pass takes or flushes them
       return true;
+    case D3DMTL_CMD_RESOLVE_QUERIES:
+      return query_defer_;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
       return reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind != D3DMTL_EI_DISPATCH;
     case D3DMTL_CMD_FILL_U64:
@@ -2360,7 +2465,7 @@ private:
       }
       const uint32_t samples = fbf_tex ? (uint32_t)fbf_tex.sampleCount
                                        : (gfx_.pso ? std::max<uint32_t>(1, gfx_.pso->samples) : 1);
-      const bool want_hsr = gfx_.pso && live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0 &&
+      const bool want_hsr = gfx_.pso && a64_hsr_live_ &&
                             (gfx_.pso->a64_hsr || fbf_tex != nil);
       noattach_has_depth_ = false;
       if (want_hsr) {
@@ -2503,8 +2608,7 @@ private:
     if (kind_ == Kind::Render && noattach_w_) {
       if (want_fbf != noattach_fbf_tex_)
         gfx_.rts_dirty = true;
-      else if (!noattach_has_depth_ && !pass_drew_ && gfx_.pso->a64_hsr &&
-               live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0)
+      else if (!noattach_has_depth_ && !pass_drew_ && gfx_.pso->a64_hsr && a64_hsr_live_)
         gfx_.rts_dirty = true;
     }
     if ((kind_ != Kind::Render || gfx_.rts_dirty) && !begin_render_pass()) return false;
@@ -2964,13 +3068,18 @@ private:
   // Cross-encoder stage-scoped queue barriers (D3D12MTL_STAGE_BARRIERS, live, default 1):
   // overlaps barrier-free Render<->Compute and Fragment-only Compute->Render transitions.
   const bool stage_barriers_ = live_value("D3D12MTL_STAGE_BARRIERS", 1) != 0;
-  const int clear_uav_cs_ = (int)live_value("D3D12MTL_CLEAR_UAV_CS", 1);
+  const int clear_uav_cs_ = (int)live_value("D3D12MTL_CLEAR_UAV_CS", 2);
   // Phase 4 live switches: FRAG_ONLY_FIX & FUSE_EI_PREPASS promoted to default 1 (verified on E33);
   // TBDR_DONTCARE stays opt-in (0) for titles that use DiscardResource or same-list attachment overwrites.
   const bool frag_only_fix_ = live_value("D3D12MTL_FRAG_ONLY_FIX", 1) != 0;
   const bool fuse_ei_prepass_ = live_value("D3D12MTL_FUSE_EI_PREPASS", 1) != 0;
   const bool tbdr_dontcare_ = live_value("D3D12MTL_TBDR_DONTCARE", 0) != 0;
   const bool keep_late_pass_ = live_value("D3D12MTL_KEEP_LATE_PASS", 1) != 0;
+  const bool query_defer_ = live_value("D3D12MTL_QUERY_DEFER", 1) != 0;
+  const bool occ_fake_ = live_value("D3D12MTL_OCCLUSION_FAKE", 0) != 0;
+  const bool a64_hsr_live_ = live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0;
+  const bool marker_carry_ = live_value("D3D12MTL_MARKER_CARRY", 1) != 0;
+  const bool render_list_uav_ = live_value("D3D12MTL_RENDER_LIST_UAV", 1) != 0;
   bool can_ei_direct_at(const d3dmtl_cmd_execute_indirect *c, bool emulated_mesh, bool pred_on, bool count_stats) const {
     if (!ei_direct_ || queue_->ei_stats) return false;
     if (pred_on) { if (count_stats && profile_on()) g_ei_rej_pred++; return false; }
@@ -4004,6 +4113,13 @@ private:
 
   uint16_t cur_op_ = 0;
   void end_encoder() {
+    if (kind_ == Kind::Compute && !rq_pending_.empty()) {
+      bool needs_ts_flush = false;
+      if (!ts_resolve_pending_.empty())
+        for (const auto &r : rq_pending_)
+          if (r.binary & D3DMTL_RESOLVE_TIMESTAMP) { needs_ts_flush = true; break; }
+      if (!needs_ts_flush) flush_resolves(/*defer_bar=*/true);
+    }
     if (clear_uav_pending_) {
       const MTLStages st = clear_uav_stage_ ? clear_uav_stage_ : (MTLStageDispatch | MTLStageBlit);
       pending_after_ |= st;
@@ -4259,13 +4375,20 @@ static std::string build_pso_archive_path(uint32_t apple_family) {
   std::string dir = base + "/archives";
   [[NSFileManager defaultManager] createDirectoryAtPath:@(dir.c_str())
                             withIntermediateDirectories:YES attributes:nil error:nil];
-  const char *prog = getprogname();
-  if (!prog || !*prog) prog = "d3d12mtl";
+  const char *appid = getenv("SteamAppId");
+  if (!appid || !*appid) appid = getenv("SteamGameId");
+  std::string prog_key;
+  if (appid && *appid) {
+    prog_key = std::string("steam_") + appid;
+  } else {
+    const char *prog = getprogname();
+    prog_key = (prog && *prog) ? prog : "d3d12mtl";
+  }
   char os_ver[64] = "macos";
   size_t os_len = sizeof(os_ver) - 1;
   if (sysctlbyname("kern.osversion", os_ver, &os_len, nullptr, 0) != 0) snprintf(os_ver, sizeof(os_ver), "macos");
   os_ver[sizeof(os_ver) - 1] = 0;
-  std::string id_str = std::string(prog) + "|apple" + std::to_string(apple_family) + "|" + os_ver;
+  std::string id_str = prog_key + "|apple" + std::to_string(apple_family) + "|" + os_ver;
   unsigned char md[CC_SHA256_DIGEST_LENGTH];
   CC_SHA256(id_str.data(), (CC_LONG)id_str.size(), md);
   char hex[17];
@@ -4301,7 +4424,9 @@ uint32_t device_create(d3dmtl_device_create *a) {
     BERR("newResidencySet: %s", err.localizedDescription.UTF8String);
     return D3DMTL_E_FAIL;
   }
-  // MUL-04 + P1.1: share one MTL4Compiler per MTLDevice with persistent MTL4Archive + serializer.
+  // MUL-04 + P1.1: share one plain MTL4Compiler per MTLDevice (always serializer-free so internal
+  // shaders and large UE5 PSO bursts can never hit Apple's 10 MB gpuarchiver LMDB cap), plus an
+  // optional bounded archive_compiler with MTL4PipelineDataSetSerializer for persistent .mtlar.
   static std::mutex &comp_lock = *new std::mutex;
   TesseraSharedCompilerBox *box = nil;
   {
@@ -4309,28 +4434,42 @@ uint32_t device_create(d3dmtl_device_create *a) {
     box = objc_getAssociatedObject(mtl, &kTesseraSharedCompilerKey);
     if (!box) {
       box = [TesseraSharedCompilerBox new];
-      box->archive_path = build_pso_archive_path(gpu_fam);
-      MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
-      if (!box->archive_path.empty()) {
-        NSURL *url = [NSURL fileURLWithPath:@(box->archive_path.c_str())];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
-          NSError *ignore = nil;
-          box->archive = [mtl newArchiveWithURL:url error:&ignore];
-          if (box->archive) BLOG("MTL4Archive loaded: %s", box->archive_path.c_str());
+      box->compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+      if (box->compiler) {
+        auto st = std::make_shared<PsoArchiveState>();
+        st->path = build_pso_archive_path(gpu_fam);
+        uint64_t max_psos = 4096;
+        if (const char *e = getenv("D3D12MTL_PSO_ARCHIVE_MAX")) max_psos = strtoull(e, nullptr, 10);
+        st->max_psos = max_psos;
+        if (!st->path.empty()) {
+          NSURL *url = [NSURL fileURLWithPath:@(st->path.c_str())];
+          if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+            NSError *ignore = nil;
+            st->archive = [mtl newArchiveWithURL:url error:&ignore];
+            if (st->archive) BLOG("MTL4Archive loaded: %s", st->path.c_str());
+          }
+          if (st->max_psos > 0) {
+            MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
+            sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+            st->serializer = [mtl newPipelineDataSetSerializerWithDescriptor:sd];
+            if (st->serializer) {
+              MTL4CompilerDescriptor *acd = [MTL4CompilerDescriptor new];
+              acd.pipelineDataSetSerializer = st->serializer;
+              NSError *arch_err = nil;
+              st->archive_compiler = [mtl newCompilerWithDescriptor:acd error:&arch_err];
+              if (st->archive_compiler) {
+                st->capture_enabled.store(true, std::memory_order_release);
+                st->serializer_alive.store(true, std::memory_order_release);
+                st->last_flush.store(CACurrentMediaTime(), std::memory_order_relaxed);
+              } else {
+                st->serializer = nil;
+              }
+            }
+          }
         }
-        MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
-        sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-        box->serializer = [mtl newPipelineDataSetSerializerWithDescriptor:sd];
-        if (box->serializer) cd.pipelineDataSetSerializer = box->serializer;
+        box->archive_state = std::move(st);
+        objc_setAssociatedObject(mtl, &kTesseraSharedCompilerKey, box, OBJC_ASSOCIATION_RETAIN);
       }
-      box->compiler = [mtl newCompilerWithDescriptor:cd error:&err];
-      if (!box->compiler && box->serializer) {
-        // Fallback without serializer if Metal refuses it.
-        box->serializer = nil;
-        err = nil;
-        box->compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
-      }
-      if (box->compiler) objc_setAssociatedObject(mtl, &kTesseraSharedCompilerKey, box, OBJC_ASSOCIATION_RETAIN);
     }
   }
   if (!box || !box->compiler) {
@@ -4341,10 +4480,7 @@ uint32_t device_create(d3dmtl_device_create *a) {
   d->mtl = mtl;
   d->residency = rs;
   d->compiler = box->compiler;
-  d->pso_archive = box->archive;
-  d->pso_serializer = box->serializer;
-  d->pso_archive_path = box->archive_path;
-  d->pso_archive_last_flush.store(CACurrentMediaTime(), std::memory_order_relaxed);
+  d->pso_archive_state = box->archive_state;
   d->start_residency_heartbeat();
   a->device = (d3dmtl_handle)(uintptr_t)d;
   snprintf(a->name, sizeof(a->name), "%s", mtl.name.UTF8String);
@@ -4755,6 +4891,32 @@ NSString *const kEiPrepareSource = @
 "  *((device ulong *)p.dst + i) = p.binary & 1 ? (v ? 1ul : 0ul) : v;\n"
 "  *s = 0;\n"
 "}\n"
+"kernel void resolve_queries_batch(device const ResolveQ *items [[buffer(0)]],\n"
+"                                  uint tid [[thread_position_in_threadgroup]],\n"
+"                                  uint tg [[threadgroup_position_in_grid]]) {\n"
+"  ResolveQ p = items[tg];\n"
+"  device ulong *s = (device ulong *)p.src;\n"
+"  device ulong *d = (device ulong *)p.dst;\n"
+"  if (p.binary & 4u) {\n"
+"    ulong freq = (ulong(p.freq_hi) << 32) | ulong(p.freq_lo);\n"
+"    for (uint i = tid; i < p.n; i += 64u) {\n"
+"      ulong ticks = s[i];\n"
+"      ulong ns = 0ul;\n"
+"      if (ticks != 0ul && freq != 0ul) {\n"
+"        ulong sec = ticks / freq;\n"
+"        ulong rem = ticks % freq;\n"
+"        ns = sec * 1000000000ul + (rem * 1000000000ul) / freq;\n"
+"      }\n"
+"      d[i] = ns;\n"
+"    }\n"
+"    return;\n"
+"  }\n"
+"  for (uint i = tid; i < p.n; i += 64u) {\n"
+"    ulong v = (p.binary & 2u) ? (1ul << 24) : s[i];\n"
+"    d[i] = (p.binary & 1u) ? (v ? 1ul : 0ul) : v;\n"
+"    s[i] = 0ul;\n"
+"  }\n"
+"}\n"
 "struct PredParams { ulong pred_va, dst_va; uint op, words; uint vals[6]; };\n"
 "kernel void eval_predication(device const PredParams &p [[buffer(0)]]) {\n"
 "  ulong v = *(device const ulong *)p.pred_va;\n"
@@ -4764,19 +4926,25 @@ NSString *const kEiPrepareSource = @
 "}\n";
 
 
-id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, NSString *name = @"ei_prepare") {
+id<MTLLibrary> ei_prepare_library(Device *d) {
   NSError *err = nil;
   MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
   ld.source = kEiPrepareSource;
   id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
-  if (!lib) { BERR("ExecuteIndirect kernel: %s", err.localizedDescription.UTF8String); return nil; }
+  if (!lib) BERR("ExecuteIndirect kernel: %s", err.localizedDescription.UTF8String);
+  return lib;
+}
+
+id<MTLComputePipelineState> ei_prepare_pipeline(Device *d, id<MTLLibrary> lib, NSString *name) {
+  if (!lib) return nil;
+  NSError *err = nil;
   MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
   fd.library = lib;
   fd.name = name;
   MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
   cpd.computeFunctionDescriptor = fd;
   id<MTLComputePipelineState> pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
-  if (!pso) BERR("ExecuteIndirect pipeline: %s", err.localizedDescription.UTF8String);
+  if (!pso) BERR("ExecuteIndirect pipeline (%s): %s", name.UTF8String, err.localizedDescription.UTF8String);
   return pso;
 }
 
@@ -4802,6 +4970,7 @@ struct OpenBatch {
   Replayer replayer;
   uint64_t last_submit_id = 0;
   uint32_t submit_count = 0;
+  double open_t0 = CACurrentMediaTime();
   OpenBatch(Queue *q, id<MTL4CommandAllocator> a, uint64_t pk, id<MTL4CommandBuffer> c)
       : alloc(a), alloc_peak(pk), cb(c), up(q), replayer(q, c, up, &sum) {}
 };
@@ -4926,14 +5095,17 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   Q->mtl = q;
   Q->args = args;
   Q->late_fence = [d->mtl newFence];
-  if (!(Q->ei_prepare = ei_prepare_pipeline(d))) return D3DMTL_E_FAIL;
-  if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
-  if (!(Q->ei_mesh = ei_prepare_pipeline(d, @"ei_mesh"))) return D3DMTL_E_FAIL;
-  if (!(Q->write_immediate = ei_prepare_pipeline(d, @"write_immediate"))) return D3DMTL_E_FAIL;
-  if (!(Q->resolve_queries = ei_prepare_pipeline(d, @"resolve_queries"))) return D3DMTL_E_FAIL;
-  if (!(Q->eval_predication = ei_prepare_pipeline(d, @"eval_predication"))) return D3DMTL_E_FAIL;
-  if (!(Q->rt_write_header = ei_prepare_pipeline(d, @"rt_write_header"))) return D3DMTL_E_FAIL;
-  if (!(Q->rt_convert_instances = ei_prepare_pipeline(d, @"rt_convert_instances"))) return D3DMTL_E_FAIL;
+  id<MTLLibrary> ei_lib = ei_prepare_library(d);
+  if (!ei_lib) return D3DMTL_E_FAIL;
+  if (!(Q->ei_prepare = ei_prepare_pipeline(d, ei_lib, @"ei_prepare"))) return D3DMTL_E_FAIL;
+  if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, ei_lib, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
+  if (!(Q->ei_mesh = ei_prepare_pipeline(d, ei_lib, @"ei_mesh"))) return D3DMTL_E_FAIL;
+  if (!(Q->write_immediate = ei_prepare_pipeline(d, ei_lib, @"write_immediate"))) return D3DMTL_E_FAIL;
+  if (!(Q->resolve_queries = ei_prepare_pipeline(d, ei_lib, @"resolve_queries"))) return D3DMTL_E_FAIL;
+  if (!(Q->resolve_queries_batch = ei_prepare_pipeline(d, ei_lib, @"resolve_queries_batch"))) return D3DMTL_E_FAIL;
+  if (!(Q->eval_predication = ei_prepare_pipeline(d, ei_lib, @"eval_predication"))) return D3DMTL_E_FAIL;
+  if (!(Q->rt_write_header = ei_prepare_pipeline(d, ei_lib, @"rt_write_header"))) return D3DMTL_E_FAIL;
+  if (!(Q->rt_convert_instances = ei_prepare_pipeline(d, ei_lib, @"rt_convert_instances"))) return D3DMTL_E_FAIL;
   MTL4ArgumentTableDescriptor *aux = [MTL4ArgumentTableDescriptor new];
   aux.maxBufferBindCount = 2;
   aux.maxTextureBindCount = 1;
@@ -5882,7 +6054,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     ob->submit_count++;
     if (cb_replaced ||
         (!ob->replayer.has_deferred_rt_end_bar() &&
-         (ob->submit_count >= (uint32_t)batch_max || ob->sum.encoders >= 64 || ob->sum.draws >= 1400)) ||
+         (ob->submit_count >= (uint32_t)batch_max || ob->sum.encoders >= 64 || ob->sum.draws >= 1400 ||
+          (ob->sum.encoders > 0 && (CACurrentMediaTime() - ob->open_t0) >= 0.004))) ||
         ob->submit_count >= (uint32_t)std::max(batch_max, 48) ||
         ob->sum.encoders >= 160 || ob->sum.draws >= 3500) {
       double tc = CACurrentMediaTime();
@@ -6324,7 +6497,17 @@ uint32_t event_wait_cpu(d3dmtl_event_op *a) {
 namespace d3d12mtl::backend {
 std::atomic<uint64_t> g_allocators_dropped{0};
 uint64_t allocator_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_CAP_MB", 96) * 1048576.0); }
-uint64_t allocator_pool_cap() { return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_POOL_MB", 256) * 1048576.0); }
+uint64_t allocator_pool_cap() {
+  static const double def_mb = []() -> double {
+    uint64_t mem_bytes = 0;
+    size_t mem_sz = sizeof(mem_bytes);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &mem_sz, nullptr, 0) == 0 &&
+        mem_bytes > 0 && mem_bytes <= (16ull << 30))
+      return 128.0; // UMA-01: tighter idle allocator pool cap on <=16 GB Macs
+    return 256.0;
+  }();
+  return (uint64_t)(live_value_impl("D3D12MTL_ALLOC_POOL_MB", def_mb) * 1048576.0);
+}
 bool allocator_fit() { return live_value_impl("D3D12MTL_ALLOC_FIT", 1) != 0; }
 std::atomic<uint64_t> g_mem_lib_bytes{0}, g_mem_lib_evicted{0};
 uint64_t lib_cache_cap() { return (uint64_t)(live_value_impl("D3D12MTL_LIB_CACHE_MB", 32) * 1048576.0); }
@@ -6502,64 +6685,76 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
   }
 }
 
+std::shared_mutex &d3d12mtl::backend::pso_compiler_rwlock() {
+  static std::shared_mutex &m = *new std::shared_mutex;
+  return m;
+}
+
 void d3d12mtl::backend::Device::flush_pso_archive(bool force) {
-  if (!pso_serializer || pso_archive_path.empty()) return;
-  const uint64_t dirty = pso_archive_dirty.load(std::memory_order_acquire);
-  if (dirty == 0) return;
+  auto st = pso_archive_state;
+  if (!st || st->path.empty() || !st->serializer_alive.load(std::memory_order_acquire)) return;
+  const bool capture_on = st->capture_enabled.load(std::memory_order_acquire);
+  const uint64_t dirty = st->dirty.load(std::memory_order_acquire);
   const double now = CACurrentMediaTime();
-  if (!force) {
-    if (dirty < 32) return;
-    double prev = pso_archive_last_flush.load(std::memory_order_relaxed);
-    if (now - prev < 10.0 || !pso_archive_last_flush.compare_exchange_strong(prev, now, std::memory_order_relaxed))
-      return;
-  }
-  id<MTL4PipelineDataSetSerializer> ser = pso_serializer;
-  std::string path = pso_archive_path;
-  auto do_flush = [this, ser, path, dirty]() {
-    @autoreleasepool {
-      std::lock_guard<std::mutex> g(pso_archive_lock);
-      if (pso_archive_dirty.load(std::memory_order_acquire) == 0) return;
-      std::string tmp = path + ".tmp." + std::to_string((long)getpid());
-      NSURL *tmpUrl = [NSURL fileURLWithPath:@(tmp.c_str())];
-      NSError *err = nil;
-      if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
-        if (rename(tmp.c_str(), path.c_str()) == 0) {
-          pso_archive_dirty.store(0, std::memory_order_release);
-          BLOG("MTL4Archive flushed (%llu new PSOs): %s", (unsigned long long)dirty, path.c_str());
-        } else {
-          unlink(tmp.c_str());
-        }
-      } else {
-        unlink(tmp.c_str());
-      }
+  // MTL4PipelineDataSetSerializer::serializeAsArchiveAndFlushToURL is not safe to invoke
+  // concurrently with active archive_compiler compilations. Only archive_compiler acquires
+  // pso_compiler_rwlock() in shared mode; plain d->compiler never touches it.
+  // - While capture_on: non-forced flushes run at quiescent points (0 PSOs in flight, >=128 dirty, >=30s).
+  // - Once capture_on == false (cap reached or LMDB error): flush & release serializer as soon as
+  //   wl.try_lock() succeeds (all remaining PSOs compile on plain d->compiler without blocking).
+  std::unique_lock<std::shared_mutex> wl(pso_compiler_rwlock(), std::defer_lock);
+  if (capture_on) {
+    if (dirty == 0) return;
+    if (!force) {
+      if (dirty < 128 || pso_in_flight() != 0) return;
+      double prev = st->last_flush.load(std::memory_order_relaxed);
+      if (now - prev < 30.0) return;
+      if (!wl.try_lock()) return;
+      if (!st->last_flush.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+        return;
+    } else {
+      wl.lock();
     }
-  };
-  if (force) {
-    do_flush();
   } else {
-    // Capture ObjC/string values only (safe if Device outlives or syncs on force flush).
-    static std::mutex &async_flush_lock = *new std::mutex;
-    static std::atomic<bool> flush_busy{false};
-    if (!flush_busy.exchange(true, std::memory_order_acq_rel)) {
-      pso_archive_dirty.store(0, std::memory_order_release);
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        @autoreleasepool {
-          std::lock_guard<std::mutex> g(async_flush_lock);
-          std::string tmp = path + ".tmp." + std::to_string((long)getpid());
-          NSURL *tmpUrl = [NSURL fileURLWithPath:@(tmp.c_str())];
-          NSError *err = nil;
-          if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
-            if (rename(tmp.c_str(), path.c_str()) == 0) {
-              BLOG("MTL4Archive async flushed (%llu PSOs): %s", (unsigned long long)dirty, path.c_str());
-            } else {
-              unlink(tmp.c_str());
-            }
+    if (!force) {
+      if (!wl.try_lock()) return;
+    } else {
+      wl.lock();
+    }
+  }
+  @autoreleasepool {
+    std::lock_guard<std::mutex> g(st->flush_lock);
+    if (!st->serializer_alive.load(std::memory_order_acquire)) return;
+    id<MTL4PipelineDataSetSerializer> ser = st->serializer;
+    const bool poisoned = st->serializer_poisoned.load(std::memory_order_acquire);
+    const uint64_t cur_dirty = st->dirty.load(std::memory_order_acquire);
+    if (!poisoned && ser && cur_dirty > 0) {
+      std::string tmp = st->path + ".tmp." + std::to_string((long)getpid());
+      NSURL *tmpUrl = [NSURL fileURLWithPath:@(tmp.c_str())];
+      @try {
+        NSError *err = nil;
+        if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
+          if (rename(tmp.c_str(), st->path.c_str()) == 0) {
+            st->dirty.store(0, std::memory_order_release);
+            BLOG("MTL4Archive flushed (%llu new PSOs): %s", (unsigned long long)cur_dirty, st->path.c_str());
           } else {
             unlink(tmp.c_str());
           }
-          flush_busy.store(false, std::memory_order_release);
+        } else {
+          if (err) BERR("MTL4Archive flush failed: %s", err.localizedDescription.UTF8String);
+          unlink(tmp.c_str());
         }
-      });
+      } @catch (NSException *ex) {
+        BERR("MTL4Archive flush exception: %s", ex.reason ? ex.reason.UTF8String : "?");
+        unlink(tmp.c_str());
+      }
+    }
+    if (!st->capture_enabled.load(std::memory_order_acquire)) {
+      // Release serializer & archive_compiler immediately under exclusive lock so Apple's
+      // gpuarchiver temp directory and memory are freed while st->archive stays read-only.
+      st->archive_compiler = nil;
+      st->serializer = nil;
+      st->serializer_alive.store(false, std::memory_order_release);
     }
   }
 }
@@ -6582,8 +6777,16 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
       self->mem_pressure.store(lvl, std::memory_order_release);
       if (lvl >= 1u) {
         self->trim_zero_buf(true);
+        {
+          std::lock_guard<std::mutex> lg(g_live_queues_lock);
+          for (Queue *q : g_live_queues) {
+            if (q->device != self) continue;
+            std::lock_guard<QueueMutex> ql(q->lock);
+            q->trim_chunks();
+          }
+        }
         evict_mem_lib_cache_pressure();
-        malloc_zone_pressure_relief(nullptr, 0);
+        reclaim_pso_memory(false);
       }
     });
     dispatch_resume(src);

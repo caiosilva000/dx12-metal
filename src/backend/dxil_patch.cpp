@@ -181,11 +181,12 @@ int analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) {
     return it == def.end() ? kEmpty : it->second;
   };
   static const std::regex atomic_re(R"(@dx\.op\.atomicBinOp\.i64\(i32 78, [^,]+, i32 7, [^,]+, [^,]+, [^,]+, i64 (%[\w.]+)\))");
-  static const std::regex or_re(R"(or i64 (%[\w.]+), (%[\w.]+))");
-  static const std::regex shl_re(R"(shl (?:nuw )?i64 (%[\w.]+), 32)");
+  static const std::regex or_re(R"((?:or|add(?: nuw)?(?: nsw)?) i64 (%[\w.]+), (%[\w.]+))");
+  static const std::regex shl_re(R"(shl (?:nuw )?(?:nsw )?i64 (%[\w.]+), 32)");
   static const std::regex zext_re(R"(zext i32 (%[\w.]+) to i64)");
   static const std::regex bc_re(R"(bitcast float (%[\w.]+) to i32)");
   static const std::regex sat_re(R"(@dx\.op\.unary\.f32\(i32 7, float (%[\w.]+)\))");
+  static const std::regex clamp_re(R"(@dx\.op\.binary\.f32\(i32 (?:35|36), float (%[\w.]+), float [0-9.eE+-]+\)|@dx\.op\.binary\.f32\(i32 (?:35|36), float [0-9.eE+-]+, float (%[\w.]+)\))");
   static const std::regex li_re(R"(@dx\.op\.loadInput\.f32\(i32 4, i32 (\d+), i32 \d+, i8 2, )");
 
   int checked = 0;
@@ -203,7 +204,11 @@ int analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) {
     std::string w32 = m[1];
     if (!std::regex_search(rhs_of(w32), m, bc_re)) return 0;
     std::string f = m[1];
-    if (std::regex_search(rhs_of(f), m, sat_re)) f = m[1];
+    for (int step = 0; step < 3; step++) {
+      if (std::regex_search(rhs_of(f), m, sat_re)) f = m[1];
+      else if (std::regex_search(rhs_of(f), m, clamp_re)) f = m[1].matched ? m[1].str() : m[2].str();
+      else break;
+    }
     if (!std::regex_search(rhs_of(f), m, li_re)) return 0;
     std::string sig = m[1];
     if (low.find("!{i32 " + sig + ", !\"sv_position\"") == std::string::npos) return 0;
@@ -699,7 +704,7 @@ int rewrite(std::string &ir, std::string &err) {
     if (bases.count(b)) handles.insert(h);
 
   const bool use_rov = g_a64_opts.is_ps && env_flag_opt_in("D3D12MTL_A64_ROV");
-  const bool use_v2 = env_flag_opt_in("D3D12MTL_A64_V2");
+  const bool use_v2 = env_flag_on("D3D12MTL_A64_V2");
   const bool use_compact = !getenv("D3D12MTL_A64_PITCH") && env_flag_on("D3D12MTL_A64_COMPACT");
   const bool earlyz = env_flag_on("D3D12MTL_A64_EARLYZ");
   const int hsr_kind = (g_a64_opts.is_ps && g_a64_opts.allow_hsr && env_flag_on("D3D12MTL_A64_HSR")) ? analyze_hsr_safe(L, ir) : 0;
@@ -707,7 +712,7 @@ int rewrite(std::string &ir, std::string &err) {
   const bool use_hsr_attach = (hsr_kind == 2) || (hsr_kind == 1 && env_flag_on("D3D12MTL_A64_HSR_MASKED"));
   g_a64_opts.hsr_enabled = use_hsr_attach;
 
-  if (g_a64_opts.is_ps && g_a64_opts.allow_fbf && env_flag_opt_in("D3D12MTL_A64_FBF")) {
+  if (g_a64_opts.is_ps && g_a64_opts.allow_fbf && env_flag_on("D3D12MTL_A64_FBF")) {
     uint32_t fbf_space = 0, fbf_reg = 0;
     if (try_rewrite_fbf(ir, L, annot_base, base_bind, bases, handles, use_hsr_early, &fbf_space, &fbf_reg, nullptr)) {
       g_a64_opts.fbf_enabled = true;
@@ -1620,26 +1625,61 @@ static int rewrite_const_div(std::string &ir, std::string &) {
   if (ir.find("udiv ") == std::string::npos && ir.find("sdiv ") == std::string::npos &&
       ir.find("urem ") == std::string::npos && ir.find("srem ") == std::string::npos)
     return 0;
-  static const std::regex div_re(
-      R"(^(\s*)(%[^=\s]+)\s*=\s*(udiv|sdiv|urem|srem)(\s+exact)?\s+i32\s+(-?[0-9]+)\s*,\s*(%[^,\s]+)(.*)$)");
   std::vector<std::string> L = split_lines(ir);
   std::vector<std::string> out;
   out.reserve(L.size() + 16);
   int n = 0;
   for (const std::string &l : L) {
     if (l.find("div ") != std::string::npos || l.find("rem ") != std::string::npos) {
-      std::smatch m;
-      if (std::regex_match(l, m, div_re)) {
-        const std::string cval = m[5].str();
-        if (cval != "0") {
-          const std::string ind = m[1].str(), lhs = m[2].str(), op = m[3].str();
-          const std::string ex = m[4].str(), rhs = m[6].str(), tail = m[7].str();
-          const std::string a = "%__cdiv_a." + std::to_string(n);
-          const std::string b = "%__cdiv_b." + std::to_string(n++);
-          out.push_back(ind + a + " = call i32 @dx.op.unary.i32(i32 30, i32 " + cval + ")");
-          out.push_back(ind + b + " = call i32 @dx.op.unary.i32(i32 30, i32 " + a + ")");
-          out.push_back(ind + lhs + " = " + op + ex + " i32 " + b + ", " + rhs + tail);
-          continue;
+      size_t i = 0;
+      while (i < l.size() && (l[i] == ' ' || l[i] == '\t')) i++;
+      if (i < l.size() && l[i] == '%') {
+        size_t eq = l.find(" = ", i);
+        if (eq != std::string::npos) {
+          std::string lhs = l.substr(i, eq - i);
+          if (lhs.find(' ') == std::string::npos && lhs.find('\t') == std::string::npos) {
+            size_t p = eq + 3;
+            if (l.compare(p, 5, "udiv ") == 0 || l.compare(p, 5, "sdiv ") == 0 ||
+                l.compare(p, 5, "urem ") == 0 || l.compare(p, 5, "srem ") == 0) {
+              std::string op = l.substr(p, 4);
+              p += 5;
+              std::string ex;
+              if (l.compare(p, 6, "exact ") == 0) {
+                ex = " exact";
+                p += 6;
+              }
+              if (l.compare(p, 4, "i32 ") == 0) {
+                p += 4;
+                size_t cstart = p;
+                if (p < l.size() && l[p] == '-') p++;
+                size_t dstart = p;
+                while (p < l.size() && l[p] >= '0' && l[p] <= '9') p++;
+                if (p > dstart) {
+                  std::string cval = l.substr(cstart, p - cstart);
+                  while (p < l.size() && (l[p] == ' ' || l[p] == '\t')) p++;
+                  if (cval != "0" && cval != "-0" && p < l.size() && l[p] == ',') {
+                    p++;
+                    while (p < l.size() && (l[p] == ' ' || l[p] == '\t')) p++;
+                    if (p < l.size() && l[p] == '%') {
+                      size_t rstart = p;
+                      while (p < l.size() && l[p] != ',' && l[p] != ' ' && l[p] != '\t' && l[p] != '\r') p++;
+                      if (p > rstart + 1) {
+                        std::string ind = l.substr(0, i);
+                        std::string rhs = l.substr(rstart, p - rstart);
+                        std::string tail = l.substr(p);
+                        std::string a = "%__cdiv_a." + std::to_string(n);
+                        std::string b = "%__cdiv_b." + std::to_string(n++);
+                        out.push_back(ind + a + " = call i32 @dx.op.unary.i32(i32 30, i32 " + cval + ")");
+                        out.push_back(ind + b + " = call i32 @dx.op.unary.i32(i32 30, i32 " + a + ")");
+                        out.push_back(ind + lhs + " = " + op + ex + " i32 " + b + ", " + rhs + tail);
+                        continue;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -1648,14 +1688,19 @@ static int rewrite_const_div(std::string &ir, std::string &) {
   if (!n) return 0;
   std::string text;
   text.reserve(ir.size() + (size_t)n * 140);
-  for (const std::string &l : out) { text += l; text += '\n'; }
-  if (text.find("@dx.op.unary.i32(") == std::string::npos ||
-      text.find("declare i32 @dx.op.unary.i32(") == std::string::npos) {
-    // Reuse an existing nounwind readnone attribute group if present.
-    std::string attr_rn;
-    static const std::regex rn_re(R"(attributes (#\d+) = \{[^}]*nounwind[^}]*readnone[^}]*\})");
-    std::smatch am;
-    if (std::regex_search(text, am, rn_re)) attr_rn = " " + am[1].str();
+  std::string attr_rn;
+  bool has_decl = false;
+  for (const std::string &l : out) {
+    if (!has_decl && l.find("declare i32 @dx.op.unary.i32(") != std::string::npos) has_decl = true;
+    if (attr_rn.empty() && l.rfind("attributes #", 0) == 0 &&
+        l.find("nounwind") != std::string::npos && l.find("readnone") != std::string::npos) {
+      size_t sp = l.find(' ', 11);
+      if (sp != std::string::npos) attr_rn = " " + l.substr(11, sp - 11);
+    }
+    text += l;
+    text += '\n';
+  }
+  if (!has_decl) {
     const std::string decl = "declare i32 @dx.op.unary.i32(i32, i32)" + attr_rn + "\n";
     size_t at = text.find("\ndeclare ");
     if (at != std::string::npos) text.insert(at + 1, decl);
@@ -3300,9 +3345,9 @@ bool dxil_ps_returns_to_discards(const void *code, size_t size, std::vector<uint
   return transform(code, size, out, replaced, err, rewrite_ps_returns, "D3D12MTL_DUMP_RET_IR");
 }
 
-// D3D12MTL_VSM_EARLYZ=1 turns it on (opt-in, default off); needs libdxcompiler.dylib.
+// D3D12MTL_VSM_EARLYZ=0 turns it off (default on); needs libdxcompiler.dylib.
 bool vsm_earlyz_enabled() {
-  static const bool on = env_flag_opt_in("D3D12MTL_VSM_EARLYZ") && dxc().library;
+  static const bool on = env_flag_on("D3D12MTL_VSM_EARLYZ") && dxc().library;
   return on;
 }
 
@@ -3415,7 +3460,13 @@ static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, 
     }
     std::string ir((const char *)blob_ptr(text), blob_size(text));
     while (!ir.empty() && ir.back() == 0) ir.pop_back();
-    int n = rw(ir, err);
+    int n = -1;
+    try {
+      n = rw(ir, err);
+    } catch (const std::exception &e) {
+      err = std::string("rewrite exception: ") + e.what();
+      n = -1;
+    }
     if (n < 0) break;
     if (n == 0) { ok = true; break; }
     if (const char *dump = getenv(dump_env)) { // debugging: the rewritten IR text
@@ -3481,7 +3532,7 @@ bool a64_rov() {
   return on;
 }
 bool a64_v2() {
-  static const bool on = env_flag_opt_in("D3D12MTL_A64_V2");
+  static const bool on = env_flag_on("D3D12MTL_A64_V2");
   return on;
 }
 bool a64_compact() {
@@ -3497,7 +3548,7 @@ bool a64_hsr_masked() {
   return on;
 }
 bool a64_fbf() {
-  static const bool on = env_flag_opt_in("D3D12MTL_A64_FBF");
+  static const bool on = env_flag_on("D3D12MTL_A64_FBF");
   return on;
 }
 bool atomic64_emulation() {

@@ -449,25 +449,36 @@ uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a) {
 uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
   if (!a->resource) return D3DMTL_OK;
   Device *d = dev(a->device);
+  id<MTLBuffer> a64_buf = nil;
   {
     id obj = borrow<id>(a->resource);
     if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
       id<MTLTexture> t = (id<MTLTexture>)obj;
-      if (t.buffer && t.pixelFormat == MTLPixelFormatRG32Uint) d->unregister_a64_texture(t.buffer.gpuAddress);
-    } else if (d->mtl.supportsRaytracing && [obj conformsToProtocol:@protocol(MTLBuffer)]) {
-      // acceleration structures built at addresses inside this buffer
+      if (t.buffer && t.textureType == MTLTextureType2D && t.pixelFormat == MTLPixelFormatRG32Uint &&
+          d->unregister_a64_texture(t.buffer.gpuAddress, t)) {
+        // texture_create() added both t.buffer and t to d->residency; bury t.buffer too so
+        // reap_graves() removes it from MTLResidencySet and releases the 15-67 MB backing buffer.
+        a64_buf = t.buffer;
+      }
+    } else if ([obj conformsToProtocol:@protocol(MTLBuffer)]) {
       id<MTLBuffer> b = (id<MTLBuffer>)obj;
       d->unregister_buffer(b);
-      const uint64_t lo = b.gpuAddress, hi = lo + b.length;
-      std::vector<id<MTLAccelerationStructure>> dead;
-      {
-        std::lock_guard<std::mutex> g(d->as_lock);
-        for (auto it = d->as_by_va.begin(); it != d->as_by_va.end();) {
-          if (it->first >= lo && it->first < hi) { dead.push_back(it->second); it = d->as_by_va.erase(it); }
-          else ++it;
+      if (d->mtl.supportsRaytracing) {
+        // acceleration structures built at addresses inside this buffer
+        const uint64_t lo = b.gpuAddress, hi = lo + b.length;
+        std::vector<id<MTLAccelerationStructure>> dead;
+        {
+          std::lock_guard<std::mutex> g(d->as_lock);
+          for (auto it = d->as_by_va.begin(); it != d->as_by_va.end();) {
+            if (it->first >= lo && it->first < hi) { dead.push_back(it->second); it = d->as_by_va.erase(it); }
+            else ++it;
+          }
         }
+        for (auto as : dead) as_bury(d, as);
       }
-      for (auto as : dead) as_bury(d, as);
+    } else if ([obj conformsToProtocol:@protocol(MTLHeap)]) {
+      std::lock_guard<std::mutex> g(heap_pad_lock);
+      heap_pads.erase((__bridge void *)obj);
     }
   }
   {
@@ -475,7 +486,13 @@ uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
     Device::Grave gr{a->resource, {}};
     // +1: a submit may be encoding on another thread right now
     for (Queue *q : d->queues) gr.wait.push_back({q, q->submits + 1});
-    d->graves.push_back(std::move(gr));
+    if (a64_buf) {
+      Device::Grave buf_gr{retain(a64_buf), gr.wait};
+      d->graves.push_back(std::move(gr));
+      d->graves.push_back(std::move(buf_gr));
+    } else {
+      d->graves.push_back(std::move(gr));
+    }
   }
   reap_graves(d);
   return D3DMTL_OK;
