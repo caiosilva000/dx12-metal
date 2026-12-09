@@ -66,6 +66,9 @@ bool tessera_qos_is_enabled(void);
 // Populate config from TESSERA_POST_* / TESSERA_VK_* / D3D12MTL_* environment variables.
 void tessera_post_config_from_env(TesseraPostConfig *cfg);
 
+// Lightweight Metal HUD tick for direct-present paths (e.g. D3D11 without upscale/FG copy pass).
+void tessera_post_hud_tick_simple(const char *api_label, const char *backend_label, TesseraColorSpace cs);
+
 #ifdef __OBJC__
 TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, const TesseraPostConfig *cfg);
 // GPU-side wait on caller's shared event before the next tessera_post_present (avoids CPU stall).

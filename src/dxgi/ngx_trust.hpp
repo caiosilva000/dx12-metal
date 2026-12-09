@@ -177,6 +177,23 @@ FARPROC WINAPI filtered_gpa(HMODULE m, LPCSTR name) {
       return (FARPROC)(void *)filtered_kmt_query;
     }
   }
+  // Streamline games (e.g. The Witcher 3 Next-Gen) probe ntdll!wine_get_version to detect Wine
+  // and skip Streamline's per-frame Sleep/SimStart when Reflex & DLSS-G are off, leaving the
+  // Streamline frame id at 0 so slSetConstants is never called and DLSS outputs a black world.
+  // patch_module() only hooks game modules (never Wine's own DLLs under \windows\), so returning
+  // nullptr here lets Streamline run its normal Windows frame lifecycle.
+  if (f && (uintptr_t)name > 0xffff && !strcmp(name, "wine_get_version") && reports_nvidia()) {
+    char ev[4];
+    if (!(GetEnvironmentVariableA("D3D12MTL_EXPOSE_WINE", ev, sizeof(ev)) && ev[0] == '1')) {
+      static HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+      if (!m || m == ntdll) {
+        static LONG logged;
+        if (!InterlockedExchange(&logged, 1))
+          ngx_log("d3d12mtl: Streamline: hiding ntdll!wine_get_version from game modules");
+        return nullptr;
+      }
+    }
+  }
   return f;
 }
 

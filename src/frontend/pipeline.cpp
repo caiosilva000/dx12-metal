@@ -350,17 +350,20 @@ HRESULT PipelineState::init() {
     return E_INVALIDARG;
   }
   desc_.pRootSignature = nullptr; // do not keep a dangling pointer around
-  // Geometry and hull/domain shaders: MSC's emulation (D3D12MTL_NO_GS=1 turns geometry shaders off, D3D12MTL_NO_TESS=1
-  // tessellation; their PSOs become placeholders). Tessellation with a geometry shader is not emulated yet.
+  // Geometry and hull/domain shaders (including combined HS+DS+GS): MSC's emulation (D3D12MTL_NO_GS=1
+  // turns geometry shaders off, D3D12MTL_NO_TESS=1 tessellation; their PSOs become placeholders).
   static const bool no_gs = getenv_any("D3D12MTL_NO_GS") != nullptr, no_tess = getenv_any("D3D12MTL_NO_TESS") != nullptr;
-  const bool tess = d.HS.BytecodeLength && d.DS.BytecodeLength && !no_tess && !d.GS.BytecodeLength;
+  const bool want_tess = d.HS.BytecodeLength && d.DS.BytecodeLength;
+  const bool tess = want_tess && !no_tess && (!d.GS.BytecodeLength || !no_gs);
   uint32_t skipped = tess ? 0 : (d.HS.BytecodeLength ? D3DMTL_STAGE_HS : 0) | (d.DS.BytecodeLength ? D3DMTL_STAGE_DS : 0);
-  if (d.GS.BytecodeLength && (no_gs || skipped)) skipped |= D3DMTL_STAGE_GS;
+  if (d.GS.BytecodeLength && (no_gs || (want_tess && !tess))) skipped |= D3DMTL_STAGE_GS;
   if (skipped) {
     static int n;
     if (n++ < 10) D3D12MTL_ERR("PSO: shader stages %#x not translated (placeholder)", skipped);
   }
-  if (d.StreamOutput.NumEntries) D3D12MTL_ERR("PSO: stream output is not supported; ignored");
+  if (d.StreamOutput.NumEntries && want_tess)
+    D3D12MTL_ERR("PSO: stream output with tessellation (%u entries) is not supported yet; ignored",
+                 d.StreamOutput.NumEntries);
 
   d3dmtl_graphics_pso_create a = {};
   a.device = device()->handle();
@@ -385,6 +388,27 @@ HRESULT PipelineState::init() {
     a.hs_size = d.HS.BytecodeLength;
     a.ds = (uint64_t)(uintptr_t)d.DS.pShaderBytecode;
     a.ds_size = d.DS.BytecodeLength;
+  }
+  d3dmtl_so_entry so_entries[D3DMTL_MAX_SO_ENTRIES] = {};
+  if (d.StreamOutput.NumEntries && d.StreamOutput.pSODeclaration && !want_tess) {
+    a.num_so_entries = std::min<UINT>(d.StreamOutput.NumEntries, D3DMTL_MAX_SO_ENTRIES);
+    a.so_rasterized_stream = d.StreamOutput.RasterizedStream;
+    for (UINT i = 0; i < d.StreamOutput.NumStrides && i < D3DMTL_MAX_SO_SLOTS && d.StreamOutput.pBufferStrides; i++)
+      a.so_strides[i] = d.StreamOutput.pBufferStrides[i];
+    for (UINT i = 0; i < a.num_so_entries; i++) {
+      const D3D12_SO_DECLARATION_ENTRY &se = d.StreamOutput.pSODeclaration[i];
+      d3dmtl_so_entry &o = so_entries[i];
+      if (se.SemanticName) {
+        for (size_t k = 0; se.SemanticName[k] && k + 1 < sizeof(o.semantic); k++)
+          o.semantic[k] = (char)tolower((unsigned char)se.SemanticName[k]);
+      }
+      o.semantic_index = se.SemanticIndex;
+      o.stream = (uint8_t)se.Stream;
+      o.start_component = se.StartComponent;
+      o.component_count = se.ComponentCount;
+      o.output_slot = se.OutputSlot;
+    }
+    a.so_entries = (uint64_t)(uintptr_t)so_entries;
   }
   a.num_rts = std::min<UINT>(d.NumRenderTargets, D3DMTL_MAX_RTS);
   for (UINT i = 0; i < a.num_rts; i++) {
@@ -460,6 +484,7 @@ HRESULT PipelineState::init() {
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: a.topology_class = 0; break; // a mesh pipeline: no input topology
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED:
     if (ms_.BytecodeLength) { a.topology_class = 0; break; } // mesh pipelines have no input topology
+    if (a.num_so_entries) { a.topology_class = 1; break; }   // VS-only stream output without explicit topology
     [[fallthrough]];
   default:
     D3D12MTL_ERR("PSO: primitive topology type %u not supported", d.PrimitiveTopologyType);

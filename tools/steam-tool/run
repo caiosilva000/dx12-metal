@@ -74,7 +74,8 @@ verb=${1:-}; shift || true
 #   -dxm-transient                       UE's transient allocator on, placed resources aliasing in
 #                                        MTLHeaps (D3D12MTL_HEAP_ALIAS): same fps, more memory (E33)
 #   -dxm-skincache                       keep UE5's GPU skin cache (off by default: rare 3.5 fps slow mode)
-#   -dxm-hud / -dxm-no-hud               Metal performance HUD
+#   -dxm-hud / -dxm-no-hud               minimal Metal HUD (API, CPU %+W, GPU %+W; DXM-SR input res, DXM-FG 2x/3x & HDR only when active)
+#   -dxm-hud-opt / -dxm-hud-full         full optimization HUD (adds shaders, MHz, passes/draws/barriers, submit CPU, 1% Low, VRAM/Lib, Thermal)
 #   -dxm-retina                          real Retina pixels
 #   -dxm-foliage=<0..1>                  UE5 grass and foliage density (default 1; 0.5: Expedition 33 +11 % at native)
 #   -dxm-no-capture                      full-screen windows do not capture the displays (macOS then composites them)
@@ -100,6 +101,7 @@ verb=${1:-}; shift || true
 #   -dxm-rt / -dxm-no-rt                 opt-in DXR 1.1 inline RayQuery (D3D12MTL_RAYTRACING=1; default off)
 #   -dxm-dll=<name>=n,b                  add a Wine DLL override (repeatable; e.g. -dxm-dll=dwmapi=n,b)
 #   -dxm-no-mods                         disable automatic proxy-DLL mod/Vietnamese-patch loader
+#   -dxm-redlauncher                     keep CDPR REDlauncher (by default REDprelauncher.exe gets --launcher-skip in D3D12 mode)
 #   -dxm-gpu-name=<name>                 custom GPU display name (keeps VendorId for DLSS/FSR hooks)
 #   -dxm-device-id=<hex>                 optional GPU PCI DeviceId (default 0; keeps DLSS/NVAPI IDs)
 #   -dxm-cpu-name=<name>                 custom CPU name in Wine Registry/WMI (default: auto M-chip)
@@ -150,7 +152,8 @@ for a in "$@"; do
         -dxm-no-lumen) D3D12METAL_LUMEN=0 ;;
         -dxm-gi=game) D3D12METAL_LUMEN=game ;;
         -dxm-cvar:*) D3D12METAL_UE_CVARS="${D3D12METAL_UE_CVARS:-} ${a#-dxm-cvar:}" ;;
-        -dxm-hud) D3D12METAL_HUD=1 ;;
+        -dxm-hud|-dxm-hud=min) D3D12METAL_HUD=1; D3D12METAL_HUD_DETAIL=0 ;;
+        -dxm-hud-opt|-dxm-hud-full|-dxm-hud=opt|-dxm-hud=full) D3D12METAL_HUD=1; D3D12METAL_HUD_DETAIL=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) export D3D12MTL_ANR_FG=2 ;;
@@ -230,6 +233,7 @@ for a in "$@"; do
         -dxm-rt) export D3D12MTL_RAYTRACING=1 ;;
         -dxm-no-rt) export D3D12MTL_RAYTRACING=0 ;;
         -dxm-no-mods) D3D12METAL_AUTO_MODS=0 ;;
+        -dxm-redlauncher) D3D12METAL_SKIP_REDLAUNCHER=0 ;;
         -dxm-dll=*) DXM_EXTRA_DLLS="${DXM_EXTRA_DLLS:+${DXM_EXTRA_DLLS};}${a#-dxm-dll=}" ;;
         -dxm-gpu-name=*) export D3D12MTL_GPU_NAME=${a#-dxm-gpu-name=} ;;
         -dxm-device-id=*) export D3D12MTL_DEVICE_ID=${a#-dxm-device-id=} ;;
@@ -251,7 +255,7 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_D3D11_*|TESSERA_FORCE_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_FORCE_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, DXMT_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
@@ -359,6 +363,12 @@ case $verb in
                 [ -n "${D3D12MTL_FG_ENGINE:-}" ] && export TESSERA_VK_FG_ENGINE="$D3D12MTL_FG_ENGINE"
                 [ -n "${D3D12MTL_AA:-}" ] && export TESSERA_VK_AA="$D3D12MTL_AA"
                 [ "${D3D12METAL_HUD:-0}" = 1 ] && export TESSERA_VK_HUD=1
+                [ "${D3D12METAL_HUD_DETAIL:-0}" = 1 ] && export TESSERA_VK_HUD_DETAIL=1
+                case $mode in
+                    dx9) export TESSERA_HUD_API=${TESSERA_HUD_API:-D3D9} ;;
+                    dx8) export TESSERA_HUD_API=${TESSERA_HUD_API:-D3D8} ;;
+                    *) export TESSERA_HUD_API=${TESSERA_HUD_API:-Vulkan} ;;
+                esac
                 [ "${D3D12MTL_ALLOW_TEARING:-0}" = 1 ] && export TESSERA_VK_ALLOW_TEARING=1
                 [ -f "$R/anr_runtime_v20/manifest.json" ] && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
             fi
@@ -370,9 +380,22 @@ case $verb in
             [ -f "$R/anr_runtime_v20/manifest.json" ] && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
             [ -n "${D3D12MTL_FG_ENGINE:-}" ] && export TESSERA_POST_FG_ENGINE="$D3D12MTL_FG_ENGINE"
             [ "${D3D12METAL_HUD:-0}" = 1 ] && export TESSERA_POST_HUD=1
+            [ "${D3D12METAL_HUD_DETAIL:-0}" = 1 ] && export TESSERA_POST_HUD_DETAIL=1
         else
             export WINE_INSTALL=$R/runtime-d3d12mtl
             configure_ue_engine_ini "$@"
+            # CDPR's Qt5WebEngine REDlauncher (The Witcher 3, Cyberpunk 2077) tries to open a D3D11
+            # ANGLE context against our D3D12 dxgi.dll and crashes before starting the DX12 game.
+            # Skip it automatically unless the user opts in via -dxm-redlauncher.
+            if [ "${D3D12METAL_SKIP_REDLAUNCHER:-1}" = 1 ] && \
+               [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "redprelauncher.exe" ]; then
+                has_skip=0
+                for _arg in "$@"; do [ "$_arg" = "--launcher-skip" ] && { has_skip=1; break; }; done
+                if [ "$has_skip" = 0 ]; then
+                    extra+=(--launcher-skip)
+                    redlauncher_skipped=1
+                fi
+            fi
         fi
         # The game's own executable when Steam starts something else and it is not Unreal: a launcher in
         # the install folder (Cyberpunk 2077: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe). Find
@@ -526,13 +549,31 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # FEX's live statistics for our HUD's FEX line are opt-in (-dxm-env:FEX_PROFILESTATS=1): with them Elden Ring
         # crashed within a minute (FEX TryCompileBlock wrote the main thread's slot at 0x7000000040, no longer mapped).
         # Apple's own MetalFX section is hidden: our lines say which MetalFX mode, upscale and frame generation run.
-        [ "${D3D12METAL_HUD:-0}" = 1 ] && export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-0} \
-            MTL_HUD_HIDE_METALFX_METRICS=${MTL_HUD_HIDE_METALFX_METRICS:-1}
+        if [ "${D3D12METAL_HUD:-0}" = 1 ]; then
+            export MTL_HUD_ENABLED=1 FEX_PROFILESTATS=${FEX_PROFILESTATS:-0} \
+                MTL_HUD_HIDE_METALFX_METRICS=${MTL_HUD_HIDE_METALFX_METRICS:-1}
+            if [ "${D3D12METAL_HUD_DETAIL:-0}" = 1 ]; then
+                export D3D12MTL_HUD_DETAIL=1 TESSERA_POST_HUD_DETAIL=1 TESSERA_VK_HUD_DETAIL=1
+            else
+                export D3D12MTL_HUD_DETAIL=${D3D12MTL_HUD_DETAIL:-0}
+            fi
+        fi
         # Nanite (on by default; D3D12METAL_NANITE=0/1, -dxm-no-nanite / -dxm-nanite). On M1 (no 64-bit atomics) it is emulated
         # (D3D12MTL_ATOMIC64_EMU, see src/backend/dxil_patch.cpp) and turns r.Nanite on for UE5.
         [ "${D3D12METAL_NANITE:-1}" = 1 ] && export D3D12MTL_ATOMIC64_EMU=1
-        # Placed resources alias in MTLHeaps (Unreal's transient allocator stays on): experimental.
-        [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && export D3D12MTL_HEAP_ALIAS=1
+        # Placed resources alias in MTLHeaps (D3D12MTL_HEAP_ALIAS):
+        # - For Unreal Engine games, ue_config.sh turns off RDG's transient allocator unless -dxm-transient
+        #   is set (in Expedition 33, MTLHeap aliasing used more memory with RDG transient on).
+        # - For non-UE D3D12 games (e.g. The Witcher 3 REDengine 4), render-graph & streaming heaps rely
+        #   on placed aliasing and explode VRAM 3-4x without it, so enable automatically unless opted out
+        #   (-dxm-no-transient or explicit D3D12MTL_HEAP_ALIAS=0).
+        if [ "${D3D12METAL_TRANSIENT:-}" = 1 ]; then
+            export D3D12MTL_HEAP_ALIAS=1
+        elif [ "${D3D12METAL_TRANSIENT:-}" = 0 ]; then
+            export D3D12MTL_HEAP_ALIAS=0
+        elif [ "$mode" = dx12 ] && [ -z "${ue_project:-}" ] && [ -z "${D3D12MTL_HEAP_ALIAS+x}" ]; then
+            export D3D12MTL_HEAP_ALIAS=1
+        fi
         # Retina screens: games are told the screen in points (1728x1117 on a 16-inch MacBook Pro)
         # and macOS scales the picture up, as for a Mac app; borderless full screen then renders a
         # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
@@ -555,6 +596,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         fi
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
+          [ -n "${redlauncher_skipped:-}" ] && echo "launcher: auto --launcher-skip for REDprelauncher.exe (pass -dxm-redlauncher to keep REDlauncher)";
           [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (PE imports mscoree.dll: $mscoree_hit)";
           [ -n "${mc_hit:-}" ] && echo "malloc: MallocSpaceEfficient=1 (fixed-base PE: $mc_hit)";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null

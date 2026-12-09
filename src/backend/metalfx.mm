@@ -220,7 +220,11 @@ MetalfxReplayResult metalfx_encode_upscale(
   const float scale_ratio = (float)out_w / (float)std::max<NSUInteger>(1, in_w);
 
   // DXM-SR after MetalFX. D3D12MTL_MFX_SR (live, default 1; 0 off). D3D12MTL_MFX_NN (live, default 1; 0 = v4).
-  const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
+  // At 1:1 native DLAA (in == out), MetalFX Temporal AA already renders at native resolution; skip the
+  // redundant neural super-resolution pass (~1.4 ms GPU + ~90 MB VRAM) unless D3D12MTL_MFX_DLAA_SR=1.
+  const bool is_native_dlaa = (in_w == out_w && in_h == out_h);
+  const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0 &&
+                     (!is_native_dlaa || live_value("D3D12MTL_MFX_DLAA_SR", 0.0) > 0.0);
   float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
   float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
   if (scale_ratio < 1.45f) { // smooth ramp from 0.35 on 1.0x DLAA up to 1.0 at >= 1.45x Quality

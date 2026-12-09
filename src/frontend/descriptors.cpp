@@ -59,22 +59,40 @@ void write_buffer_view(d3dmtl_descriptor *d, Resource *r, DXGI_FORMAT fmt, UINT6
     write_buffer(d, r->GetGPUVirtualAddress() + first * elem, (uint64_t)num * elem);
     return;
   }
-  FormatInfo fi = format_info(fmt);
-  if (!fi.mtl || fi.block != 1) {
-    D3D12MTL_ERR("typed buffer view with format %u not supported", fmt);
-    return;
+  bool rgb32 = false;
+  uint32_t view_mtl = 0;
+  uint32_t elem_bytes = 0;
+  uint64_t view_first = first;
+  uint32_t view_num = num;
+  if (fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32_UINT || fmt == DXGI_FORMAT_R32G32B32_SINT) {
+    rgb32 = true;
+    view_mtl = fmt == DXGI_FORMAT_R32G32B32_FLOAT ? mtlfmt::R32Float
+             : fmt == DXGI_FORMAT_R32G32B32_UINT  ? mtlfmt::R32Uint
+                                                  : mtlfmt::R32Sint;
+    elem_bytes = 4;
+    view_first = first * 3;
+    view_num = num * 3;
+  } else {
+    FormatInfo fi = format_info(fmt);
+    if (!fi.mtl || fi.block != 1) {
+      D3D12MTL_ERR("typed buffer view with format %u not supported", fmt);
+      return;
+    }
+    view_mtl = fi.mtl;
+    elem_bytes = fi.bytes;
   }
   uint64_t id = 0;
   uint32_t elem_off = 0;
-  if (!r->typed_view(fi.mtl, fi.bytes, first, num, writable, &id, &elem_off)) return;
-  d->gpu_va = r->GetGPUVirtualAddress() + first * fi.bytes;
+  if (!r->typed_view(view_mtl, elem_bytes, view_first, view_num, writable, &id, &elem_off, rgb32)) return;
+  const uint32_t d3d_bytes = rgb32 ? 12u : elem_bytes;
+  d->gpu_va = r->GetGPUVirtualAddress() + first * d3d_bytes;
   d->texture_view_id = id;
   // As metal_irconverter_runtime.h's IRDescriptorTableGetBufferMetadata encodes it. MSC 4.0.3
   // does not seem to apply the element offset (tests/m3_formats saw reads from the aligned
   // start), so views whose first element is not 16-byte aligned read shifted data: logged.
-  // The backend encodes the offset in the view's width instead and rewritten shaders add it
-  // (D3D12MTL_TYPED_OFFSET=0: off, and such views read shifted data).
-  d->metadata = ((uint64_t)num * fi.bytes & 0xffffffffull) | ((uint64_t)(elem_off & 0xff) << 32) | (1ull << 63);
+  // The backend encodes the offset (and RGB32 emulation bit) in the view's width instead and
+  // rewritten shaders decode it (D3D12MTL_TYPED_OFFSET=0: off).
+  d->metadata = ((uint64_t)num * d3d_bytes & 0xffffffffull) | ((uint64_t)(elem_off & 0xff) << 32) | (1ull << 63);
 }
 
 uint32_t view_format(Resource *r, DXGI_FORMAT f) {

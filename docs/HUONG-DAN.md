@@ -53,7 +53,8 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | **Mặc định:** Nanite bật (giả lập trên M1), upscale MetalFX bật | *(để trống)* |
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
-| Hiện fps, tải GPU và thông số Tessera-macos trên màn hình | `%command% -dxm-hud` |
+| Hiện HUD tối giản (API, CPU/GPU % + W; chỉ hiện DXM-SR/FG/HDR khi bật) | `%command% -dxm-hud` |
+| Hiện HUD tối ưu đầy đủ (thêm shader, MHz, passes/draws/barriers, Submit CPU, 1% Low, VRAM, nhiệt) | `%command% -dxm-hud-opt` |
 | Tắt hook DLSS → MetalFX / ANR (FSR và XeSS luôn chạy DLL gốc của game) | `%command% -dxm-no-dlss` |
 | **Game không có frame gen** (như Elden Ring): bật frame gen ANR | `%command% -dxm-fg` |
 | **Game không có upscale**: chọn độ phân giải thấp hơn trong game, MetalFX phóng lên cho nét | `%command% -dxm-upscale` |
@@ -80,6 +81,7 @@ mặc định thì xoá trống ô Launch Options.
 | **ELDEN RING** (`1245620`) | Chơi được (`0` lỗi GPU). Native `1728×1117` Limgrave: **33.5–34.4 fps** (`+25%`); `-dxm-upscale`: **36.8+ fps**; `-dxm-fg`: **56.8 (`2x`) / 79.6+ fps (`3x`)**. Chơi offline hoặc thêm `-dxm-linux` cho EAC Linux. |
 | **Stellar Blade** (`3489700`) | Chơi được (`0` lỗi GPU, tự né lỗi địa chỉ Denuvo). Eidos 7 Beach Native AA `1728×1117`: **23.1–23.6 fps** (`+69–73%`); tăng mượt khi bật DLSS/MetalFX hoặc ANR FG. |
 | **Black Myth: Wukong** (`2358720`) | Chơi được (`0` lỗi GPU, tự xử lý PE cố định `707.8 MB` bằng patch `0024` + tự bật `mscoree.dll` cho USharp + chống tràn stack/LMDB khi biên dịch `65k` PSO). Native `1728×1117` Low không FG: **17.7–18.3 fps** (`1% Low 16 fps`, giảm **34.8%** frametime trung bình, giảm **53.6%** CPU submit; `76 fps` Main Menu); mượt hơn khi bật DLSS/MetalFX + ANR FG. |
+| **The Witcher 3: Wild Hunt (Next-Gen)** (`292030`) | Chơi được (`0` lỗi GPU, bản Steam Patch 5.0 chỉ có DX12). Hỗ trợ đầy đủ **NVIDIA HairWorks** (tóc hiển thị đầy đủ, không lỗi qua `VS+HS+DS+GS+PS`, RGB32 typed buffer và Stream Output), **nhưng khuyến nghị KHÔNG nên bật NVIDIA HairWorks dù có thể bật được** vì giả lập tessellation + geometry shader trên Apple Silicon tốn thêm `~54 ms/frame` (giảm gần một nửa FPS: **`16.8 fps`** tắt HairWorks → **`8.6 fps`** bật HairWorks All ở `1728×1117` Ultra+ Native DLAA). Nên tắt HairWorks và chọn DLSS Quality/Balanced để chơi mượt. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
 
@@ -127,7 +129,8 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |
 | `-dxm-no-mouselook` | Tắt chế độ chuột kiểu Recall (mặc định: game nhận chuyển động chuột trực tiếp khi ẩn con trỏ; lần đầu macOS có thể hỏi quyền Input Monitoring) |
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |
-| `-dxm-hud` / `-dxm-no-hud` | HUD hiệu năng của Metal (khối MetalFX riêng của Apple được ẩn; muốn hiện lại: `-dxm-env:MTL_HUD_HIDE_METALFX_METRICS=0`), kèm các dòng của Tessera-macos: số shader đang biên dịch, thời gian FEX dịch mã x86 sang ARM, % CPU, số draw và dispatch mỗi khung hình, số pass và % GPU, MetalFX (Temporal/Off), chế độ upscale (Native, Quality, Balanced, Performance, ...) kèm độ phân giải đầu vào, MetalFX Frame Gen Active (xanh) / Inactive (đỏ), và fps gốc -> fps hiển thị khi frame gen chạy |
+| `-dxm-hud` / `-dxm-no-hud` | Metal HUD **tối giản** (3–6 dòng: dòng 1 API `D3D12`/`D3D11`/`Vulkan`/`D3D9`/`D3D8`, dòng 2 `CPU % + W`, dòng 3 `GPU % + W`; các dòng `DXM-SR` độ phân giải input, `DXM-FG` `2x`/`3x`, `HDR` chỉ xuất hiện khi thực sự bật) |
+| `-dxm-hud-opt` / `-dxm-hud-full` | Metal HUD **chế độ tối ưu đầy đủ** (`D3D12MTL_HUD_DETAIL=1`): hiện thêm số shader đang biên dịch, FEX, xung `MHz` CPU/GPU, số passes/render/barriers, draws/dispatches, `Submit CPU ms/f`, `1% Low`, `VRAM/Lib`, preset + độ phân giải `in -> out`, `Base -> Output fps` FG, mức EDR và `Thermal / Power` |
 | `-dxm-retina` | Độ phân giải Retina thật |
 | `-dxm-dx11` | Chạy game qua đường `d3d11-d3d10` (Direct3D 11 / 10 → Metal 4) thay cho D3D12 |
 | `-dxm-d3d11-metal3` | Với game D3D11/D3D10: chuyển về backend Metal 3 dự phòng (`DXMT_METAL4=0`) |

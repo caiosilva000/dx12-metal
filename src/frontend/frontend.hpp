@@ -271,7 +271,7 @@ public:
   d3dmtl_handle view_handle(uint32_t pixel_format, uint32_t texture_type, uint32_t level, uint32_t slice);
   // Typed buffer view: MTLResourceID of a texture-buffer view and the element offset MSC adds.
   bool typed_view(uint32_t pixel_format, uint32_t element_size, uint64_t first, uint32_t count, bool writable,
-                  uint64_t *resource_id, uint32_t *element_offset);
+                  uint64_t *resource_id, uint32_t *element_offset, bool rgb32 = false);
   uint32_t array_size() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc_.DepthOrArraySize; }
   // D3D12 subresource index -> (mip level, array slice). Planes are not supported yet.
   void subresource(UINT index, uint32_t *level, uint32_t *slice) const {
@@ -430,6 +430,7 @@ public:
   void STDMETHODCALLTYPE DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ) override;
   void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override;
   void STDMETHODCALLTYPE IASetVertexBuffers(UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW *pViews) override;
+  void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT NumViews, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *pViews) override;
   void STDMETHODCALLTYPE DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation,
                                               INT BaseVertexLocation, UINT StartInstanceLocation) override;
   void STDMETHODCALLTYPE OMSetBlendFactor(const FLOAT BlendFactor[4]) override;

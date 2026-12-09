@@ -18,6 +18,7 @@
 #include "anr_runtime.hpp"
 #include "dxm_fg_next.hpp"
 #include "tessera_post.h"
+#include "../common/hud_common.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -265,53 +266,118 @@ kernel void fg_pq_to_scrgb(texture2d<float, access::read> src [[texture(0)]],
 // ---- App Lifecycle Guard (Cmd+Tab protection, safe against dylib teardown) ----
 std::atomic<bool> g_app_active{true};
 
-// ---- Metal Performance HUD custom labels ----
+// ---- Metal Performance HUD custom labels (unified minimal & -dxm-hud-opt layout) ----
 struct HudState {
-  id service = nil;
-  bool modern = false;
-  bool tried = false;
-  bool added = false;
   std::string api_label;
+  std::string backend_label = "Metal 4";
   double last_update = 0.0;
+  double cpu_last = 0.0;
+  uint64_t calls = 0, calls_at_last = 0, fg_gen_at_last = 0;
+  tessera_hud::Low1Tracker low1;
 
-  void update(const TesseraPostStats &st, double fps, bool upscale_on, int fg_mode, bool fg_next) {
+  void update(const TesseraPostStats &st, bool upscale_on, bool sr_on, bool aa_on,
+              int fg_mode, bool fg_next, uint32_t hdr_mode, float edr_hr) {
+    calls++;
     const double now = CACurrentMediaTime();
+    low1.note_frame(now);
+    if (last_update == 0.0) {
+      last_update = now;
+      calls_at_last = calls;
+      fg_gen_at_last = st.fg_generated_frames;
+      tessera_hud::sample_process_cpu_pct(0.0, cpu_last);
+      tessera_hud::shared_power_telemetry().prime();
+      return;
+    }
     if (now - last_update < 0.5) return;
+
+    std::lock_guard<std::mutex> g(tessera_hud::shared_hud_lock());
+    auto &svc = tessera_hud::shared_hud_service();
+    if (!svc.init("D3D12MTL_HUD_LINES")) return;
+
+    const double dt = now - last_update;
+    const double real_fps = (double)(calls - calls_at_last) / dt;
+    const double gen_fps = st.fg_generated_frames >= fg_gen_at_last
+                               ? (double)(st.fg_generated_frames - fg_gen_at_last) / dt
+                               : 0.0;
+    calls_at_last = calls;
+    fg_gen_at_last = st.fg_generated_frames;
     last_update = now;
-    if (!tried) {
-      tried = true;
-      Class cls = objc_lookUpClass("MTLHUDService");
-      if (cls) {
-        modern = true;
+
+    double cpu_mhz = 0.0, cpu_w = 0.0, gpu_mhz = 0.0, gpu_w = 0.0, gpu_busy_pct = -1.0;
+    tessera_hud::shared_power_telemetry().sample(dt, &cpu_mhz, &cpu_w, &gpu_mhz, &gpu_w, &gpu_busy_pct);
+    const double cpu_pct = tessera_hud::sample_process_cpu_pct(dt, cpu_last);
+    const bool detail = tessera_hud::hud_detail_env_default();
+    const bool fg_active = fg_mode >= 2 && gen_fps > 0.5;
+
+    std::string api = api_label.empty() ? "Metal" : api_label;
+    if (auto pos = api.find(" -> "); pos != std::string::npos) api = api.substr(0, pos);
+    const std::string &be = backend_label.empty() ? std::string("Metal 4") : backend_label;
+
+    char b[96];
+    std::vector<tessera_hud::HudLine> lines;
+    if (!detail) {
+      // Minimal gaming HUD (3-6 lines):
+      lines.push_back({"io.github.tessera-macos.api", api, be, UINT32_MAX});
+      tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, 0.0, cpu_w, false);
+      lines.push_back({"io.github.tessera-macos.cpu", "CPU", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      tessera_hud::format_pct_power(b, sizeof(b), gpu_busy_pct, 0.0, gpu_w, false);
+      lines.push_back({"io.github.tessera-macos.gpu", "GPU", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      if (upscale_on && st.last_input_w && st.last_input_h) {
+        snprintf(b, sizeof(b), "%ux%u", st.last_input_w, st.last_input_h);
+        lines.push_back({"io.github.tessera-macos.sr", sr_on ? "DXM-SR" : "MetalFX", b, tessera_hud::kHudGreen});
+      }
+      if (fg_active) {
+        snprintf(b, sizeof(b), "%dx", fg_mode >= 3 ? 3 : 2);
+        lines.push_back({"io.github.tessera-macos.fg", fg_next ? "DXM-FG" : "ANR", b, tessera_hud::kHudGreen});
+      }
+      if (hdr_mode != 0) {
+        lines.push_back({"io.github.tessera-macos.hdr", "HDR", hdr_mode == 2 ? "HDR10" : "scRGB", tessera_hud::kHudGreen});
+      }
+    } else {
+      // Full optimization HUD (-dxm-hud-opt):
+      snprintf(b, sizeof(b), "%.1f fps%s", real_fps + gen_fps, aa_on ? "  FXAA" : "");
+      lines.push_back({"io.github.tessera-macos.api", api + " -> " + be, b, UINT32_MAX});
+      tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, cpu_mhz, cpu_w, true);
+      lines.push_back({"io.github.tessera-macos.cpu", "CPU", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      tessera_hud::format_pct_power(b, sizeof(b), gpu_busy_pct, gpu_mhz, gpu_w, true);
+      lines.push_back({"io.github.tessera-macos.gpu", "GPU", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      double low1_fps = 0.0, p99_ms = 0.0;
+      if (low1.compute(&low1_fps, &p99_ms)) {
+        snprintf(b, sizeof(b), "%.0f fps (%.1f ms)", low1_fps, p99_ms);
+        lines.push_back({"io.github.tessera-macos.low1", "1% Low", b, low1_fps < 30.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      }
+      if (upscale_on && st.last_input_w && st.last_output_w) {
+        snprintf(b, sizeof(b), "%s  %ux%u -> %ux%u",
+                 tessera_hud::upscale_preset_name(st.last_input_w, st.last_output_w),
+                 st.last_input_w, st.last_input_h, st.last_output_w, st.last_output_h);
+        lines.push_back({"io.github.tessera-macos.sr", sr_on ? "DXM-SR" : "MetalFX", b, tessera_hud::kHudGreen});
       } else {
-        cls = objc_lookUpClass("_CADeveloperHUDProperties");
+        if (st.last_output_w && st.last_output_h) snprintf(b, sizeof(b), "Native  %ux%u", st.last_output_w, st.last_output_h);
+        else snprintf(b, sizeof(b), "Native");
+        lines.push_back({"io.github.tessera-macos.sr", "DXM-SR", b});
       }
-      if (cls && [cls respondsToSelector:@selector(instance)]) {
-        service = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(instance));
+      if (fg_active) {
+        snprintf(b, sizeof(b), "%dx  %.0f -> %.0f fps", fg_mode >= 3 ? 3 : 2, real_fps, real_fps + gen_fps);
+        lines.push_back({"io.github.tessera-macos.fg", fg_next ? "DXM-FG" : "ANR", b, tessera_hud::kHudGreen});
+      } else {
+        lines.push_back({"io.github.tessera-macos.fg", fg_next ? "DXM-FG" : "ANR", "Inactive", tessera_hud::kHudRed});
       }
+      if (hdr_mode == 2) {
+        snprintf(b, sizeof(b), "HDR10  EDR %.1fx", edr_hr);
+        lines.push_back({"io.github.tessera-macos.hdr", "HDR", b, tessera_hud::kHudGreen});
+      } else if (hdr_mode == 1) {
+        snprintf(b, sizeof(b), "scRGB  EDR %.1fx", edr_hr);
+        lines.push_back({"io.github.tessera-macos.hdr", "HDR", b, tessera_hud::kHudGreen});
+      } else {
+        lines.push_back({"io.github.tessera-macos.hdr", "HDR", "SDR"});
+      }
+      const NSProcessInfoThermalState ts = [NSProcessInfo processInfo].thermalState;
+      static const char *const kTherm[] = {"Nominal", "Fair", "Serious", "Critical"};
+      const int ti = std::clamp((int)ts, 0, 3);
+      const uint32_t tcol = ti >= 3 ? tessera_hud::kHudRed : ti == 2 ? tessera_hud::kHudOrange : UINT32_MAX;
+      lines.push_back({"io.github.tessera-macos.thermal", "Thermal", kTherm[ti], tcol});
     }
-    if (!service) return;
-    SEL add_sel = @selector(addLabel:after:);
-    SEL upd_sel = modern && [service respondsToSelector:@selector(updateLabelMetric:label:)]
-                      ? @selector(updateLabelMetric:label:)
-                      : @selector(updateLabel:value:);
-    if (![service respondsToSelector:upd_sel]) return;
-    if (!added && [service respondsToSelector:add_sel]) {
-      ((BOOL (*)(id, SEL, id, id))objc_msgSend)(service, add_sel, @"TesseraAPI", nil);
-      ((BOOL (*)(id, SEL, id, id))objc_msgSend)(service, add_sel, @"TesseraSR", @"TesseraAPI");
-      ((BOOL (*)(id, SEL, id, id))objc_msgSend)(service, add_sel, @"TesseraFG", @"TesseraSR");
-      added = true;
-    }
-    NSString *v1 = [NSString stringWithFormat:@"%s (%.1f fps)",
-                                              api_label.empty() ? "Metal 4" : api_label.c_str(), fps];
-    NSString *v2 = upscale_on ? [NSString stringWithFormat:@"DXM-SR %ux%u -> %ux%u", st.last_input_w, st.last_input_h,
-                                                           st.last_output_w, st.last_output_h]
-                              : @"DXM-SR Off";
-    NSString *v3 = fg_mode >= 2 ? [NSString stringWithFormat:@"%s %dx Active", fg_next ? "DXM-FG" : "ANR", fg_mode]
-                                : @"FG Off";
-    ((void (*)(id, SEL, id, id))objc_msgSend)(service, upd_sel, @"TesseraAPI", v1);
-    ((void (*)(id, SEL, id, id))objc_msgSend)(service, upd_sel, @"TesseraSR", v2);
-    ((void (*)(id, SEL, id, id))objc_msgSend)(service, upd_sel, @"TesseraFG", v3);
+    svc.set_lines(lines);
   }
 };
 
@@ -1364,8 +1430,28 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     P->fps_t0 = now;
     P->fps_n = 0;
   }
-  if (P->cfg.hud) P->hud.update(P->stats, P->cur_fps, did_upscale, P->cfg.fg_mode, P->cfg.fg_use_next);
+  if (P->cfg.hud) {
+    const uint32_t hdr_mode = P->hdr10_active ? 2u : (P->scrgb_active ? 1u : 0u);
+    const float edr_hr = P->edr_headroom ? P->edr_headroom->load(std::memory_order_relaxed) : 1.0f;
+    P->hud.update(P->stats, did_upscale, P->cfg.dxm_sr, did_aa, P->cfg.fg_mode, P->cfg.fg_use_next, hdr_mode, edr_hr);
+  }
   return true;
+}
+
+void tessera_post_hud_tick_simple(const char *api_label, const char *backend_label, TesseraColorSpace cs) {
+  static const bool enabled = [] {
+    const char *e = getenv("MTL_HUD_ENABLED");
+    return e && e[0] == '1';
+  }();
+  if (!enabled) return;
+  static std::mutex &m = *new std::mutex;
+  std::lock_guard<std::mutex> lk(m);
+  static HudState *h = new HudState;
+  if (api_label && api_label[0] && h->api_label.empty()) h->api_label = api_label;
+  if (backend_label && backend_label[0]) h->backend_label = backend_label;
+  TesseraPostStats empty{};
+  const uint32_t hdr_mode = (cs == TESSERA_CS_HDR10_PQ) ? 2u : (cs == TESSERA_CS_SCRGB_LINEAR) ? 1u : 0u;
+  h->update(empty, false, false, false, 0, true, hdr_mode, 1.0f);
 }
 
 void tessera_post_get_stats(const TesseraPost *P, TesseraPostStats *out_stats) {

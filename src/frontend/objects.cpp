@@ -200,9 +200,10 @@ d3dmtl_handle Resource::view_handle(uint32_t fmt, uint32_t type, uint32_t level,
 }
 
 bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t count, bool writable, uint64_t *id,
-                          uint32_t *elem_off) {
+                          uint32_t *elem_off, bool rgb32) {
   // Cached like texture views; the key marks buffer views with type 0xffffffff.
-  uint32_t key[6] = {fmt, 0xffffffffu, (uint32_t)first, (uint32_t)(first >> 32), count, (uint32_t)writable};
+  uint32_t key[6] = {fmt, 0xffffffffu, (uint32_t)first, (uint32_t)(first >> 32), count,
+                     (uint32_t)writable | (rgb32 ? 2u : 0u)};
   std::lock_guard<std::mutex> g(views_lock_);
   for (auto &v : views_)
     if (!memcmp(v.key, key, sizeof(key))) { *id = v.id; *elem_off = v.elem_off; return true; }
@@ -214,6 +215,7 @@ bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t
   a.pixel_format = fmt;
   a.element_size = esize;
   a.writable = writable;
+  a.flags = rgb32 ? D3DMTL_BUF_VIEW_RGB32 : 0u;
   if (backend_call(D3DMTL_CALL_BUFFER_VIEW_CREATE, &a) != D3DMTL_OK) return false;
   View v;
   memcpy(v.key, key, sizeof(key));

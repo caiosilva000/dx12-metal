@@ -15,7 +15,7 @@ const d3d12mtl_host_hooks *g_host_hooks = nullptr; // d3d12mtl_set_host_hooks (L
 
 namespace {
 
-constexpr uint64_t kTypedViewTail = 256;
+constexpr uint64_t kTypedViewTail = 512;
 std::atomic<uint64_t> g_views_made{0};
 
 void placed_fallback(const char *what, uint64_t size, uint64_t offset, uint64_t heap_size) {
@@ -160,7 +160,8 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
   if (a->heap && !host_shared) { // a placed resource: in the heap at its offset (its memory may alias other resources')
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
     const uint64_t at = a->heap_offset + heap_pad(heap);
-    if (heap.storageMode == ((opts & MTLResourceStorageModeShared) ? MTLStorageModeShared : MTLStorageModePrivate))
+    const MTLStorageMode want_mode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
+    if (heap.storageMode == want_mode)
       b = [heap newBufferWithLength:(at + padded <= heap.size ? padded : a->size) options:opts offset:at];
     if (b) a->placed = 1;
     else placed_fallback("buffer", a->size, a->heap_offset, heap.size);
@@ -506,17 +507,21 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
   uint32_t elem_off = (uint32_t)((a->offset - base) / a->element_size);
   NSUInteger width = (NSUInteger)a->elements + elem_off;
   if (typed_offset_fix()) {
-    // The shaders add (width & 15) to every index (dxil_patch.cpp): width = 16 k + offset, k as
-    // small as covers the view, within the buffer (a view cut short loses up to 15 elements).
+    // The shaders decode (width & 15) as element offset and (width & 16) as RGB32 emulation
+    // (dxil_patch.cpp): width = 32 k + tag, k as small as covers the view within the buffer.
+    const bool rgb32 = (a->flags & D3DMTL_BUF_VIEW_RGB32) != 0;
+    const uint32_t tag = elem_off | (rgb32 ? 16u : 0u);
     const NSUInteger max_w = (buf.length - base) / a->element_size;
-    NSUInteger k = ((NSUInteger)a->elements + 15) / 16;
-    if (16 * k + elem_off > max_w) k = max_w >= elem_off ? (max_w - elem_off) / 16 : 0;
-    if (k) width = 16 * k + elem_off;
-    else if (width & 15) { // the shaders would shift every index by (width & 15)
+    const NSUInteger need = (NSUInteger)a->elements + elem_off;
+    NSUInteger k = need > tag ? (need - tag + 31) / 32 : 0;
+    if (32 * k + tag > max_w) k = max_w >= tag ? (max_w - tag) / 32 : 0;
+    if (32 * k + tag <= max_w && (k || rgb32)) {
+      width = 32 * k + tag;
+    } else if ((width & 31) != tag) {
       static std::atomic<int> n{0};
       if (n++ < 10)
-        BERR("typed buffer view: %u elements at offset %u do not fit a 16 k + offset width in a %lu-byte buffer", a->elements,
-             elem_off, (unsigned long)buf.length);
+        BERR("typed buffer view: %u elements at offset %u (rgb32=%d) do not fit a 32 k + %u width in a %lu-byte buffer",
+             a->elements, elem_off, (int)rgb32, tag, (unsigned long)buf.length);
     }
   }
   MTLTextureDescriptor *td = [MTLTextureDescriptor

@@ -492,6 +492,14 @@ void STDMETHODCALLTYPE CommandList::IASetVertexBuffers(UINT start, UINT n, const
     if (views) c->vb[i] = {views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes};
 }
 
+void STDMETHODCALLTYPE CommandList::SOSetTargets(UINT start, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *views) {
+  auto *c = emit<d3dmtl_cmd_set_so_targets>(D3DMTL_CMD_SET_SO_TARGETS);
+  c->start = start;
+  c->count = std::min<UINT>(n, D3DMTL_MAX_SO_SLOTS);
+  for (UINT i = 0; i < c->count; i++)
+    if (views) c->targets[i] = {views[i].BufferLocation, views[i].SizeInBytes, views[i].BufferFilledSizeLocation};
+}
+
 void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT instances, UINT start_index, INT base_vertex,
                                                          UINT start_instance) {
   if (skip_draws_) return;

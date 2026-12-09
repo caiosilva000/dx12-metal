@@ -11,7 +11,7 @@ FW := -framework Metal -framework MetalFX -framework Foundation -framework Quart
 
 HDRS := $(S)/winemetal.h $(S)/winemetal_thunks.h $(S)/airconv_thunks.h $(S)/airconv_public.h \
         $(S)/unix/winemetal_metal4.h $(S)/native/wineunixlib.h src/post/tessera_post.h
-POST_HDRS := src/post/tessera_post.h src/backend/metalfx_cnn.inc src/backend/metalfx_v5_weights.inc \
+POST_HDRS := src/post/tessera_post.h src/common/hud_common.hpp src/backend/metalfx_cnn.inc src/backend/metalfx_v5_weights.inc \
              src/backend/metalfx_next_weights.inc src/backend/anr_runtime.hpp \
              src/backend/dxm_fg_next.hpp src/backend/dxm_fg_next_weights.inc
 POST_OBJS := $(B)/post/qos.o $(B)/post/post_metal4.o $(B)/post/dxm_fg_next.o $(B)/post/anr_runtime.o

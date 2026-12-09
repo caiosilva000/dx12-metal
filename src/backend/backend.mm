@@ -81,7 +81,8 @@ static_assert(sizeof(d3dmtl_cmd_copy_tex_tex) % 8 == 0 && sizeof(d3dmtl_cmd_set_
 static_assert(sizeof(d3dmtl_cmd_set_render_targets) % 8 == 0 && sizeof(d3dmtl_cmd_set_viewports) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_scissors) % 8 == 0 && sizeof(d3dmtl_cmd_set_root_args) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_draw) % 8 == 0 && sizeof(d3dmtl_cmd_dispatch) % 8 == 0);
-static_assert(sizeof(d3dmtl_cmd_set_index_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_set_vertex_buffers) % 8 == 0);
+static_assert(sizeof(d3dmtl_cmd_set_index_buffer) % 8 == 0 && sizeof(d3dmtl_cmd_set_vertex_buffers) % 8 == 0 &&
+              sizeof(d3dmtl_cmd_set_so_targets) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_draw_indexed) % 8 == 0 && sizeof(d3dmtl_cmd_set_blend_factor) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_set_stencil_ref) % 8 == 0 && sizeof(d3dmtl_cmd_clear_dsv) % 8 == 0);
 static_assert(sizeof(d3dmtl_cmd_execute_indirect) % 8 == 0 && sizeof(d3dmtl_cmd_fill_u64) % 8 == 0);
@@ -292,7 +293,7 @@ std::atomic<uint64_t> g_cmp_bar_skipped{0}, g_cmp_bar_scoped{0};
 std::atomic<uint64_t> g_stage_bar_overlap{0}, g_stage_bar_frag{0}, g_frag_uav_overlap{0};
 std::atomic<uint64_t> g_ei_rej_disp{0}, g_ei_rej_cnt{0}, g_ei_rej_patch{0}, g_ei_rej_mesh{0}, g_ei_rej_pred{0}, g_ei_rej_align{0};
 std::atomic<uint64_t> g_clear_uav_cs{0}, g_fill_u64_fast{0};
-std::atomic<uint64_t> g_ei_fused{0}, g_tbdr_load_dc{0}, g_tbdr_store_dc{0};
+std::atomic<uint64_t> g_ei_fused{0}, g_tbdr_load_dc{0}, g_tbdr_store_dc{0}, g_copy_buf_hoisted{0};
 std::atomic<uint64_t> g_waits_skipped{0}, g_waits_self_skipped{0}, g_cb_batches{0}, g_cb_batched_cbs{0};
 
 std::atomic<uint64_t> g_ei_unhoisted{0};
@@ -403,6 +404,7 @@ public:
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
       case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
       case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+      case D3DMTL_CMD_SET_SO_TARGETS:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_SHADING_RATE:
       case D3DMTL_CMD_SET_PREDICATION: case D3DMTL_CMD_QUERY:
         break;
@@ -460,7 +462,8 @@ public:
         break;
       case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
-      case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
+      case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_SO_TARGETS:
+      case D3DMTL_CMD_SET_BLEND_FACTOR:
       case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
         break;
       case D3DMTL_CMD_WRITE_IMMEDIATE: // markers stay pending (written at the next compute encoder or the submit's end)
@@ -596,6 +599,8 @@ public:
     hoisted_pos_ = 0;
     hoisted_c_.clear();
     hoisted_c_pos_ = 0;
+    hoisted_copies_.clear();
+    hoisted_copy_pos_ = 0;
     if (cont_render) {
       gfx_.rts = kept_rts;
       gfx_.vrs_x = kept_vrs_x;
@@ -627,6 +632,8 @@ public:
         }
       }
     }
+    hoisted_copies_.clear();
+    hoisted_copy_pos_ = 0;
     if (!rq_pending_.empty() && (!keep_compute || !list_merge())) flush_resolves();
     if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears(61);
     if (profile_on()) {
@@ -685,6 +692,8 @@ private:
     bool pso_dirty = false, rts_dirty = true, vps_dirty = true, scs_dirty = true;
     d3dmtl_cmd_set_index_buffer ib = {};
     d3dmtl_vertex_buffer vbs[D3DMTL_MAX_VERTEX_BUFFERS] = {};
+    d3dmtl_so_target so_targets[D3DMTL_MAX_SO_SLOTS] = {};
+    uint32_t so_written_bytes[D3DMTL_MAX_SO_SLOTS] = {};
     float blend[4] = {0, 0, 0, 0};
     uint32_t stencil_ref = 0;
     bool dyn_dirty = true;      // blend factor + stencil reference
@@ -795,6 +804,7 @@ private:
     case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+    case D3DMTL_CMD_SET_SO_TARGETS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
     case D3DMTL_CMD_DISCARD: case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
       return true;
@@ -826,6 +836,7 @@ private:
     case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_PSO:
     case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+    case D3DMTL_CMD_SET_SO_TARGETS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
     case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
       return true;
@@ -988,6 +999,10 @@ private:
     }
     case D3DMTL_CMD_CLEAR_RTV: clear_rtv(reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h)); break;
     case D3DMTL_CMD_COPY_BUFFER: {
+      if (hoisted_copy_pos_ < hoisted_copies_.size() && hoisted_copies_[hoisted_copy_pos_] == h) {
+        hoisted_copy_pos_++;
+        break;
+      }
       if (tsprof_ && ts_what_.find("copy buffer") == std::string::npos) ts_what_ += " copy buffer";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_buffer *>(h);
       if (nanite_check()) nanite_note_copy(queue_, borrow<id<MTLBuffer>>(c->dst), c->dst_offset, c->size);
@@ -1123,6 +1138,15 @@ private:
         const uint32_t slot = c->start + i;
         gfx_.vbs[slot] = c->vb[i];
         vb_dirty_mask_ |= (1u << slot);
+      }
+      break;
+    }
+    case D3DMTL_CMD_SET_SO_TARGETS: {
+      auto *c = reinterpret_cast<const d3dmtl_cmd_set_so_targets *>(h);
+      for (uint32_t i = 0; i < c->count && c->start + i < D3DMTL_MAX_SO_SLOTS; i++) {
+        const uint32_t slot = c->start + i;
+        gfx_.so_targets[slot] = c->targets[i];
+        gfx_.so_written_bytes[slot] = 0;
       }
       break;
     }
@@ -1824,6 +1848,7 @@ private:
     case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
     case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO:
     case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+    case D3DMTL_CMD_SET_SO_TARGETS:
     case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_DISCARD:
     case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION: case D3DMTL_CMD_WRITE_IMMEDIATE:
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: // begin_render_pass takes or flushes them
@@ -2250,7 +2275,8 @@ private:
         case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH:
         case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
         case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_INDEX_BUFFER:
-        case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
+        case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_SO_TARGETS:
+        case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
         case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
           stays = true; break;
         case D3DMTL_CMD_EXECUTE_INDIRECT:
@@ -2281,7 +2307,8 @@ private:
       case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_RENDER_TARGETS:
       case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
-      case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_BLEND_FACTOR:
+      case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_SO_TARGETS:
+      case D3DMTL_CMD_SET_BLEND_FACTOR:
       case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
         break;
       case D3DMTL_CMD_FILL_U64:
@@ -2354,6 +2381,7 @@ private:
           if (gfx_.rts.rt[i].texture == t) g_rc_next_binds++;
       rc_tex_.clear();
     }
+    hoist_copy_buffers();
     hoist_ei_prepass();
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
@@ -2458,9 +2486,13 @@ private:
       } else {
         noattach_size(&w, &h);
         noattach_fbf_tex_ = nil;
+        if ((!w || !h) && gfx_.pso && gfx_.pso->stream_out) { w = 1; h = 1; }
       }
       if (!w || !h) {
-        BERR("draw without render targets, depth or viewport");
+        static std::atomic<int> logged{0};
+        if (logged++ < 10)
+          BERR("draw without render targets, depth or viewport (PSO #%u %s)",
+               gfx_.pso ? gfx_.pso->id : 0u, gfx_.pso ? gfx_.pso->name.c_str() : "none");
         return false;
       }
       const uint32_t samples = fbf_tex ? (uint32_t)fbf_tex.sampleCount
@@ -2739,6 +2771,76 @@ private:
     return dst_va;
   }
 
+  void bind_so_args(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
+    const Pipeline *p = gfx_.pso;
+    void *so_cpu = nullptr;
+    const uint64_t so_va = up_.alloc(p->so_top_size, 16, &so_cpu);
+    memset(so_cpu, 0, p->so_top_size);
+    if (gfx_.root_args_cpu && gfx_.root_raw_size) {
+      const size_t ncopy = std::min<size_t>(gfx_.root_raw_size, p->so_orig_size);
+      memcpy(so_cpu, gfx_.root_args_cpu, ncopy);
+    }
+    if (p->so_static_offset != UINT32_MAX && p->so_static_va)
+      memcpy(static_cast<uint8_t *>(so_cpu) + p->so_static_offset, &p->so_static_va, 8);
+    uint32_t so_cb[16] = {};
+    for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) {
+      so_cb[s] = gfx_.so_targets[s].va ? (uint32_t)std::min<uint64_t>(gfx_.so_targets[s].size, UINT32_MAX) : 0u;
+      so_cb[4 + s] = p->so_strides[s];
+      so_cb[8 + s] = gfx_.so_written_bytes[s];
+      const uint64_t uav_va = gfx_.so_targets[s].va ? gfx_.so_targets[s].va : queue_->zero_vb.gpuAddress;
+      memcpy(static_cast<uint8_t *>(so_cpu) + p->so_uav_offset[s], &uav_va, 8);
+    }
+    so_cb[12] = c ? c->vertex_count : ci->index_count;
+    so_cb[13] = c ? c->start_vertex : 0u;
+    so_cb[14] = c ? c->start_instance : ci->start_instance;
+    so_cb[15] = 0u;
+    memcpy(static_cast<uint8_t *>(so_cpu) + p->so_cb_offset, so_cb, sizeof(so_cb));
+    [queue_->args setAddress:so_va atIndex:kIRArgumentBufferBindPoint];
+    bound_root_args_ = 0;
+  }
+
+  void finish_so_draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci, MTLStages producer_stage) {
+    const Pipeline *p = gfx_.pso;
+    const uint32_t count = c ? c->vertex_count : ci->index_count;
+    const uint32_t instances = c ? c->instance_count : ci->instance_count;
+    uint64_t prims = count;
+    if (p->gs) {
+      const uint32_t prim = c ? c->primitive : ci->primitive;
+      if (prim == 1) prims = count / 2;       // LineList
+      else if (prim == 2) prims = count > 1 ? count - 1 : 0; // LineStrip
+      else if (prim == 3) prims = count / 3;  // TriangleList
+      else if (prim == 4) prims = count > 2 ? count - 2 : 0; // TriangleStrip
+    }
+    const uint64_t verts_out = prims * std::max<uint32_t>(1u, p->so_max_verts) * (uint64_t)instances;
+    bool wrote_filled = false;
+    for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) {
+      if (!gfx_.so_targets[s].va || !p->so_strides[s]) continue;
+      const uint64_t next_b = std::min<uint64_t>((uint64_t)gfx_.so_written_bytes[s] + verts_out * p->so_strides[s],
+                                                 gfx_.so_targets[s].size);
+      gfx_.so_written_bytes[s] = (uint32_t)std::min<uint64_t>(next_b, UINT32_MAX);
+      if (gfx_.so_targets[s].filled_size_va) {
+        wi_pending_.push_back({gfx_.so_targets[s].filled_size_va, (uint32_t)(next_b & 0xffffffffu), 0u});
+        wi_pending_.push_back({gfx_.so_targets[s].filled_size_va + 4u, (uint32_t)(next_b >> 32), 0u});
+        wrote_filled = true;
+      }
+    }
+    pass_uav_ = true;
+    end_encoder();
+    pending_after_ |= producer_stage;
+    pending_before_ |= MTLStageAll;
+    must_barrier_ = true;
+    if (wrote_filled) {
+      compute();
+      flush_write_immediate();
+      [compute_ barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch | MTLStageBlit
+                        visibilityOptions:MTL4VisibilityOptionDevice];
+      note_cmp_barrier(MTLStageDispatch, MTLStageDispatch | MTLStageBlit);
+      pending_after_ |= MTLStageDispatch;
+      pending_before_ |= MTLStageAll;
+      must_barrier_ = true;
+    }
+  }
+
   void draw(const d3dmtl_cmd_draw *c, const d3dmtl_cmd_draw_indexed *ci) {
     uint64_t pred_indirect = 0;
     if (pred_enabled_ && gfx_.pso && gfx_.pso->async) {
@@ -2800,11 +2902,15 @@ private:
     }
     if (gfx_.pso->gs || gfx_.pso->tess) { draw_mesh(c, ci, params); return; }
     if (gfx_.pso->mesh) { BERR("a draw with a mesh shader pipeline (skipped)"); return; }
+    const bool is_so = gfx_.pso->stream_out;
+    if (is_so) bind_so_args(c, ci);
+    auto finish_so = [&]() { if (is_so) finish_so_draw(c, ci, MTLStageVertex); };
     [queue_->args setAddress:params atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
     [queue_->args setAddress:draw_uniforms_va(index_mode) atIndex:kIRArgumentBufferUniformsBindPoint];
     if (c) {
       [render_ drawPrimitives:(MTLPrimitiveType)c->primitive vertexStart:c->start_vertex vertexCount:c->vertex_count
                 instanceCount:c->instance_count * imult baseInstance:c->start_instance];
+      finish_so();
       return;
     }
     if (!gfx_.ib.va) { BERR("DrawIndexedInstanced without an index buffer"); return; }
@@ -2830,12 +2936,14 @@ private:
                          indexBuffer:aligned_va
                    indexBufferLength:gfx_.ib.size - (aligned_va - gfx_.ib.va)
                       indirectBuffer:ind_va];
+      finish_so();
       return;
     }
     [render_ drawIndexedPrimitives:(MTLPrimitiveType)ci->primitive indexCount:ci->index_count
                          indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:ib_va
                  indexBufferLength:gfx_.ib.size - first instanceCount:ci->instance_count * imult
                         baseVertex:ci->base_vertex baseInstance:ci->start_instance];
+    finish_so();
   }
 
   // DispatchMesh: the object grid (amplification shader) or the mesh grid.
@@ -2915,8 +3023,9 @@ private:
       info->threadsPerPatch = (uint8_t)p->tess_threads_per_patch;
       info->maxInputPrimitivesPerMeshThreadgroup = (uint16_t)p->gs_max_prims;
       info->objectThreadgroupVertexStride = (uint16_t)(p->tess_patches * p->tess_control_points);
-      info->meshThreadgroupPrimitiveStride = (uint16_t)(p->gs_max_prims - tg_overlap);
-      info->gsInstanceCount = 1;
+      info->meshThreadgroupPrimitiveStride =
+          (uint16_t)std::max<uint32_t>(1u, p->gs_max_prims > tg_overlap ? p->gs_max_prims - tg_overlap : 1u);
+      info->gsInstanceCount = (uint16_t)std::max<uint32_t>(1u, p->gs_instance_count);
       info->patchesPerObjectThreadgroup = (uint16_t)p->tess_patches;
       info->inputControlPointsPerPatch = (uint16_t)p->tess_control_points;
       *obj = MTLSizeMake(p->tess_patches * p->tess_threads_per_patch, 1, 1);
@@ -2966,11 +3075,14 @@ private:
     if (!mesh_setup(c ? c->primitive : ci->primitive, !c, instances, &info, &obj, &mesh, &overlap)) return;
     bind_mesh_draw(info, params);
     if (gfx_.pso->tess) bind_tess_extras();
+    const bool is_so = gfx_.pso->stream_out;
+    if (is_so) bind_so_args(c, ci);
     struct Inval { Replayer *r; ~Inval() { r->invalidate_args_cache(); } } inv{this};
     const uint32_t stride = info.objectThreadgroupVertexStride;
     const uint32_t tgs = (count - std::min(count, overlap) + stride - 1) / stride;
     if (!tgs) return;
     [render_ drawMeshThreadgroups:MTLSizeMake(tgs, instances, 1) threadsPerObjectThreadgroup:obj threadsPerMeshThreadgroup:mesh];
+    if (is_so) finish_so_draw(c, ci, MTLStageMesh);
   }
 
   // ExecuteIndirect pre-pass for command `c` (see execute_indirect), encoded into `enc`. Returns the
@@ -3080,6 +3192,9 @@ private:
   const bool a64_hsr_live_ = live_value("D3D12MTL_A64_HSR", a64_hsr() ? 1 : 0) != 0;
   const bool marker_carry_ = live_value("D3D12MTL_MARKER_CARRY", 1) != 0;
   const bool render_list_uav_ = live_value("D3D12MTL_RENDER_LIST_UAV", 1) != 0;
+  std::vector<const void *> hoisted_copies_;
+  size_t hoisted_copy_pos_ = 0;
+  const bool hoist_copy_buf_ = live_value("D3D12MTL_HOIST_COPY_BUF", 1) != 0;
   bool can_ei_direct_at(const d3dmtl_cmd_execute_indirect *c, bool emulated_mesh, bool pred_on, bool count_stats) const {
     if (!ei_direct_ || queue_->ei_stats) return false;
     if (pred_on) { if (count_stats && profile_on()) g_ei_rej_pred++; return false; }
@@ -3133,6 +3248,7 @@ private:
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_DISPATCH:
       case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_RENDER_TARGETS: case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS:
       case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+      case D3DMTL_CMD_SET_SO_TARGETS:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_DISCARD:
         break;
       case D3DMTL_CMD_FILL_U64:
@@ -3185,6 +3301,222 @@ private:
     }
     [enc setArgumentTable:queue_->args];
     cmp_.pso_dirty = true;
+  }
+
+  // Hoist hazard-free CopyBufferRegion commands out of an upcoming render pass into a single
+  // pre-pass compute encoder so they do not split the TBDR render pass mid-frame.
+  void hoist_copy_buffers() {
+    if (!hoist_copy_buf_ || !next_ || !end_ || hoisted_copy_pos_ < hoisted_copies_.size()) return;
+    hoisted_copies_.clear();
+    hoisted_copy_pos_ = 0;
+    const Pipeline *cur_pso = gfx_.pso;
+    if (cur_pso && cur_pso->async) {
+      if (Pipeline *r = cur_pso->async->ready()) cur_pso = r;
+    }
+    if (!cur_pso || cur_pso->async || cur_pso->writes_uav) return;
+
+    d3dmtl_vertex_buffer vbs[D3DMTL_MAX_VERTEX_BUFFERS];
+    memcpy(vbs, gfx_.vbs, sizeof(vbs));
+    d3dmtl_cmd_set_index_buffer ib = gfx_.ib;
+    const uint8_t *root_ptr = gfx_.root_args_cpu;
+    uint32_t root_len = gfx_.root_raw_size;
+
+    struct VaRange { uint64_t lo, hi; };
+    struct CopyDst { d3dmtl_handle buf; uint64_t off, end, va_lo, va_hi; };
+    std::vector<VaRange> read_vas;
+    std::vector<uint64_t> read_root_vas;
+    std::vector<CopyDst> hoisted_dsts;
+    std::vector<const d3dmtl_cmd_copy_buffer *> pending;
+    bool saw_draw = false;
+
+    auto ranges_overlap = [](uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+      return a0 < b1 && b0 < a1;
+    };
+    auto record_draw_reads = [&]() {
+      for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++) {
+        if (vbs[i].va && vbs[i].size) read_vas.push_back({vbs[i].va, vbs[i].va + vbs[i].size});
+      }
+      if (ib.va && ib.size) read_vas.push_back({ib.va, ib.va + ib.size});
+      if (root_ptr && root_len >= 8) {
+        for (uint32_t off = 0; off + 8 <= root_len; off += 8) {
+          uint64_t w = 0;
+          memcpy(&w, root_ptr + off, 8);
+          if (w >= 0x10000ull) read_root_vas.push_back(w);
+        }
+      }
+      saw_draw = true;
+    };
+    auto is_bound_rt = [&](d3dmtl_handle tex) -> bool {
+      if (!tex) return false;
+      for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
+        if (gfx_.rts.rt[i].texture == tex) return true;
+      return gfx_.rts.dsv.texture == tex;
+    };
+
+    // The draw that triggered begin_render_pass() runs before anything at next_.
+    record_draw_reads();
+    if (hoist_first_) {
+      if (hoist_first_->args_va && hoist_first_->max_count && hoist_first_->stride) {
+        const uint64_t span = (uint64_t)hoist_first_->max_count * hoist_first_->stride;
+        read_vas.push_back({hoist_first_->args_va, hoist_first_->args_va + span});
+      }
+      if (hoist_first_->count_va) read_vas.push_back({hoist_first_->count_va, hoist_first_->count_va + 4});
+    }
+
+    bool stop = false;
+    for (const uint8_t *p = next_; p < end_ && !stop;) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(*h) || p + h->size > end_) break;
+      switch (h->op) {
+      case D3DMTL_CMD_SET_PSO: {
+        auto *sp = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
+        cur_pso = reinterpret_cast<const Pipeline *>((uintptr_t)sp->pso);
+        if (cur_pso && cur_pso->async) {
+          if (Pipeline *r = cur_pso->async->ready()) cur_pso = r;
+        }
+        break;
+      }
+      case D3DMTL_CMD_SET_VERTEX_BUFFERS: {
+        auto *sv = reinterpret_cast<const d3dmtl_cmd_set_vertex_buffers *>(h);
+        for (uint32_t i = 0; i < sv->count && sv->start + i < D3DMTL_MAX_VERTEX_BUFFERS; i++)
+          vbs[sv->start + i] = sv->vb[i];
+        break;
+      }
+      case D3DMTL_CMD_SET_INDEX_BUFFER:
+        ib = *reinterpret_cast<const d3dmtl_cmd_set_index_buffer *>(h);
+        break;
+      case D3DMTL_CMD_SET_ROOT_ARGS: {
+        auto *sr = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+        root_ptr = reinterpret_cast<const uint8_t *>(sr + 1);
+        root_len = sr->size;
+        break;
+      }
+      case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
+      case D3DMTL_CMD_SET_SO_TARGETS:
+      case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
+      case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+      case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
+        break;
+      case D3DMTL_CMD_SET_SHADING_RATE: {
+        if (live_value("D3D12MTL_VRS_VRR", 0) != 0) {
+          auto *s = reinterpret_cast<const d3dmtl_cmd_set_shading_rate *>(h);
+          if (std::max<uint8_t>(1, s->rate_x) != gfx_.vrs_x || std::max<uint8_t>(1, s->rate_y) != gfx_.vrs_y) stop = true;
+        }
+        break;
+      }
+      case D3DMTL_CMD_SET_PREDICATION: {
+        auto *pr = reinterpret_cast<const d3dmtl_cmd_set_predication *>(h);
+        if (pr->enabled != 0 && pr->va != 0) stop = true;
+        break;
+      }
+      case D3DMTL_CMD_FILL_U64:
+        if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) stop = true;
+        break;
+      case D3DMTL_CMD_DISCARD: {
+        auto *dc = reinterpret_cast<const d3dmtl_cmd_discard *>(h);
+        if (is_bound_rt(dc->texture)) stop = true;
+        break;
+      }
+      case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH:
+        if (!cur_pso || cur_pso->async || cur_pso->writes_uav) { stop = true; break; }
+        record_draw_reads();
+        break;
+      case D3DMTL_CMD_EXECUTE_INDIRECT: {
+        auto *ei = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
+        if (ei->kind == D3DMTL_EI_DISPATCH || !cur_pso || cur_pso->async || cur_pso->writes_uav) { stop = true; break; }
+        record_draw_reads();
+        if (ei->args_va && ei->max_count && ei->stride)
+          read_vas.push_back({ei->args_va, ei->args_va + (uint64_t)ei->max_count * ei->stride});
+        if (ei->count_va) read_vas.push_back({ei->count_va, ei->count_va + 4});
+        break;
+      }
+      case D3DMTL_CMD_BARRIER: {
+        auto *b = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
+        if ((b->flags & D3DMTL_BARRIER_PASS) ||
+            ((b->after_stages & (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)) &&
+             (b->before_stages & MTLStageBlit))) {
+          stop = true;
+        }
+        break;
+      }
+      case D3DMTL_CMD_COPY_BUFFER: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_copy_buffer *>(h);
+        if (!c->src || !c->dst || !c->size ||
+            c->src_offset + c->size < c->src_offset || c->dst_offset + c->size < c->dst_offset) {
+          stop = true;
+          break;
+        }
+        id<MTLBuffer> src_buf = borrow<id<MTLBuffer>>(c->src);
+        id<MTLBuffer> dst_buf = borrow<id<MTLBuffer>>(c->dst);
+        if (!src_buf || !dst_buf) { stop = true; break; }
+        const uint64_t src_va0 = src_buf.gpuAddress + c->src_offset, src_va1 = src_va0 + c->size;
+        const uint64_t dst_va0 = dst_buf.gpuAddress + c->dst_offset, dst_va1 = dst_va0 + c->size;
+        const uint64_t dst_base = dst_buf.gpuAddress, dst_end = dst_base + dst_buf.length;
+        bool hazard = false;
+        for (const auto &d : hoisted_dsts) {
+          if ((c->src == d.buf && ranges_overlap(c->src_offset, c->src_offset + c->size, d.off, d.end)) ||
+              ranges_overlap(src_va0, src_va1, d.va_lo, d.va_hi) ||
+              (c->dst == d.buf && ranges_overlap(c->dst_offset, c->dst_offset + c->size, d.off, d.end)) ||
+              ranges_overlap(dst_va0, dst_va1, d.va_lo, d.va_hi)) {
+            hazard = true;
+            break;
+          }
+        }
+        if (!hazard && saw_draw) {
+          for (const auto &r : read_vas) {
+            if (ranges_overlap(dst_va0, dst_va1, r.lo, r.hi)) { hazard = true; break; }
+          }
+          if (!hazard) {
+            for (uint64_t w : read_root_vas) {
+              if (w >= dst_base && w < dst_end && ranges_overlap(dst_va0, dst_va1, w, w + 65536ull)) {
+                hazard = true;
+                break;
+              }
+            }
+          }
+        }
+        if (hazard) { stop = true; break; }
+        pending.push_back(c);
+        hoisted_dsts.push_back({c->dst, c->dst_offset, c->dst_offset + c->size, dst_va0, dst_va1});
+        break;
+      }
+      default:
+        stop = true;
+        break;
+      }
+      p += h->size;
+    }
+
+    if (pending.empty()) return;
+    const bool was_compute = kind_ == Kind::Compute;
+    id<MTL4ComputeCommandEncoder> enc = compute();
+    if (was_compute) {
+      if (!cmp_synced_queue_) {
+        const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile |
+                               MTLStageDispatch | MTLStageBlit | rt_stages();
+        [enc barrierAfterQueueStages:kAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        sum_->barriers++;
+      }
+      const MTLStages dirty = cmp_dirty_blit_ | cmp_dirty_disp_ | cmp_dirty_rt_;
+      if (dirty) {
+        [enc barrierAfterEncoderStages:dirty beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        note_cmp_barrier(dirty, MTLStageBlit);
+        sum_->barriers++;
+      }
+    }
+    for (const d3dmtl_cmd_copy_buffer *c : pending) {
+      if (nanite_check()) nanite_note_copy(queue_, borrow<id<MTLBuffer>>(c->dst), c->dst_offset, c->size);
+      [enc copyFromBuffer:borrow<id<MTLBuffer>>(c->src) sourceOffset:c->src_offset
+                 toBuffer:borrow<id<MTLBuffer>>(c->dst) destinationOffset:c->dst_offset size:c->size];
+      hoisted_copies_.push_back(c);
+    }
+    note_cmp_stage(MTLStageBlit);
+    pending_after_ |= MTLStageBlit;
+    pending_before_ |= MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh;
+    pending_vis_ |= MTL4VisibilityOptionDevice;
+    pending_vs_trans_ = true;
+    must_barrier_ = true;
+    g_copy_buf_hoisted.fetch_add(pending.size(), std::memory_order_relaxed);
   }
 
   void hoist_ei_prepass() {
@@ -3243,6 +3575,7 @@ private:
         break;
       case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: case D3DMTL_CMD_SET_VIEWPORTS:
       case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_INDEX_BUFFER:
+      case D3DMTL_CMD_SET_SO_TARGETS:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_QUERY:
         break; // do not end a render pass
@@ -5241,13 +5574,13 @@ void profile_record(double gpu_s, const SubmitSummary &s) {
       uint64_t cs = g_cmp_bar_skipped.exchange(0), cc = g_cmp_bar_scoped.exchange(0);
       uint64_t so = g_stage_bar_overlap.exchange(0), sf = g_stage_bar_frag.exchange(0), fu = g_frag_uav_overlap.exchange(0);
       uint64_t cu = g_clear_uav_cs.exchange(0), ff = g_fill_u64_fast.exchange(0);
-      uint64_t ef = g_ei_fused.exchange(0), ld = g_tbdr_load_dc.exchange(0), sd = g_tbdr_store_dc.exchange(0);
+      uint64_t ef = g_ei_fused.exchange(0), cbh = g_copy_buf_hoisted.exchange(0), ld = g_tbdr_load_dc.exchange(0), sd = g_tbdr_store_dc.exchange(0);
       uint64_t ws = g_waits_skipped.exchange(0), wss = g_waits_self_skipped.exchange(0), cb = g_cb_batches.exchange(0), ccbs = g_cb_batched_cbs.exchange(0);
-      if (cs || cc || so || sf || cu || ff || ef || ld || sd || ws || cb)
+      if (cs || cc || so || sf || cu || ff || ef || cbh || ld || sd || ws || cb)
         BLOG("profile: phase3/4 opts: cmp_bar skipped=%llu scoped=%llu; stage_bar overlap=%llu frag_only=%llu (uav=%llu); "
-             "clear_uav_cs=%llu fill_u64_fast=%llu; ei_fused=%llu; tbdr_dc load=%llu store=%llu; waits_skipped=%llu (self=%llu); cb_batch=%llu (%llu cbs)",
+             "clear_uav_cs=%llu fill_u64_fast=%llu; ei_fused=%llu copy_buf_hoisted=%llu; tbdr_dc load=%llu store=%llu; waits_skipped=%llu (self=%llu); cb_batch=%llu (%llu cbs)",
              (unsigned long long)cs, (unsigned long long)cc, (unsigned long long)so, (unsigned long long)sf, (unsigned long long)fu,
-             (unsigned long long)cu, (unsigned long long)ff, (unsigned long long)ef, (unsigned long long)ld, (unsigned long long)sd,
+             (unsigned long long)cu, (unsigned long long)ff, (unsigned long long)ef, (unsigned long long)cbh, (unsigned long long)ld, (unsigned long long)sd,
              (unsigned long long)ws, (unsigned long long)wss, (unsigned long long)cb, (unsigned long long)ccbs);
       uint64_t rd = g_ei_rej_disp.exchange(0), rc = g_ei_rej_cnt.exchange(0), rp = g_ei_rej_patch.exchange(0);
       uint64_t rm = g_ei_rej_mesh.exchange(0), rpr = g_ei_rej_pred.exchange(0), ra = g_ei_rej_align.exchange(0);
@@ -5270,7 +5603,8 @@ std::map<std::pair<Queue *, uint64_t>, std::string> summaries;
 
 void dump_ei(Queue *q, uint64_t first, uint64_t last);
 void dump_notes(Queue *q, uint64_t submit);
-std::atomic<uint64_t> g_hud_draws{0}, g_hud_dispatches{0}, g_hud_encoders{0}, g_hud_gpu_us{0};
+std::atomic<uint64_t> g_hud_draws{0}, g_hud_dispatches{0}, g_hud_encoders{0}, g_hud_render_encoders{0},
+    g_hud_barriers{0}, g_hud_gpu_us{0}, g_hud_submits{0}, g_hud_submit_us{0}, g_hud_vram_bytes{0};
 std::atomic<uint64_t> g_gap_us{0}, g_gap_cpu_us{0}, g_gap_n{0}, g_chunks{0};
 
 // D3D12MTL_PROFILE: how long the CPU takes to see a game fence the GPU has reached. For every queue
@@ -5474,7 +5808,11 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     g_hud_draws += sum->draws;
     g_hud_dispatches += sum->dispatches;
     g_hud_encoders += sum->encoders;
+    g_hud_render_encoders += sum->render_encoders;
+    g_hud_barriers += sum->barriers;
   }
+  if (q && q->device && q->device->mtl)
+    g_hud_vram_bytes.store(q->device->mtl.currentAllocatedSize, std::memory_order_relaxed);
   const double committed = CACurrentMediaTime(); // the same clock as the feedback's GPU times
   const uint64_t commit_id = ++q->commits_issued;
   trace::add("C %.6f %p %llu %.6f %llu", committed, (void *)q, (unsigned long long)commit_id, encode_start, (unsigned long long)trace::tid());
@@ -5998,7 +6336,16 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   promote_critical_game_thread("submit");
   Queue *q = que(a->queue);
   std::lock_guard<QueueMutex> g(q->lock);
-  struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
+  struct Timer {
+    double t0 = CACurrentMediaTime();
+    ~Timer() {
+      const uint64_t us = (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+      g_submit_us += us;
+      g_submits++;
+      g_hud_submit_us.fetch_add(us, std::memory_order_relaxed);
+      g_hud_submits.fetch_add(1, std::memory_order_relaxed);
+    }
+  } timer;
   q->device->last_submit_time.store(timer.t0, std::memory_order_relaxed);
   t_encode_start = timer.t0;
   trace::poll();
@@ -6605,6 +6952,20 @@ void hud_gpu_stats(uint64_t *draws, uint64_t *dispatches, uint64_t *encoders, ui
   *dispatches = g_hud_dispatches.exchange(0);
   *encoders = g_hud_encoders.exchange(0);
   *gpu_us = g_hud_gpu_us.exchange(0);
+}
+
+void hud_opt_stats(HudOptStats *out) {
+  if (!out) return;
+  out->draws = g_hud_draws.exchange(0, std::memory_order_relaxed);
+  out->dispatches = g_hud_dispatches.exchange(0, std::memory_order_relaxed);
+  out->encoders = g_hud_encoders.exchange(0, std::memory_order_relaxed);
+  out->render_encoders = g_hud_render_encoders.exchange(0, std::memory_order_relaxed);
+  out->barriers = g_hud_barriers.exchange(0, std::memory_order_relaxed);
+  out->gpu_us = g_hud_gpu_us.exchange(0, std::memory_order_relaxed);
+  out->submits = g_hud_submits.exchange(0, std::memory_order_relaxed);
+  out->submit_us = g_hud_submit_us.exchange(0, std::memory_order_relaxed);
+  out->vram_bytes = g_hud_vram_bytes.load(std::memory_order_relaxed);
+  out->lib_bytes = g_mem_lib_bytes.load(std::memory_order_relaxed);
 }
 
 void cpu_stats(uint64_t *zf, uint64_t *zw, uint64_t *su, uint64_t *sn) {

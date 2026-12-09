@@ -338,9 +338,18 @@ struct d3dmtl_depth_stencil {
   uint32_t front[4], back[4];
 };
 
+/* Stream output declaration entry (D3D12_SO_DECLARATION_ENTRY). */
+#define D3DMTL_MAX_SO_ENTRIES 32
+#define D3DMTL_MAX_SO_SLOTS 4
+struct d3dmtl_so_entry {
+  char semantic[32];              /* lower case, or "" for NULL SemanticName padding gaps */
+  uint32_t semantic_index;
+  uint8_t stream, start_component, component_count, output_slot;
+};
+
 /* Graphics stages d3d12mtl does not translate (d3dmtl_graphics_pso_create.skipped_stages): the PSO is a
- * placeholder (its draws are skipped). Geometry and hull/domain shaders run through MSC's emulation (a
- * Metal mesh pipeline); these bits are set only when that is off or not possible (tessellation + GS). */
+ * placeholder (its draws are skipped). Geometry and hull/domain shaders (and their combination) run
+ * through MSC's emulation (a Metal mesh pipeline); these bits are set only when that is turned off. */
 #define D3DMTL_STAGE_HS 1u
 #define D3DMTL_STAGE_DS 2u
 #define D3DMTL_STAGE_GS 4u
@@ -363,6 +372,10 @@ struct d3dmtl_graphics_pso_create {
   uint32_t num_elements;
   uint32_t skipped_stages;        /* D3DMTL_STAGE_HS/DS/GS: shaders given but not translated */
   uint64_t elements;              /* pointer to struct d3dmtl_input_element[num_elements] */
+  uint32_t num_so_entries;
+  uint32_t so_rasterized_stream;  /* D3D12_SO_NO_RASTERIZED_STREAM (0xffffffff) or stream index */
+  uint32_t so_strides[D3DMTL_MAX_SO_SLOTS];
+  uint64_t so_entries;            /* pointer to struct d3dmtl_so_entry[num_so_entries] */
   struct d3dmtl_depth_stencil depth_stencil;
   d3dmtl_handle pso;              /* out */
   char error[512];                /* out: message when the call fails */
@@ -406,6 +419,7 @@ struct d3dmtl_texture_view_create {
 /* Typed buffer view (Buffer<T>, RWBuffer<T>): a texture-buffer view of an MTLBuffer. Metal wants
  * the view's start aligned; the rest is an element offset MSC applies in the shader
  * (descriptor metadata bits 32..39, typed flag bit 63). */
+#define D3DMTL_BUF_VIEW_RGB32 1u  /* emulated DXGI_FORMAT_R32G32B32_{FLOAT,UINT,SINT} as 3x R32 */
 struct d3dmtl_buffer_view_create {
   d3dmtl_handle device;
   d3dmtl_handle buffer;
@@ -417,7 +431,7 @@ struct d3dmtl_buffer_view_create {
   d3dmtl_handle view;             /* out: release with D3DMTL_CALL_OBJECT_RELEASE */
   uint64_t resource_id;           /* out */
   uint32_t element_offset;        /* out: elements between the view's start and the first element */
-  uint32_t pad;
+  uint32_t flags;                 /* D3DMTL_BUF_VIEW_* */
 };
 
 struct d3dmtl_compute_pso_create {
@@ -518,6 +532,7 @@ enum d3dmtl_cmd_op {
   D3DMTL_CMD_DISCARD,              /* struct d3dmtl_cmd_discard */
   D3DMTL_CMD_SET_SHADING_RATE,     /* struct d3dmtl_cmd_set_shading_rate */
   D3DMTL_CMD_SET_PREDICATION,      /* struct d3dmtl_cmd_set_predication */
+  D3DMTL_CMD_SET_SO_TARGETS,       /* struct d3dmtl_cmd_set_so_targets */
 };
 
 
@@ -646,6 +661,17 @@ struct d3dmtl_cmd_set_predication {
   uint64_t va;                     /* 0 when disabled */
   uint32_t op;                     /* 0 = EQUAL_ZERO (skip if == 0), 1 = NOT_EQUAL_ZERO (skip if != 0) */
   uint32_t enabled;
+};
+
+struct d3dmtl_so_target {
+  uint64_t va;
+  uint64_t size;
+  uint64_t filled_size_va;
+};
+struct d3dmtl_cmd_set_so_targets {
+  struct d3dmtl_cmd_header h;
+  uint32_t start, count;
+  struct d3dmtl_so_target targets[D3DMTL_MAX_SO_SLOTS];
 };
 
 struct d3dmtl_cmd_clear_rtv {

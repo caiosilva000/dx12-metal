@@ -777,7 +777,8 @@ static VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const VkSwap
 
   TesseraPostConfig pcfg = {};
   tessera_post_config_from_env(&pcfg);
-  pcfg.api_label = "Vulkan -> Metal 4";
+  const char *hud_api = getenv("TESSERA_HUD_API");
+  pcfg.api_label = (hud_api && hud_api[0]) ? hud_api : "Vulkan";
   sc->post = tessera_post_create(mtl_dev, layer, &pcfg);
   if (!sc->post) {
     destroy_virtual_swapchain(sc);

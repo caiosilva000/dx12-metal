@@ -1511,7 +1511,14 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
                    (unsigned long)t.textureType);
           groups[t.storageMode == MTLStorageModePrivate ? "textures (private)" : "textures (shared)"].first += size;
           groups[t.storageMode == MTLStorageModePrivate ? "textures (private)" : "textures (shared)"].second++;
-        } else {
+        } else if ([(id)a conformsToProtocol:@protocol(MTLHeap)]) {
+          id<MTLHeap> h = (id<MTLHeap>)a;
+          snprintf(d, sizeof(d), "heap %lu %s %s", (unsigned long)h.size, h.storageMode == MTLStorageModePrivate ? "private" : "shared",
+                   h.label ? h.label.UTF8String : "");
+          std::string k = h.storageMode == MTLStorageModePrivate ? "heaps (private)" : "heaps (shared)";
+          groups[k].first += size;
+          groups[k].second++;
+        } else if ([(id)a conformsToProtocol:@protocol(MTLBuffer)]) {
           id<MTLBuffer> b = (id<MTLBuffer>)a;
           snprintf(d, sizeof(d), "buffer %lu %s %s", (unsigned long)b.length, b.storageMode == MTLStorageModePrivate ? "private" : "shared",
                    b.label ? b.label.UTF8String : "");
@@ -1519,6 +1526,10 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
           if (b.label) k += std::string(" ") + b.label.UTF8String;
           groups[k].first += size;
           groups[k].second++;
+        } else {
+          snprintf(d, sizeof(d), "alloc %llu", (unsigned long long)size);
+          groups["other"].first += size;
+          groups["other"].second++;
         }
         v.push_back({size, d});
       }
@@ -1594,7 +1605,9 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) {
     stall_note_present(S);
     pacing_after_present(S, que(a->queue));
-    hud_tick(S->width, S->height, S->fg_generated, S->fg_paused);
+    const uint32_t hdr_mode = S->hdr10_active ? 2u : (S->color_space == 1 ? 1u : 0u);
+    const float edr_hr = S->edr_headroom ? S->edr_headroom->load(std::memory_order_relaxed) : 1.0f;
+    hud_tick(S->width, S->height, S->fg_generated, S->fg_paused, hdr_mode, edr_hr, S->hdr_max_cll);
     capture_guard(S);
     sync_app_identity(S);
   }

@@ -442,22 +442,20 @@ struct Queue {
 
   // OpenBatch merges multiple submits into one MTL4CommandBuffer and allocator; size-matching
   // against the first submit's byte count would reject every pooled batch allocator. Pick the
-  // MRU finished allocator in the largest 1 MB size bucket (<= cap) so batch allocators stay
-  // warm and zero-fault resident without churn.
+  // MRU finished allocator (<= cap) so hot batch allocators stay warm while surplus
+  // loading-spike allocators cool and are reclaimed in trim_chunks().
   id<MTL4CommandAllocator> acquire_batch_allocator() {
     uint64_t completed = timeline.signaledValue;
     const uint64_t cap = allocator_cap();
     size_t best = SIZE_MAX;
-    uint64_t best_bucket = 0;
     double best_ts = -1.0;
     for (size_t i = 0; i < allocators.size(); i++) {
       if (allocators[i].done_at > completed) continue;
       const uint64_t sz = allocators[i].alloc.allocatedSize;
       if (cap && sz > cap) continue;
-      const uint64_t bucket = sz >> 20; // 1 MB buckets for MRU tie-break
       const double ts = allocators[i].last_used;
-      if (best == SIZE_MAX || bucket > best_bucket || (bucket == best_bucket && ts > best_ts)) {
-        best = i; best_bucket = bucket; best_ts = ts;
+      if (best == SIZE_MAX || ts > best_ts) {
+        best = i; best_ts = ts;
       }
     }
     if (best != SIZE_MAX) {
@@ -512,7 +510,7 @@ struct Queue {
         if (a.done_at <= completed) idle_cnt++;
       }
       while (idle_cnt > 2 && (total_bytes > pool_cap || allocators.size() > 64)) {
-        const double stale = (pressure >= 1u || (allocators.size() > 64 && idle_cnt > 8)) ? 2.0 : kStaleSec;
+        const double stale = (pressure >= 1u || total_bytes > pool_cap || (allocators.size() > 64 && idle_cnt > 8)) ? 2.0 : kStaleSec;
         size_t victim = SIZE_MAX;
         uint64_t victim_sz = 0;
         for (size_t i = 0; i < allocators.size(); i++) {
@@ -614,9 +612,17 @@ struct Pipeline {
   uint32_t gs_vertex_size = 0, gs_max_prims = 0, gs_instance_count = 1;
   uint32_t gs_inst_mult = 1; // >1 when a multi-face projection GS (e.g. 6-face cubemap) was collapsed into instanced VS
   // Tessellation emulated the same way (draw_tess): the hull shader's reflection; gs_max_prims is the
-  // domain shader's input primitives per mesh threadgroup.
+  // domain shader's (or geometry shader's, when tess_has_gs) input primitives per mesh threadgroup.
   bool tess = false;
+  bool tess_has_gs = false;
   uint32_t tess_prim = 0, tess_patches = 0, tess_control_points = 0, tess_threads_per_patch = 0;
+  // Stream Output (VS-only or VS+GS) emulated via raw UAV writes in private space kStreamOutSpace.
+  bool stream_out = false;
+  uint32_t so_max_verts = 1;
+  uint32_t so_cb_offset = 0, so_uav_offset[D3DMTL_MAX_SO_SLOTS] = {};
+  uint32_t so_static_offset = UINT32_MAX, so_orig_size = 0, so_top_size = 0;
+  uint32_t so_strides[D3DMTL_MAX_SO_SLOTS] = {};
+  uint64_t so_static_va = 0;
   // D3D12 mesh shader pipeline (DispatchMesh): the amplification (object) and mesh stages' numthreads; an object
   // size of 0,0,0 = no amplification shader.
   bool mesh = false;
@@ -672,8 +678,14 @@ bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool al
 // the target read through MSC framebuffer fetch (SRVs in register space kLogicOpSpace). `ops`: per render
 // target 0x100 | D3D12_LOGIC_OP, or 0. D3D12MTL_LOGIC_OPS=0 turns it off (needs libdxcompiler.dylib).
 constexpr uint32_t kLogicOpSpace = 0x4C4F50;
+constexpr uint32_t kStreamOutSpace = 0x7FFF0002u;
 bool logic_op_emulation();
 bool dxil_emulate_logic_ops(const void *code, size_t size, const uint32_t *ops, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool dxil_is_passthrough_point_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size);
+bool dxil_emulate_stream_out(const void *code, size_t size, const d3dmtl_so_entry *entries, uint32_t num_entries,
+                             const uint32_t strides[D3DMTL_MAX_SO_SLOTS], bool no_raster,
+                             uint32_t out_strides[D3DMTL_MAX_SO_SLOTS], std::vector<uint8_t> *out, std::string &err,
+                             uint32_t *out_max_verts = nullptr);
 uint32_t rootsig_create(d3dmtl_rootsig_create *a);
 uint32_t rootsig_destroy(d3dmtl_handle_arg *a);
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a);
@@ -737,10 +749,17 @@ void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt
 void peek_present();
 
 // hud.mm (Metal Performance HUD custom metrics)
-void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused);
+void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused,
+              uint32_t hdr_mode = 0, float edr_headroom = 1.0f, float hdr_max_cll = 0.0f);
 void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active = true);
 int fg_effective_mode();
 const char *fg_engine_label();
+
+struct HudOptStats {
+  uint64_t draws = 0, dispatches = 0, encoders = 0, render_encoders = 0, barriers = 0;
+  uint64_t gpu_us = 0, submits = 0, submit_us = 0, vram_bytes = 0, lib_bytes = 0;
+};
+void hud_opt_stats(HudOptStats *out);
 
 void cpu_stats(uint64_t *zero_flushes, uint64_t *zero_wait_us, uint64_t *submit_us, uint64_t *submits);
 void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);

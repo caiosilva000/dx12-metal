@@ -17,6 +17,7 @@
 //
 // The rewrite goes through DXC's own disassembler and assembler (libdxcompiler.dylib next to
 // d3d12.so): container -> LLVM IR text -> edited text -> container.
+#include "d3d12mtl_abi.h"
 #include <algorithm>
 #include <strings.h>
 #include <dlfcn.h>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <mutex>
 #include <map>
+#include <unordered_set>
 #include <regex>
 #include <set>
 #include <string>
@@ -134,6 +136,7 @@ bool env_flag_opt_in(const char *name) {
 }
 
 constexpr uint32_t kLogicOpSpace = 0x4C4F50; // same value as backend.hpp (not included here)
+constexpr uint32_t kStreamOutSpace = 0x7FFF0002u; // same value as backend.hpp
 
 struct A64RewriteOpts {
   bool is_ps = false;
@@ -1017,20 +1020,20 @@ int rewrite(std::string &ir, std::string &err) {
 
 
 // ---- Typed buffer views that do not start on a 16-byte boundary ----
-// Metal texture-buffer views must start 16-byte aligned. MSC ignores the element offset that
-// IRDescriptorTableGetBufferMetadata stores for the rest, so a Buffer<T> view whose first element
-// is not aligned reads (and writes) shifted data. UE's skin cache sub-allocates such views; its
-// recompute-tangents pass then loops over a garbage count (200+ ms per frame, the "slow mode").
-// Fix: the backend creates the view at the aligned start with a width of 16 * k + offset, and
-// every typed-buffer access here adds (GetDimensions().width & 15) to its index.
+// Metal texture-buffer views must start 16-byte aligned, and Metal has no RGB32 pixel format.
+// Fix: the backend creates the view at the aligned start with width = 32 * k + (rgb32 ? 16 : 0) + offset:
+//   - (width & 15) is the element offset added to every typed-buffer index.
+//   - (width & 16) signals emulated DXGI_FORMAT_R32G32B32_{FLOAT,UINT,SINT} backed by 3x R32:
+//     32-bit loads fetch 3 consecutive R32 elements at idx*3 + offset and pack (r, g, b, 1);
+//     32-bit stores write masked components to idx*3 + offset + {0,1,2}.
 int rewrite_typed(std::string &ir, std::string &err) {
   std::vector<std::string> lines = split_lines(ir);
-  std::unordered_map<std::string, int> kind; // handle value -> DXIL resource kind
-  // SM < 6.6: createHandle(class, range ID) -> kind from !dx.resources.
+  // SM < 6.6: createHandle(class, range ID) -> kind + component count from !dx.resources.
   std::unordered_map<std::string, size_t> node;
   for (size_t i = 0; i < lines.size(); i++)
     if (lines[i].size() > 1 && lines[i][0] == '!' && isdigit((unsigned char)lines[i][1])) node[lines[i].substr(0, lines[i].find(' '))] = i;
   std::map<std::pair<int, int>, int> range_kind; // (class, range id) -> kind
+  std::map<std::pair<int, int>, int> range_comp; // (class, range id) -> 1..4 (0 = unknown)
   std::smatch m;
   const std::regex ref_re(R"(!\d+|null)");
   for (const std::string &l : lines) {
@@ -1054,52 +1057,420 @@ int rewrite_typed(std::string &ir, std::string &err) {
         auto rec = node.find(jt->str());
         if (rec == node.end()) continue;
         // !{i32 ID, type, name, i32 space, i32 lower, i32 size, i32 kind, ...}
-        static const std::regex rec_re(R"(!\{i32 (\d+), .*?\* undef, !"[^"]*", i32 -?\d+, i32 -?\d+, i32 -?\d+, i32 (\d+))");
+        static const std::regex rec_re(R"(!\{i32 (\d+), (.*?)\* undef, !"[^"]*", i32 -?\d+, i32 -?\d+, i32 -?\d+, i32 (\d+))");
         std::smatch rm2;
-        if (std::regex_search(lines[rec->second], rm2, rec_re)) range_kind[{cls, std::stoi(rm2[1])}] = std::stoi(rm2[2]);
+        if (std::regex_search(lines[rec->second], rm2, rec_re)) {
+          const int rid = std::stoi(rm2[1]), rk = std::stoi(rm2[3]);
+          range_kind[{cls, rid}] = rk;
+          if (rk == 10) {
+            const std::string ty = rm2[2];
+            int cc = 0;
+            if (ty.find(", 4>") != std::string::npos) cc = 4;
+            else if (ty.find(", 3>") != std::string::npos) cc = 3;
+            else if (ty.find(", 2>") != std::string::npos) cc = 2;
+            else if (ty.find("Buffer<") != std::string::npos) cc = 1;
+            range_comp[{cls, rid}] = cc;
+          }
+        }
       }
     }
   }
-  static const std::regex annot_re(R"(^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle [^,]+, %dx\.types\.ResourceProperties \{ i32 (-?\d+), i32 -?\d+ \}\))");
+  static const std::regex annot_re(
+      R"(^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle [^,]+, %dx\.types\.ResourceProperties \{ i32 (-?\d+), i32 (-?\d+) \}\))");
   static const std::regex create_re(R"(^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 (\d+), i32 (\d+),)");
   static const std::regex op_re(R"(@dx\.op\.(bufferLoad|bufferStore|atomicBinOp|atomicCompareExchange)\.\w+\(i32 (?:68|69|78|79), %dx\.types\.Handle (%[\w.]+), )");
+  static const std::regex load32_re(
+      R"(^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.ResRet\.(f32|i32)\s+@dx\.op\.bufferLoad\.(f32|i32)\(i32 68, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^)]+)\))");
+  static const std::regex store32_re(
+      R"(^\s*call\s+void\s+@dx\.op\.bufferStore\.(f32|i32)\(i32 69, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^,]+), (?:float|i32) ([^,]+), (?:float|i32) ([^,]+), (?:float|i32) ([^,]+), (?:float|i32) ([^,]+), i8 (\d+)\))");
+  static const std::regex extract_re(
+      R"(^\s*(%[\w.]+)\s*=\s*extractvalue\s+%dx\.types\.ResRet\.(f32|i32)\s+(%[\w.]+),\s*(\d+))");
+  static const std::regex ssa_tok_re(R"(%[\w.]+)");
+  static const std::regex label_re(R"(^; <label>:(\d+).*)");
+  static const std::regex named_label_re(R"(^([A-Za-z0-9_.$]+):(?:\s*;.*)?$)");
+
+  // Pre-pass per function: collect typed-buffer handle usage and extracted component masks of 32-bit loads.
+  struct FuncInfo {
+    size_t start = 0, end = 0;
+    std::unordered_map<std::string, int> kind;
+    std::unordered_map<std::string, int> comp;
+    std::unordered_set<std::string> used_handles;
+    std::unordered_set<std::string> used_rgb32_handles;
+    std::unordered_map<std::string, uint32_t> load_ext_mask;
+    std::unordered_map<std::string, size_t> load_def_line;
+  };
+  std::vector<FuncInfo> funcs;
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (lines[i].compare(0, 7, "define ") == 0) {
+      FuncInfo fi;
+      fi.start = i;
+      size_t j = i + 1;
+      while (j < lines.size() && lines[j] != "}") j++;
+      fi.end = j < lines.size() ? j : lines.size() - 1;
+      for (size_t k = fi.start; k <= fi.end; k++) {
+        const std::string &l = lines[k];
+        if (l.find("@dx.op.") == std::string::npos) continue;
+        std::smatch pm;
+        if (l.find("annotateHandle") != std::string::npos && std::regex_search(l, pm, annot_re)) {
+          const int rk = std::stoi(pm[2]) & 0xff;
+          fi.kind[pm[1]] = rk;
+          if (rk == 10) fi.comp[pm[1]] = (std::stoi(pm[3]) >> 8) & 0xf;
+          continue;
+        }
+        if (l.find("createHandle") != std::string::npos && std::regex_search(l, pm, create_re)) {
+          const auto key = std::make_pair(std::stoi(pm[2]), std::stoi(pm[3]));
+          auto it = range_kind.find(key);
+          if (it != range_kind.end()) {
+            fi.kind[pm[1]] = it->second;
+            auto ct = range_comp.find(key);
+            if (ct != range_comp.end()) fi.comp[pm[1]] = ct->second;
+          }
+          continue;
+        }
+        if (fi.kind.empty() || (l.find("buffer") == std::string::npos && l.find("atomic") == std::string::npos) ||
+            !std::regex_search(l, pm, op_re)) continue;
+        auto kt = fi.kind.find(pm[2]);
+        if (kt == fi.kind.end() || kt->second != 10) continue;
+        fi.used_handles.insert(pm[2]);
+        std::smatch m32;
+        if (l.find("bufferLoad.") != std::string::npos && std::regex_search(l, m32, load32_re) && m32[2] == m32[3]) {
+          fi.used_rgb32_handles.insert(m32[4]);
+          fi.load_ext_mask[m32[1]] = 0;
+          fi.load_def_line[m32[1]] = k;
+        } else if (l.find("bufferStore.") != std::string::npos && std::regex_search(l, m32, store32_re)) {
+          fi.used_rgb32_handles.insert(m32[2]);
+        }
+      }
+      if (!fi.load_ext_mask.empty()) {
+        for (size_t k = fi.start; k <= fi.end; k++) {
+          const std::string &l = lines[k];
+          if (l.find('%') == std::string::npos) continue;
+          std::smatch em;
+          if (l.find("extractvalue") != std::string::npos && std::regex_search(l, em, extract_re)) {
+            auto it = fi.load_ext_mask.find(em[3]);
+            if (it != fi.load_ext_mask.end()) {
+              uint32_t c = (uint32_t)std::stoul(em[4]);
+              if (c < 5) it->second |= (1u << c);
+              else it->second = 0x1fu;
+              continue;
+            }
+          }
+          for (auto it = std::sregex_iterator(l.begin(), l.end(), ssa_tok_re); it != std::sregex_iterator(); ++it) {
+            const std::string tok = it->str();
+            auto lt = fi.load_ext_mask.find(tok);
+            if (lt == fi.load_ext_mask.end()) continue;
+            if (k == fi.load_def_line[tok] && (size_t)it->position() < l.find('=')) continue;
+            lt->second = 0x1fu;
+          }
+        }
+        for (auto &kv : fi.load_ext_mask)
+          if (kv.second == 0) kv.second = 1u;
+      }
+      funcs.push_back(std::move(fi));
+      i = j;
+    }
+  }
+
   std::vector<std::string> out;
-  out.reserve(lines.size() + 64);
-  int n = 0;
-  for (const std::string &l : lines) {
-    if (l.find("@dx.op.") == std::string::npos) { out.push_back(l); continue; }
-    if (l.find("annotateHandle") != std::string::npos && std::regex_search(l, m, annot_re)) {
-      kind[m[1]] = std::stoi(m[2]) & 0xff;
+  out.reserve(lines.size() + 128);
+  int n = 0, hid = 0;
+  int cur_fn = -1;
+  size_t fn_out_start = 0;
+  std::string cur_orig = "0";
+  std::map<std::string, std::string> last_block;
+  struct Hoisted { std::string off, is3; };
+  std::unordered_map<std::string, Hoisted> hoisted;
+
+  auto is_block_label = [&](const std::string &l, std::string *name_out) -> bool {
+    std::smatch lm;
+    if (l.compare(0, 10, "; <label>:") == 0 && std::regex_match(l, lm, label_re)) {
+      if (name_out) *name_out = lm[1];
+      return true;
+    }
+    if (!l.empty() && l[0] != ' ' && l[0] != ';' && l[0] != '!' && l[0] != '}' && std::regex_match(l, lm, named_label_re)) {
+      if (name_out) *name_out = lm[1];
+      return true;
+    }
+    return false;
+  };
+  auto get_handle_vars = [&](const std::string &h, bool need_is3, const std::string &p, std::string &off_var, std::string &is3_var) {
+    auto it = hoisted.find(h);
+    if (it != hoisted.end() && (!need_is3 || !it->second.is3.empty())) {
+      off_var = it->second.off;
+      is3_var = it->second.is3;
+      return;
+    }
+    out.push_back("  " + p + "d = call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle " + h + ", i32 undef)");
+    out.push_back("  " + p + "w = extractvalue %dx.types.Dimensions " + p + "d, 0");
+    out.push_back("  " + p + "o = and i32 " + p + "w, 15");
+    off_var = p + "o";
+    if (need_is3) {
+      out.push_back("  " + p + "f = and i32 " + p + "w, 16");
+      out.push_back("  " + p + "is3 = icmp ne i32 " + p + "f, 0");
+      is3_var = p + "is3";
+    }
+  };
+  auto flush_fn_phis = [&]() {
+    if (last_block.empty()) return;
+    for (size_t k = fn_out_start; k < out.size(); k++) {
+      std::string &pl = out[k];
+      if (pl.find(" = phi ") == std::string::npos) continue;
+      for (auto &[orig, last] : last_block) {
+        std::string f1 = ", %" + orig + " ]", t1 = ", %" + last + " ]";
+        for (size_t at = 0; (at = pl.find(f1, at)) != std::string::npos; at += t1.size()) pl.replace(at, f1.size(), t1);
+        std::string f2 = ", %" + orig + "]", t2 = ", %" + last + "]";
+        for (size_t at = 0; (at = pl.find(f2, at)) != std::string::npos; at += t2.size()) pl.replace(at, f2.size(), t2);
+      }
+    }
+    last_block.clear();
+  };
+
+  for (size_t i = 0; i < lines.size(); i++) {
+    const std::string &l = lines[i];
+    if (l.compare(0, 7, "define ") == 0) {
+      cur_fn++;
+      fn_out_start = out.size();
+      cur_orig = "0";
+      last_block.clear();
+      hoisted.clear();
       out.push_back(l);
       continue;
     }
-    if (l.find("createHandle") != std::string::npos && std::regex_search(l, m, create_re)) {
-      auto it = range_kind.find({std::stoi(m[2]), std::stoi(m[3])});
-      if (it != range_kind.end()) kind[m[1]] = it->second;
+    if (cur_fn >= 0 && cur_fn < (int)funcs.size() && l == "}") {
+      out.push_back(l);
+      flush_fn_phis();
+      continue;
+    }
+    std::string bname;
+    if (is_block_label(l, &bname)) cur_orig = bname;
+
+    if (cur_fn < 0 || cur_fn >= (int)funcs.size() || l.find("@dx.op.") == std::string::npos) {
       out.push_back(l);
       continue;
     }
-    if (kind.empty() || (l.find("buffer") == std::string::npos && l.find("atomic") == std::string::npos) ||
-        !std::regex_search(l, m, op_re)) { out.push_back(l); continue; }
-    auto k = kind.find(m[2]);
-    if (k == kind.end() || k->second != 10) { out.push_back(l); continue; } // 10: TypedBuffer
+    const FuncInfo &fi = funcs[cur_fn];
+    if ((l.find("annotateHandle") != std::string::npos && std::regex_search(l, m, annot_re)) ||
+        (l.find("createHandle") != std::string::npos && std::regex_search(l, m, create_re))) {
+      const std::string h = m[1];
+      out.push_back(l);
+      if (fi.used_handles.count(h) && !hoisted.count(h)) {
+        const std::string hp = "%tboH" + std::to_string(hid++) + "_";
+        out.push_back("  " + hp + "d = call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle " + h + ", i32 undef)");
+        out.push_back("  " + hp + "w = extractvalue %dx.types.Dimensions " + hp + "d, 0");
+        out.push_back("  " + hp + "o = and i32 " + hp + "w, 15");
+        Hoisted hv{hp + "o", ""};
+        if (fi.used_rgb32_handles.count(h)) {
+          out.push_back("  " + hp + "f = and i32 " + hp + "w, 16");
+          out.push_back("  " + hp + "is3 = icmp ne i32 " + hp + "f, 0");
+          hv.is3 = hp + "is3";
+        }
+        hoisted[h] = std::move(hv);
+      }
+      continue;
+    }
+    if (fi.kind.empty() || (l.find("buffer") == std::string::npos && l.find("atomic") == std::string::npos) ||
+        !std::regex_search(l, m, op_re)) {
+      out.push_back(l);
+      continue;
+    }
+    auto k = fi.kind.find(m[2]);
+    if (k == fi.kind.end() || k->second != 10) { out.push_back(l); continue; } // 10: TypedBuffer
+
+    std::smatch m32;
+    if (l.find("bufferLoad.") != std::string::npos && std::regex_search(l, m32, load32_re) && m32[2] == m32[3]) {
+      const std::string res = m32[1], suf = m32[2], h = m32[4], idx = m32[5], off2 = m32[6];
+      const std::string el = (suf == "f32") ? "float" : "i32";
+      const std::string one = (suf == "f32") ? "1.000000e+00" : "1";
+      const std::string rty = "%dx.types.ResRet." + suf;
+      auto em_it = fi.load_ext_mask.find(res);
+      const uint32_t emask = (em_it != fi.load_ext_mask.end()) ? em_it->second : 0x1fu;
+
+      // Fast branchless path for 1-component loads (only lane 0 extracted): zero branches, zero splits.
+      if ((emask & ~1u) == 0) {
+        const std::string p = "%tbo" + std::to_string(n) + "_";
+        std::string off_var, is3_var;
+        get_handle_vars(h, true, p, off_var, is3_var);
+        out.push_back("  " + p + "st = select i1 " + is3_var + ", i32 3, i32 1");
+        out.push_back("  " + p + "m = mul i32 " + idx + ", " + p + "st");
+        out.push_back("  " + p + "i = add i32 " + p + "m, " + off_var);
+        out.push_back("  " + res + " = call " + rty + " @dx.op.bufferLoad." + suf + "(i32 68, %dx.types.Handle " + h +
+                      ", i32 " + p + "i, i32 " + off2 + ")");
+        n++;
+        continue;
+      }
+
+      // Coalesce contiguous same-handle 32-bit bufferLoads (separated only by extractvalues of earlier loads in the run).
+      struct RunItem {
+        bool is_load;
+        std::string res, idx, off2;
+        uint32_t emask;
+        std::string line;
+      };
+      std::vector<RunItem> items;
+      items.push_back({true, res, idx, off2, emask, ""});
+      std::unordered_set<std::string> run_load_res{res}, run_ext_defs;
+      size_t last_load_j = i, last_load_items = 1;
+      for (size_t j = i + 1; j <= fi.end; j++) {
+        const std::string &jl = lines[j];
+        if (jl.empty() || jl == "}" || is_block_label(jl, nullptr)) break;
+        if (jl.compare(0, 5, "  br ") == 0 || jl.compare(0, 6, "  ret ") == 0 ||
+            jl.compare(0, 9, "  switch ") == 0 || jl.compare(0, 14, "  unreachable") == 0) break;
+        std::smatch em;
+        if (jl.find("extractvalue") != std::string::npos && std::regex_search(jl, em, extract_re)) {
+          if (run_load_res.count(em[3])) {
+            items.push_back({false, "", "", "", 0, jl});
+            run_ext_defs.insert(em[1]);
+            continue;
+          }
+          break;
+        }
+        std::smatch m2;
+        if (jl.find("bufferLoad.") != std::string::npos && std::regex_search(jl, m2, load32_re) && m2[2] == m2[3] &&
+            m2[4] == h && m2[2] == suf) {
+          auto e2 = fi.load_ext_mask.find(m2[1]);
+          const uint32_t em2 = (e2 != fi.load_ext_mask.end()) ? e2->second : 0x1fu;
+          if ((em2 & ~1u) == 0) break;
+          if (run_ext_defs.count(m2[5]) || run_ext_defs.count(m2[6])) break;
+          items.push_back({true, m2[1], m2[5], m2[6], em2, ""});
+          run_load_res.insert(m2[1]);
+          last_load_j = j;
+          last_load_items = items.size();
+          continue;
+        }
+        break;
+      }
+      items.resize(last_load_items);
+      std::vector<size_t> load_indices;
+      for (size_t q = 0; q < items.size(); q++)
+        if (items[q].is_load) load_indices.push_back(q);
+      const size_t K = load_indices.size();
+
+      const std::string p = "%tbo" + std::to_string(n) + "_";
+      const std::string b = "tbo" + std::to_string(n) + "_";
+      std::string off_var, is3_var;
+      get_handle_vars(h, true, p, off_var, is3_var);
+      out.push_back("  br i1 " + is3_var + ", label %" + b + "rgb, label %" + b + "norm");
+      out.push_back(b + "norm:");
+      for (size_t r = 0; r < K; r++) {
+        const RunItem &it = items[load_indices[r]];
+        const std::string lp = p + std::to_string(r) + "_";
+        out.push_back("  " + lp + "in = add i32 " + it.idx + ", " + off_var);
+        out.push_back("  " + lp + "rn = call " + rty + " @dx.op.bufferLoad." + suf + "(i32 68, %dx.types.Handle " + h +
+                      ", i32 " + lp + "in, i32 " + it.off2 + ")");
+      }
+      out.push_back("  br label %" + b + "m");
+      out.push_back(b + "rgb:");
+      for (size_t r = 0; r < K; r++) {
+        const RunItem &it = items[load_indices[r]];
+        const std::string lp = p + std::to_string(r) + "_";
+        const bool need_c1 = (it.emask & 2u) != 0;
+        const bool need_c2 = (it.emask & 4u) != 0;
+        const bool need_st = (it.emask & 16u) != 0;
+        out.push_back("  " + lp + "x3 = mul i32 " + it.idx + ", 3");
+        out.push_back("  " + lp + "i0 = add i32 " + lp + "x3, " + off_var);
+        if (need_c1) out.push_back("  " + lp + "i1 = add i32 " + lp + "i0, 1");
+        if (need_c2) out.push_back("  " + lp + "i2 = add i32 " + lp + "i0, 2");
+        out.push_back("  " + lp + "r0 = call " + rty + " @dx.op.bufferLoad." + suf + "(i32 68, %dx.types.Handle " + h + ", i32 " + lp + "i0, i32 undef)");
+        if (need_c1) out.push_back("  " + lp + "r1 = call " + rty + " @dx.op.bufferLoad." + suf + "(i32 68, %dx.types.Handle " + h + ", i32 " + lp + "i1, i32 undef)");
+        if (need_c2) out.push_back("  " + lp + "r2 = call " + rty + " @dx.op.bufferLoad." + suf + "(i32 68, %dx.types.Handle " + h + ", i32 " + lp + "i2, i32 undef)");
+        out.push_back("  " + lp + "c0 = extractvalue " + rty + " " + lp + "r0, 0");
+        if (need_c1) out.push_back("  " + lp + "c1 = extractvalue " + rty + " " + lp + "r1, 0");
+        if (need_c2) out.push_back("  " + lp + "c2 = extractvalue " + rty + " " + lp + "r2, 0");
+        if (need_st) out.push_back("  " + lp + "st = extractvalue " + rty + " " + lp + "r0, 4");
+        out.push_back("  " + lp + "v0 = insertvalue " + rty + " undef, " + el + " " + lp + "c0, 0");
+        std::string cur = lp + "v0";
+        if (need_c1) { out.push_back("  " + lp + "v1 = insertvalue " + rty + " " + cur + ", " + el + " " + lp + "c1, 1"); cur = lp + "v1"; }
+        if (need_c2) { out.push_back("  " + lp + "v2 = insertvalue " + rty + " " + cur + ", " + el + " " + lp + "c2, 2"); cur = lp + "v2"; }
+        out.push_back("  " + lp + "v3 = insertvalue " + rty + " " + cur + ", " + el + " " + one + ", 3");
+        out.push_back("  " + lp + "v4 = insertvalue " + rty + " " + lp + "v3, i32 " + (need_st ? lp + "st" : std::string("0")) + ", 4");
+      }
+      out.push_back("  br label %" + b + "m");
+      out.push_back(b + "m:");
+      if (K == 1) {
+        out.push_back("  " + res + " = phi " + rty + " [ " + p + "0_rn, %" + b + "norm ], [ " + p + "0_v4, %" + b + "rgb ]");
+      } else {
+        for (size_t r = 0; r < K; r++) {
+          const std::string lp = p + std::to_string(r) + "_";
+          out.push_back("  " + lp + "m = phi " + rty + " [ " + lp + "rn, %" + b + "norm ], [ " + lp + "v4, %" + b + "rgb ]");
+        }
+        size_t r = 0;
+        for (const RunItem &it : items) {
+          if (it.is_load) {
+            const std::string lp = p + std::to_string(r++) + "_";
+            out.push_back("  " + lp + "id = extractvalue " + rty + " " + lp + "m, 0");
+            out.push_back("  " + it.res + " = insertvalue " + rty + " " + lp + "m, " + el + " " + lp + "id, 0");
+          } else {
+            out.push_back(it.line);
+          }
+        }
+      }
+      last_block[cur_orig] = b + "m";
+      n += (int)K;
+      i = last_load_j;
+      continue;
+    }
+    if (l.find("bufferStore.") != std::string::npos && std::regex_search(l, m32, store32_re)) {
+      const std::string suf = m32[1], h = m32[2], idx = m32[3], off2 = m32[4];
+      const std::string v[4] = {m32[5], m32[6], m32[7], m32[8]};
+      const int mask = std::stoi(m32[9]);
+      const std::string el = (suf == "f32") ? "float" : "i32";
+      const std::string p = "%tbo" + std::to_string(n) + "_";
+      std::string off_var, is3_var;
+      get_handle_vars(h, true, p, off_var, is3_var);
+      if (mask == 1) {
+        out.push_back("  " + p + "st = select i1 " + is3_var + ", i32 3, i32 1");
+        out.push_back("  " + p + "m = mul i32 " + idx + ", " + p + "st");
+        out.push_back("  " + p + "i = add i32 " + p + "m, " + off_var);
+        out.push_back("  call void @dx.op.bufferStore." + suf + "(i32 69, %dx.types.Handle " + h + ", i32 " + p + "i, i32 " + off2 +
+                      ", " + el + " " + v[0] + ", " + el + " " + v[1] + ", " + el + " " + v[2] + ", " + el + " " + v[3] + ", i8 1)");
+        n++;
+        continue;
+      }
+      const std::string b = "tbo" + std::to_string(n) + "_";
+      out.push_back("  br i1 " + is3_var + ", label %" + b + "rgb, label %" + b + "norm");
+      out.push_back(b + "norm:");
+      out.push_back("  " + p + "in = add i32 " + idx + ", " + off_var);
+      out.push_back("  call void @dx.op.bufferStore." + suf + "(i32 69, %dx.types.Handle " + h + ", i32 " + p + "in, i32 " + off2 +
+                    ", " + el + " " + v[0] + ", " + el + " " + v[1] + ", " + el + " " + v[2] + ", " + el + " " + v[3] +
+                    ", i8 " + std::to_string(mask) + ")");
+      out.push_back("  br label %" + b + "m");
+      out.push_back(b + "rgb:");
+      out.push_back("  " + p + "x3 = mul i32 " + idx + ", 3");
+      out.push_back("  " + p + "i0 = add i32 " + p + "x3, " + off_var);
+      for (int c = 0; c < 3; c++) {
+        if (!(mask & (1 << c))) continue;
+        std::string ic = p + "i0";
+        if (c > 0) {
+          ic = p + "i" + std::to_string(c);
+          out.push_back("  " + ic + " = add i32 " + p + "i0, " + std::to_string(c));
+        }
+        out.push_back("  call void @dx.op.bufferStore." + suf + "(i32 69, %dx.types.Handle " + h + ", i32 " + ic +
+                      ", i32 undef, " + el + " " + v[c] + ", " + el + " undef, " + el + " undef, " + el + " undef, i8 1)");
+      }
+      out.push_back("  br label %" + b + "m");
+      out.push_back(b + "m:");
+      last_block[cur_orig] = b + "m";
+      n++;
+      continue;
+    }
+
     // The index operand: after the handle (atomicBinOp: after the atomic op too).
     size_t at = m.position(0) + m.length(0);
     if (m[1] == "atomicBinOp") at = l.find(", ", at) + 2;
     if (l.compare(at, 4, "i32 ") != 0) { err = "unexpected typed buffer access: " + l.substr(0, 200); return -1; }
     size_t end = l.find_first_of(",)", at);
     std::string idx = l.substr(at + 4, end - at - 4);
-    std::string p = "%tbo" + std::to_string(n);
-    out.push_back("  " + p + "d = call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle " + m[2].str() + ", i32 undef)");
-    out.push_back("  " + p + "w = extractvalue %dx.types.Dimensions " + p + "d, 0");
-    out.push_back("  " + p + "o = and i32 " + p + "w, 15");
-    out.push_back("  " + p + "i = add i32 " + idx + ", " + p + "o");
+    std::string p = "%tbo" + std::to_string(n) + "_";
+    std::string off_var, unused_is3;
+    get_handle_vars(m[2].str(), false, p, off_var, unused_is3);
+    out.push_back("  " + p + "i = add i32 " + idx + ", " + off_var);
     out.push_back(l.substr(0, at + 4) + p + "i" + l.substr(end));
     n++;
   }
+  flush_fn_phis();
   if (getenv("D3D12MTL_TBO_DEBUG")) {
-    fprintf(stderr, "tbo: %zu lines, %zu range kinds, %zu handle kinds, %d rewritten\n", lines.size(), range_kind.size(), kind.size(), n);
-    for (auto &k : kind) fprintf(stderr, "tbo:   %s kind %d\n", k.first.c_str(), k.second);
+    fprintf(stderr, "tbo: %zu lines, %zu range kinds, %zu funcs, %d hoisted, %d rewritten\n",
+            lines.size(), range_kind.size(), funcs.size(), hid, n);
   }
   if (!n) return 0;
   static const std::regex decl_re(R"(^declare [^@]*@dx\.op\.(?:bufferLoad|getDimensions|textureLoad)\.?\w*\(.*\) (#\d+))");
@@ -1118,7 +1489,8 @@ int rewrite_typed(std::string &ir, std::string &err) {
   if (text.find("declare %dx.types.Dimensions @dx.op.getDimensions(") == std::string::npos) {
     size_t d = text.find("\ndeclare ");
     if (d == std::string::npos) { err = "no declarations in the module"; return -1; }
-    text.insert(d + 1, "declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32) " + attr_ro + "\n");
+    text.insert(d + 1, "declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)" +
+                           (attr_ro.empty() ? std::string() : " " + attr_ro) + "\n");
   }
   ir.swap(text);
   return n;
@@ -3388,6 +3760,673 @@ bool dxil_uses_tex_uav(const void *code, size_t size) {
     return false;
   }
   return false;
+}
+
+struct SoPatchArgs {
+  const d3dmtl_so_entry *entries = nullptr;
+  uint32_t num_entries = 0;
+  const uint32_t *strides = nullptr;
+  bool no_raster = true;
+  uint32_t *out_strides = nullptr;
+  uint32_t *out_max_verts = nullptr;
+};
+thread_local const SoPatchArgs *g_so_args = nullptr;
+
+// Returns true when `gs_code` is a trivial 1-to-1 point passthrough GS (typical of D3D11
+// CreateGeometryShaderWithStreamOutput / FXC ConstructGSWithSO): point input, maxvertexcount(1),
+// single basic block copying vtx=0 inputs straight to identical-semantic outputs with 1 emitStream(0).
+bool dxil_is_passthrough_point_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size) {
+  if (!vs_code || !vs_size || !gs_code || !gs_size) return false;
+  std::string gs_ir, vs_ir;
+  if (!dxil_disassemble(gs_code, gs_size, &gs_ir) || !dxil_disassemble(vs_code, vs_size, &vs_ir)) return false;
+  while (!gs_ir.empty() && gs_ir.back() == 0) gs_ir.pop_back();
+  while (!vs_ir.empty() && vs_ir.back() == 0) vs_ir.pop_back();
+
+  auto glines = split_lines(gs_ir);
+  MdTable gmd = parse_md_table(glines);
+  auto sm_it = gmd.named.find("dx.shaderModel");
+  if (sm_it == gmd.named.end()) return false;
+  auto sm_refs = split_md_fields(sm_it->second);
+  int sm_id = -1;
+  if (sm_refs.size() != 1 || !parse_md_ref(sm_refs[0], &sm_id) || !gmd.nodes.count(sm_id)) return false;
+  auto sm_f = split_md_fields(gmd.nodes[sm_id]);
+  std::string stage;
+  if (sm_f.empty() || !parse_md_str(sm_f[0], &stage) || stage != "gs") return false;
+
+  auto ep_it = gmd.named.find("dx.entryPoints");
+  if (ep_it == gmd.named.end()) return false;
+  auto ep_refs = split_md_fields(ep_it->second);
+  int ep_id = -1;
+  if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !gmd.nodes.count(ep_id)) return false;
+  auto ep = split_md_fields(gmd.nodes[ep_id]);
+  if (ep.size() != 5 || ep[3] != "null") return false; // GS must not access resources to collapse
+  // Check GSState (tag 1 in properties): inputPrim == 1 (Point), maxVertexCount == 1, instanceCount == 1.
+  int props_id = -1;
+  if (!parse_md_ref(ep[4], &props_id) || !gmd.nodes.count(props_id)) return false;
+  auto pf = split_md_fields(gmd.nodes[props_id]);
+  int64_t gs_in_prim = 0, gs_max_v = 0, gs_inst = 1;
+  for (size_t i = 0; i + 1 < pf.size(); i += 2) {
+    int64_t tag = -1;
+    if (parse_md_int(pf[i], "i32", &tag) && tag == 1) {
+      int gsid = -1;
+      if (!parse_md_ref(pf[i + 1], &gsid) || !gmd.nodes.count(gsid)) return false;
+      auto gf = split_md_fields(gmd.nodes[gsid]);
+      if (gf.size() < 5) return false;
+      parse_md_int(gf[0], "i32", &gs_in_prim);
+      parse_md_int(gf[1], "i32", &gs_max_v);
+      parse_md_int(gf[4], "i32", &gs_inst);
+    }
+  }
+  if (gs_in_prim != 1 || gs_max_v != 1 || gs_inst != 1) return false;
+
+  int sigs_id = -1;
+  if (!parse_md_ref(ep[2], &sigs_id) || !gmd.nodes.count(sigs_id)) return false;
+  auto sigs = split_md_fields(gmd.nodes[sigs_id]);
+  if (sigs.size() != 3 || sigs[0] == "null" || sigs[1] == "null") return false;
+  int in_id = -1, out_id = -1;
+  std::vector<DxilSigElem> gs_in, gs_out;
+  if (!parse_md_ref(sigs[0], &in_id) || !parse_sig_list(gmd, in_id, &gs_in)) return false;
+  if (!parse_md_ref(sigs[1], &out_id) || !parse_sig_list(gmd, out_id, &gs_out)) return false;
+  std::map<int, const DxilSigElem *> in_by_id, out_by_id;
+  for (const auto &e : gs_in) in_by_id[e.sig_id] = &e;
+  for (const auto &e : gs_out) out_by_id[e.sig_id] = &e;
+
+  // Verify VS outputs cover every GS output semantic/index.
+  auto vlines = split_lines(vs_ir);
+  MdTable vmd = parse_md_table(vlines);
+  auto vep_it = vmd.named.find("dx.entryPoints");
+  if (vep_it == vmd.named.end()) return false;
+  auto vep_refs = split_md_fields(vep_it->second);
+  int vep_id = -1;
+  if (vep_refs.size() != 1 || !parse_md_ref(vep_refs[0], &vep_id) || !vmd.nodes.count(vep_id)) return false;
+  auto vep = split_md_fields(vmd.nodes[vep_id]);
+  if (vep.size() != 5) return false;
+  int vsigs_id = -1, vout_id = -1;
+  if (!parse_md_ref(vep[2], &vsigs_id) || !vmd.nodes.count(vsigs_id)) return false;
+  auto vsigs = split_md_fields(vmd.nodes[vsigs_id]);
+  std::vector<DxilSigElem> vs_out;
+  if (vsigs.size() != 3 || !parse_md_ref(vsigs[1], &vout_id) || !parse_sig_list(vmd, vout_id, &vs_out)) return false;
+  for (const auto &go : gs_out) {
+    bool found = false;
+    for (const auto &vo : vs_out)
+      if (ci_eq(vo.name, go.name) && vo.sem_indices == go.sem_indices) { found = true; break; }
+    if (!found) return false;
+  }
+
+  // Body check: 1 function, only loadInput(vtx=0) -> matching-semantic storeOutput + 1 emitStream(0) + ret void.
+  size_t def_line = std::string::npos, end_line = std::string::npos;
+  for (size_t i = 0; i < glines.size(); i++) {
+    std::string tl = trim_ws(glines[i]);
+    if (tl.rfind("define void @", 0) == 0 && tl.back() == '{') { if (def_line != std::string::npos) return false; def_line = i; }
+    else if (def_line != std::string::npos && end_line == std::string::npos && tl == "}") end_line = i;
+  }
+  if (def_line == std::string::npos || end_line == std::string::npos) return false;
+  struct L { std::string ty; int sid, row, col; };
+  std::map<std::string, L> loads;
+  static const std::regex load_re(
+      R"(^(%[\w.]+) = call ([a-z0-9]+) @dx\.op\.loadInput\.[a-z0-9]+\(i32 4, i32 (\d+), i32 (\d+), i8 (\d+), i32 0\)$)");
+  static const std::regex store_re(
+      R"(^call void @dx\.op\.storeOutput\.[a-z0-9]+\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), ([a-z0-9]+) (%[\w.]+)\)$)");
+  int emits = 0;
+  bool saw_ret = false;
+  for (size_t i = def_line + 1; i < end_line; i++) {
+    std::string l = glines[i];
+    if (size_t semi = l.find(';'); semi != std::string::npos) l.resize(semi);
+    l = trim_ws(l);
+    if (l.empty()) continue;
+    if (loads.empty() && emits == 0 && l.back() == ':') continue;
+    if (saw_ret) return false;
+    std::smatch m;
+    if (std::regex_match(l, m, load_re)) {
+      loads[m[1]] = {m[2], std::stoi(m[3]), std::stoi(m[4]), std::stoi(m[5])};
+    } else if (std::regex_match(l, m, store_re)) {
+      if (emits > 0) return false;
+      auto lit = loads.find(m[5]);
+      if (lit == loads.end() || lit->second.ty != m[4].str()) return false;
+      int osid = std::stoi(m[1]), orow = std::stoi(m[2]), ocol = std::stoi(m[3]);
+      auto iit = in_by_id.find(lit->second.sid), oit = out_by_id.find(osid);
+      if (iit == in_by_id.end() || oit == out_by_id.end()) return false;
+      if (!ci_eq(iit->second->name, oit->second->name) || iit->second->sem_indices != oit->second->sem_indices ||
+          lit->second.row != orow || lit->second.col != ocol)
+        return false;
+    } else if (l == "call void @dx.op.emitStream(i32 97, i8 0)" ||
+               l == "call void @dx.op.emitThenCutStream(i32 98, i8 0)" ||
+               l == "call void @dx.op.cutStream(i32 96, i8 0)") {
+      if (l.find("emit") != std::string::npos) emits++;
+    } else if (l == "ret void") {
+      saw_ret = true;
+    } else {
+      return false;
+    }
+  }
+  return saw_ret && emits == 1 && !loads.empty();
+}
+
+int rewrite_stream_out(std::string &ir, std::string &err) {
+  const SoPatchArgs *args = g_so_args;
+  if (!args || !args->entries || !args->num_entries) return 0;
+  auto fail = [&](const std::string &why) -> int { err = "stream output: " + why; return -1; };
+
+  auto lines = split_lines(ir);
+  MdTable md = parse_md_table(lines);
+
+  auto sm_it = md.named.find("dx.shaderModel");
+  if (sm_it == md.named.end()) return fail("no dx.shaderModel");
+  auto sm_refs = split_md_fields(sm_it->second);
+  int sm_id = -1;
+  if (sm_refs.size() != 1 || !parse_md_ref(sm_refs[0], &sm_id) || !md.nodes.count(sm_id)) return fail("bad dx.shaderModel");
+  auto sm_f = split_md_fields(md.nodes[sm_id]);
+  std::string stage;
+  int64_t sm_maj = 6, sm_min = 0;
+  if (sm_f.size() < 3 || !parse_md_str(sm_f[0], &stage) || (stage != "vs" && stage != "gs"))
+    return fail("unsupported stage for stream output: " + stage);
+  const bool is_gs = (stage == "gs");
+  parse_md_int(sm_f[1], "i32", &sm_maj);
+  parse_md_int(sm_f[2], "i32", &sm_min);
+  const bool sm66 = (sm_maj > 6) || (sm_maj == 6 && sm_min >= 6);
+
+  auto ep_it = md.named.find("dx.entryPoints");
+  if (ep_it == md.named.end()) return fail("no dx.entryPoints");
+  auto ep_refs = split_md_fields(ep_it->second);
+  int ep_id = -1;
+  if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !md.nodes.count(ep_id)) return fail("bad entry point");
+  auto ep = split_md_fields(md.nodes[ep_id]);
+  if (ep.size() != 5) return fail("unexpected entry point fields");
+  int sigs_id = -1;
+  if (!parse_md_ref(ep[2], &sigs_id) || !md.nodes.count(sigs_id)) return fail("bad signatures");
+  auto sigs = split_md_fields(md.nodes[sigs_id]);
+  if (sigs.size() != 3 || sigs[1] == "null") return fail("no output signature");
+
+  // For GS, read maxVertexCount from GSState (property tag 1).
+  uint32_t gs_max_verts = 1;
+  if (is_gs && ep[4] != "null") {
+    int props_id = -1;
+    if (parse_md_ref(ep[4], &props_id) && md.nodes.count(props_id)) {
+      auto pf = split_md_fields(md.nodes[props_id]);
+      for (size_t i = 0; i + 1 < pf.size(); i += 2) {
+        int64_t tag = -1;
+        if (parse_md_int(pf[i], "i32", &tag) && tag == 1) {
+          int gsid = -1;
+          if (parse_md_ref(pf[i + 1], &gsid) && md.nodes.count(gsid)) {
+            auto gf = split_md_fields(md.nodes[gsid]);
+            int64_t mv = 1;
+            if (gf.size() >= 2 && parse_md_int(gf[1], "i32", &mv) && mv > 0) gs_max_verts = (uint32_t)mv;
+          }
+        }
+      }
+    }
+  }
+  if (args->out_max_verts) *args->out_max_verts = gs_max_verts;
+
+  std::vector<DxilSigElem> vs_in, vs_out;
+  if (sigs[0] != "null") {
+    int in_id = -1;
+    if (!parse_md_ref(sigs[0], &in_id) || !parse_sig_list(md, in_id, &vs_in)) return fail("bad input signature");
+  }
+  int out_id = -1;
+  if (!parse_md_ref(sigs[1], &out_id) || !parse_sig_list(md, out_id, &vs_out)) return fail("bad output signature");
+
+  struct SoDst { uint32_t slot, byte_off; };
+  std::map<std::tuple<int, int, int>, std::vector<SoDst>> so_map; // (sig_id, row, col) -> destinations
+  uint32_t slot_off[D3DMTL_MAX_SO_SLOTS] = {};
+  bool slot_active[D3DMTL_MAX_SO_SLOTS] = {};
+  for (uint32_t i = 0; i < args->num_entries; i++) {
+    const d3dmtl_so_entry &se = args->entries[i];
+    if (se.stream != 0 || se.output_slot >= D3DMTL_MAX_SO_SLOTS || se.component_count == 0) continue;
+    const uint32_t base_off = slot_off[se.output_slot];
+    slot_off[se.output_slot] += (uint32_t)se.component_count * 4u;
+    if (se.semantic[0] == '\0') continue; // NULL SemanticName: padding gap
+    bool matched = false;
+    for (const auto &v : vs_out) {
+      if (!ci_eq(v.name, se.semantic)) continue;
+      for (size_t r = 0; r < v.sem_indices.size(); r++) {
+        if ((uint32_t)v.sem_indices[r] != se.semantic_index) continue;
+        for (uint32_t k = 0; k < se.component_count; k++) {
+          int col = (int)se.start_component + (int)k;
+          so_map[{v.sig_id, (int)r, col}].push_back({se.output_slot, base_off + k * 4u});
+        }
+        slot_active[se.output_slot] = true;
+        matched = true;
+        break;
+      }
+      if (matched) break;
+    }
+    if (!matched) {
+      if (ci_eq(se.semantic, "position") && se.semantic_index == 0) {
+        for (const auto &v : vs_out) {
+          if (v.sem_kind == 3) {
+            for (uint32_t k = 0; k < se.component_count; k++) {
+              int col = (int)se.start_component + (int)k;
+              so_map[{v.sig_id, 0, col}].push_back({se.output_slot, base_off + k * 4u});
+            }
+            slot_active[se.output_slot] = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++)
+    args->out_strides[s] = (args->strides && args->strides[s]) ? args->strides[s] : slot_off[s];
+
+  // Ensure system inputs exist in input signature:
+  // VS: SV_VertexID (kind 1) and SV_InstanceID (kind 2); GS: SV_PrimitiveID (kind 10).
+  int existing_vid_sid = -1, existing_iid_sid = -1, existing_pid_sid = -1;
+  int max_in_sid = -1, max_in_row = -1;
+  for (const auto &e : vs_in) {
+    if (e.sig_id > max_in_sid) max_in_sid = e.sig_id;
+    if (e.start_row >= 0 && e.start_row + e.rows - 1 > max_in_row) max_in_row = e.start_row + e.rows - 1;
+    if (e.sem_kind == 1) existing_vid_sid = e.sig_id;
+    if (e.sem_kind == 2) existing_iid_sid = e.sig_id;
+    if (e.sem_kind == 10) existing_pid_sid = e.sig_id;
+  }
+  const int vid_sid = (!is_gs && existing_vid_sid >= 0) ? existing_vid_sid : (!is_gs ? ++max_in_sid : -1);
+  const int iid_sid = (!is_gs && existing_iid_sid >= 0) ? existing_iid_sid : (!is_gs ? ++max_in_sid : -1);
+  const int pid_sid = (is_gs && existing_pid_sid >= 0) ? existing_pid_sid : (is_gs ? ++max_in_sid : -1);
+
+  // Parse existing !dx.resources.
+  std::string srv_slot = "null", uav_slot = "null", cbv_slot = "null", smp_slot = "null";
+  std::vector<std::string> existing_uav_refs, existing_cb_refs;
+  int max_uav_rid = -1, max_cb_rid = -1;
+  if (ep[3] != "null") {
+    int res_id = -1;
+    if (!parse_md_ref(ep[3], &res_id) || !md.nodes.count(res_id)) return fail("bad resources node");
+    auto rf = split_md_fields(md.nodes[res_id]);
+    if (rf.size() != 4) return fail("bad resources fields");
+    srv_slot = rf[0]; uav_slot = rf[1]; cbv_slot = rf[2]; smp_slot = rf[3];
+    auto parse_rids = [&](const std::string &slot_ref, std::vector<std::string> &refs, int &max_rid) -> bool {
+      if (slot_ref == "null") return true;
+      int lid = -1;
+      if (!parse_md_ref(slot_ref, &lid) || !md.nodes.count(lid)) return false;
+      refs = split_md_fields(md.nodes[lid]);
+      for (const std::string &r : refs) {
+        int rid_node = -1;
+        if (!parse_md_ref(r, &rid_node) || !md.nodes.count(rid_node)) return false;
+        auto f = split_md_fields(md.nodes[rid_node]);
+        int64_t rid = -1;
+        if (f.empty() || !parse_md_int(f[0], "i32", &rid)) return false;
+        if ((int)rid > max_rid) max_rid = (int)rid;
+      }
+      return true;
+    };
+    if (!parse_rids(uav_slot, existing_uav_refs, max_uav_rid) ||
+        !parse_rids(cbv_slot, existing_cb_refs, max_cb_rid))
+      return fail("bad resource list");
+  }
+  const int so_cb_rid = max_cb_rid + 1;
+  int so_uav_rid[D3DMTL_MAX_SO_SLOTS];
+  for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) so_uav_rid[s] = max_uav_rid + 1 + (int)s;
+
+  int next_id = md.max_id + 1;
+  std::vector<std::string> extra;
+  auto get_zero_idx = [&]() -> int {
+    for (const auto &[id, content] : md.nodes)
+      if (trim_ws(content) == "i32 0") return id;
+    int id = next_id++;
+    extra.push_back("!" + std::to_string(id) + " = !{i32 0}");
+    md.nodes[id] = "i32 0";
+    return id;
+  };
+  const int zero_idx_md = get_zero_idx();
+
+  // Build updated input signature list if system inputs were added.
+  std::string new_in_ref = sigs[0];
+  const bool add_in = is_gs ? (existing_pid_sid < 0) : (existing_vid_sid < 0 || existing_iid_sid < 0);
+  if (add_in) {
+    std::string elems;
+    for (const auto &e : vs_in) {
+      if (!elems.empty()) elems += ", ";
+      elems += "!" + std::to_string(e.md_id);
+    }
+    if (is_gs) {
+      int m_id = next_id++;
+      extra.push_back("!" + std::to_string(m_id) + " = !{i32 " + std::to_string(pid_sid) +
+                      ", !\"SV_PrimitiveID\", i8 5, i8 10, !" + std::to_string(zero_idx_md) +
+                      ", i8 0, i32 1, i8 1, i32 -1, i8 -1, null}");
+      if (!elems.empty()) elems += ", ";
+      elems += "!" + std::to_string(m_id);
+    } else {
+      if (existing_vid_sid < 0) {
+        int m_id = next_id++;
+        int row = ++max_in_row;
+        extra.push_back("!" + std::to_string(m_id) + " = !{i32 " + std::to_string(vid_sid) +
+                        ", !\"SV_VertexID\", i8 5, i8 1, !" + std::to_string(zero_idx_md) +
+                        ", i8 0, i32 1, i8 1, i32 " + std::to_string(row) + ", i8 0, null}");
+        if (!elems.empty()) elems += ", ";
+        elems += "!" + std::to_string(m_id);
+      }
+      if (existing_iid_sid < 0) {
+        int m_id = next_id++;
+        int row = ++max_in_row;
+        extra.push_back("!" + std::to_string(m_id) + " = !{i32 " + std::to_string(iid_sid) +
+                        ", !\"SV_InstanceID\", i8 5, i8 2, !" + std::to_string(zero_idx_md) +
+                        ", i8 0, i32 1, i8 1, i32 " + std::to_string(row) + ", i8 0, null}");
+        if (!elems.empty()) elems += ", ";
+        elems += "!" + std::to_string(m_id);
+      }
+    }
+    int list_id = next_id++;
+    extra.push_back("!" + std::to_string(list_id) + " = !{" + elems + "}");
+    new_in_ref = "!" + std::to_string(list_id);
+  }
+  const bool drop_outputs = !is_gs && args->no_raster;
+  const std::string new_out_ref = drop_outputs ? "null" : sigs[1];
+  int new_sigs_id = next_id++;
+  extra.push_back("!" + std::to_string(new_sigs_id) + " = !{" + new_in_ref + ", " + new_out_ref + ", " + sigs[2] + "}");
+
+  // Build updated !dx.resources (for SM < 6.6).
+  std::string new_res_ref = ep[3];
+  const std::string cb_ty_name = "%dx.types.d3dmtl_so_cb";
+  const std::string uav_ty_name = "%\"struct.RWByteAddressBuffer\"";
+  const bool use_addrspace2 = ir.find("addrspace(2)* undef") != std::string::npos;
+  const std::string cb_ptr_suffix = use_addrspace2 ? " addrspace(2)* undef" : "* undef";
+  bool added_res = false;
+  if (!sm66) {
+    added_res = true;
+    int cb_md = next_id++;
+    extra.push_back("!" + std::to_string(cb_md) + " = !{i32 " + std::to_string(so_cb_rid) + ", " +
+                    cb_ty_name + cb_ptr_suffix + ", !\"D3DMTL_SO_CB\", i32 " + std::to_string(kStreamOutSpace) +
+                    ", i32 0, i32 1, i32 64, null}");
+    std::string cbl;
+    for (const std::string &r : existing_cb_refs) { if (!cbl.empty()) cbl += ", "; cbl += r; }
+    if (!cbl.empty()) cbl += ", ";
+    cbl += "!" + std::to_string(cb_md);
+    int new_cbl = next_id++;
+    extra.push_back("!" + std::to_string(new_cbl) + " = !{" + cbl + "}");
+
+    std::string uavl;
+    for (const std::string &r : existing_uav_refs) { if (!uavl.empty()) uavl += ", "; uavl += r; }
+    for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) {
+      if (!slot_active[s]) continue;
+      int u_md = next_id++;
+      extra.push_back("!" + std::to_string(u_md) + " = !{i32 " + std::to_string(so_uav_rid[s]) + ", " +
+                      uav_ty_name + "* undef, !\"D3DMTL_SO_U" + std::to_string(s) + "\", i32 " +
+                      std::to_string(kStreamOutSpace) + ", i32 " + std::to_string(s) +
+                      ", i32 1, i32 11, i1 false, i1 false, i1 false, null}");
+      if (!uavl.empty()) uavl += ", ";
+      uavl += "!" + std::to_string(u_md);
+    }
+    std::string new_uav_ref = uav_slot;
+    if (!uavl.empty()) {
+      int new_uavl = next_id++;
+      extra.push_back("!" + std::to_string(new_uavl) + " = !{" + uavl + "}");
+      new_uav_ref = "!" + std::to_string(new_uavl);
+    }
+    int new_res_id = next_id++;
+    extra.push_back("!" + std::to_string(new_res_id) + " = !{" + srv_slot + ", " + new_uav_ref + ", !" +
+                    std::to_string(new_cbl) + ", " + smp_slot + "}");
+    new_res_ref = "!" + std::to_string(new_res_id);
+  }
+
+  // Set ShaderFlags: EnableRawAndStructuredBuffers (0x10) | UAVsAtEveryStage (0x10000).
+  constexpr int64_t kSoFlags = 0x10010ll;
+  int new_props = next_id++;
+  if (ep[4] == "null") {
+    extra.push_back("!" + std::to_string(new_props) + " = !{i32 0, i64 " + std::to_string(kSoFlags) + "}");
+  } else {
+    int old_props_id = -1;
+    if (!parse_md_ref(ep[4], &old_props_id) || !md.nodes.count(old_props_id)) return fail("bad entry properties");
+    auto pf = split_md_fields(md.nodes[old_props_id]);
+    bool patched = false;
+    for (size_t i = 0; i + 1 < pf.size(); i += 2) {
+      int64_t tag = -1, fl = 0;
+      if (parse_md_int(pf[i], "i32", &tag) && tag == 0 && parse_md_int(pf[i + 1], "i64", &fl)) {
+        pf[i + 1] = "i64 " + std::to_string(fl | kSoFlags);
+        patched = true;
+        break;
+      }
+    }
+    if (!patched) pf.insert(pf.begin(), {"i32 0", "i64 " + std::to_string(kSoFlags)});
+    std::string joined;
+    for (size_t i = 0; i < pf.size(); i++) { if (i) joined += ", "; joined += pf[i]; }
+    extra.push_back("!" + std::to_string(new_props) + " = !{" + joined + "}");
+  }
+
+  lines[md.node_line[ep_id]] = "!" + std::to_string(ep_id) + " = !{" + ep[0] + ", " + ep[1] + ", !" +
+                               std::to_string(new_sigs_id) + ", " + new_res_ref + ", !" + std::to_string(new_props) + "}";
+  bool updated_dx_res = false;
+  if (added_res) {
+    for (std::string &ln : lines) {
+      if (trim_ws(ln).rfind("!dx.resources = !{", 0) == 0) {
+        ln = "!dx.resources = !{" + new_res_ref + "}";
+        updated_dx_res = true;
+        break;
+      }
+    }
+  }
+
+  // Find function body and insertion point (right after leading allocas in the entry block).
+  size_t def_line = std::string::npos, end_line = std::string::npos;
+  for (size_t i = 0; i < lines.size(); i++) {
+    std::string tl = trim_ws(lines[i]);
+    if (tl.rfind("define void @", 0) == 0 && tl.back() == '{') { def_line = i; break; }
+  }
+  if (def_line == std::string::npos) return fail("no entry function definition");
+  for (size_t i = def_line + 1; i < lines.size(); i++)
+    if (trim_ws(lines[i]) == "}") { end_line = i; break; }
+  if (end_line == std::string::npos) return fail("unterminated entry function");
+
+  size_t pro_line = def_line + 1;
+  while (pro_line < end_line) {
+    std::string tl = trim_ws(lines[pro_line]);
+    if (tl.empty() || tl[0] == ';' || tl.back() == ':' || tl.find(" = alloca ") != std::string::npos) {
+      pro_line++;
+      continue;
+    }
+    break;
+  }
+
+  const bool gs_multi_emit = is_gs && gs_max_verts > 1;
+  std::vector<std::string> pro;
+  if (gs_multi_emit) {
+    pro.push_back("  %d3dmtl_so_ec = alloca i32");
+    pro.push_back("  store i32 0, i32* %d3dmtl_so_ec");
+  }
+  if (is_gs) {
+    pro.push_back("  %d3dmtl_so_pid = call i32 @dx.op.primitiveID.i32(i32 108)");
+  } else {
+    pro.push_back("  %d3dmtl_so_vid = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(vid_sid) + ", i32 0, i8 0, i32 undef)");
+    pro.push_back("  %d3dmtl_so_iid = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(iid_sid) + ", i32 0, i8 0, i32 undef)");
+  }
+  if (sm66) {
+    pro.push_back("  %d3dmtl_so_cb0 = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, i32 0, i32 " +
+                  std::to_string(kStreamOutSpace) + ", i8 2 }, i32 0, i1 false)");
+    pro.push_back("  %d3dmtl_so_cb = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %d3dmtl_so_cb0, %dx.types.ResourceProperties { i32 13, i32 0 })");
+  } else {
+    pro.push_back("  %d3dmtl_so_cb = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 " +
+                  std::to_string(so_cb_rid) + ", i32 0, i1 false)");
+  }
+  pro.push_back("  %d3dmtl_so_r0 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %d3dmtl_so_cb, i32 0)");
+  pro.push_back("  %d3dmtl_so_r1 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %d3dmtl_so_cb, i32 1)");
+  pro.push_back("  %d3dmtl_so_r2 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %d3dmtl_so_cb, i32 2)");
+  pro.push_back("  %d3dmtl_so_r3 = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %d3dmtl_so_cb, i32 3)");
+  if (is_gs) {
+    if (gs_multi_emit)
+      pro.push_back("  %d3dmtl_so_idx = mul i32 %d3dmtl_so_pid, " + std::to_string(gs_max_verts));
+    else
+      pro.push_back("  %d3dmtl_so_idx = add i32 %d3dmtl_so_pid, 0");
+  } else {
+    pro.push_back("  %d3dmtl_so_vc = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r3, 0");
+    pro.push_back("  %d3dmtl_so_idx0 = mul i32 %d3dmtl_so_iid, %d3dmtl_so_vc");
+    pro.push_back("  %d3dmtl_so_idx = add i32 %d3dmtl_so_idx0, %d3dmtl_so_vid");
+  }
+  for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) {
+    if (!slot_active[s]) continue;
+    std::string ss = std::to_string(s);
+    pro.push_back("  %d3dmtl_so_sz_" + ss + " = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r0, " + ss);
+    pro.push_back("  %d3dmtl_so_st_" + ss + " = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r1, " + ss);
+    pro.push_back("  %d3dmtl_so_bb_" + ss + " = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r2, " + ss);
+    pro.push_back("  %d3dmtl_so_off_" + ss + " = mul i32 %d3dmtl_so_idx, %d3dmtl_so_st_" + ss);
+    pro.push_back("  %d3dmtl_so_base_" + ss + " = add i32 %d3dmtl_so_bb_" + ss + ", %d3dmtl_so_off_" + ss);
+    if (sm66) {
+      pro.push_back("  %d3dmtl_so_u0_" + ss + " = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 " +
+                    ss + ", i32 " + ss + ", i32 " + std::to_string(kStreamOutSpace) + ", i8 1 }, i32 " + ss + ", i1 false)");
+      pro.push_back("  %d3dmtl_so_u_" + ss + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %d3dmtl_so_u0_" +
+                    ss + ", %dx.types.ResourceProperties { i32 4107, i32 0 })");
+    } else {
+      pro.push_back("  %d3dmtl_so_u_" + ss + " = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 1, i32 " +
+                    std::to_string(so_uav_rid[s]) + ", i32 " + ss + ", i1 false)");
+    }
+  }
+
+  static const std::regex store_re(
+      R"(^\s*call void @dx\.op\.storeOutput\.(f32|i32)\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), (float|i32) ([^)]+)\))");
+  static const std::regex store_any_re(R"(^\s*call void @dx\.op\.storeOutput\.)");
+  static const std::regex emit_re(R"(^\s*call void @dx\.op\.(?:emitStream|emitThenCutStream)\(i32 (?:97|98), i8 0\))");
+  static const std::regex label_re(R"(^; <label>:(\d+).*)");
+  static const std::regex named_label_re(R"(^([A-Za-z0-9_.$]+):(?:\s*;.*)?$)");
+
+  std::vector<std::string> out;
+  out.reserve(lines.size() + pro.size() + 128);
+  std::string cur_orig = "0";
+  std::map<std::string, std::string> last_block;
+  int n_stores = 0, n_emits = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (trim_ws(lines[i]).rfind("!dx.viewIdState = ", 0) == 0) continue;
+    if (i == pro_line) {
+      for (const std::string &pl : pro) out.push_back(pl);
+    }
+    const std::string &l = lines[i];
+    if (i >= def_line && i < end_line) {
+      std::smatch lm;
+      if (i == def_line) cur_orig = "0";
+      else if (l.compare(0, 10, "; <label>:") == 0 && std::regex_match(l, lm, label_re)) cur_orig = lm[1];
+      else if (!l.empty() && l[0] != ' ' && l[0] != ';' && l[0] != '!' && l[0] != '}' && std::regex_match(l, lm, named_label_re))
+        cur_orig = lm[1];
+
+      std::smatch sm;
+      if (std::regex_search(l, sm, store_re)) {
+        int sid = std::stoi(sm[2]), row = std::stoi(sm[3]), col = std::stoi(sm[4]);
+        auto it = so_map.find({sid, row, col});
+        if (it != so_map.end()) {
+          std::string ival = trim_ws(sm[6]);
+          if (sm[5] == "float") {
+            std::string bv = "%d3dmtl_so_b" + std::to_string(n_stores);
+            out.push_back("  " + bv + " = bitcast float " + ival + " to i32");
+            ival = bv;
+          }
+          for (const SoDst &d : it->second) {
+            std::string id = std::to_string(n_stores++);
+            std::string ss = std::to_string(d.slot);
+            std::string base_var = "%d3dmtl_so_base_" + ss;
+            if (gs_multi_emit) {
+              out.push_back("  %d3dmtl_so_el" + id + " = load i32, i32* %d3dmtl_so_ec");
+              out.push_back("  %d3dmtl_so_eb" + id + " = mul i32 %d3dmtl_so_el" + id + ", %d3dmtl_so_st_" + ss);
+              out.push_back("  %d3dmtl_so_ba" + id + " = add i32 " + base_var + ", %d3dmtl_so_eb" + id);
+              base_var = "%d3dmtl_so_ba" + id;
+            }
+            out.push_back("  %d3dmtl_so_o" + id + " = add i32 " + base_var + ", " + std::to_string(d.byte_off));
+            out.push_back("  %d3dmtl_so_e" + id + " = add i32 %d3dmtl_so_o" + id + ", 4");
+            out.push_back("  %d3dmtl_so_ok" + id + " = icmp ule i32 %d3dmtl_so_e" + id + ", %d3dmtl_so_sz_" + ss);
+            out.push_back("  br i1 %d3dmtl_so_ok" + id + ", label %d3dmtl_so_w" + id + ", label %d3dmtl_so_n" + id);
+            out.push_back("d3dmtl_so_w" + id + ":");
+            out.push_back("  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %d3dmtl_so_u_" + ss +
+                          ", i32 %d3dmtl_so_o" + id + ", i32 undef, i32 " + ival + ", i32 undef, i32 undef, i32 undef, i8 1)");
+            out.push_back("  br label %d3dmtl_so_n" + id);
+            out.push_back("d3dmtl_so_n" + id + ":");
+            last_block[cur_orig] = "d3dmtl_so_n" + id;
+          }
+        }
+        if (drop_outputs) continue;
+      } else if (drop_outputs && std::regex_search(l, store_any_re)) {
+        continue;
+      } else if (gs_multi_emit && std::regex_search(l, emit_re)) {
+        out.push_back(l);
+        std::string eid = std::to_string(n_emits++);
+        out.push_back("  %d3dmtl_so_ec0_" + eid + " = load i32, i32* %d3dmtl_so_ec");
+        out.push_back("  %d3dmtl_so_ec1_" + eid + " = add i32 %d3dmtl_so_ec0_" + eid + ", 1");
+        out.push_back("  store i32 %d3dmtl_so_ec1_" + eid + ", i32* %d3dmtl_so_ec");
+        continue;
+      }
+    }
+    out.push_back(l);
+  }
+  if (!last_block.empty()) {
+    for (std::string &l : out) {
+      if (l.find(" = phi ") == std::string::npos) continue;
+      for (auto &[orig, last] : last_block) {
+        std::string f1 = ", %" + orig + " ]", t1 = ", %" + last + " ]";
+        for (size_t at = 0; (at = l.find(f1, at)) != std::string::npos; at += t1.size()) l.replace(at, f1.size(), t1);
+        std::string f2 = ", %" + orig + "]", t2 = ", %" + last + "]";
+        for (size_t at = 0; (at = l.find(f2, at)) != std::string::npos; at += t2.size()) l.replace(at, f2.size(), t2);
+      }
+    }
+  }
+
+  std::string text;
+  text.reserve(ir.size() + 4096);
+  for (const std::string &l : out) { text += l; text += '\n'; }
+  if (added_res && !updated_dx_res) {
+    size_t ep_pos = text.find("!dx.entryPoints = ");
+    if (ep_pos != std::string::npos) text.insert(ep_pos, "!dx.resources = !{" + new_res_ref + "}\n");
+    else text += "!dx.resources = !{" + new_res_ref + "}\n";
+  }
+  for (const std::string &e : extra) { text += e; text += '\n'; }
+
+  auto ensure_type = [&](const std::string &name, const std::string &decl) {
+    if (text.find(name + " = type ") != std::string::npos) return;
+    size_t at = text.find("\ndefine ");
+    if (at == std::string::npos) at = text.find("define ");
+    if (at != std::string::npos) text.insert(at == 0 ? 0 : at + 1, decl + "\n");
+  };
+  ensure_type("%dx.types.Handle", "%dx.types.Handle = type { i8* }");
+  ensure_type("%dx.types.CBufRet.i32", "%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }");
+  if (!sm66) {
+    ensure_type(cb_ty_name, cb_ty_name + " = type { [64 x i8] }");
+    ensure_type(uav_ty_name, uav_ty_name + " = type { i32 }");
+  } else {
+    ensure_type("%dx.types.ResBind", "%dx.types.ResBind = type { i32, i32, i32, i8 }");
+    ensure_type("%dx.types.ResourceProperties", "%dx.types.ResourceProperties = type { i32, i32 }");
+  }
+
+  int max_attr = 10;
+  static const std::regex attr_re(R"(attributes #(\d+) =)");
+  for (auto it = std::sregex_iterator(text.begin(), text.end(), attr_re); it != std::sregex_iterator(); ++it)
+    max_attr = std::max(max_attr, std::stoi((*it)[1]));
+  const std::string a_rw = "#" + std::to_string(max_attr + 1);
+  const std::string a_ro = "#" + std::to_string(max_attr + 2);
+  const std::string a_rn = "#" + std::to_string(max_attr + 3);
+  bool need_rw = false, need_ro = false, need_rn = false;
+  std::string decls;
+  auto ensure_decl = [&](const char *needle, const std::string &line, bool &flag, const std::string &attr) {
+    if (text.find(needle) == std::string::npos) { decls += line + " " + attr + "\n"; flag = true; }
+  };
+  if (is_gs)
+    ensure_decl("declare i32 @dx.op.primitiveID.i32(", "declare i32 @dx.op.primitiveID.i32(i32)", need_rn, a_rn);
+  else
+    ensure_decl("declare i32 @dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)", need_rn, a_rn);
+  ensure_decl("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(", "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32)", need_ro, a_ro);
+  ensure_decl("declare void @dx.op.bufferStore.i32(", "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)", need_rw, a_rw);
+  if (sm66) {
+    ensure_decl("declare %dx.types.Handle @dx.op.createHandleFromBinding(", "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1)", need_rn, a_rn);
+    ensure_decl("declare %dx.types.Handle @dx.op.annotateHandle(", "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)", need_rn, a_rn);
+  } else {
+    ensure_decl("declare %dx.types.Handle @dx.op.createHandle(", "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)", need_ro, a_ro);
+  }
+  if (!decls.empty()) {
+    std::string attrs;
+    if (need_rw) attrs += "attributes " + a_rw + " = { nounwind }\n";
+    if (need_ro) attrs += "attributes " + a_ro + " = { nounwind readonly }\n";
+    if (need_rn) attrs += "attributes " + a_rn + " = { nounwind readnone }\n";
+    size_t at = text.find("\nattributes ");
+    if (at == std::string::npos) at = text.find("\n!");
+    if (at == std::string::npos) return fail("no place for declarations");
+    text.insert(at + 1, decls + attrs);
+  }
+  ir.swap(text);
+  return std::max(1, n_stores);
+}
+
+bool dxil_emulate_stream_out(const void *code, size_t size, const d3dmtl_so_entry *entries, uint32_t num_entries,
+                             const uint32_t strides[D3DMTL_MAX_SO_SLOTS], bool no_raster,
+                             uint32_t out_strides[D3DMTL_MAX_SO_SLOTS], std::vector<uint8_t> *out, std::string &err,
+                             uint32_t *out_max_verts) {
+  SoPatchArgs a{entries, num_entries, strides, no_raster, out_strides, out_max_verts};
+  g_so_args = &a;
+  int replaced = 0;
+  bool ok = transform(code, size, out, &replaced, err, rewrite_stream_out, "D3D12MTL_DUMP_SO_IR");
+  g_so_args = nullptr;
+  return ok && replaced > 0;
 }
 
 bool logic_op_emulation() {

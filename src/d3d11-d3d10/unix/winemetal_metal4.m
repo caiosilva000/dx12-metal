@@ -180,7 +180,7 @@ dxmt_m4_post_entry_for(id<MTLDevice> device, CAMetalLayer *layer) {
     e = [[DXMTM4PostEntry alloc] init];
     TesseraPostConfig cfg;
     tessera_post_config_from_env(&cfg);
-    cfg.api_label = "D3D11 -> Metal 4";
+    cfg.api_label = "D3D11";
     cfg.shared_compiler = (void *)dxmt_m4_state(device)->compiler;
     e->post = tessera_post_create(device, layer, &cfg);
     if (e->post) {
@@ -867,6 +867,16 @@ struct dxmt_present_op {
         [op.drawable presentAfterMinimumDuration:op.after];
       else
         [op.drawable present];
+      if ([op.drawable conformsToProtocol:@protocol(CAMetalDrawable)]) {
+        id<CAMetalDrawable> cd = (id<CAMetalDrawable>)op.drawable;
+        id<MTLTexture> dtex = cd.texture;
+        CAMetalLayer *layer = cd.layer;
+        TesseraColorSpace cs = (dtex && dtex.pixelFormat == MTLPixelFormatRGBA16Float) ? TESSERA_CS_SCRGB_LINEAR
+                             : (dtex && dtex.pixelFormat == MTLPixelFormatRGB10A2Unorm && layer && layer.wantsExtendedDynamicRangeContent)
+                                   ? TESSERA_CS_HDR10_PQ
+                                   : TESSERA_CS_SDR_SRGB;
+        tessera_post_hud_tick_simple("D3D11", "Metal 4", cs);
+      }
       [op.drawable release];
     }
     [presents removeAllObjects];
