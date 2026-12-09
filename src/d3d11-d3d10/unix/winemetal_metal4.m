@@ -14,6 +14,7 @@
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
 #include "tessera_post.h"
+#include "../../common/metal4_safety.h"
 
 #define DXMT_M4_BUMP_SIZE (4u << 20)
 #define DXMT_M4_ALL_BARRIER_STAGES MTLStageAll
@@ -84,6 +85,7 @@ dxmt_m4_state(id<MTLDevice> device) {
   }
   DXMTM4State *s = [g_states objectForKey:(id)device];
   if (!s) {
+    tessera_cleanup_metal_archive_usage_db();
     s = [[DXMTM4State alloc] init];
     s->device = [device retain];
     s->lock = OS_UNFAIR_LOCK_INIT;
@@ -176,6 +178,7 @@ dxmt_m4_post_entry_for(id<MTLDevice> device, CAMetalLayer *layer) {
     TesseraPostConfig cfg;
     tessera_post_config_from_env(&cfg);
     cfg.api_label = "D3D11 -> Metal 4";
+    cfg.shared_compiler = (void *)dxmt_m4_state(device)->compiler;
     e->post = tessera_post_create(device, layer, &cfg);
     if (e->post) {
       [g_post_entries setObject:e forKey:layer];
@@ -1974,7 +1977,8 @@ id
 dxmt_m4_new_timestamp_heap(id<MTLDevice> device, uint64_t count) {
   MTL4CounterHeapDescriptor *d = [[MTL4CounterHeapDescriptor alloc] init];
   d.type = MTL4CounterHeapTypeTimestamp;
-  d.count = count;
+  /* MUL-04: Metal 4 debug layer aborts if MTL4CounterHeap count exceeds 4096. */
+  d.count = count > 4096 ? 4096 : (count ? count : 1);
   NSError *err = nil;
   id h = [device newCounterHeapWithDescriptor:d error:&err];
   [d release];

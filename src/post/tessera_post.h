@@ -37,6 +37,7 @@ typedef struct TesseraPostConfig {
   uint32_t test_stall_ms;   // Simulated present queue stall in ms (for watchdog verification)
   const char *anr_dir;      // Optional path to legacy ANR FG-V.B20 runtime directory
   const char *api_label;    // HUD header label, e.g. "Vulkan -> Metal 4" or "D3D11 -> Metal 4"
+  void *shared_compiler;    // Optional id<MTL4Compiler> owned by caller to share 1 compiler per MTLDevice (MUL-04)
 } TesseraPostConfig;
 
 typedef struct TesseraPostStats {

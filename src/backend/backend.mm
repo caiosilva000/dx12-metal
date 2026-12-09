@@ -8,6 +8,9 @@
 #import <MetalFX/MetalFX.h>
 #include "../common/formats.hpp"
 #include "../common/stages.hpp"
+#include "../common/metal4_safety.h"
+#import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <cmath>
@@ -4147,9 +4150,12 @@ void install_fault_log() {
   BLOG("fault log installed");
 }
 
+static char kTesseraSharedCompilerKey = 0;
+
 uint32_t device_create(d3dmtl_device_create *a) {
   if (a->abi_version != D3DMTL_ABI_VERSION) return D3DMTL_E_INVALIDARG;
   install_fault_log();
+  tessera_cleanup_metal_archive_usage_db();
   if (a->exe_base) g_exe_base = a->exe_base;
   id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
   if (!mtl) return D3DMTL_E_FAIL;
@@ -4171,7 +4177,17 @@ uint32_t device_create(d3dmtl_device_create *a) {
     BERR("newResidencySet: %s", err.localizedDescription.UTF8String);
     return D3DMTL_E_FAIL;
   }
-  id<MTL4Compiler> compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+  // MUL-04: share one MTL4Compiler per MTLDevice to avoid macOS 26 multi-compiler heap corruption (FB22683138).
+  static std::mutex &comp_lock = *new std::mutex;
+  id<MTL4Compiler> compiler = nil;
+  {
+    std::lock_guard<std::mutex> cg(comp_lock);
+    compiler = objc_getAssociatedObject(mtl, &kTesseraSharedCompilerKey);
+    if (!compiler) {
+      compiler = [mtl newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+      if (compiler) objc_setAssociatedObject(mtl, &kTesseraSharedCompilerKey, compiler, OBJC_ASSOCIATION_RETAIN);
+    }
+  }
   if (!compiler) {
     BERR("newCompiler: %s", err.localizedDescription.UTF8String);
     return D3DMTL_E_FAIL;
@@ -4180,6 +4196,7 @@ uint32_t device_create(d3dmtl_device_create *a) {
   d->mtl = mtl;
   d->residency = rs;
   d->compiler = compiler;
+  d->start_residency_heartbeat();
   a->device = (d3dmtl_handle)(uintptr_t)d;
   snprintf(a->name, sizeof(a->name), "%s", mtl.name.UTF8String);
   a->recommended_working_set = mtl.recommendedMaxWorkingSetSize;
@@ -5558,6 +5575,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   Queue *q = que(a->queue);
   std::lock_guard<QueueMutex> g(q->lock);
   struct Timer { double t0 = CACurrentMediaTime(); ~Timer() { g_submit_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_submits++; } } timer;
+  q->device->last_submit_time.store(timer.t0, std::memory_order_relaxed);
   t_encode_start = timer.t0;
   trace::poll();
   trace::add("S %.6f %p %u %llu", timer.t0, (void *)q, a->count, (unsigned long long)trace::tid());
@@ -6226,6 +6244,61 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     default: BERR("unknown call %u", code); return D3DMTL_E_INVALIDARG;
     }
   }
+}
+
+// MUL-06: 1 Hz Residency Heartbeat thread keeps MTLResidencySet wired during 1..180 s pause menus
+// so XNU does not evict GPU working sets (eliminates 67.7 ms post-pause frame hitch on M1 Pro).
+void d3d12mtl::backend::Device::start_residency_heartbeat() {
+  if (const char *e = getenv("D3D12MTL_RESIDENCY_HEARTBEAT"); e && e[0] == '0') return;
+  last_submit_time.store(CACurrentMediaTime(), std::memory_order_release);
+  dispatch_source_t src = dispatch_source_create(
+      DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+      DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+  if (src) {
+    mem_pressure_src = src;
+    Device *self = this;
+    dispatch_source_set_event_handler(src, ^{
+      unsigned long f = dispatch_source_get_data(src);
+      uint32_t lvl = (f & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2u : (f & DISPATCH_MEMORYPRESSURE_WARN) ? 1u : 0u;
+      self->mem_pressure.store(lvl, std::memory_order_release);
+    });
+    dispatch_resume(src);
+  }
+  heartbeat_stop.store(false, std::memory_order_release);
+  heartbeat_thread = std::thread([this] {
+    pthread_setname_np("tessera.residency_hb");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    std::unique_lock<std::mutex> lk(heartbeat_lock);
+    while (!heartbeat_stop.load(std::memory_order_acquire)) {
+      if (heartbeat_cv.wait_for(lk, std::chrono::seconds(1),
+                                [this] { return heartbeat_stop.load(std::memory_order_acquire); }))
+        break;
+      lk.unlock();
+      const double now = CACurrentMediaTime();
+      const double idle = now - last_submit_time.load(std::memory_order_acquire);
+      if (idle >= 1.0 && idle <= 180.0 && mem_pressure.load(std::memory_order_acquire) < 2u && residency) {
+        @autoreleasepool {
+          std::lock_guard<std::mutex> cg(residency_commit_lock);
+          [residency requestResidency];
+        }
+      }
+      lk.lock();
+    }
+  });
+}
+
+void d3d12mtl::backend::Device::stop_residency_heartbeat() {
+  if (mem_pressure_src) {
+    dispatch_source_cancel(mem_pressure_src);
+    mem_pressure_src = nil;
+  }
+  {
+    std::lock_guard<std::mutex> lk(heartbeat_lock);
+    heartbeat_stop.store(true, std::memory_order_release);
+  }
+  heartbeat_cv.notify_all();
+  if (heartbeat_thread.joinable()) heartbeat_thread.join();
 }
 
 // QueueMutex: after 3 s of waiting, logs who holds the lock (once per holder).

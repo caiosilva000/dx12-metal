@@ -744,10 +744,24 @@ TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, cons
   P->hud.api_label = P->api_label_str;
 
   NSError *err = nil;
-  MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
-  P->dev.compiler = [device newCompilerWithDescriptor:cd error:&err];
+  // MUL-04: reuse caller's or per-MTLDevice shared MTL4Compiler to prevent duplicate compilers per device.
+  static char kPostSharedCompilerKey = 0;
+  static std::mutex &post_comp_lock = *new std::mutex;
+  if (P->cfg.shared_compiler) {
+    P->dev.compiler = (__bridge id<MTL4Compiler>)P->cfg.shared_compiler;
+  } else {
+    std::lock_guard<std::mutex> cg(post_comp_lock);
+    P->dev.compiler = objc_getAssociatedObject(device, &kPostSharedCompilerKey);
+    if (!P->dev.compiler) {
+      MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+      P->dev.compiler = [device newCompilerWithDescriptor:cd error:&err];
+      if (P->dev.compiler) {
+        objc_setAssociatedObject(device, &kPostSharedCompilerKey, P->dev.compiler, OBJC_ASSOCIATION_RETAIN);
+      }
+    }
+  }
   if (!P->dev.compiler) {
-    BERR("MTL4Compiler creation failed: %s", err.localizedDescription.UTF8String);
+    BERR("MTL4Compiler creation failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
     delete P;
     return nullptr;
   }

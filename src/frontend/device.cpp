@@ -189,6 +189,29 @@ HRESULT Device::init() {
   return S_OK;
 }
 
+namespace {
+std::mutex &device_singleton_lock() {
+  static auto *m = new std::mutex;
+  return *m;
+}
+Device *&live_singleton_device() {
+  static Device *d = nullptr;
+  return d;
+}
+} // namespace
+
+ULONG STDMETHODCALLTYPE Device::Release() {
+  ULONG r = --refs_;
+  if (r == 0) {
+    {
+      std::lock_guard<std::mutex> g(device_singleton_lock());
+      if (live_singleton_device() == this) live_singleton_device() = nullptr;
+    }
+    delete this;
+  }
+  return r;
+}
+
 Device::~Device() {
   if (handle_) {
     d3dmtl_handle_arg a = {handle_};
@@ -398,8 +421,33 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, 
     D3D12MTL_ERR("D3D12CreateDevice: feature level %#x requested, %#x is the maximum", MinimumFeatureLevel, kMaxFeatureLevel);
     return E_INVALIDARG;
   }
-  // pAdapter is ignored: there is exactly one Metal device. M1c matches it to DXMT's DXGI adapter.
-  return create_object<Device>(riid, ppDevice);
+  // Capability probe (ppDevice == nullptr): avoid constructing/destroying a Metal device + MTL4Compiler.
+  if (!ppDevice) return S_FALSE;
+  // Singleton per adapter LUID while a live Device exists (matches D3D12 on Windows).
+  {
+    std::lock_guard<std::mutex> g(device_singleton_lock());
+    Device *cur = live_singleton_device();
+    if (cur && cur->try_addref()) {
+      HRESULT removed = cur->GetDeviceRemovedReason();
+      if (FAILED(removed)) {
+        cur->Release();
+        return removed;
+      }
+      HRESULT hr = cur->QueryInterface(riid, ppDevice);
+      cur->Release();
+      return hr;
+    }
+  }
+  auto *obj = new Device;
+  HRESULT hr = obj->init();
+  if (FAILED(hr)) { obj->Release(); return hr; }
+  {
+    std::lock_guard<std::mutex> g(device_singleton_lock());
+    if (!live_singleton_device()) live_singleton_device() = obj;
+  }
+  hr = obj->QueryInterface(riid, ppDevice);
+  obj->Release();
+  return hr;
 }
 
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, void **ppvDebug) {

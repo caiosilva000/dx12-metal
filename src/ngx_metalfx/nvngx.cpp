@@ -240,15 +240,66 @@ Result __cdecl optimal_settings(Params *p) {
   return kSuccess;
 }
 
-// DLSS ray reconstruction (feature 13) is MetalFX's temporal denoised scaler (D3D12MTL_DLSS_RR=0 turns it off).
-bool dlss_rr_enabled() {
-  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSS_RR"); return !e || e[0] != '0'; }();
-  return on;
+struct PathListInfo { const wchar_t *const *Path; unsigned int Length; };
+struct FeatureCommonInfo { PathListInfo PathListInfo; };
+
+std::mutex &g_paths_lock = *new std::mutex;
+std::vector<std::wstring> &g_feature_dirs = *new std::vector<std::wstring>;
+bool g_paths_recorded = false;
+
+void record_feature_paths(const void *feature_info) {
+  std::lock_guard<std::mutex> g(g_paths_lock);
+  if (!g_paths_recorded) {
+    g_paths_recorded = true;
+    wchar_t exe[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH) > 0) {
+      if (wchar_t *sep = wcsrchr(exe, L'\\')) {
+        *sep = 0;
+        g_feature_dirs.emplace_back(exe);
+      }
+    }
+  }
+  if (!feature_info) return;
+  const auto *ci = static_cast<const FeatureCommonInfo *>(feature_info);
+  if (!ci->PathListInfo.Path || ci->PathListInfo.Length == 0) return;
+  const unsigned int n = ci->PathListInfo.Length > 64u ? 64u : ci->PathListInfo.Length;
+  for (unsigned int i = 0; i < n; i++) {
+    const wchar_t *p = ci->PathListInfo.Path[i];
+    if (!p || !*p) continue;
+    std::wstring dir(p);
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    if (dir.empty()) continue;
+    bool dup = false;
+    for (const auto &e : g_feature_dirs)
+      if (_wcsicmp(e.c_str(), dir.c_str()) == 0) { dup = true; break; }
+    if (!dup) g_feature_dirs.push_back(std::move(dir));
+  }
 }
-// DLSS frame generation (feature 11) is not offered: frame generation comes from ANR (FSR/XeSS paths, -dxm-fg).
+
+bool has_feature_library(const wchar_t *dll_name) {
+  if (GetModuleHandleW(dll_name) != nullptr) return true;
+  std::lock_guard<std::mutex> g(g_paths_lock);
+  for (const auto &dir : g_feature_dirs) {
+    std::wstring full = dir + L"\\" + dll_name;
+    DWORD attr = GetFileAttributesW(full.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return true;
+  }
+  return false;
+}
+
+// MUL-02: Only advertise DLSS Ray Reconstruction when nvngx_dlssd.dll is present for real DLSS games
+// (prevents games like Control from taking the RR path without G-buffers -> kInvalidParameter every frame).
+bool dlss_rr_enabled() {
+  if (const char *e = getenv("D3D12MTL_DLSS_RR")) return e[0] != '0';
+  if (has_feature_library(L"nvngx_dlss.dll")) return has_feature_library(L"nvngx_dlssd.dll");
+  return true;
+}
+// MUL-02: Same library presence check for DLSS Frame Generation (nvngx_dlssg.dll / sl.dlss_g.dll).
 bool dlssg_explore() {
-  static const bool on = [] { const char *e = getenv("D3D12MTL_DLSSG"); return !e || e[0] != '0'; }();
-  return on;
+  if (const char *e = getenv("D3D12MTL_DLSSG")) return e[0] != '0';
+  if (has_feature_library(L"nvngx_dlss.dll"))
+    return has_feature_library(L"nvngx_dlssg.dll") || has_feature_library(L"sl.dlss_g.dll");
+  return true;
 }
 void dump_params(const char *what, Params *p) {
   std::lock_guard<std::mutex> g(p->lock);
@@ -584,15 +635,18 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
 // ---- init / shutdown ----
 NGX_EXPORT Result NVSDK_NGX_D3D12_Init(unsigned long long app_id, const wchar_t *path, ID3D12Device *device,
                                        const void *feature_info, int sdk_version) {
+  record_feature_paths(feature_info);
   return init("app id", device);
 }
 NGX_EXPORT Result NVSDK_NGX_D3D12_Init_Ext(unsigned long long app_id, const wchar_t *path, ID3D12Device *device,
                                            int sdk_version, const void *feature_info) {
+  record_feature_paths(feature_info);
   return init("app id, ext", device);
 }
 NGX_EXPORT Result NVSDK_NGX_D3D12_Init_ProjectID(const char *project_id, int engine_type, const char *engine_version,
                                                  const wchar_t *path, ID3D12Device *device, int sdk_version,
                                                  const void *feature_info) {
+  record_feature_paths(feature_info);
   log("init: project %s, engine type %d version %s", project_id ? project_id : "?", engine_type,
       engine_version ? engine_version : "?");
   return init("project id", device);
@@ -600,6 +654,7 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_Init_ProjectID(const char *project_id, int eng
 NGX_EXPORT Result NVSDK_NGX_D3D12_Init_with_ProjectID(const char *project_id, int engine_type, const char *engine_version,
                                                       const wchar_t *path, ID3D12Device *device, const void *params,
                                                       int sdk_version) {
+  record_feature_paths(params);
   return init("with project id", device);
 }
 NGX_EXPORT Result NVSDK_NGX_D3D12_Shutdown(void) { log("shutdown"); return kSuccess; }

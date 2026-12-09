@@ -28,8 +28,9 @@ namespace {
 typedef int32_t NvAPI_Status;
 typedef uint32_t NvU32;
 typedef char NvAPI_ShortString[64];
-constexpr NvAPI_Status NVAPI_OK = 0, NVAPI_ERROR = -1, NVAPI_INVALID_ARGUMENT = -5, NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE = -101,
-                       NVAPI_EXPECTED_LOGICAL_GPU_HANDLE = -100, NVAPI_NOT_SUPPORTED = -104, NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9;
+constexpr NvAPI_Status NVAPI_OK = 0, NVAPI_ERROR = -1, NVAPI_INVALID_ARGUMENT = -5, NVAPI_NVIDIA_DEVICE_NOT_FOUND = -6,
+                       NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE = -101, NVAPI_EXPECTED_LOGICAL_GPU_HANDLE = -100,
+                       NVAPI_NOT_SUPPORTED = -104, NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9;
 constexpr NvU32 kMaxGpus = 64;
 
 // The one GPU: fake handles, as NVAPI's are opaque.
@@ -86,7 +87,31 @@ bool struct_ok(const void *p, NvU32 min_size) {
 }
 
 // ---- general ----
-NvAPI_Status __cdecl Initialize() { return NVAPI_OK; }
+bool is_blocked_process_or_vendor() {
+  char exe[MAX_PATH] = {};
+  if (GetModuleFileNameA(nullptr, exe, sizeof(exe)) > 0) {
+    const char *base = strrchr(exe, '\\');
+    base = base ? base + 1 : exe;
+    if (_stricmp(base, "steam.exe") == 0 || _stricmp(base, "steamwebhelper.exe") == 0) return true;
+  }
+  char v[32] = {};
+  DWORD n = GetEnvironmentVariableA("D3D12MTL_VENDOR_ID", v, sizeof(v));
+  if (n && n < sizeof(v)) {
+    unsigned long vid = strtoul(v, nullptr, 0);
+    if (vid != 0 && vid != 0x10DEu) return true;
+  }
+  return false;
+}
+
+NvAPI_Status __cdecl Initialize() {
+  static bool logged_init = false;
+  if (is_blocked_process_or_vendor()) return NVAPI_NVIDIA_DEVICE_NOT_FOUND;
+  if (!logged_init) {
+    logged_init = true;
+    log("initialized (architecture %#x, driver %u.%02u)", arch(), driver() / 100, driver() % 100);
+  }
+  return NVAPI_OK;
+}
 NvAPI_Status __cdecl Unload() { return NVAPI_OK; }
 NvAPI_Status __cdecl GetErrorMessage(NvAPI_Status s, NvAPI_ShortString text) {
   if (!text) return NVAPI_INVALID_ARGUMENT;
@@ -401,8 +426,8 @@ extern "C" __declspec(dllexport) void *__cdecl nvapi_QueryInterface(NvU32 id) {
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
+    // MUL-02: never call fopen()/log() under the Win32 Loader Lock in DllMain.
     DisableThreadLibraryCalls(instance);
-    log("loaded (architecture %#x, driver %u.%02u)", arch(), driver() / 100, driver() % 100);
   }
   return TRUE;
 }

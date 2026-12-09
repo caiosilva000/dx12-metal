@@ -1610,6 +1610,74 @@ bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out,
   return transform(code, size, out, replaced, err, rewrite_cull, "D3D12MTL_DUMP_CULL_IR");
 }
 
+// ---- MUL-03: macOS 27.3 Metal compiler miscompilation of 32-bit constant dividends ----
+// On Apple Silicon macOS 27.3, Metal's AIR optimizer miscompiles udiv/urem/sdiv/srem with a
+// non-zero 32-bit constant LHS and variable RHS (e.g. 0xfffffffe / 3 = 0x55555555 instead of
+// 0x55555554; 77 / 1,048,576 wrong results). Wrapping the constant through two back-to-back
+// DXIL Bfrev ops (@dx.op.unary.i32(i32 30, ...)) is identity at runtime and prevents MSC/AIR
+// from constant-folding the dividend back into the broken optimizer pattern (0 / 1,048,576 errors).
+static int rewrite_const_div(std::string &ir, std::string &) {
+  if (ir.find("udiv ") == std::string::npos && ir.find("sdiv ") == std::string::npos &&
+      ir.find("urem ") == std::string::npos && ir.find("srem ") == std::string::npos)
+    return 0;
+  static const std::regex div_re(
+      R"(^(\s*)(%[^=\s]+)\s*=\s*(udiv|sdiv|urem|srem)(\s+exact)?\s+i32\s+(-?[0-9]+)\s*,\s*(%[^,\s]+)(.*)$)");
+  std::vector<std::string> L = split_lines(ir);
+  std::vector<std::string> out;
+  out.reserve(L.size() + 16);
+  int n = 0;
+  for (const std::string &l : L) {
+    if (l.find("div ") != std::string::npos || l.find("rem ") != std::string::npos) {
+      std::smatch m;
+      if (std::regex_match(l, m, div_re)) {
+        const std::string cval = m[5].str();
+        if (cval != "0") {
+          const std::string ind = m[1].str(), lhs = m[2].str(), op = m[3].str();
+          const std::string ex = m[4].str(), rhs = m[6].str(), tail = m[7].str();
+          const std::string a = "%__cdiv_a." + std::to_string(n);
+          const std::string b = "%__cdiv_b." + std::to_string(n++);
+          out.push_back(ind + a + " = call i32 @dx.op.unary.i32(i32 30, i32 " + cval + ")");
+          out.push_back(ind + b + " = call i32 @dx.op.unary.i32(i32 30, i32 " + a + ")");
+          out.push_back(ind + lhs + " = " + op + ex + " i32 " + b + ", " + rhs + tail);
+          continue;
+        }
+      }
+    }
+    out.push_back(l);
+  }
+  if (!n) return 0;
+  std::string text;
+  text.reserve(ir.size() + (size_t)n * 140);
+  for (const std::string &l : out) { text += l; text += '\n'; }
+  if (text.find("@dx.op.unary.i32(") == std::string::npos ||
+      text.find("declare i32 @dx.op.unary.i32(") == std::string::npos) {
+    // Reuse an existing nounwind readnone attribute group if present.
+    std::string attr_rn;
+    static const std::regex rn_re(R"(attributes (#\d+) = \{[^}]*nounwind[^}]*readnone[^}]*\})");
+    std::smatch am;
+    if (std::regex_search(text, am, rn_re)) attr_rn = " " + am[1].str();
+    const std::string decl = "declare i32 @dx.op.unary.i32(i32, i32)" + attr_rn + "\n";
+    size_t at = text.find("\ndeclare ");
+    if (at != std::string::npos) text.insert(at + 1, decl);
+    else {
+      at = text.find("\nattributes #");
+      if (at != std::string::npos) text.insert(at + 1, decl);
+      else text += decl;
+    }
+  }
+  ir.swap(text);
+  return n;
+}
+
+bool const_div_fix() {
+  static const bool on = !(getenv("D3D12MTL_FIX_CONST_DIV") && *getenv("D3D12MTL_FIX_CONST_DIV") == '0') && dxc().library;
+  return on;
+}
+
+bool dxil_fix_const_div(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
+  return transform(code, size, out, replaced, err, rewrite_const_div, "D3D12MTL_DUMP_CDIV_IR");
+}
+
 // ---- Pass-through triangle geometry shader collapse ----
 // Many engines (e.g. UE4's WriteToSliceMainGS for volumetric fog and translucency lighting volumes)
 // attach a trivial GS solely to promote a VS output (such as TEXCOORD1) to SV_RenderTargetArrayIndex

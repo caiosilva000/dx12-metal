@@ -1090,7 +1090,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
         }
         size_t res_n, res_mb;
         {
-          std::lock_guard<std::mutex> g(md->residency_lock);
+          std::lock_guard<std::mutex> g(md->residency_commit_lock);
           res_n = md->residency.allocationCount;
           res_mb = md->residency.allocatedSize;
         }
@@ -1160,7 +1160,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     if (getenv("D3D12MTL_MEMDUMP")) {
       NSArray<id<MTLAllocation>> *all;
       {
-        std::lock_guard<std::mutex> g(S->device->residency_lock);
+        std::lock_guard<std::mutex> g(S->device->residency_commit_lock);
         all = S->device->residency.allAllocations;
       }
       std::vector<std::pair<uint64_t, std::string>> v;

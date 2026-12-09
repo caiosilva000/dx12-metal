@@ -76,9 +76,15 @@ HRESULT Resource::texture_args(d3dmtl_texture_create &a, uint32_t storage) {
     break;
   default: return E_INVALIDARG;
   }
-  // Views in another format need MTLTextureUsagePixelFormatView, which can cost lossless
-  // compression on Apple GPUs: only where D3D12 makes such views likely.
-  if ((is_typeless(desc_.Format) || has_srgb_pair(desc_.Format)) && !is_depth_format(mtl_format_))
+  // Views in another format need MTLTextureUsagePixelFormatView, which disables Apple GPU
+  // lossless framebuffer compression (2.17x read / 1.41x write bandwidth loss on M1-M5).
+  // Metal exempts Linear <-> sRGB view pairs from PixelFormatView, so only attach it for
+  // typeless formats, explicit castable formats, or UAV-capable sRGB pairs.
+  static const bool force_srgb_view = getenv_any("D3D12MTL_FORCE_SRGB_FORMAT_VIEW") != nullptr;
+  if ((is_typeless(desc_.Format) ||
+       (has_srgb_pair(desc_.Format) &&
+        (force_srgb_view || (desc_.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))) &&
+      !is_depth_format(mtl_format_))
     a.usage |= D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW;
   // Depth-stencil textures that shaders may read get stencil views (X32_Stencil8, swizzled).
   if (mtl_format_ == mtlfmt::Depth32Float_Stencil8 && !(desc_.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))

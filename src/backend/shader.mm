@@ -837,6 +837,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
                      (no_bounds_for(dxil, size) ? "|nobounds16" : "") +
                      (no_sample_nan0 ? "|nonan0" : "") +
+                     (const_div_fix() ? "|cdiv1" : "") +
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
   // SM 5.x: what dxilconv makes of it (2: min16 types run at 32 bits).
@@ -1047,6 +1048,22 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       dxil = lop.data();
       size = lop.size();
       if (m.IRCompilerSetFramebufferFetchResourceSpace) m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
+    }
+  }
+  // MUL-03: wrap non-zero 32-bit constant dividends of udiv/urem/sdiv/srem via Bfrev x2
+  // to avoid macOS 27.3 Metal compiler miscompilation (0xfffffffe / 3 -> 0x55555555).
+  std::vector<uint8_t> cdiv;
+  if (const_div_fix()) {
+    int replaced = 0;
+    std::string why;
+    if (!dxil_fix_const_div(dxil, size, &cdiv, &replaced, why)) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BERR("const dividend fix: %s", why.c_str());
+    } else if (replaced) {
+      static std::atomic<int> logged{0};
+      if (logged++ < 20) BLOG("const dividend fix: %d 32-bit div/rem guarded in a %zu-byte shader", replaced, size);
+      dxil = cdiv.data();
+      size = cdiv.size();
     }
   }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);

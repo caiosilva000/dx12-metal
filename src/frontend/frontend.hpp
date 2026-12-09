@@ -147,8 +147,16 @@ public:
     if (r == 0) delete this;
     return r;
   }
+  bool try_addref() {
+    ULONG cur = refs_.load(std::memory_order_relaxed);
+    while (cur > 0) {
+      if (refs_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+        return true;
+    }
+    return false;
+  }
 
-private:
+protected:
   std::atomic<ULONG> refs_{1};
 };
 
@@ -780,6 +788,7 @@ class Device final
 public:
   Device() = default;
   ~Device();
+  ULONG STDMETHODCALLTYPE Release() override;
   HRESULT init();
 
   d3dmtl_handle handle() const { return handle_; }

@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "d3d12mtl_abi.h"
@@ -55,10 +56,23 @@ struct Device {
   uint32_t apple_family = 0;
   // One residency set holds every resource of the device; it is attached to every queue.
   // Metal 4 has no per-encoder useResource, so this is what keeps resources resident.
-  // Changes are committed lazily, once per submit.
+  // Staging (add/remove) is decoupled from [residency commit] and the 1 Hz Residency Heartbeat (MUL-06).
   id<MTLResidencySet> residency;
-  std::mutex residency_lock;
-  bool residency_dirty = false;
+  std::mutex residency_stage_lock;
+  std::mutex residency_commit_lock;
+  std::vector<id<MTLAllocation>> residency_adds;
+  std::vector<id<MTLAllocation>> residency_removes;
+  std::atomic<bool> residency_dirty{false};
+  std::atomic<double> last_submit_time{0.0};
+  std::atomic<uint32_t> mem_pressure{0}; // 0=normal, 1=warn, 2=critical
+  std::atomic<bool> heartbeat_stop{false};
+  std::mutex heartbeat_lock;
+  std::condition_variable heartbeat_cv;
+  std::thread heartbeat_thread;
+  dispatch_source_t mem_pressure_src = nil;
+  void start_residency_heartbeat();
+  void stop_residency_heartbeat();
+  ~Device() { stop_residency_heartbeat(); }
   // D3D12 committed resources start zeroed; Metal textures start with old memory. Render-target
   // and depth textures are cleared to zero by the next submit on any queue (before its work).
   std::mutex zero_lock;
@@ -170,14 +184,16 @@ struct Device {
   std::vector<std::pair<std::array<uint64_t, 15>, id<MTL4FXTemporalDenoisedScaler>>> denoisers;
   id<MTLFence> denoise_fence;
   void add(id<MTLAllocation> a) {
-    std::lock_guard<std::mutex> g(residency_lock);
-    [residency addAllocation:a];
-    residency_dirty = true;
+    if (!a) return;
+    std::lock_guard<std::mutex> g(residency_stage_lock);
+    residency_adds.push_back(a);
+    residency_dirty.store(true, std::memory_order_release);
   }
   void remove(id<MTLAllocation> a) {
-    std::lock_guard<std::mutex> g(residency_lock);
-    [residency removeAllocation:a];
-    residency_dirty = true;
+    if (!a) return;
+    std::lock_guard<std::mutex> g(residency_stage_lock);
+    residency_removes.push_back(a);
+    residency_dirty.store(true, std::memory_order_release);
   }
   // Destroyed resources stay alive (and resident) until every queue has finished the work submitted
   // before the destroy, as Windows does: games release resources right after ExecuteCommandLists.
@@ -186,14 +202,22 @@ struct Device {
   struct Grave { d3dmtl_handle h; std::vector<std::pair<Queue *, uint64_t>> wait; };
   std::deque<Grave> graves;
   void commit_residency() {
-    std::lock_guard<std::mutex> g(residency_lock);
-    if (residency_dirty) {
-      double t0 = CACurrentMediaTime();
-      [residency commit];
-      residency_dirty = false;
-      g_residency_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
-      g_residency_commits++;
+    if (!residency_dirty.load(std::memory_order_acquire)) return;
+    std::vector<id<MTLAllocation>> adds, rems;
+    {
+      std::lock_guard<std::mutex> g(residency_stage_lock);
+      if (!residency_dirty.load(std::memory_order_relaxed)) return;
+      adds.swap(residency_adds);
+      rems.swap(residency_removes);
+      residency_dirty.store(false, std::memory_order_release);
     }
+    std::lock_guard<std::mutex> cg(residency_commit_lock);
+    double t0 = CACurrentMediaTime();
+    for (id<MTLAllocation> a : adds) [residency addAllocation:a];
+    for (id<MTLAllocation> a : rems) [residency removeAllocation:a];
+    [residency commit];
+    g_residency_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+    g_residency_commits++;
   }
 };
 
@@ -584,6 +608,8 @@ bool dxil_vsm_earlyz(const void *code, size_t size, std::vector<uint8_t> *out, i
 bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte aligned (on unless D3D12MTL_TYPED_OFFSET=0)
 bool dxil_uses_typed_buffers(const void *code, size_t size);
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool const_div_fix(); // dxil_patch.cpp: macOS 27.3 Metal miscompile of 32-bit constant dividends (on unless D3D12MTL_FIX_CONST_DIV=0)
+bool dxil_fix_const_div(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, bool allow_fbf,
                               std::vector<uint8_t> *out, int *replaced, bool *hsr_enabled, bool *fbf_enabled,
                               uint32_t *fbf_space, uint32_t *fbf_reg, std::string &err);
