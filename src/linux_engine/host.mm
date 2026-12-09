@@ -134,6 +134,8 @@ struct GraphicsPso {
     p.gs = hp(p.gs);
     p.hs = hp(p.hs);
     p.ds = hp(p.ds);
+    p.as = hp(p.as);
+    p.ms = hp(p.ms);
     p.elements = hp(p.elements);
   }
   void restore(d3dmtl_graphics_pso_create &out, const d3dmtl_graphics_pso_create &g) {
@@ -142,8 +144,25 @@ struct GraphicsPso {
     out.gs = g.gs;
     out.hs = g.hs;
     out.ds = g.ds;
+    out.as = g.as;
+    out.ms = g.ms;
     out.elements = g.elements;
   }
+};
+
+struct TileUpdate {
+  void operator()(d3dmtl_tile_mapping_update &t) { t.ops = hp(t.ops); }
+  void restore(d3dmtl_tile_mapping_update &out, const d3dmtl_tile_mapping_update &g) { out.ops = g.ops; }
+};
+
+struct TileCopy {
+  void operator()(d3dmtl_tile_mapping_copy &t) { t.ops = hp(t.ops); }
+  void restore(d3dmtl_tile_mapping_copy &out, const d3dmtl_tile_mapping_copy &g) { out.ops = g.ops; }
+};
+
+struct RtPrebuild {
+  void operator()(d3dmtl_rt_prebuild_info &r) { r.geoms = hp(r.geoms); }
+  void restore(d3dmtl_rt_prebuild_info &out, const d3dmtl_rt_prebuild_info &g) { out.geoms = g.geoms; }
 };
 
 struct ComputePso {
@@ -162,6 +181,9 @@ uint32_t dispatch(uint32_t code, uint64_t guest) {
   case D3DMTL_CALL_ROOTSIG_CREATE: return call_copied<d3dmtl_rootsig_create>(code, guest, RootSig{});
   case D3DMTL_CALL_PSO_CREATE_GRAPHICS: return call_copied<d3dmtl_graphics_pso_create>(code, guest, GraphicsPso{});
   case D3DMTL_CALL_PSO_CREATE_COMPUTE: return call_copied<d3dmtl_compute_pso_create>(code, guest, ComputePso{});
+  case D3DMTL_CALL_UPDATE_TILE_MAPPINGS: return call_copied<d3dmtl_tile_mapping_update>(code, guest, TileUpdate{});
+  case D3DMTL_CALL_COPY_TILE_MAPPINGS: return call_copied<d3dmtl_tile_mapping_copy>(code, guest, TileCopy{});
+  case D3DMTL_CALL_RT_PREBUILD_INFO: return call_copied<d3dmtl_rt_prebuild_info>(code, guest, RtPrebuild{});
   case D3DMTL_CALL_DEVICE_CREATE:
   case D3DMTL_CALL_ADAPTER_INFO: return call_copied<d3dmtl_device_create>(code, guest, DeviceCreate{});
   default: return d3d12mtl_backend_call(code, host(guest)); // no pointers in the struct

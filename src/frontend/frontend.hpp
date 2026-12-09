@@ -501,7 +501,11 @@ private:
   std::vector<uint64_t> words_; // 8-byte aligned command stream
   size_t last_ = SIZE_MAX;      // word index of the last record (to merge barriers)
   // Resources bound as render / depth targets (OMSetRenderTargets), for D3DMTL_BARRIER_PASS.
-  d3dmtl_handle bound_targets_[D3DMTL_MAX_RTS + 1] = {};
+  struct BoundTarget {
+    d3dmtl_handle resource = 0;
+    uint16_t level = 0, slice = 0, layers = 1;
+  };
+  BoundTarget bound_targets_[D3DMTL_MAX_RTS + 1] = {};
   uint32_t num_bound_targets_ = 0;
   bool targets_known_ = false; // false at the start of a list: a pass of the list before may go on
 
@@ -607,6 +611,7 @@ public:
   d3dmtl_handle handle() const { return event_; }
   D3D12_FENCE_FLAGS STDMETHODCALLTYPE GetCreationFlags() override { return D3D12_FENCE_FLAG_NONE; }
   // Block until the fence reaches `value` or `timeout_ms` passes (UINT64_MAX = forever).
+  bool wait_value(UINT64 value, UINT64 timeout_ms, UINT64 *out_completed = nullptr);
   bool wait(UINT64 value, UINT64 timeout_ms);
 
 private:
@@ -643,22 +648,31 @@ private:
   class RootSignature *root_;
 };
 
-// Query heap. Occlusion heaps own a buffer of 64-bit sample counts (Metal visibility results, see
-// BeginQuery); other queries are written by ResolveQueryData with safe values: timestamps advance,
-// statistics 0. D3D12MTL_OCCLUSION_FAKE=1: no buffer, occlusion queries read as fully visible.
+// Query heap. Occlusion heaps own 128 KB (16,384-slot) chunked buffers of 64-bit sample counts
+// (Apple Silicon silently wraps setVisibilityResultMode:offset: at 256 KB / 32,768 slots, so large
+// heaps like UE4's 65,536-slot occlusion ring must be chunked). Other queries are written by
+// ResolveQueryData with safe values: timestamps advance, statistics 0. D3D12MTL_OCCLUSION_FAKE=1:
+// no buffer, occlusion queries read as fully visible.
 class QueryHeap final
     : public ComObject<DeviceChildBase<Stub_ID3D12QueryHeap<ID3D12QueryHeap>>, ID3D12QueryHeap, ID3D12Pageable,
                        ID3D12DeviceChild, ID3D12Object> {
 public:
+  static constexpr UINT kVisChunkQueries = 16384; // 128 KB per Metal visibilityResultBuffer (< 256 KB HW wrap)
+
   QueryHeap(Device *device, const D3D12_QUERY_HEAP_DESC &desc) : ComObject(device), desc_(desc) {}
   ~QueryHeap();
   HRESULT init();
   const D3D12_QUERY_HEAP_DESC &desc() const { return desc_; }
-  Resource *visibility() const { return vis_; }
+  bool has_visibility() const { return !vis_chunks_.empty(); }
+  Resource *visibility_chunk(UINT index) const {
+    const UINT ci = index / kVisChunkQueries;
+    return ci < vis_chunks_.size() ? vis_chunks_[ci] : nullptr;
+  }
+  Resource *visibility() const { return vis_chunks_.empty() ? nullptr : vis_chunks_[0]; }
 
 private:
   D3D12_QUERY_HEAP_DESC desc_;
-  Resource *vis_ = nullptr;
+  std::vector<Resource *> vis_chunks_;
 };
 
 // Pipeline library: pipelines stored by name for this run. Metal keeps compiled pipelines in its

@@ -1519,10 +1519,610 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   return true;
 }
 
+// ---- Optional G-buffer burst capture (D3D12MTL_FG_CAPTURE_DIR) ----
+namespace {
+
+struct FgCapHeader {
+  uint32_t magic;          // 0x46474331 ('FGC1')
+  uint32_t version;        // 1
+  uint32_t burst_id;
+  uint32_t frame_in_burst;
+  uint32_t width;
+  uint32_t height;
+  uint32_t src_w;
+  uint32_t src_h;
+  uint32_t render_w;
+  uint32_t render_h;
+  uint32_t flags;          // bit0: depth_rev, bit1: reset, bit2: has_hud_sep, bit3: from_upscale, bits4..5: color_enc
+  uint32_t frame_seq;
+  float mv_scale_x;
+  float mv_scale_y;
+  float jitter_x;
+  float jitter_y;
+  float near_plane;
+  float far_plane;
+  double wall_time;
+};
+static_assert(sizeof(FgCapHeader) == 80, "FgCapHeader ABI");
+
+struct FgCapParams {
+  uint32_t cap_w, cap_h;
+  uint32_t src_w, src_h;
+  uint32_t depth_w, depth_h;
+  uint32_t mv_w, mv_h;
+  float mv_mul_x, mv_mul_y;
+  uint32_t enc_bits;       // bits 0..1: color_enc, bit 4: clean_srgb, bit 5: hud_srgb, bit 7: clean_lin, bit 8: has_hud_sep
+  uint32_t depth_rev;
+  float clean_nits;
+  float pad0;
+};
+static_assert(sizeof(FgCapParams) == 56, "FgCapParams ABI");
+
+NSString *const kFgCapSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct FgCapParams {
+  uint cap_w, cap_h;
+  uint src_w, src_h;
+  uint depth_w, depth_h;
+  uint mv_w, mv_h;
+  float mv_mul_x, mv_mul_y;
+  uint enc_bits;
+  uint depth_rev;
+  float clean_nits;
+  float pad0;
+};
+inline float3 cap_san3(float3 c, float cap = 64000.f) {
+  return select(float3(0.f), min(c, float3(cap)), c >= float3(0.f));
+}
+inline float4 cap_san4(float4 c, float cap = 64000.f) {
+  return float4(cap_san3(c.rgb, cap), select(0.f, min(c.a, cap), c.a >= 0.f));
+}
+inline float3 cap_pq_encode(float3 linear, float nits) {
+  float3 y = max(linear, 0.f) * (nits / 10000.f);
+  float3 p = pow(clamp(y, 0.f, 1.f), float3(2610.f / 16384.f));
+  return pow((3424.f / 4096.f + (2413.f / 128.f) * p) / (1.f + (2392.f / 128.f) * p), float3(2523.f / 32.f));
+}
+inline float3 cap_srgb_encode(float3 v) {
+  return select(1.055f * pow(max(v, 0.f), float3(1.f / 2.4f)) - .055f, 12.92f * v, v <= .0031308f);
+}
+inline float4 cap_bilinear(texture2d<float, access::read> t, float2 pos) {
+  float2 q = pos - .5f;
+  float2 f = fract(q);
+  int2 i = int2(floor(q));
+  int2 hi = int2(int(t.get_width()) - 1, int(t.get_height()) - 1);
+  float4 a = cap_san4(t.read(uint2(clamp(i, int2(0), hi))));
+  float4 b = cap_san4(t.read(uint2(clamp(i + int2(1, 0), int2(0), hi))));
+  float4 c = cap_san4(t.read(uint2(clamp(i + int2(0, 1), int2(0), hi))));
+  float4 d = cap_san4(t.read(uint2(clamp(i + int2(1, 1), int2(0), hi))));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+inline uchar4 cap_to_u8(float3 rgb, uint enc, bool is_srgb, bool is_clean_lin, float clean_nits) {
+  if (is_srgb && enc == 1u) rgb = cap_srgb_encode(rgb);
+  if (is_clean_lin) rgb = cap_pq_encode(rgb, clean_nits);
+  if (enc == 0u) rgb = cap_pq_encode(rgb, 203.f);
+  rgb = clamp(cap_san3(rgb, 1.f), 0.f, 1.f);
+  uint3 u = uint3(rgb * 255.f + 0.5f);
+  return uchar4(uchar(u.x), uchar(u.y), uchar(u.z), 255u);
+}
+
+kernel void fg_cap_dm(texture2d<float, access::read> depth_in  [[texture(0)]],
+                      texture2d<float, access::read> mv_in     [[texture(1)]],
+                      texture2d<float, access::write> depth_out [[texture(2)]],
+                      texture2d<half,  access::write> mv_out    [[texture(3)]],
+                      constant FgCapParams &p [[buffer(0)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.cap_w || gid.y >= p.cap_h) return;
+  uint2 dc = min(uint2((float2(gid) + .5f) * float2(p.depth_w, p.depth_h) / float2(p.cap_w, p.cap_h)),
+                 uint2(min(p.depth_w, depth_in.get_width()) - 1u, min(p.depth_h, depth_in.get_height()) - 1u));
+  float z = depth_in.read(dc).x;
+  if (!isfinite(z)) z = p.depth_rev ? 0.f : 1.f;
+  depth_out.write(float4(z, 0.f, 0.f, 0.f), gid);
+
+  uint2 mc = min(uint2((float2(gid) + .5f) * float2(p.mv_w, p.mv_h) / float2(p.cap_w, p.cap_h)),
+                 uint2(min(p.mv_w, mv_in.get_width()) - 1u, min(p.mv_h, mv_in.get_height()) - 1u));
+  float2 mv = mv_in.read(mc).xy;
+  mv = select(mv, float2(0.f), !isfinite(mv)) * float2(p.mv_mul_x, p.mv_mul_y);
+  mv = clamp(mv, float2(-65000.f), float2(65000.f));
+  mv_out.write(half4(half2(mv), half(0.0h), half(0.0h)), gid);
+}
+
+kernel void fg_cap_pack(texture2d<float, access::read> clean_src [[texture(0)]],
+                        texture2d<float, access::read> hud_src   [[texture(1)]],
+                        texture2d<float, access::read> depth_in  [[texture(2)]],
+                        texture2d<float, access::read> mv_in     [[texture(3)]],
+                        constant FgCapParams &p [[buffer(0)]],
+                        device uchar4 *out_col  [[buffer(1)]],
+                        device float  *out_dep  [[buffer(2)]],
+                        device half2  *out_mv   [[buffer(3)]],
+                        device uchar4 *out_hud  [[buffer(4)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.cap_w || gid.y >= p.cap_h) return;
+  const uint idx = gid.y * p.cap_w + gid.x;
+  const uint enc = p.enc_bits & 3u;
+  const float2 cpos = (float2(gid) + .5f) * float2(p.src_w, p.src_h) / float2(p.cap_w, p.cap_h);
+  float3 rgb = cap_bilinear(clean_src, cpos).rgb;
+  out_col[idx] = cap_to_u8(rgb, enc, (p.enc_bits & 16u) != 0u, (p.enc_bits & 128u) != 0u, p.clean_nits);
+
+  if ((p.enc_bits & 256u) != 0u) {
+    float3 hrgb = cap_bilinear(hud_src, cpos).rgb;
+    out_hud[idx] = cap_to_u8(hrgb, enc, (p.enc_bits & 32u) != 0u, false, p.clean_nits);
+  }
+
+  uint2 dc = min(uint2((float2(gid) + .5f) * float2(p.depth_w, p.depth_h) / float2(p.cap_w, p.cap_h)),
+                 uint2(min(p.depth_w, depth_in.get_width()) - 1u, min(p.depth_h, depth_in.get_height()) - 1u));
+  float z = depth_in.read(dc).x;
+  if (!isfinite(z)) z = p.depth_rev ? 0.f : 1.f;
+  out_dep[idx] = z;
+
+  uint2 mc = min(uint2((float2(gid) + .5f) * float2(p.mv_w, p.mv_h) / float2(p.cap_w, p.cap_h)),
+                 uint2(min(p.mv_w, mv_in.get_width()) - 1u, min(p.mv_h, mv_in.get_height()) - 1u));
+  float2 mv = mv_in.read(mc).xy;
+  mv = select(mv, float2(0.f), !isfinite(mv)) * float2(p.mv_mul_x, p.mv_mul_y);
+  mv = clamp(mv, float2(-65000.f), float2(65000.f));
+  out_mv[idx] = half2(mv);
+}
+)";
+
+struct FgCapUpscaleSnap {
+  id<MTLTexture> depth = nil, motion = nil;
+  uint32_t render_w = 0, render_h = 0;
+  float mv_scale_x = 1.f, mv_scale_y = 1.f;
+  float jitter_x = 0.f, jitter_y = 0.f;
+  uint32_t flags = 0;
+  uint64_t seq = 0;
+};
+
+struct FgCapState {
+  static constexpr uint32_t kMaxBurst = 8;
+  static constexpr uint32_t kDmRing = 8;
+  std::string dir;
+  uint32_t cap_w = 864, cap_h = 560;
+  uint32_t burst_len = 5, max_bursts = 180;
+  double interval_s = 1.0;
+
+  Device *dev = nil;
+  id<MTLComputePipelineState> pso_dm = nil, pso_pack = nil;
+  id<MTLTexture> dm_depth[kDmRing] = {}, dm_motion[kDmRing] = {};
+  id<MTLBuffer> dm_params[kDmRing] = {};
+  id<MTL4ArgumentTable> dm_args[kDmRing] = {};
+  uint32_t dm_slot = 0;
+
+  id<MTLBuffer> pack_params[kMaxBurst] = {};
+  id<MTLBuffer> pack_out[kMaxBurst] = {};
+  id<MTL4ArgumentTable> pack_args[kMaxBurst] = {};
+  uint64_t slot_done[kMaxBurst] = {};
+  FgCapHeader slot_hdr[kMaxBurst] = {};
+
+  FgCapUpscaleSnap up_latest;
+  uint64_t up_taken = 0;
+
+  bool initialized = false;
+  bool init_failed = false;
+  int cur_slot = -1;
+  uint32_t bursts_saved = 0;
+  uint32_t frame_seq = 0;
+  double last_burst_end = 0.0;
+  double prev_wall = 0.0;
+  std::mutex write_lock;
+  std::vector<uint8_t> rgb_tmp;
+};
+
+FgCapState &fg_cap_state() {
+  static auto *st = new FgCapState;
+  return *st;
+}
+
+const char *fg_cap_dir_env() {
+  static const char *d = []() -> const char * {
+    const char *e = getenv("D3D12MTL_FG_CAPTURE_DIR");
+    return (e && *e) ? e : nullptr;
+  }();
+  return d;
+}
+
+bool fg_cap_ensure_init(Device *d) {
+  static std::mutex &init_lock = *new std::mutex;
+  std::lock_guard<std::mutex> ig(init_lock);
+  FgCapState &C = fg_cap_state();
+  if (C.initialized && C.dev == d) return true;
+  if (C.init_failed) return false;
+  const char *dir = fg_cap_dir_env();
+  if (!dir) return false;
+  C.dir = dir;
+  mkdir(dir, 0755);
+  auto env_u = [](const char *k, uint32_t def, uint32_t lo, uint32_t hi) -> uint32_t {
+    const char *e = getenv(k);
+    if (!e || !*e) return def;
+    long v = strtol(e, nullptr, 10);
+    return (uint32_t)std::clamp<long>(v, (long)lo, (long)hi);
+  };
+  C.cap_w = env_u("D3D12MTL_FG_CAPTURE_W", 864, 64, 1920) & ~15u;
+  C.cap_h = env_u("D3D12MTL_FG_CAPTURE_H", 560, 64, 1200) & ~15u;
+  C.burst_len = env_u("D3D12MTL_FG_CAPTURE_BURST", 5, 2, FgCapState::kMaxBurst);
+  C.max_bursts = env_u("D3D12MTL_FG_CAPTURE_MAX", 180, 1, 2000);
+  C.interval_s = (double)env_u("D3D12MTL_FG_CAPTURE_INTERVAL_MS", 1000, 100, 30000) / 1000.0;
+
+  NSError *merr = nil;
+  MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+  ld.source = kFgCapSource;
+  id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&merr];
+  if (!lib) {
+    BERR("fg_capture: shader compile failed: %s", merr ? merr.localizedDescription.UTF8String : "unknown");
+    C.init_failed = true;
+    return false;
+  }
+  auto mk_pso = [&](NSString *name) -> id<MTLComputePipelineState> {
+    MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+    fd.library = lib;
+    fd.name = name;
+    MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+    cpd.computeFunctionDescriptor = fd;
+    cpd.maxTotalThreadsPerThreadgroup = 256;
+    cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+    return [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&merr];
+  };
+  C.pso_dm = mk_pso(@"fg_cap_dm");
+  C.pso_pack = mk_pso(@"fg_cap_pack");
+  if (!C.pso_dm || !C.pso_pack) {
+    BERR("fg_capture: pipeline creation failed: %s", merr ? merr.localizedDescription.UTF8String : "unknown");
+    C.init_failed = true;
+    return false;
+  }
+
+  MTL4ArgumentTableDescriptor *atd_dm = [MTL4ArgumentTableDescriptor new];
+  atd_dm.maxTextureBindCount = 4;
+  atd_dm.maxBufferBindCount = 1;
+  for (uint32_t i = 0; i < FgCapState::kDmRing; i++) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                  width:C.cap_w height:C.cap_h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    C.dm_depth[i] = [d->mtl newTextureWithDescriptor:td];
+    td.pixelFormat = MTLPixelFormatRG16Float;
+    C.dm_motion[i] = [d->mtl newTextureWithDescriptor:td];
+    C.dm_params[i] = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    C.dm_args[i] = [d->mtl newArgumentTableWithDescriptor:atd_dm error:&merr];
+    if (!C.dm_depth[i] || !C.dm_motion[i] || !C.dm_params[i] || !C.dm_args[i]) { C.init_failed = true; return false; }
+    d->add(C.dm_depth[i]);
+    d->add(C.dm_motion[i]);
+    d->add(C.dm_params[i]);
+  }
+
+  const uint64_t npix = (uint64_t)C.cap_w * C.cap_h;
+  const uint64_t slot_bytes = npix * 16ull; // uchar4 col + float dep + half2 mv + uchar4 hud
+  MTL4ArgumentTableDescriptor *atd_pk = [MTL4ArgumentTableDescriptor new];
+  atd_pk.maxTextureBindCount = 4;
+  atd_pk.maxBufferBindCount = 5;
+  for (uint32_t i = 0; i < C.burst_len; i++) {
+    C.pack_params[i] = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    C.pack_out[i] = [d->mtl newBufferWithLength:(NSUInteger)slot_bytes options:MTLResourceStorageModeShared];
+    C.pack_args[i] = [d->mtl newArgumentTableWithDescriptor:atd_pk error:&merr];
+    if (!C.pack_params[i] || !C.pack_out[i] || !C.pack_args[i]) { C.init_failed = true; return false; }
+    d->add(C.pack_params[i]);
+    d->add(C.pack_out[i]);
+  }
+  d->commit_residency();
+  C.dev = d;
+  C.initialized = true;
+  BLOG("fg_capture: ready dir=%s size=%ux%u burst=%u interval=%.2fs max=%u",
+       C.dir.c_str(), C.cap_w, C.cap_h, C.burst_len, C.interval_s, C.max_bursts);
+  return true;
+}
+
+void fg_cap_write_burst(FgCapState &C) {
+  std::lock_guard<std::mutex> wg(C.write_lock);
+  const uint64_t npix = (uint64_t)C.cap_w * C.cap_h;
+  C.rgb_tmp.resize((size_t)(npix * 3ull));
+  auto &rgb_tmp = C.rgb_tmp;
+  bool all_ok = true;
+  for (uint32_t k = 0; k < C.burst_len; k++) {
+    const FgCapHeader &h = C.slot_hdr[k];
+    char path[512];
+    snprintf(path, sizeof(path), "%s/burst_%04u_f%u.fgc", C.dir.c_str(), h.burst_id, k);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { all_ok = false; continue; }
+    const uint8_t *base = (const uint8_t *)C.pack_out[k].contents;
+    const uint8_t *c4 = base;
+    for (uint64_t i = 0; i < npix; i++) {
+      rgb_tmp[i * 3 + 0] = c4[i * 4 + 0];
+      rgb_tmp[i * 3 + 1] = c4[i * 4 + 1];
+      rgb_tmp[i * 3 + 2] = c4[i * 4 + 2];
+    }
+    fwrite(&h, sizeof(h), 1, fp);
+    fwrite(rgb_tmp.data(), 1, (size_t)(npix * 3ull), fp);
+    fwrite(base + npix * 4ull, 1, (size_t)(npix * 4ull), fp); // depth f32
+    fwrite(base + npix * 8ull, 1, (size_t)(npix * 4ull), fp); // motion f16x2
+    if ((h.flags & 4u) != 0u) {
+      const uint8_t *h4 = base + npix * 12ull;
+      for (uint64_t i = 0; i < npix; i++) {
+        rgb_tmp[i * 3 + 0] = h4[i * 4 + 0];
+        rgb_tmp[i * 3 + 1] = h4[i * 4 + 1];
+        rgb_tmp[i * 3 + 2] = h4[i * 4 + 2];
+      }
+      fwrite(rgb_tmp.data(), 1, (size_t)(npix * 3ull), fp);
+    }
+    fclose(fp);
+  }
+  if (all_ok) {
+    C.bursts_saved++;
+    if (C.bursts_saved <= 3 || (C.bursts_saved % 10u) == 0u || C.bursts_saved == C.max_bursts) {
+      const FgCapHeader &h0 = C.slot_hdr[0];
+      BLOG("fg_capture: saved burst #%u/%u (%ux%u, sep_hud=%u, depth_rev=%u, enc=%u, src=%s)",
+           C.bursts_saved, C.max_bursts, C.cap_w, C.cap_h, (h0.flags >> 2) & 1u, h0.flags & 1u,
+           (h0.flags >> 4) & 3u, (h0.flags & 64u) ? "flow_est" : (h0.flags & 8u) ? "upscale" : "fg_prepare");
+    }
+  }
+}
+
+void fg_capture_on_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame *fg_opt) {
+  if (!S || !q || !src) return;
+  FgCapState &C = fg_cap_state();
+  const uint32_t seq_now = ++C.frame_seq;
+  if (live_value("D3D12MTL_FG_CAPTURE_ACTIVE", 1.0) <= 0.0) {
+    C.cur_slot = -1;
+    return;
+  }
+  if (C.bursts_saved >= C.max_bursts) {
+    C.cur_slot = -1;
+    return;
+  }
+  if (!fg_cap_ensure_init(S->device)) return;
+
+  id<MTLTexture> depth = nil, motion = nil, hudless = nil;
+  uint32_t rw = 0, rh = 0, depth_w = 0, depth_h = 0, mv_w = 0, mv_h = 0;
+  float mv_sx = 1.f, mv_sy = 1.f, mv_mul_x = 1.f, mv_mul_y = 1.f;
+  float jx = 0.f, jy = 0.f, near_p = 0.1f, far_p = 10000.f;
+  bool depth_rev = true, is_reset = false, from_upscale = false, from_flow = false;
+
+  if (fg_opt && fg_opt->depth && fg_opt->motion) {
+    const auto &p = fg_opt->p;
+    depth = fg_opt->depth;
+    motion = fg_opt->motion;
+    hudless = fg_opt->hudless;
+    from_flow = fg_opt->estimated;
+    rw = std::min<uint32_t>(p.render_w ? p.render_w : (uint32_t)depth.width, (uint32_t)depth.width);
+    rh = std::min<uint32_t>(p.render_h ? p.render_h : (uint32_t)depth.height, (uint32_t)depth.height);
+    depth_w = rw;
+    depth_h = rh;
+    mv_w = std::min<uint32_t>(p.render_w ? p.render_w : (uint32_t)motion.width, (uint32_t)motion.width);
+    mv_h = std::min<uint32_t>(p.render_h ? p.render_h : (uint32_t)motion.height, (uint32_t)motion.height);
+    mv_sx = std::isfinite(p.mv_scale_x) ? p.mv_scale_x : 1.f;
+    mv_sy = std::isfinite(p.mv_scale_y) ? p.mv_scale_y : 1.f;
+    mv_mul_x = mv_sx * (float)C.cap_w / (float)std::max(1u, mv_w);
+    mv_mul_y = mv_sy * (float)C.cap_h / (float)std::max(1u, mv_h);
+    jx = std::isfinite(p.jitter_x) ? p.jitter_x : 0.f;
+    jy = std::isfinite(p.jitter_y) ? p.jitter_y : 0.f;
+    near_p = std::isfinite(p.near_plane) ? p.near_plane : 0.1f;
+    far_p = std::isfinite(p.far_plane) ? p.far_plane : 10000.f;
+    depth_rev = (p.flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+    is_reset = (p.flags & D3DMTL_MFX_RESET) != 0;
+  } else {
+    FgCapUpscaleSnap snap;
+    bool got_up = false;
+    {
+      std::lock_guard<std::mutex> g(fg_lock);
+      if (C.up_latest.seq && C.up_latest.seq != C.up_taken && C.up_latest.depth && C.up_latest.motion) {
+        C.up_taken = C.up_latest.seq;
+        snap = C.up_latest;
+        got_up = true;
+      }
+    }
+    if (!got_up) { C.cur_slot = -1; return; }
+    depth = snap.depth;
+    motion = snap.motion;
+    rw = snap.render_w;
+    rh = snap.render_h;
+    depth_w = C.cap_w;
+    depth_h = C.cap_h;
+    mv_w = C.cap_w;
+    mv_h = C.cap_h;
+    mv_sx = snap.mv_scale_x;
+    mv_sy = snap.mv_scale_y;
+    mv_mul_x = 1.f; // already scaled into cap_w x cap_h pixels by fg_cap_dm
+    mv_mul_y = 1.f;
+    jx = snap.jitter_x;
+    jy = snap.jitter_y;
+    depth_rev = (snap.flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+    is_reset = (snap.flags & D3DMTL_MFX_RESET) != 0;
+    from_upscale = true;
+  }
+
+  const double now = CACurrentMediaTime();
+  if (C.cur_slot < 0) {
+    if (is_reset || (C.last_burst_end > 0.0 && (now - C.last_burst_end) < C.interval_s)) return;
+    C.cur_slot = 0;
+  } else {
+    if (is_reset || (now - C.prev_wall) > 0.30) {
+      C.cur_slot = -1;
+      C.last_burst_end = now;
+      return;
+    }
+  }
+  C.prev_wall = now;
+  const uint32_t slot = (uint32_t)C.cur_slot;
+
+  const bool use_hudless = hudless && hudless != src && hudless.width == src.width && hudless.height == src.height &&
+                           (hudless.usage & MTLTextureUsageShaderRead);
+  id<MTLTexture> clean_src = use_hudless ? hudless : src;
+  const bool hdr10_pq = swapchain_is_hdr10_pq(S, src);
+  const uint32_t color_enc = (src.pixelFormat == MTLPixelFormatRGBA16Float) ? 0u : hdr10_pq ? 2u : 1u;
+  const bool clean_srgb = is_srgb_tex_format(clean_src.pixelFormat);
+  const bool hud_srgb = is_srgb_tex_format(src.pixelFormat);
+  const bool clean_lin = use_hudless && live_value("D3D12MTL_ANR_CLEAN_LIN", 0.0) > 0.0 && color_enc == 2u &&
+                         (clean_src.pixelFormat == MTLPixelFormatRG11B10Float || clean_src.pixelFormat == MTLPixelFormatRGBA16Float);
+  const float clean_nits = (float)live_value("D3D12MTL_ANR_CLEAN_NITS", 203.0);
+
+  FgCapParams cp = {};
+  cp.cap_w = C.cap_w;
+  cp.cap_h = C.cap_h;
+  cp.src_w = (uint32_t)src.width;
+  cp.src_h = (uint32_t)src.height;
+  cp.depth_w = depth_w;
+  cp.depth_h = depth_h;
+  cp.mv_w = mv_w;
+  cp.mv_h = mv_h;
+  cp.mv_mul_x = mv_mul_x;
+  cp.mv_mul_y = mv_mul_y;
+  cp.enc_bits = color_enc | (clean_srgb ? 16u : 0u) | (hud_srgb ? 32u : 0u) | (clean_lin ? 128u : 0u) | (use_hudless ? 256u : 0u);
+  cp.depth_rev = depth_rev ? 1u : 0u;
+  cp.clean_nits = clean_nits;
+  memcpy(C.pack_params[slot].contents, &cp, sizeof(cp));
+
+  FgCapHeader hdr = {};
+  hdr.magic = 0x46474331u;
+  hdr.version = 1u;
+  hdr.burst_id = C.bursts_saved;
+  hdr.frame_in_burst = slot;
+  hdr.width = C.cap_w;
+  hdr.height = C.cap_h;
+  hdr.src_w = (uint32_t)src.width;
+  hdr.src_h = (uint32_t)src.height;
+  hdr.render_w = rw;
+  hdr.render_h = rh;
+  hdr.flags = (depth_rev ? 1u : 0u) | (is_reset ? 2u : 0u) | (use_hudless ? 4u : 0u) | (from_upscale ? 8u : 0u) |
+              ((color_enc & 3u) << 4) | (from_flow ? 64u : 0u);
+  hdr.frame_seq = seq_now;
+  hdr.mv_scale_x = mv_sx;
+  hdr.mv_scale_y = mv_sy;
+  hdr.jitter_x = jx;
+  hdr.jitter_y = jy;
+  hdr.near_plane = near_p;
+  hdr.far_plane = far_p;
+  hdr.wall_time = now;
+  C.slot_hdr[slot] = hdr;
+
+  uint64_t wait_val = 0;
+  {
+    std::unique_lock<QueueMutex> g(q->lock);
+    id<MTL4CommandAllocator> alloc = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb = [S->device->mtl newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+    const uint64_t npix = (uint64_t)C.cap_w * C.cap_h;
+    id<MTL4ArgumentTable> args = C.pack_args[slot];
+    [args setTexture:clean_src.gpuResourceID atIndex:0];
+    [args setTexture:src.gpuResourceID atIndex:1];
+    [args setTexture:depth.gpuResourceID atIndex:2];
+    [args setTexture:motion.gpuResourceID atIndex:3];
+    [args setAddress:C.pack_params[slot].gpuAddress atIndex:0];
+    [args setAddress:C.pack_out[slot].gpuAddress atIndex:1];
+    [args setAddress:C.pack_out[slot].gpuAddress + npix * 4ull atIndex:2];
+    [args setAddress:C.pack_out[slot].gpuAddress + npix * 8ull atIndex:3];
+    [args setAddress:C.pack_out[slot].gpuAddress + npix * 12ull atIndex:4];
+    [ce setComputePipelineState:C.pso_pack];
+    [ce setArgumentTable:args];
+    [ce dispatchThreadgroups:MTLSizeMake((C.cap_w + 15) / 16, (C.cap_h + 15) / 16, 1)
+       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [ce endEncoding];
+    [cb endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[] = {cb};
+    [q->mtl commit:cbs count:1 options:commit_options(q)];
+    q->submits++;
+    [q->mtl signalEvent:q->timeline value:q->submits];
+    q->release_allocator(alloc, q->submits);
+    C.slot_done[slot] = q->submits;
+    wait_val = q->submits;
+  }
+
+  C.cur_slot++;
+  if ((uint32_t)C.cur_slot >= C.burst_len) {
+    if (wait_val && q->timeline.signaledValue < wait_val)
+      [q->timeline waitUntilSignaledValue:wait_val timeoutMS:1500];
+    fg_cap_write_burst(C);
+    C.cur_slot = -1;
+    C.last_burst_end = CACurrentMediaTime();
+  }
+}
+
+} // namespace
+
+bool fg_capture_enabled() {
+  return fg_cap_dir_env() != nullptr;
+}
+
+void fg_capture_record_upscale(Device *d, Queue *q, id<MTL4CommandBuffer> cb,
+                               const d3dmtl_cmd_metalfx_upscale *c,
+                               id<MTLTexture> depth, id<MTLTexture> motion,
+                               NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h) {
+  (void)q;
+  if (!fg_capture_enabled() || !d || !cb || !c || !depth || !motion) return;
+  if (live_value("D3D12MTL_FG_CAPTURE_ACTIVE", 1.0) <= 0.0) return;
+  if (!(depth.usage & MTLTextureUsageShaderRead) || !(motion.usage & MTLTextureUsageShaderRead)) return;
+  FgCapState &C = fg_cap_state();
+  if (C.bursts_saved >= C.max_bursts) return;
+  if (!fg_cap_ensure_init(d)) return;
+
+  const uint32_t s = C.dm_slot++ & (FgCapState::kDmRing - 1u);
+  const bool disp_mv = (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0;
+  const uint32_t dw = (uint32_t)std::max<NSUInteger>(1, std::min<NSUInteger>(in_w, depth.width));
+  const uint32_t dh = (uint32_t)std::max<NSUInteger>(1, std::min<NSUInteger>(in_h, depth.height));
+  const uint32_t mw = (uint32_t)std::max<NSUInteger>(1, std::min<NSUInteger>(disp_mv ? out_w : in_w, motion.width));
+  const uint32_t mh = (uint32_t)std::max<NSUInteger>(1, std::min<NSUInteger>(disp_mv ? out_h : in_h, motion.height));
+  const float mv_sx = std::isfinite(c->mv_scale_x) ? c->mv_scale_x : 1.f;
+  const float mv_sy = std::isfinite(c->mv_scale_y) ? c->mv_scale_y : 1.f;
+
+  FgCapParams cp = {};
+  cp.cap_w = C.cap_w;
+  cp.cap_h = C.cap_h;
+  cp.depth_w = dw;
+  cp.depth_h = dh;
+  cp.mv_w = mw;
+  cp.mv_h = mh;
+  cp.mv_mul_x = mv_sx * (float)C.cap_w / (float)mw;
+  cp.mv_mul_y = mv_sy * (float)C.cap_h / (float)mh;
+  cp.depth_rev = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) ? 1u : 0u;
+  memcpy(C.dm_params[s].contents, &cp, sizeof(cp));
+
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+  id<MTL4ArgumentTable> args = C.dm_args[s];
+  [args setTexture:depth.gpuResourceID atIndex:0];
+  [args setTexture:motion.gpuResourceID atIndex:1];
+  [args setTexture:C.dm_depth[s].gpuResourceID atIndex:2];
+  [args setTexture:C.dm_motion[s].gpuResourceID atIndex:3];
+  [args setAddress:C.dm_params[s].gpuAddress atIndex:0];
+  [ce setComputePipelineState:C.pso_dm];
+  [ce setArgumentTable:args];
+  [ce dispatchThreadgroups:MTLSizeMake((C.cap_w + 15) / 16, (C.cap_h + 15) / 16, 1)
+     threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [ce endEncoding];
+
+  std::lock_guard<std::mutex> g(fg_lock);
+  C.up_latest.depth = C.dm_depth[s];
+  C.up_latest.motion = C.dm_motion[s];
+  C.up_latest.render_w = dw;
+  C.up_latest.render_h = dh;
+  C.up_latest.mv_scale_x = mv_sx;
+  C.up_latest.mv_scale_y = mv_sy;
+  C.up_latest.jitter_x = std::isfinite(c->jitter_x) ? c->jitter_x : 0.f;
+  C.up_latest.jitter_y = std::isfinite(c->jitter_y) ? c->jitter_y : 0.f;
+  C.up_latest.flags = c->flags;
+  C.up_latest.seq++;
+}
+
+void fg_capture_present_bg(SwapChain *S, Queue *q, id<MTLTexture> src) {
+  if (!fg_capture_enabled() || !src) return;
+  FgFrame fgf;
+  bool have_fgf = fg_take(&fgf);
+  if (!have_fgf && live_value("D3D12MTL_FG_FORCE", 0) > 0 && live_value("D3D12MTL_FG_CAPTURE_ACTIVE", 1.0) > 0.0)
+    have_fgf = flow_frame(S, q, src, &fgf);
+  fg_capture_on_present(S, q, src, have_fgf ? &fgf : nullptr);
+}
+
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
   struct CpuTime { SwapChain *S; double t0 = CACurrentMediaTime(); ~CpuTime() { S->fg_cpu += CACurrentMediaTime() - t0; } } cpu_time{S};
   FgFrame fgf;
   const bool taken = fg_take(&fgf);
+  bool forced = false;
+  if (fg_capture_enabled() && src) {
+    if (!taken && live_value("D3D12MTL_FG_FORCE", 0) > 0 && live_value("D3D12MTL_FG_CAPTURE_ACTIVE", 1.0) > 0.0)
+      forced = flow_frame(S, q, src, &fgf);
+    fg_capture_on_present(S, q, src, (taken || forced) ? &fgf : nullptr);
+    static const bool cap_only = getenv("D3D12MTL_FG_CAPTURE_ONLY") && getenv("D3D12MTL_FG_CAPTURE_ONLY")[0] == '1';
+    if (cap_only) return false;
+  }
   const bool allow = present_fg_allowed() || (S->probe != nil);
   if (taken && (fgf.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO))) fg_game_mode((fgf.p.flags & D3DMTL_MFX_FG_WANT_3X) ? 3 : 2);
   if (taken && live_value("D3D12MTL_PACE_LOG", 0) > 0) { // the game's own cadence: real frames reaching the presenter
@@ -1539,8 +2139,7 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
     }
     last = t;
   }
-  bool forced = false;
-  if (!taken && allow && src && live_value("D3D12MTL_FG_FORCE", 0) > 0 && fg_effective_mode() > 0) {
+  if (!taken && !forced && allow && src && live_value("D3D12MTL_FG_FORCE", 0) > 0 && fg_effective_mode() > 0) {
     // no frame from the game's FSR frame generation: estimate the motion ourselves
     forced = flow_frame(S, q, src, &fgf);
   }

@@ -858,7 +858,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (!present_app_active() && !S->probe) {
     S->layer.displaySyncEnabled = NO;
     fg_invalidate_history(S);
-    usleep(16000);
+    if (fg_capture_enabled() && src) {
+      fg_capture_present_bg(S, q, src);
+    } else {
+      usleep(16000);
+    }
     S->presents++;
     return D3DMTL_OK;
   }
@@ -886,6 +890,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   // ANR 2x / 3x frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
   capture_tick(S); // (before frame generation, which returns early)
   peek_present();  // (also before the queue lock: it waits for the GPU)
+  flush_batched_cbs(q);
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
   fg_queue_idle(S); // frame generation presents first, in order
@@ -1019,7 +1024,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     [S->pq commit:cbs count:1];
     trace_present(q, tw0, CACurrentMediaTime());
     [S->pq signalDrawable:drawable];
-    [drawable present];
+    pacing_present_drawable(S, drawable, a->sync_interval);
     [S->pq signalEvent:S->pq_ev value:++S->pq_val];
     for (auto &a : S->pq_allocs)
       if (a.first == alloc) a.second = S->pq_val;
@@ -1028,12 +1033,13 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     if (S->pq_prev_done) [q->mtl waitForEvent:S->pq_ev value:S->pq_prev_done];
     S->pq_prev_done = S->pq_val;
   } else {
+    flush_queue_waits_now(q);
     [q->mtl waitForDrawable:drawable];
     id<MTL4CommandBuffer> cbs[] = {cb};
     [q->mtl commit:cbs count:1 options:commit_options(q)];
     trace_present(q, tw0, CACurrentMediaTime()); // the present's command buffer is the one just committed
     [q->mtl signalDrawable:drawable];
-    [drawable present];
+    pacing_present_drawable(S, drawable, a->sync_interval);
     q->submits++;
     [q->mtl signalEvent:q->timeline value:q->submits];
     q->release_allocator(alloc, q->submits);

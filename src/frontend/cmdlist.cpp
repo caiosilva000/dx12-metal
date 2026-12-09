@@ -453,7 +453,9 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
     SIZE_T ptr = single_range ? rtvs[0].ptr + i * sizeof(RtvDescriptor) : rtvs[i].ptr;
     auto *d = reinterpret_cast<const RtvDescriptor *>(ptr);
     c->rt[i] = {d->texture, d->level, d->slice, d->layers, 0};
-    if (d->resource) bound_targets_[num_bound_targets_++] = d->resource;
+    if (d->resource)
+      bound_targets_[num_bound_targets_++] = {d->resource, (uint16_t)d->level, (uint16_t)d->slice,
+                                              (uint16_t)std::max<uint32_t>(1, d->layers)};
     static const bool log_rt = getenv_any("D3D12MTL_LOG_TEXTURES") != nullptr;
     if (log_rt && d->resource) {
       static std::mutex m;
@@ -468,7 +470,9 @@ void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_D
     auto *d = reinterpret_cast<const RtvDescriptor *>(dsv->ptr);
     c->dsv = {d->texture, d->level, d->slice, d->layers, 0};
     c->dsv_has_stencil = has_stencil(d->mtl_format);
-    if (d->resource) bound_targets_[num_bound_targets_++] = d->resource;
+    if (d->resource)
+      bound_targets_[num_bound_targets_++] = {d->resource, (uint16_t)d->level, (uint16_t)d->slice,
+                                              (uint16_t)std::max<uint32_t>(1, d->layers)};
   }
 }
 
@@ -716,21 +720,25 @@ void STDMETHODCALLTYPE CommandList::WriteBufferImmediate(UINT n, const D3D12_WRI
 
 void STDMETHODCALLTYPE CommandList::BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) {
   auto *q = static_cast<QueryHeap *>(heap);
-  if (!q || !q->visibility() || index >= q->desc().Count) return;
+  if (!q || !q->has_visibility() || index >= q->desc().Count) return;
   if (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) return;
+  Resource *chunk = q->visibility_chunk(index);
+  if (!chunk) return;
   auto *c = emit<d3dmtl_cmd_query>(D3DMTL_CMD_QUERY);
-  c->buffer = q->visibility()->handle();
-  c->offset = (uint64_t)index * 8;
+  c->buffer = chunk->handle();
+  c->offset = (uint64_t)(index % QueryHeap::kVisChunkQueries) * 8;
   c->begin = 1;
 }
 
 void STDMETHODCALLTYPE CommandList::EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) {
   auto *q = static_cast<QueryHeap *>(heap);
-  if (!q || !q->visibility() || index >= q->desc().Count) return;
+  if (!q || !q->has_visibility() || index >= q->desc().Count) return;
   if (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) return;
+  Resource *chunk = q->visibility_chunk(index);
+  if (!chunk) return;
   auto *c = emit<d3dmtl_cmd_query>(D3DMTL_CMD_QUERY);
-  c->buffer = q->visibility()->handle();
-  c->offset = (uint64_t)index * 8;
+  c->buffer = chunk->handle();
+  c->offset = (uint64_t)(index % QueryHeap::kVisChunkQueries) * 8;
   c->begin = 0;
 }
 
@@ -738,15 +746,27 @@ void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D1
                                                      ID3D12Resource *dst, UINT64 offset) {
   if (!heap || !dst || !n) return;
   auto *qh = static_cast<QueryHeap *>(heap);
-  if (qh->visibility() && (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) &&
+  if (qh->has_visibility() && (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) &&
       start < qh->desc().Count) {
-    auto *r = emit<d3dmtl_cmd_resolve_queries>(D3DMTL_CMD_RESOLVE_QUERIES);
-    r->src = qh->visibility()->handle();
-    r->src_offset = (uint64_t)start * 8;
-    r->dst = static_cast<Resource *>(dst)->handle();
-    r->dst_offset = offset;
-    r->count = std::min<UINT>(n, qh->desc().Count - start);
-    r->binary = type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+    UINT rem = std::min<UINT>(n, qh->desc().Count - start);
+    UINT cur = start;
+    UINT64 cur_dst = offset;
+    while (rem > 0) {
+      Resource *chunk = qh->visibility_chunk(cur);
+      if (!chunk) break;
+      const UINT lo = cur % QueryHeap::kVisChunkQueries;
+      const UINT take = std::min<UINT>(rem, QueryHeap::kVisChunkQueries - lo);
+      auto *r = emit<d3dmtl_cmd_resolve_queries>(D3DMTL_CMD_RESOLVE_QUERIES);
+      r->src = chunk->handle();
+      r->src_offset = (uint64_t)lo * 8;
+      r->dst = static_cast<Resource *>(dst)->handle();
+      r->dst_offset = cur_dst;
+      r->count = take;
+      r->binary = type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+      cur += take;
+      cur_dst += (uint64_t)take * 8;
+      rem -= take;
+    }
     return;
   }
   auto *c = emit<d3dmtl_cmd_fill_u64>(D3DMTL_CMD_FILL_U64);
@@ -844,16 +864,45 @@ void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_H
   c->num_rects = num_rects;
 }
 
+static uint64_t mix_rt_key(d3dmtl_handle h, UINT sub, uint32_t kind) {
+  uint64_t x = h ^ ((uint64_t)sub * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)kind * 0x517cc1b727220a95ull);
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  x ^= x >> 31;
+  return x ? x : 1ull;
+}
+
 void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER *b) {
   uint64_t after = 0, before = 0;
   uint32_t vis = 0, flags = 0;
-  auto bound = [&](ID3D12Resource *r) {
+  bool all_end_rt = true, all_begin_rt = true;
+  uint64_t end_hash = 0, begin_hash = 0;
+  auto bound = [&](ID3D12Resource *r, UINT subresource) {
     if (!targets_known_ || !r) return true;
-    const d3dmtl_handle h = static_cast<Resource *>(r)->handle();
-    for (uint32_t k = 0; k < num_bound_targets_; k++)
-      if (bound_targets_[k] == h) return true;
+    auto *res = static_cast<Resource *>(r);
+    const d3dmtl_handle h = res->handle();
+    if (subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
+      for (uint32_t k = 0; k < num_bound_targets_; k++)
+        if (bound_targets_[k].resource == h) return true;
+      return false;
+    }
+    const uint32_t mips = std::max<uint32_t>(1, res->desc().MipLevels);
+    const uint32_t arr = (res->desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                             ? 1u
+                             : std::max<uint32_t>(1, (uint32_t)res->desc().DepthOrArraySize);
+    const uint32_t in_plane = subresource % (mips * arr);
+    const uint32_t mip = in_plane % mips;
+    const uint32_t slice = in_plane / mips;
+    for (uint32_t k = 0; k < num_bound_targets_; k++) {
+      const auto &t = bound_targets_[k];
+      if (t.resource == h && t.level == mip && slice >= t.slice && slice < (uint32_t)t.slice + t.layers) return true;
+    }
     return false;
   };
+  constexpr D3D12_RESOURCE_STATES kRtWrite = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
+  constexpr D3D12_RESOURCE_STATES kRtBound = kRtWrite | D3D12_RESOURCE_STATE_DEPTH_READ;
   for (UINT i = 0; i < n; i++) {
     switch (b[i].Type) {
     case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION: {
@@ -864,37 +913,73 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       constexpr D3D12_RESOURCE_STATES kReadOnly =
           D3D12_RESOURCE_STATE_GENERIC_READ | D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
       const D3D12_RESOURCE_STATES sb = b[i].Transition.StateBefore, sa = b[i].Transition.StateAfter;
+      if (sb == sa) continue;
       if (sb && sa && !(sb & ~kReadOnly) && !(sa & ~kReadOnly)) continue;
       const uint64_t sa_st = stages_for(sa);
       after |= stages_for(sb);
       before |= sa_st;
       vis |= kVisibilityDevice;
-      if (sa_st & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
-      if (bound(b[i].Transition.pResource)) flags |= D3DMTL_BARRIER_PASS;
+      // Only flag VS_TRANS for states a vs_reads==false VS can consume (VB/CBV/IB/indirect/SO/COMMON);
+      // pure SRV/UAV transitions are guarded mid-pass by prepare_draw() when vs_reads/gs/tess/mesh is true.
+      constexpr D3D12_RESOURCE_STATES kVsInputStates =
+          D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
+          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_STREAM_OUT;
+      if (sa == D3D12_RESOURCE_STATE_COMMON || (sa & kVsInputStates)) flags |= D3DMTL_BARRIER_VS_TRANS;
+      const bool is_bound = bound(b[i].Transition.pResource, b[i].Transition.Subresource);
+      if (is_bound) flags |= D3DMTL_BARRIER_PASS;
+      const d3dmtl_handle rh = b[i].Transition.pResource ? static_cast<Resource *>(b[i].Transition.pResource)->handle() : 0;
+      const bool out_rt = rh && sb && !(sb & ~kRtBound) && !(sa & kRtBound) && targets_known_ && is_bound;
+      const bool in_rt = rh && sa && !(sa & ~kRtBound) && !(sb & kRtBound);
+      if (out_rt)
+        end_hash ^= mix_rt_key(rh, b[i].Transition.Subresource, (sb & kRtWrite) ? 1u : 0u);
+      else
+        all_end_rt = false;
+      if (in_rt)
+        begin_hash ^= mix_rt_key(rh, b[i].Transition.Subresource, (sa & kRtWrite) ? 1u : 0u);
+      else
+        all_begin_rt = false;
       break;
     }
     case D3D12_RESOURCE_BARRIER_TYPE_UAV:
       after |= kShaderStages;
       before |= kShaderStages;
       vis |= kVisibilityDevice;
+      all_end_rt = all_begin_rt = false;
       break;
     case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
       after |= kStageAll;
       before |= kStageAll;
       vis |= kVisibilityDevice | kVisibilityResourceAlias;
       flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_VS_TRANS;
+      all_end_rt = all_begin_rt = false;
       break;
     }
   }
   if (!after) return;
+  uint64_t rt_hash = 0;
+  if (all_end_rt && end_hash) {
+    flags |= D3DMTL_BARRIER_END_RT_ONLY;
+    rt_hash = end_hash;
+  } else if (all_begin_rt && begin_hash) {
+    flags |= D3DMTL_BARRIER_BEGIN_RT_ONLY;
+    rt_hash = begin_hash;
+  }
   // Merge with a barrier recorded right before (games often issue barriers one by one).
   if (last_ != SIZE_MAX) {
     auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_[last_]);
     if (prev->h.op == D3DMTL_CMD_BARRIER) {
+      constexpr uint32_t kRtFlags = D3DMTL_BARRIER_END_RT_ONLY | D3DMTL_BARRIER_BEGIN_RT_ONLY;
+      const uint32_t pf = prev->flags & kRtFlags, cf = flags & kRtFlags;
       prev->after_stages |= after;
       prev->before_stages |= before;
       prev->visibility |= vis;
-      prev->flags |= flags;
+      if (pf && pf == cf) {
+        prev->flags |= flags;
+        prev->rt_hash ^= rt_hash;
+      } else {
+        prev->flags = (prev->flags & ~kRtFlags) | (flags & ~kRtFlags);
+        prev->rt_hash = 0;
+      }
       return;
     }
   }
@@ -903,6 +988,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
   c->before_stages = before;
   c->visibility = vis;
   c->flags = flags;
+  c->rt_hash = rt_hash;
 }
 
 // D3D12 enhanced barriers reduced like ResourceBarrier: stages that must finish and stages that wait. Metal has no
@@ -910,11 +996,36 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
 void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_GROUP *g) {
   uint64_t after = 0, before = 0;
   uint32_t vis = 0, flags = 0;
-  auto bound = [&](ID3D12Resource *r) {
+  auto bound = [&](ID3D12Resource *r, const D3D12_BARRIER_SUBRESOURCE_RANGE &sr) {
     if (!targets_known_ || !r) return true;
-    const d3dmtl_handle h = static_cast<Resource *>(r)->handle();
-    for (uint32_t k = 0; k < num_bound_targets_; k++)
-      if (bound_targets_[k] == h) return true;
+    auto *res = static_cast<Resource *>(r);
+    const d3dmtl_handle h = res->handle();
+    if (sr.NumMipLevels == 0 && sr.IndexOrFirstMipLevel == 0xffffffffu) {
+      for (uint32_t k = 0; k < num_bound_targets_; k++)
+        if (bound_targets_[k].resource == h) return true;
+      return false;
+    }
+    if (sr.NumMipLevels == 0) {
+      const uint32_t mips = std::max<uint32_t>(1, res->desc().MipLevels);
+      const uint32_t arr = (res->desc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                               ? 1u
+                               : std::max<uint32_t>(1, (uint32_t)res->desc().DepthOrArraySize);
+      const uint32_t in_plane = sr.IndexOrFirstMipLevel % (mips * arr);
+      const uint32_t mip = in_plane % mips;
+      const uint32_t slice = in_plane / mips;
+      for (uint32_t k = 0; k < num_bound_targets_; k++) {
+        const auto &t = bound_targets_[k];
+        if (t.resource == h && t.level == mip && slice >= t.slice && slice < (uint32_t)t.slice + t.layers) return true;
+      }
+      return false;
+    }
+    for (uint32_t k = 0; k < num_bound_targets_; k++) {
+      const auto &t = bound_targets_[k];
+      if (t.resource != h) continue;
+      if (t.level >= sr.IndexOrFirstMipLevel && t.level < sr.IndexOrFirstMipLevel + sr.NumMipLevels &&
+          (uint32_t)t.slice + t.layers > sr.FirstArraySlice && t.slice < sr.FirstArraySlice + std::max<UINT>(1, sr.NumArraySlices))
+        return true;
+    }
     return false;
   };
   for (UINT32 i = 0; i < groups; i++) {
@@ -939,8 +1050,9 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         after |= sync_stages(b.SyncBefore);
         before |= bst;
         vis |= kVisibilityDevice;
-        if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
-        if (discard || bound(b.pResource)) flags |= D3DMTL_BARRIER_PASS;
+        if ((bst & (kStageVertex | kStageObject | kStageMesh)) && b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON)
+          flags |= D3DMTL_BARRIER_VS_TRANS;
+        if (discard || bound(b.pResource, b.Subresources)) flags |= D3DMTL_BARRIER_PASS;
         break;
       }
       case D3D12_BARRIER_TYPE_BUFFER: {
@@ -950,7 +1062,13 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         after |= sync_stages(b.SyncBefore);
         before |= bst;
         vis |= kVisibilityDevice;
-        if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
+        constexpr D3D12_BARRIER_ACCESS kVsBufAccess =
+            D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
+            D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |
+            D3D12_BARRIER_ACCESS_STREAM_OUTPUT;
+        if ((bst & (kStageVertex | kStageObject | kStageMesh)) &&
+            (b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON || (b.AccessAfter & kVsBufAccess)))
+          flags |= D3DMTL_BARRIER_VS_TRANS;
         break;
       }
       }
@@ -964,7 +1082,8 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
       prev->after_stages |= after;
       prev->before_stages |= before;
       prev->visibility |= vis;
-      prev->flags |= flags;
+      prev->flags = (prev->flags & ~(D3DMTL_BARRIER_END_RT_ONLY | D3DMTL_BARRIER_BEGIN_RT_ONLY)) | flags;
+      prev->rt_hash = 0;
       return;
     }
   }
@@ -973,6 +1092,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
   c->before_stages = before;
   c->visibility = vis;
   c->flags = flags;
+  c->rt_hash = 0;
 }
 
 // ---- ray tracing (DXR 1.1 on Metal acceleration structures) ----

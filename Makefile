@@ -108,7 +108,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/mesh_vs.h $(B)/shaders/mesh_ps.h \
                   $(B)/shaders/compat_vs.h $(B)/shaders/compat_ps.h $(B)/shaders/compat_rs.h \
                   $(B)/shaders/formats_cs.h $(B)/shaders/layered_vs.h $(B)/shaders/layered_ps.h $(B)/shaders/uavtex_cs.h $(B)/shaders/wave_cs66.h $(B)/shaders/uavread_cs.h $(B)/shaders/uav3d_cs.h $(B)/shaders/stencilread_cs.h $(B)/shaders/vsread_vs.h $(B)/shaders/vsread_ps.h $(B)/shaders/nullread_cs.h $(B)/shaders/oob_cs.h \
-                  $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h $(B)/shaders/gspt_vs.h $(B)/shaders/gspt_gs.h $(B)/shaders/gspt_ps.h $(B)/shaders/atomic64_cs66.h $(B)/shaders/waveappend_cs66.h $(B)/shaders/wavebin_cs66.h $(B)/shaders/recordindex_cs66.h $(B)/shaders/listinc_cs.h $(B)/shaders/append_cs.h $(B)/shaders/bindless_cs66.h \
+                  $(B)/shaders/gs_vs.h $(B)/shaders/gs_gs.h $(B)/shaders/gs_ps.h $(B)/shaders/gs_rtidx_vs.h $(B)/shaders/gs_rtidx_gs.h $(B)/shaders/gs_rtidx_ps.h $(B)/shaders/gs_cube_vs.h $(B)/shaders/gs_cube_gs.h $(B)/shaders/gs_cube_ps.h $(B)/shaders/gspt_vs.h $(B)/shaders/gspt_gs.h $(B)/shaders/gspt_ps.h $(B)/shaders/atomic64_cs66.h $(B)/shaders/waveappend_cs66.h $(B)/shaders/wavebin_cs66.h $(B)/shaders/recordindex_cs66.h $(B)/shaders/listinc_cs.h $(B)/shaders/append_cs.h $(B)/shaders/bindless_cs66.h \
                   $(B)/shaders/missinginput_vs.h $(B)/shaders/missinginput_ps.h $(B)/shaders/culldist_vs.h $(B)/shaders/culldist_ps.h $(B)/shaders/atomic64ps_vs.h $(B)/shaders/atomic64ps_ps66.h $(B)/shaders/atomic64hsr_vs.h $(B)/shaders/atomic64hsr_ps66.h $(B)/shaders/atomic64hsr_cs66.h $(B)/shaders/vsmraster_vs.h $(B)/shaders/vsmraster_ps66.h $(B)/shaders/meshshader_as.h $(B)/shaders/meshshader_ms.h $(B)/shaders/meshshader_ms1.h $(B)/shaders/meshshader_ps.h $(B)/shaders/meshshader_as68.h $(B)/shaders/meshshader_ms68.h $(B)/shaders/meshshader_ms1_68.h $(B)/shaders/meshshader_ps68.h $(B)/shaders/native16_cs16.h \
                   $(B)/shaders/latevertex_cs.h $(B)/shaders/latevertex_vs.h $(B)/shaders/latevertex_ps.h $(B)/shaders/latetex_vs.h $(B)/shaders/latetex_ps.h $(B)/shaders/tilecount_cs.h $(B)/shaders/logicop_vs.h $(B)/shaders/logicop_ps.h $(B)/shaders/dualsrc_vs.h $(B)/shaders/dualsrc_ps.h $(B)/shaders/dualsrc_ps1.h \
                   $(B)/shaders/tess_vs.h $(B)/shaders/tess_hs.h $(B)/shaders/tess_ds.h $(B)/shaders/tess_hs1.h $(B)/shaders/tess_ds1.h $(B)/shaders/tess_ps.h $(B)/shaders/occlusion_vs.h $(B)/shaders/occlusion_ps.h \
@@ -157,7 +157,8 @@ test: all
 	MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
 	FORMATS_FIRST=3 MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m3_formats $(B)/m4_queuewait $(B)/m4_queries
 	MTL_DEBUG_LAYER=1 $(B)/m3_null
-	MTL_DEBUG_LAYER=1 $(B)/m4_gs
+	MTL_DEBUG_LAYER=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_gs
+	MTL_DEBUG_LAYER=1 D3D12MTL_GS_COLLAPSE=0 $(B)/m4_gs
 	MTL_DEBUG_LAYER=1 $(B)/m4_clears
 	MTL_DEBUG_LAYER=1 D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_atomic64
 	MTL_DEBUG_LAYER=1 $(B)/m4_waveappend

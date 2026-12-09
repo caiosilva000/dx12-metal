@@ -605,6 +605,7 @@ struct d3dmtl_cmd_barrier {
   uint64_t before_stages;          /* MTLStages: consumers that wait */
   uint32_t visibility;             /* MTL4VisibilityOptions */
   uint32_t flags;                  /* D3DMTL_BARRIER_* */
+  uint64_t rt_hash;                /* XOR-mix of bound RT/DSV keys for END_RT_ONLY / BEGIN_RT_ONLY */
 };
 /* The barrier may concern the open render pass: it names a resource bound as a render target or
    depth target when it was recorded (or the bound targets were not known: start of a list), or it
@@ -612,6 +613,10 @@ struct d3dmtl_cmd_barrier {
 #define D3DMTL_BARRIER_PASS 1u
 /* A non-UAV transition/aliasing/enhanced barrier includes Vertex/Object/Mesh in before_stages. */
 #define D3DMTL_BARRIER_VS_TRANS 2u
+/* Every transition in this barrier moves a currently-bound RT/DSV out of RENDER_TARGET / DEPTH_WRITE. */
+#define D3DMTL_BARRIER_END_RT_ONLY 4u
+/* Every transition in this barrier moves a resource into RENDER_TARGET / DEPTH_WRITE only. */
+#define D3DMTL_BARRIER_BEGIN_RT_ONLY 8u
 
 struct d3dmtl_cmd_discard {
   struct d3dmtl_cmd_header h;

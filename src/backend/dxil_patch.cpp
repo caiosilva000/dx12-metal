@@ -1062,12 +1062,20 @@ int rewrite_typed(std::string &ir, std::string &err) {
   out.reserve(lines.size() + 64);
   int n = 0;
   for (const std::string &l : lines) {
-    if (std::regex_search(l, m, annot_re)) kind[m[1]] = std::stoi(m[2]) & 0xff;
-    else if (std::regex_search(l, m, create_re)) {
+    if (l.find("@dx.op.") == std::string::npos) { out.push_back(l); continue; }
+    if (l.find("annotateHandle") != std::string::npos && std::regex_search(l, m, annot_re)) {
+      kind[m[1]] = std::stoi(m[2]) & 0xff;
+      out.push_back(l);
+      continue;
+    }
+    if (l.find("createHandle") != std::string::npos && std::regex_search(l, m, create_re)) {
       auto it = range_kind.find({std::stoi(m[2]), std::stoi(m[3])});
       if (it != range_kind.end()) kind[m[1]] = it->second;
+      out.push_back(l);
+      continue;
     }
-    if (!std::regex_search(l, m, op_re)) { out.push_back(l); continue; }
+    if (kind.empty() || (l.find("buffer") == std::string::npos && l.find("atomic") == std::string::npos) ||
+        !std::regex_search(l, m, op_re)) { out.push_back(l); continue; }
     auto k = kind.find(m[2]);
     if (k == kind.end() || k->second != 10) { out.push_back(l); continue; } // 10: TypedBuffer
     // The index operand: after the handle (atomicBinOp: after the atomic op too).
@@ -1089,10 +1097,11 @@ int rewrite_typed(std::string &ir, std::string &err) {
     for (auto &k : kind) fprintf(stderr, "tbo:   %s kind %d\n", k.first.c_str(), k.second);
   }
   if (!n) return 0;
+  static const std::regex decl_re(R"(^declare [^@]*@dx\.op\.(?:bufferLoad|getDimensions|textureLoad)\.?\w*\(.*\) (#\d+))");
   std::string attr_ro;
   for (const std::string &l : out) {
     std::smatch rm;
-    if (std::regex_match(l, rm, std::regex(R"(^declare [^@]*@dx\.op\.(?:bufferLoad|getDimensions|textureLoad)\.?\w*\(.*\) (#\d+))"))) { attr_ro = rm[1]; break; }
+    if (l.rfind("declare ", 0) == 0 && l.find("@dx.op.") != std::string::npos && std::regex_match(l, rm, decl_re)) { attr_ro = rm[1]; break; }
   }
   std::string text;
   for (const std::string &l : out) text += l + "\n";
@@ -1599,6 +1608,1618 @@ bool cull_distance_fix() {
 
 bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
   return transform(code, size, out, replaced, err, rewrite_cull, "D3D12MTL_DUMP_CULL_IR");
+}
+
+// ---- Pass-through triangle geometry shader collapse ----
+// Many engines (e.g. UE4's WriteToSliceMainGS for volumetric fog and translucency lighting volumes)
+// attach a trivial GS solely to promote a VS output (such as TEXCOORD1) to SV_RenderTargetArrayIndex
+// or SV_ViewportArrayIndex because D3D12 did not guarantee VS RT/VP array index everywhere.
+// On Apple Silicon (Metal 2.0+), VS outputs [[render_target_array_index]] / [[viewport_array_index]]
+// natively, avoiding MSC's expensive object+mesh GS emulation.
+namespace {
+
+bool ci_eq(const std::string &a, const std::string &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++)
+    if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+  return true;
+}
+
+std::string trim_ws(const std::string &s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) b--;
+  return s.substr(a, b - a);
+}
+
+std::vector<std::string> split_md_fields(const std::string &inner) {
+  std::vector<std::string> out;
+  int depth = 0;
+  bool in_str = false;
+  size_t start = 0;
+  for (size_t i = 0; i < inner.size(); i++) {
+    char c = inner[i];
+    if (in_str) {
+      if (c == '\\' && i + 1 < inner.size()) i++;
+      else if (c == '"') in_str = false;
+      continue;
+    }
+    if (c == '"') in_str = true;
+    else if (c == '{' || c == '(' || c == '[') depth++;
+    else if (c == '}' || c == ')' || c == ']') depth--;
+    else if (c == ',' && depth == 0) {
+      out.push_back(trim_ws(inner.substr(start, i - start)));
+      start = i + 1;
+    }
+  }
+  if (start <= inner.size()) {
+    std::string tail = trim_ws(inner.substr(start));
+    if (!tail.empty() || !out.empty()) out.push_back(std::move(tail));
+  }
+  return out;
+}
+
+bool parse_md_ref(const std::string &tok, int *id) {
+  if (tok.size() < 2 || tok[0] != '!') return false;
+  for (size_t i = 1; i < tok.size(); i++)
+    if (!isdigit((unsigned char)tok[i])) return false;
+  *id = atoi(tok.c_str() + 1);
+  return true;
+}
+
+bool parse_md_int(const std::string &tok, const char *ty, int64_t *val) {
+  size_t n = strlen(ty);
+  if (tok.size() <= n + 1 || tok.compare(0, n, ty) != 0 || tok[n] != ' ') return false;
+  char *end = nullptr;
+  long long v = strtoll(tok.c_str() + n + 1, &end, 10);
+  if (!end || *end != '\0') return false;
+  *val = (int64_t)v;
+  return true;
+}
+
+bool parse_md_str(const std::string &tok, std::string *out) {
+  if (tok.size() < 3 || tok[0] != '!' || tok[1] != '"' || tok.back() != '"') return false;
+  *out = tok.substr(2, tok.size() - 3);
+  return true;
+}
+
+struct MdTable {
+  std::map<std::string, std::string> named;
+  std::map<int, std::string> nodes;
+  std::map<int, size_t> node_line;
+  int max_id = -1;
+};
+
+MdTable parse_md_table(const std::vector<std::string> &lines) {
+  MdTable t;
+  for (size_t li = 0; li < lines.size(); li++) {
+    std::string l = trim_ws(lines[li]);
+    if (l.size() < 6 || l[0] != '!') continue;
+    size_t eq = l.find(" = !{");
+    if (eq == std::string::npos || l.back() != '}') continue;
+    std::string lhs = l.substr(1, eq - 1);
+    std::string inner = l.substr(eq + 5, l.size() - (eq + 5) - 1);
+    bool all_digits = !lhs.empty();
+    for (char c : lhs) if (!isdigit((unsigned char)c)) { all_digits = false; break; }
+    if (all_digits) {
+      int id = atoi(lhs.c_str());
+      t.nodes[id] = inner;
+      t.node_line[id] = li;
+      if (id > t.max_id) t.max_id = id;
+    } else {
+      t.named[lhs] = inner;
+    }
+  }
+  return t;
+}
+
+struct DxilSigElem {
+  int md_id = -1;
+  int sig_id = -1;
+  std::string name;
+  int comp_type = 0;
+  int sem_kind = 0;
+  int idx_md_id = -1;
+  std::vector<int> sem_indices;
+  int interp = 0;
+  int rows = 0;
+  int cols = 0;
+  int start_row = 0;
+  int start_col = 0;
+  std::string ext_field;
+};
+
+bool parse_sig_list(const MdTable &md, int list_id, std::vector<DxilSigElem> *out) {
+  auto it = md.nodes.find(list_id);
+  if (it == md.nodes.end()) return false;
+  auto refs = split_md_fields(it->second);
+  for (const std::string &r : refs) {
+    int eid = -1;
+    if (!parse_md_ref(r, &eid)) return false;
+    auto eit = md.nodes.find(eid);
+    if (eit == md.nodes.end()) return false;
+    auto f = split_md_fields(eit->second);
+    if (f.size() != 11) return false;
+    DxilSigElem e;
+    e.md_id = eid;
+    int64_t sig_id = 0, ct = 0, sk = 0, interp = 0, rows = 0, cols = 0, srow = 0, scol = 0;
+    if (!parse_md_int(f[0], "i32", &sig_id) || !parse_md_str(f[1], &e.name) ||
+        !parse_md_int(f[2], "i8", &ct) || !parse_md_int(f[3], "i8", &sk) ||
+        !parse_md_ref(f[4], &e.idx_md_id) || !parse_md_int(f[5], "i8", &interp) ||
+        !parse_md_int(f[6], "i32", &rows) || !parse_md_int(f[7], "i8", &cols) ||
+        !parse_md_int(f[8], "i32", &srow) || !parse_md_int(f[9], "i8", &scol))
+      return false;
+    auto iit = md.nodes.find(e.idx_md_id);
+    if (iit == md.nodes.end()) return false;
+    for (const std::string &itok : split_md_fields(iit->second)) {
+      int64_t idx = 0;
+      if (!parse_md_int(itok, "i32", &idx)) return false;
+      e.sem_indices.push_back((int)idx);
+    }
+    if (e.sem_indices.empty()) return false;
+    e.sig_id = (int)sig_id;
+    e.comp_type = (int)ct;
+    e.sem_kind = (int)sk;
+    e.interp = (int)interp;
+    e.rows = (int)rows;
+    e.cols = (int)cols;
+    e.start_row = (int)srow;
+    e.start_col = (int)scol;
+    e.ext_field = f[10];
+    out->push_back(std::move(e));
+  }
+  return true;
+}
+
+struct GsPromo {
+  std::string in_name;
+  int in_sem_index = 0;
+  int out_sem_kind = 0; // 4 = SV_RenderTargetArrayIndex, 5 = SV_ViewportArrayIndex
+  const char *out_name = "";
+  int out_interp = 1;
+  int comp_type = 0;
+  int start_row = 0;
+  int start_col = 0;
+};
+
+struct GsPassthroughPlan {
+  std::vector<DxilSigElem> gs_in;
+  std::vector<GsPromo> promos;
+};
+
+bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std::string *why = nullptr) {
+  auto fail = [&](const std::string &reason) -> bool { if (why) *why = reason; return false; };
+  auto lines = split_lines(ir);
+  MdTable md = parse_md_table(lines);
+
+  // 1. Must be a geometry shader with no resources.
+  auto sm_it = md.named.find("dx.shaderModel");
+  if (sm_it == md.named.end()) return fail("no_shaderModel");
+  auto sm_refs = split_md_fields(sm_it->second);
+  int sm_id = -1;
+  if (sm_refs.size() != 1 || !parse_md_ref(sm_refs[0], &sm_id) || !md.nodes.count(sm_id)) return fail("bad_shaderModel");
+  auto sm_f = split_md_fields(md.nodes[sm_id]);
+  std::string stage;
+  if (sm_f.empty() || !parse_md_str(sm_f[0], &stage) || stage != "gs") return fail("not_gs");
+
+  if (auto res_it = md.named.find("dx.resources"); res_it != md.named.end()) {
+    auto rrefs = split_md_fields(res_it->second);
+    for (const std::string &rr : rrefs) {
+      int rid = -1;
+      if (rr == "null") continue;
+      if (!parse_md_ref(rr, &rid) || !md.nodes.count(rid)) return fail("bad_res_node");
+      for (const std::string &slot : split_md_fields(md.nodes[rid]))
+        if (slot != "null") return fail("has_resources");
+    }
+  }
+
+  // 2. Single entry point, no resources, triangle->trianglestrip max 3 verts, stream 0, 1 instance.
+  auto ep_it = md.named.find("dx.entryPoints");
+  if (ep_it == md.named.end()) return fail("no_entryPoints");
+  auto ep_refs = split_md_fields(ep_it->second);
+  int ep_id = -1;
+  if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !md.nodes.count(ep_id)) return fail("bad_entryPoint");
+  auto ep = split_md_fields(md.nodes[ep_id]);
+  if (ep.size() != 5 || ep[3] != "null") return fail("ep_has_res_or_bad");
+  int sigs_id = -1, props_id = -1;
+  if (!parse_md_ref(ep[2], &sigs_id) || !parse_md_ref(ep[4], &props_id)) return fail("bad_sigs_or_props_ref");
+  if (!md.nodes.count(sigs_id) || !md.nodes.count(props_id)) return fail("missing_sigs_or_props");
+
+  auto props = split_md_fields(md.nodes[props_id]);
+  if (props.size() < 2 || (props.size() & 1)) return fail("bad_props");
+  bool found_gs_state = false;
+  for (size_t i = 0; i < props.size(); i += 2) {
+    int64_t tag = -1;
+    if (!parse_md_int(props[i], "i32", &tag)) return fail("bad_prop_tag");
+    if (tag == 0 || tag == 5) continue; // kDxilShaderFlags, kDxilAutoBindingSpace
+    if (tag == 1) {         // kDxilGSState
+      int gsid = -1;
+      if (!parse_md_ref(props[i + 1], &gsid) || !md.nodes.count(gsid)) return fail("bad_gs_state_ref");
+      auto gs = split_md_fields(md.nodes[gsid]);
+      if (gs.size() != 5) return fail("gs_state_len");
+      int64_t v[5] = {};
+      for (int k = 0; k < 5; k++) if (!parse_md_int(gs[k], "i32", &v[k])) return fail("gs_state_int");
+      // InputPrimitive=3 (Triangle), MaxVertexCount=3, ActiveStreamMask=1, OutputTopology=5 (TriangleStrip), InstanceCount=1
+      if (v[0] != 3 || v[1] != 3 || v[2] != 1 || v[3] != 5 || v[4] != 1)
+        return fail("gs_state(" + std::to_string(v[0]) + "," + std::to_string(v[1]) + "," +
+                    std::to_string(v[2]) + "," + std::to_string(v[3]) + "," + std::to_string(v[4]) + ")");
+      found_gs_state = true;
+    } else {
+      return fail("unknown_prop_tag:" + std::to_string(tag));
+    }
+  }
+  if (!found_gs_state) return fail("no_gs_state");
+
+  // 3. Input/output signatures must match 1-to-1 except optional Arbitrary -> SV_RenderTargetArrayIndex / SV_ViewportArrayIndex.
+  auto sigs = split_md_fields(md.nodes[sigs_id]);
+  if (sigs.size() != 3 || sigs[2] != "null") return fail("bad_sigs_tuple");
+  int in_id = -1, out_id = -1;
+  if (!parse_md_ref(sigs[0], &in_id) || !parse_md_ref(sigs[1], &out_id)) return fail("bad_in_out_ref");
+  std::vector<DxilSigElem> gs_in, gs_out;
+  if (!parse_sig_list(md, in_id, &gs_in) || !parse_sig_list(md, out_id, &gs_out)) return fail("parse_sig_list");
+  if (gs_in.empty() || gs_in.size() != gs_out.size())
+    return fail("sig_size(" + std::to_string(gs_in.size()) + "!=" + std::to_string(gs_out.size()) + ")");
+
+  std::map<int, const DxilSigElem *> in_by_id, out_by_id;
+  for (const auto &e : gs_in) { if (!in_by_id.emplace(e.sig_id, &e).second) return fail("dup_in_sid"); }
+  for (const auto &e : gs_out) { if (!out_by_id.emplace(e.sig_id, &e).second) return fail("dup_out_sid"); }
+  if (in_by_id.size() != out_by_id.size()) return fail("sid_count_mismatch");
+
+  std::set<int> promoted_ids;
+  std::vector<GsPromo> promos;
+  for (const auto &[sid, in_e] : in_by_id) {
+    auto oit = out_by_id.find(sid);
+    if (oit == out_by_id.end()) return fail("missing_out_sid:" + std::to_string(sid));
+    const DxilSigElem *out_e = oit->second;
+    if (in_e->comp_type != out_e->comp_type || in_e->rows != out_e->rows || in_e->cols != out_e->cols ||
+        in_e->start_row != out_e->start_row || in_e->start_col != out_e->start_col)
+      return fail("sig_layout_mismatch:" + in_e->name + "->" + out_e->name + " row " +
+                  std::to_string(in_e->start_row) + "->" + std::to_string(out_e->start_row) + " col " +
+                  std::to_string(in_e->start_col) + "->" + std::to_string(out_e->start_col));
+    if (in_e->sem_kind == out_e->sem_kind && ci_eq(in_e->name, out_e->name) &&
+        in_e->sem_indices == out_e->sem_indices && in_e->interp == out_e->interp) {
+      continue;
+    }
+    if (in_e->sem_kind == 0 && (out_e->sem_kind == 4 || out_e->sem_kind == 5) &&
+        out_e->rows == 1 && out_e->cols == 1 && (out_e->interp == 0 || out_e->interp == 1) &&
+        out_e->sem_indices.size() == 1 && out_e->sem_indices[0] == 0 &&
+        (in_e->comp_type == 4 || in_e->comp_type == 5) && in_e->sem_indices.size() == 1) {
+      promoted_ids.insert(sid);
+      promos.push_back({in_e->name, in_e->sem_indices[0], out_e->sem_kind,
+                        out_e->sem_kind == 4 ? "SV_RenderTargetArrayIndex" : "SV_ViewportArrayIndex",
+                        out_e->interp, in_e->comp_type, in_e->start_row, in_e->start_col});
+      continue;
+    }
+    return fail("sig_sem_mismatch:" + in_e->name + "(k" + std::to_string(in_e->sem_kind) + ",i" + std::to_string(in_e->interp) +
+                ")->" + out_e->name + "(k" + std::to_string(out_e->sem_kind) + ",i" + std::to_string(out_e->interp) + ")");
+  }
+
+  // 4. Function body must be a single basic block strictly copying vertices 0, 1, 2 identically.
+  size_t def_line = std::string::npos, end_line = std::string::npos;
+  int def_count = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    std::string l = trim_ws(lines[i]);
+    if (l.rfind("define ", 0) == 0) {
+      def_count++;
+      if (l.rfind("define void @", 0) != 0 || l.back() != '{') return fail("bad_def:" + l.substr(0, 60));
+      def_line = i;
+    } else if (def_line != std::string::npos && end_line == std::string::npos && l == "}") {
+      end_line = i;
+    }
+  }
+  if (def_count != 1 || def_line == std::string::npos || end_line == std::string::npos) return fail("def_count");
+
+  struct LoadInfo { std::string ty; int sig_id, row, col, vtx; };
+  std::map<std::string, LoadInfo> loads;
+  std::set<std::tuple<int, int, int>> stores[3];
+  int emit_idx = 0;
+  bool cut_seen = false, saw_ret = false;
+
+  static const std::regex load_re(
+      R"(^(%[\w.]+) = call ([a-z0-9]+) @dx\.op\.loadInput\.[a-z0-9]+\(i32 4, i32 (\d+), i32 (\d+), i8 (\d+), i32 (\d+)\)$)");
+  static const std::regex store_re(
+      R"(^call void @dx\.op\.storeOutput\.[a-z0-9]+\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), ([a-z0-9]+) (%[\w.]+)\)$)");
+
+  for (size_t i = def_line + 1; i < end_line; i++) {
+    std::string l = lines[i];
+    if (size_t semi = l.find(';'); semi != std::string::npos) l.resize(semi);
+    l = trim_ws(l);
+    if (l.empty()) continue;
+    if (loads.empty() && emit_idx == 0 && l.back() == ':') continue; // optional entry: basic-block label (dxbc2dxil)
+    if (saw_ret) return fail("after_ret");
+
+    std::smatch m;
+    if (std::regex_match(l, m, load_re)) {
+      int sid = atoi(m[3].str().c_str()), row = atoi(m[4].str().c_str()),
+          col = atoi(m[5].str().c_str()), vtx = atoi(m[6].str().c_str());
+      auto it = in_by_id.find(sid);
+      if (it == in_by_id.end() || vtx < 0 || vtx > 2 || row < 0 || row >= it->second->rows ||
+          col < 0 || col >= it->second->cols)
+        return fail("bad_load_bounds");
+      if (!loads.emplace(m[1].str(), LoadInfo{m[2].str(), sid, row, col, vtx}).second) return fail("dup_load");
+    } else if (std::regex_match(l, m, store_re)) {
+      if (emit_idx >= 3 || cut_seen) return fail("store_after_emit");
+      int sid = atoi(m[1].str().c_str()), row = atoi(m[2].str().c_str()), col = atoi(m[3].str().c_str());
+      auto lit = loads.find(m[5].str());
+      if (lit == loads.end()) return fail("store_unknown_val:" + m[5].str());
+      const LoadInfo &L = lit->second;
+      if (L.ty != m[4].str() || L.sig_id != sid || L.row != row || L.col != col) return fail("store_mismatch");
+      if (L.vtx != emit_idx && !(promoted_ids.count(sid) && L.vtx == 0)) return fail("store_vtx_mismatch");
+      if (!stores[emit_idx].emplace(sid, row, col).second) return fail("dup_store");
+    } else if (l == "call void @dx.op.emitStream(i32 97, i8 0)") {
+      if (emit_idx >= 3 || cut_seen) return fail("emit_overflow");
+      emit_idx++;
+    } else if (l == "call void @dx.op.emitThenCutStream(i32 98, i8 0)") {
+      if (emit_idx != 2 || cut_seen) return fail("emit_then_cut_bad");
+      emit_idx++;
+      cut_seen = true;
+    } else if (l == "call void @dx.op.cutStream(i32 96, i8 0)") {
+      if (emit_idx != 3 || cut_seen) return fail("cut_bad");
+      cut_seen = true;
+    } else if (l == "ret void") {
+      if (emit_idx != 3) return fail("ret_emit_idx:" + std::to_string(emit_idx));
+      saw_ret = true;
+    } else {
+      return fail("body_line:" + l.substr(0, 90));
+    }
+  }
+  if (!saw_ret || emit_idx != 3 || stores[0].empty()) return fail("missing_ret_or_stores");
+  if (stores[0] != stores[1] || stores[0] != stores[2]) return fail("stores_asym");
+  for (int sid : promoted_ids)
+    if (!stores[0].count({sid, 0, 0})) return fail("promo_not_stored");
+  for (const auto &e : gs_out) {
+    bool any = false;
+    for (const auto &st : stores[0]) if (std::get<0>(st) == e.sig_id) { any = true; break; }
+    if (!any) return fail("out_not_stored:" + e.name);
+  }
+
+  plan->gs_in = std::move(gs_in);
+  plan->promos = std::move(promos);
+  return true;
+}
+
+thread_local const GsPassthroughPlan *g_gs_plan = nullptr;
+thread_local bool g_gs_vs_matched = false;
+thread_local std::string g_gs_vs_why;
+
+int rewrite_vs_for_passthrough_gs(std::string &ir, std::string &) {
+  g_gs_vs_matched = false;
+  g_gs_vs_why.clear();
+  auto vfail = [&](const std::string &r) -> int { g_gs_vs_why = r; return 0; };
+  const GsPassthroughPlan *plan = g_gs_plan;
+  if (!plan) return vfail("no_plan");
+  auto lines = split_lines(ir);
+  MdTable md = parse_md_table(lines);
+
+  auto sm_it = md.named.find("dx.shaderModel");
+  if (sm_it == md.named.end()) return vfail("vs_no_sm");
+  auto sm_refs = split_md_fields(sm_it->second);
+  int sm_id = -1;
+  if (sm_refs.size() != 1 || !parse_md_ref(sm_refs[0], &sm_id) || !md.nodes.count(sm_id)) return vfail("vs_bad_sm");
+  auto sm_f = split_md_fields(md.nodes[sm_id]);
+  std::string stage;
+  if (sm_f.empty() || !parse_md_str(sm_f[0], &stage) || stage != "vs") return vfail("vs_not_vs");
+
+  auto ep_it = md.named.find("dx.entryPoints");
+  if (ep_it == md.named.end()) return vfail("vs_no_ep");
+  auto ep_refs = split_md_fields(ep_it->second);
+  int ep_id = -1;
+  if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !md.nodes.count(ep_id)) return vfail("vs_bad_ep");
+  auto ep = split_md_fields(md.nodes[ep_id]);
+  if (ep.size() != 5) return vfail("vs_ep_len");
+  int sigs_id = -1;
+  if (!parse_md_ref(ep[2], &sigs_id) || !md.nodes.count(sigs_id)) return vfail("vs_bad_sigs");
+  auto sigs = split_md_fields(md.nodes[sigs_id]);
+  if (sigs.size() != 3 || sigs[1] == "null") return vfail("vs_no_out_sig");
+  int out_id = -1;
+  if (!parse_md_ref(sigs[1], &out_id)) return vfail("vs_bad_out_ref");
+
+  std::vector<DxilSigElem> vs_out;
+  if (!parse_sig_list(md, out_id, &vs_out)) return vfail("vs_parse_out");
+
+  // Reject if VS already writes the promoted system value.
+  for (const auto &p : plan->promos)
+    for (const auto &v : vs_out)
+      if (v.sem_kind == p.out_sem_kind) return vfail("vs_already_has_sv");
+
+  // Every GS input element must match a VS output with identical layout/register so PS linkage matches.
+  std::map<size_t, const GsPromo *> vs_promo_at;
+  for (const auto &g : plan->gs_in) {
+    const GsPromo *promo = nullptr;
+    for (const auto &p : plan->promos)
+      if (ci_eq(p.in_name, g.name) && g.sem_indices.size() == 1 && p.in_sem_index == g.sem_indices[0] && g.sem_kind == 0)
+        promo = &p;
+    size_t match = vs_out.size();
+    for (size_t vi = 0; vi < vs_out.size(); vi++) {
+      const auto &v = vs_out[vi];
+      if (v.sem_kind == g.sem_kind && ci_eq(v.name, g.name) && v.sem_indices == g.sem_indices) {
+        match = vi;
+        break;
+      }
+    }
+    if (match == vs_out.size()) return vfail("vs_missing:" + g.name);
+    const auto &v = vs_out[match];
+    if (v.comp_type != g.comp_type || v.rows != g.rows || v.cols != g.cols ||
+        v.start_row != g.start_row || v.start_col != g.start_col)
+      return vfail("vs_layout:" + g.name);
+    if (!promo && v.interp != g.interp) return vfail("vs_interp:" + g.name);
+    if (promo) vs_promo_at[match] = promo;
+  }
+  if (vs_promo_at.size() != plan->promos.size()) return vfail("vs_promo_count");
+
+  g_gs_vs_matched = true;
+  if (plan->promos.empty()) return 0; // pure identity GS: VS DXIL needs no edits
+
+  // Allocate fresh metadata nodes so we never mutate nodes shared with the input signature.
+  int next_id = md.max_id + 1;
+  std::vector<std::string> extra;
+  int zero_idx_md = -1;
+  for (const auto &[id, content] : md.nodes)
+    if (trim_ws(content) == "i32 0") { zero_idx_md = id; break; }
+  if (zero_idx_md < 0) {
+    zero_idx_md = next_id++;
+    extra.push_back("!" + std::to_string(zero_idx_md) + " = !{i32 0}");
+  }
+
+  std::string new_out_elems;
+  for (size_t vi = 0; vi < vs_out.size(); vi++) {
+    if (vi) new_out_elems += ", ";
+    auto pit = vs_promo_at.find(vi);
+    if (pit == vs_promo_at.end()) {
+      new_out_elems += "!" + std::to_string(vs_out[vi].md_id);
+    } else {
+      const auto &v = vs_out[vi];
+      const GsPromo *p = pit->second;
+      int new_elem = next_id++;
+      extra.push_back("!" + std::to_string(new_elem) + " = !{i32 " + std::to_string(v.sig_id) + ", !\"" +
+                      p->out_name + "\", i8 " + std::to_string(v.comp_type) + ", i8 " + std::to_string(p->out_sem_kind) +
+                      ", !" + std::to_string(zero_idx_md) + ", i8 " + std::to_string(p->out_interp) +
+                      ", i32 1, i8 1, i32 " + std::to_string(v.start_row) + ", i8 " + std::to_string(v.start_col) +
+                      ", " + v.ext_field + "}");
+      new_out_elems += "!" + std::to_string(new_elem);
+    }
+  }
+  int new_out_list = next_id++;
+  extra.push_back("!" + std::to_string(new_out_list) + " = !{" + new_out_elems + "}");
+  int new_sigs = next_id++;
+  extra.push_back("!" + std::to_string(new_sigs) + " = !{" + sigs[0] + ", !" + std::to_string(new_out_list) + ", " + sigs[2] + "}");
+
+  // Set SFI0 bit 0x200 (512: VPAndRTArrayIndexFromAnyShaderFeedingRasterizer) in kDxilShaderFlags (tag 0).
+  constexpr int64_t kFlagVpRtArrayIdx = 512;
+  int new_props = next_id++;
+  if (ep[4] == "null") {
+    extra.push_back("!" + std::to_string(new_props) + " = !{i32 0, i64 512}");
+  } else {
+    int old_props_id = -1;
+    if (!parse_md_ref(ep[4], &old_props_id) || !md.nodes.count(old_props_id)) { g_gs_vs_matched = false; return 0; }
+    auto pf = split_md_fields(md.nodes[old_props_id]);
+    if (pf.size() & 1) { g_gs_vs_matched = false; return 0; }
+    bool patched_flags = false;
+    for (size_t i = 0; i < pf.size(); i += 2) {
+      int64_t tag = -1, fl = 0;
+      if (parse_md_int(pf[i], "i32", &tag) && tag == 0 && parse_md_int(pf[i + 1], "i64", &fl)) {
+        pf[i + 1] = "i64 " + std::to_string(fl | kFlagVpRtArrayIdx);
+        patched_flags = true;
+        break;
+      }
+    }
+    if (!patched_flags) pf.insert(pf.begin(), {"i32 0", "i64 512"});
+    std::string joined;
+    for (size_t i = 0; i < pf.size(); i++) { if (i) joined += ", "; joined += pf[i]; }
+    extra.push_back("!" + std::to_string(new_props) + " = !{" + joined + "}");
+  }
+
+  lines[md.node_line[ep_id]] = "!" + std::to_string(ep_id) + " = !{" + ep[0] + ", " + ep[1] + ", !" +
+                               std::to_string(new_sigs) + ", " + ep[3] + ", !" + std::to_string(new_props) + "}";
+  std::string out_ir;
+  out_ir.reserve(ir.size() + 512);
+  for (size_t i = 0; i < lines.size(); i++) {
+    out_ir += lines[i];
+    if (i + 1 < lines.size()) out_ir += '\n';
+  }
+  if (!out_ir.empty() && out_ir.back() != '\n') out_ir += '\n';
+  for (const std::string &e : extra) { out_ir += e; out_ir += '\n'; }
+  ir = std::move(out_ir);
+  return (int)plan->promos.size();
+}
+
+// ---- 6-face cubemap projection GS -> 6x instanced native VS collapse ----
+// Recognises single-pass cubemap shadow geometry shaders (e.g. UE4 OnePassPointShadowProjection):
+// Triangle -> TriangleStrip(maxvertexcount=18), single CB holding 6 consecutive 4x4 projection
+// matrices, optional conservative frustum culling per face, emitting SV_Position +
+// SV_RenderTargetArrayIndex = 0..5 plus verbatim pass-through attributes.
+struct GsCubemapPlan {
+  uint32_t cb_range_id = 0;
+  uint32_t cb_reg = 0;
+  uint32_t cb_space = 0;
+  uint32_t cb_size = 0;
+  uint32_t base_reg = 0;
+  uint32_t face_count = 6;
+  bool row_vec = true; // true: pos * M (reg_k = base + 4*f + k, lane = c); false: M * pos (reg_c = base + 4*f + c, lane = k)
+  DxilSigElem pos_in;
+  DxilSigElem svpos_out;
+  DxilSigElem rtidx_out;
+  std::vector<std::pair<DxilSigElem, DxilSigElem>> passthrough; // (gs_in, gs_out) where src != pos_in
+  std::vector<DxilSigElem> pos_copies; // gs_out elements copied verbatim from pos_in[0..cols-1] (e.g. UE4 TEXCOORD7 <- TEXCOORD6.xyz)
+};
+
+bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string *why = nullptr) {
+  auto fail = [&](const std::string &r) -> bool { if (why) *why = r; return false; };
+  auto lines = split_lines(ir);
+  MdTable md = parse_md_table(lines);
+
+  // 1. Must be a geometry shader with triangle -> trianglestrip max 18 verts, stream 0, 1 instance.
+  auto sm_it = md.named.find("dx.shaderModel");
+  if (sm_it == md.named.end()) return fail("cm_no_sm");
+  auto sm_refs = split_md_fields(sm_it->second);
+  int sm_id = -1;
+  if (sm_refs.size() != 1 || !parse_md_ref(sm_refs[0], &sm_id) || !md.nodes.count(sm_id)) return fail("cm_bad_sm");
+  auto sm_f = split_md_fields(md.nodes[sm_id]);
+  std::string stage;
+  if (sm_f.empty() || !parse_md_str(sm_f[0], &stage) || stage != "gs") return fail("cm_not_gs");
+
+  auto ep_it = md.named.find("dx.entryPoints");
+  if (ep_it == md.named.end()) return fail("cm_no_ep");
+  auto ep_refs = split_md_fields(ep_it->second);
+  int ep_id = -1;
+  if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !md.nodes.count(ep_id)) return fail("cm_bad_ep");
+  auto ep = split_md_fields(md.nodes[ep_id]);
+  if (ep.size() != 5 || ep[3] == "null") return fail("cm_ep_bad_res");
+  int sigs_id = -1, res_id = -1, props_id = -1;
+  if (!parse_md_ref(ep[2], &sigs_id) || !parse_md_ref(ep[3], &res_id) || !parse_md_ref(ep[4], &props_id))
+    return fail("cm_ep_refs");
+  if (!md.nodes.count(sigs_id) || !md.nodes.count(res_id) || !md.nodes.count(props_id)) return fail("cm_ep_nodes");
+
+  auto props = split_md_fields(md.nodes[props_id]);
+  if (props.size() < 2 || (props.size() & 1)) return fail("cm_bad_props");
+  bool found_gs_state = false;
+  for (size_t i = 0; i < props.size(); i += 2) {
+    int64_t tag = -1;
+    if (!parse_md_int(props[i], "i32", &tag)) return fail("cm_prop_tag");
+    if (tag == 0 || tag == 5) continue;
+    if (tag == 1) {
+      int gsid = -1;
+      if (!parse_md_ref(props[i + 1], &gsid) || !md.nodes.count(gsid)) return fail("cm_gs_ref");
+      auto gs = split_md_fields(md.nodes[gsid]);
+      if (gs.size() != 5) return fail("cm_gs_len");
+      int64_t v[5] = {};
+      for (int k = 0; k < 5; k++) if (!parse_md_int(gs[k], "i32", &v[k])) return fail("cm_gs_int");
+      if (v[0] != 3 || v[1] != 18 || v[2] != 1 || v[3] != 5 || v[4] != 1) return fail("cm_gs_state");
+      found_gs_state = true;
+    } else {
+      return fail("cm_prop_unknown");
+    }
+  }
+  if (!found_gs_state) return fail("cm_no_gs_state");
+
+  // 2. Resources: NO SRVs, UAVs, or samplers; exactly ONE CBV.
+  auto res = split_md_fields(md.nodes[res_id]);
+  if (res.size() != 4 || res[0] != "null" || res[1] != "null" || res[2] == "null" || res[3] != "null")
+    return fail("cm_res_shape");
+  int cb_list_id = -1;
+  if (!parse_md_ref(res[2], &cb_list_id) || !md.nodes.count(cb_list_id)) return fail("cm_cb_list_ref");
+  auto cbs = split_md_fields(md.nodes[cb_list_id]);
+  if (cbs.size() != 1) return fail("cm_cb_count");
+  int cb_node_id = -1;
+  if (!parse_md_ref(cbs[0], &cb_node_id) || !md.nodes.count(cb_node_id)) return fail("cm_cb_node_ref");
+  auto cbf = split_md_fields(md.nodes[cb_node_id]);
+  if (cbf.size() < 7) return fail("cm_cb_fields");
+  int64_t cb_rid = -1, cb_sp = -1, cb_rg = -1, cb_cnt = -1, cb_sz = -1;
+  if (!parse_md_int(cbf[0], "i32", &cb_rid) || !parse_md_int(cbf[3], "i32", &cb_sp) ||
+      !parse_md_int(cbf[4], "i32", &cb_rg) || !parse_md_int(cbf[5], "i32", &cb_cnt) ||
+      !parse_md_int(cbf[6], "i32", &cb_sz) || cb_cnt != 1 || cb_sz < 6 * 64)
+    return fail("cm_cb_meta");
+
+  // 3. Signatures: SV_Position + SV_RenderTargetArrayIndex + pass-through outputs matching GS inputs.
+  auto sigs = split_md_fields(md.nodes[sigs_id]);
+  if (sigs.size() != 3 || sigs[2] != "null") return fail("cm_sigs_tuple");
+  int in_id = -1, out_id = -1;
+  if (!parse_md_ref(sigs[0], &in_id) || !parse_md_ref(sigs[1], &out_id)) return fail("cm_sigs_ref");
+  std::vector<DxilSigElem> gs_in, gs_out;
+  if (!parse_sig_list(md, in_id, &gs_in) || !parse_sig_list(md, out_id, &gs_out)) return fail("cm_parse_sigs");
+
+  std::map<int, const DxilSigElem *> in_by_id, out_by_id;
+  for (const auto &e : gs_in) if (!in_by_id.emplace(e.sig_id, &e).second) return fail("cm_dup_in");
+  for (const auto &e : gs_out) if (!out_by_id.emplace(e.sig_id, &e).second) return fail("cm_dup_out");
+
+  const DxilSigElem *svpos_out = nullptr, *rtidx_out = nullptr;
+  for (const auto &o : gs_out) {
+    if (o.sem_kind == 3) { // SV_Position
+      if (svpos_out || o.comp_type != 9 || o.rows != 1 || o.cols != 4) return fail("cm_bad_svpos");
+      svpos_out = &o;
+    } else if (o.sem_kind == 4) { // SV_RenderTargetArrayIndex
+      if (rtidx_out || (o.comp_type != 4 && o.comp_type != 5) || o.rows != 1 || o.cols != 1) return fail("cm_bad_rtidx");
+      rtidx_out = &o;
+    }
+  }
+  if (!svpos_out || !rtidx_out) return fail("cm_missing_svpos_or_rtidx");
+  std::map<int, int> out_src_in_sid; // dynamically derived from storeOutput <- loadInput in GS body
+
+  // 4. Parse single function body, tracking SSA linear forms and verifying all 6 face emits.
+  size_t def_line = std::string::npos, end_line = std::string::npos;
+  int def_count = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    std::string l = trim_ws(lines[i]);
+    if (l.rfind("define ", 0) == 0) {
+      def_count++;
+      if (l.rfind("define void @", 0) != 0 || l.back() != '{') return fail("cm_bad_def");
+      def_line = i;
+    } else if (def_line != std::string::npos && end_line == std::string::npos && l == "}") {
+      end_line = i;
+    }
+  }
+  if (def_count != 1 || def_line == std::string::npos || end_line == std::string::npos) return fail("cm_def_count");
+
+  struct LoadIn { std::string ty; int sid, row, col, vtx; };
+  struct CbScalar { uint32_t reg; int lane; };
+  struct LinTerm { int sid, col, vtx; uint32_t reg; int lane; };
+  struct LinSum { std::vector<LinTerm> terms; };
+  // For frustum-cull branch verification: track clip-space derived values per face.
+  enum class CullTag { None, ClipCoord, NegW, PlaneDiff, SatPlane, SatProd, CmpBool, MaskInt };
+  struct CullVal { CullTag tag = CullTag::None; int face = -1; int vtx = -1; int comp = -1; };
+
+  std::string cb_handle;
+  std::map<std::string, LoadIn> loads;
+  std::map<std::string, uint32_t> cb_vecs;
+  std::map<std::string, CbScalar> cb_scalars;
+  std::map<std::string, LinSum> lin_sums;
+  std::map<std::string, CullVal> cull_vals;
+  std::set<std::string> seen_labels;
+
+  static const std::regex re_handle(
+      R"(^(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 2, i32 (\d+), i32 (\d+), i1 false\)$)");
+  static const std::regex re_cbload(
+      R"(^(%[\w.]+) = call %dx\.types\.CBufRet\.f32 @dx\.op\.cbufferLoadLegacy\.f32\(i32 59, %dx\.types\.Handle (%[\w.]+), i32 (\d+)\)$)");
+  static const std::regex re_extract(
+      R"(^(%[\w.]+) = extractvalue %dx\.types\.CBufRet\.f32 (%[\w.]+), (\d+)$)");
+  static const std::regex re_load(
+      R"(^(%[\w.]+) = call ([a-z0-9]+) @dx\.op\.loadInput\.[a-z0-9]+\(i32 4, i32 (\d+), i32 (\d+), i8 (\d+), i32 (\d+)\)$)");
+  static const std::regex re_fmul(
+      R"(^(%[\w.]+) = fmul (?:fast )?float (%[\w.]+), (%[\w.]+)$)");
+  static const std::regex re_fadd(
+      R"(^(%[\w.]+) = fadd (?:fast )?float (%[\w.]+), (%[\w.]+)$)");
+  static const std::regex re_fmad(
+      R"(^(%[\w.]+) = call float @dx\.op\.tertiary\.f32\(i32 46, float (%[\w.]+), float (%[\w.]+|-?[0-9.eE+-]+), float (%[\w.]+)\)$)");
+  static const std::regex re_dot4(
+      R"(^(%[\w.]+) = call float @dx\.op\.dot4\.f32\(i32 56, float (%[\w.]+), float (%[\w.]+), float (%[\w.]+), float (%[\w.]+), float (%[\w.]+), float (%[\w.]+), float (%[\w.]+), float (%[\w.]+)\)$)");
+  static const std::regex re_fsub_neg(
+      R"(^(%[\w.]+) = fsub (?:fast )?float -0\.000000e\+00, (%[\w.]+)$)");
+  static const std::regex re_sat(
+      R"(^(%[\w.]+) = call float @dx\.op\.unary\.f32\(i32 7, float (%[\w.]+)\)$)");
+  static const std::regex re_fcmp_zero(
+      R"(^(%[\w.]+) = fcmp (?:fast )?[a-z]+ float (%[\w.]+), (?:0\.000000e\+00|-0\.000000e\+00)$)");
+  static const std::regex re_fcmp_vals(
+      R"(^(%[\w.]+) = fcmp (?:fast )?[a-z]+ float (%[\w.]+), (%[\w.]+)$)");
+  static const std::regex re_sext(
+      R"(^(%[\w.]+) = [sz]ext i1 (%[\w.]+) to i32$)");
+  static const std::regex re_bitop(
+      R"(^(%[\w.]+) = (?:or|and|xor) (i1|i32) (%[\w.]+), (%[\w.]+)$)");
+  static const std::regex re_icmp_zero(
+      R"(^(%[\w.]+) = icmp (?:eq|ne) i32 (%[\w.]+), 0$)");
+  static const std::regex re_phi_i1(
+      R"(^(%[\w.]+) = phi i1 (\[.*\])$)");
+  static const std::regex re_br_cond(
+      R"(^br i1 (%[\w.]+), label %([\w.]+), label %([\w.]+)$)");
+  static const std::regex re_br_uncond(
+      R"(^br label %([\w.]+)$)");
+  static const std::regex re_anon_label(
+      R"(^; <label>:(\d+)(?:\s*;.*)?$)");
+  static const std::regex re_store_val(
+      R"(^call void @dx\.op\.storeOutput\.[a-z0-9]+\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), ([a-z0-9]+) (%[\w.]+)\)$)");
+  static const std::regex re_store_imm(
+      R"(^call void @dx\.op\.storeOutput\.i32\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), i32 (\d+)\)$)");
+
+  struct FaceEmit {
+    bool seen = false;
+    int emit_verts = 0;
+    bool cut = false;
+    int pos_sid = -1;
+    uint32_t mat_regs[4] = {}; // for row_vec: reg for col 0..3; for col_vec: reg for out c=0..3
+    bool row_vec = true;
+    bool mat_set = false;
+    std::set<std::tuple<int, int, int>> pt_stores[3];
+    bool svpos_stored[3][4] = {};
+    bool rtidx_stored[3] = {};
+  };
+  FaceEmit faces[6];
+  int cur_face = 0;
+  bool saw_ret = false;
+  int total_emits = 0, total_cuts = 0;
+
+  auto try_make_term = [&](const std::string &a, const std::string &b, LinTerm *out) -> bool {
+    auto la = loads.find(a), lb = loads.find(b);
+    auto ca = cb_scalars.find(a), cb = cb_scalars.find(b);
+    if (la != loads.end() && cb != cb_scalars.end() && la->second.ty == "float" && la->second.row == 0) {
+      *out = {la->second.sid, la->second.col, la->second.vtx, cb->second.reg, cb->second.lane};
+      return true;
+    }
+    if (lb != loads.end() && ca != cb_scalars.end() && lb->second.ty == "float" && lb->second.row == 0) {
+      *out = {lb->second.sid, lb->second.col, lb->second.vtx, ca->second.reg, ca->second.lane};
+      return true;
+    }
+    return false;
+  };
+
+  auto check_and_tag_clip = [&](const std::string &dst, const LinSum &sum) {
+    if (sum.terms.size() != 4) return;
+    int sid = sum.terms[0].sid, vtx = sum.terms[0].vtx;
+    bool col_seen[4] = {};
+    bool same_lane = true;
+    int lane0 = sum.terms[0].lane;
+    bool same_reg = true;
+    uint32_t reg0 = sum.terms[0].reg;
+    uint32_t min_reg = UINT32_MAX;
+    for (const auto &t : sum.terms) {
+      if (t.sid != sid || t.vtx != vtx || t.col < 0 || t.col > 3 || col_seen[t.col]) return;
+      col_seen[t.col] = true;
+      if (t.lane != lane0) same_lane = false;
+      if (t.reg != reg0) same_reg = false;
+      if (t.reg < min_reg) min_reg = t.reg;
+    }
+    if (same_lane) {
+      cull_vals[dst] = {CullTag::ClipCoord, cur_face, vtx, lane0};
+    } else if (same_reg) {
+      // Column-vector: comp is (reg0 - base) % 4; track comp = -2 (valid clip coord)
+      cull_vals[dst] = {CullTag::ClipCoord, cur_face, vtx, (int)(reg0 & 3u)};
+    }
+  };
+
+  auto check_emit_vert_complete = [&](FaceEmit &fe, int v) -> bool {
+    if (v < 0 || v >= 3) return false;
+    for (int c = 0; c < 4; c++) if (!fe.svpos_stored[v][c]) return false;
+    if (!fe.rtidx_stored[v]) return false;
+    if (v > 0 && fe.pt_stores[v] != fe.pt_stores[0]) return false;
+    return true;
+  };
+
+  for (size_t i = def_line + 1; i < end_line; i++) {
+    std::string raw = trim_ws(lines[i]);
+    std::smatch lm;
+    if (std::regex_match(raw, lm, re_anon_label)) {
+      if (saw_ret) return fail("cm_after_ret");
+      if (!seen_labels.insert(lm[1].str()).second) return fail("cm_dup_label");
+      continue;
+    }
+    std::string l = lines[i];
+    if (size_t semi = l.find(';'); semi != std::string::npos) l.resize(semi);
+    l = trim_ws(l);
+    if (l.empty()) continue;
+    if (saw_ret) return fail("cm_after_ret");
+
+    if (l.back() == ':') {
+      std::string lbl = l.substr(0, l.size() - 1);
+      if (!seen_labels.insert(lbl).second) return fail("cm_dup_label");
+      continue;
+    }
+
+    std::smatch m;
+    if (std::regex_match(l, m, re_handle)) {
+      if ((uint32_t)atoi(m[2].str().c_str()) != (uint32_t)cb_rid ||
+          (uint32_t)atoi(m[3].str().c_str()) != (uint32_t)cb_rg)
+        return fail("cm_bad_handle");
+      cb_handle = m[1].str();
+    } else if (std::regex_match(l, m, re_cbload)) {
+      if (m[2].str() != cb_handle) return fail("cm_cbload_handle");
+      cb_vecs[m[1].str()] = (uint32_t)strtoul(m[3].str().c_str(), nullptr, 10);
+    } else if (std::regex_match(l, m, re_extract)) {
+      auto it = cb_vecs.find(m[2].str());
+      if (it == cb_vecs.end()) return fail("cm_extract_src");
+      int lane = atoi(m[3].str().c_str());
+      if (lane < 0 || lane > 3) return fail("cm_extract_lane");
+      cb_scalars[m[1].str()] = {it->second, lane};
+    } else if (std::regex_match(l, m, re_load)) {
+      int sid = atoi(m[3].str().c_str()), row = atoi(m[4].str().c_str()),
+          col = atoi(m[5].str().c_str()), vtx = atoi(m[6].str().c_str());
+      auto it = in_by_id.find(sid);
+      if (it == in_by_id.end() || vtx < 0 || vtx > 2 || row < 0 || row >= it->second->rows ||
+          col < 0 || col >= it->second->cols)
+        return fail("cm_load_bounds");
+      loads[m[1].str()] = {m[2].str(), sid, row, col, vtx};
+    } else if (std::regex_match(l, m, re_fmul)) {
+      LinTerm t;
+      if (try_make_term(m[2].str(), m[3].str(), &t)) {
+        lin_sums[m[1].str()] = {{t}};
+      } else {
+        auto ca = cull_vals.find(m[2].str()), cb = cull_vals.find(m[3].str());
+        if (ca != cull_vals.end() && cb != cull_vals.end() &&
+            (ca->second.tag == CullTag::SatPlane || ca->second.tag == CullTag::SatProd) &&
+            (cb->second.tag == CullTag::SatPlane || cb->second.tag == CullTag::SatProd) &&
+            ca->second.face == cur_face && cb->second.face == cur_face) {
+          cull_vals[m[1].str()] = {CullTag::SatProd, cur_face, -1, -1};
+        } else {
+          return fail("cm_fmul_unknown");
+        }
+      }
+    } else if (std::regex_match(l, m, re_fadd)) {
+      auto sa = lin_sums.find(m[2].str()), sb = lin_sums.find(m[3].str());
+      if (sa == lin_sums.end() || sb == lin_sums.end()) return fail("cm_fadd_unknown");
+      LinSum s = sa->second;
+      s.terms.insert(s.terms.end(), sb->second.terms.begin(), sb->second.terms.end());
+      check_and_tag_clip(m[1].str(), s);
+      lin_sums[m[1].str()] = std::move(s);
+    } else if (std::regex_match(l, m, re_fmad)) {
+      std::string a = m[2].str(), b = m[3].str(), c = m[4].str();
+      LinTerm t;
+      auto sc = lin_sums.find(c);
+      if (sc != lin_sums.end() && try_make_term(a, b, &t)) {
+        LinSum s = sc->second;
+        s.terms.push_back(t);
+        check_and_tag_clip(m[1].str(), s);
+        lin_sums[m[1].str()] = std::move(s);
+      } else if ((b == "-1.000000e+00" || b == "1.000000e+00") &&
+                 cull_vals.count(a) && cull_vals[a].tag == CullTag::ClipCoord && cull_vals[a].face == cur_face &&
+                 cull_vals.count(c) && cull_vals[c].tag == CullTag::NegW && cull_vals[c].face == cur_face) {
+        cull_vals[m[1].str()] = {CullTag::PlaneDiff, cur_face, cull_vals[a].vtx, cull_vals[a].comp};
+      } else {
+        return fail("cm_fmad_unknown");
+      }
+    } else if (std::regex_match(l, m, re_dot4)) {
+      LinSum s;
+      bool ok = true;
+      for (int k = 0; k < 4; k++) {
+        LinTerm t;
+        if (!try_make_term(m[2 + k].str(), m[6 + k].str(), &t)) { ok = false; break; }
+        s.terms.push_back(t);
+      }
+      if (!ok) return fail("cm_dot4_unknown");
+      check_and_tag_clip(m[1].str(), s);
+      lin_sums[m[1].str()] = std::move(s);
+    } else if (std::regex_match(l, m, re_fsub_neg)) {
+      auto it = cull_vals.find(m[2].str());
+      if (it == cull_vals.end() || it->second.tag != CullTag::ClipCoord || it->second.face != cur_face)
+        return fail("cm_fsub_unknown");
+      cull_vals[m[1].str()] = {CullTag::NegW, cur_face, it->second.vtx, it->second.comp};
+    } else if (std::regex_match(l, m, re_sat)) {
+      auto it = cull_vals.find(m[2].str());
+      if (it == cull_vals.end() || it->second.tag != CullTag::PlaneDiff || it->second.face != cur_face)
+        return fail("cm_sat_unknown");
+      cull_vals[m[1].str()] = {CullTag::SatPlane, cur_face, it->second.vtx, it->second.comp};
+    } else if (std::regex_match(l, m, re_fcmp_zero)) {
+      auto it = cull_vals.find(m[2].str());
+      if (it == cull_vals.end() || it->second.tag != CullTag::SatProd || it->second.face != cur_face)
+        return fail("cm_fcmp0_unknown");
+      cull_vals[m[1].str()] = {CullTag::CmpBool, cur_face, -1, -1};
+    } else if (std::regex_match(l, m, re_fcmp_vals)) {
+      auto ca = cull_vals.find(m[2].str()), cb = cull_vals.find(m[3].str());
+      if (ca == cull_vals.end() || cb == cull_vals.end() ||
+          ca->second.face != cur_face || cb->second.face != cur_face ||
+          !(ca->second.tag == CullTag::ClipCoord || ca->second.tag == CullTag::NegW) ||
+          !(cb->second.tag == CullTag::ClipCoord || cb->second.tag == CullTag::NegW))
+        return fail("cm_fcmpv_unknown");
+      cull_vals[m[1].str()] = {CullTag::CmpBool, cur_face, -1, -1};
+    } else if (std::regex_match(l, m, re_sext)) {
+      auto it = cull_vals.find(m[2].str());
+      if (it == cull_vals.end() || it->second.tag != CullTag::CmpBool || it->second.face != cur_face)
+        return fail("cm_sext_unknown");
+      cull_vals[m[1].str()] = {CullTag::MaskInt, cur_face, -1, -1};
+    } else if (std::regex_match(l, m, re_bitop)) {
+      auto ca = cull_vals.find(m[3].str()), cb = cull_vals.find(m[4].str());
+      if (ca == cull_vals.end() || cb == cull_vals.end() ||
+          ca->second.face != cur_face || cb->second.face != cur_face)
+        return fail("cm_bitop_unknown");
+      CullTag want_t = (m[2].str() == "i1") ? CullTag::CmpBool : CullTag::MaskInt;
+      if (ca->second.tag != want_t || cb->second.tag != want_t) return fail("cm_bitop_tag");
+      cull_vals[m[1].str()] = {want_t, cur_face, -1, -1};
+    } else if (std::regex_match(l, m, re_icmp_zero)) {
+      auto it = cull_vals.find(m[2].str());
+      if (it == cull_vals.end() || it->second.tag != CullTag::MaskInt || it->second.face != cur_face)
+        return fail("cm_icmp_unknown");
+      cull_vals[m[1].str()] = {CullTag::CmpBool, cur_face, -1, -1};
+    } else if (std::regex_match(l, m, re_phi_i1)) {
+      // Short-circuit boolean merge (e.g. DXC `&&` in frustum cull): all non-constant incoming values must be CmpBool of cur_face.
+      static const std::regex re_phi_in(R"(\[\s*([^,\]]+),\s*%[\w.]+\s*\])");
+      std::string body = m[2].str();
+      bool any_cmp = false;
+      for (auto pit = std::sregex_iterator(body.begin(), body.end(), re_phi_in); pit != std::sregex_iterator(); ++pit) {
+        std::string v = trim_ws((*pit)[1].str());
+        if (v == "true" || v == "false") continue;
+        auto cit = cull_vals.find(v);
+        if (cit == cull_vals.end() || cit->second.tag != CullTag::CmpBool || cit->second.face != cur_face)
+          return fail("cm_phi_unknown");
+        any_cmp = true;
+      }
+      if (!any_cmp) return fail("cm_phi_empty");
+      cull_vals[m[1].str()] = {CullTag::CmpBool, cur_face, -1, -1};
+    } else if (std::regex_match(l, m, re_br_cond)) {
+      if (cur_face >= 6 || faces[cur_face].emit_verts != 0) return fail("cm_br_state");
+      auto it = cull_vals.find(m[1].str());
+      if (it == cull_vals.end() || it->second.tag != CullTag::CmpBool || it->second.face != cur_face)
+        return fail("cm_br_cond_unknown");
+      if (seen_labels.count(m[2].str()) || seen_labels.count(m[3].str())) return fail("cm_br_backedge");
+    } else if (std::regex_match(l, m, re_br_uncond)) {
+      if (seen_labels.count(m[1].str())) return fail("cm_br_backedge");
+      if (cur_face < 6 && faces[cur_face].emit_verts != 0 && !faces[cur_face].cut) return fail("cm_face_incomplete");
+    } else if (std::regex_match(l, m, re_store_imm)) {
+      if (cur_face >= 6) return fail("cm_store_imm_face");
+      int sid = atoi(m[1].str().c_str()), row = atoi(m[2].str().c_str()),
+          col = atoi(m[3].str().c_str()), val = atoi(m[4].str().c_str());
+      if (sid != rtidx_out->sig_id || row != 0 || col != 0 || val != cur_face) return fail("cm_rtidx_val");
+      FaceEmit &fe = faces[cur_face];
+      if (fe.emit_verts >= 3 || fe.cut) return fail("cm_rtidx_vtx");
+      fe.rtidx_stored[fe.emit_verts] = true;
+    } else if (std::regex_match(l, m, re_store_val)) {
+      if (cur_face >= 6) return fail("cm_store_val_face");
+      int sid = atoi(m[1].str().c_str()), row = atoi(m[2].str().c_str()), col = atoi(m[3].str().c_str());
+      FaceEmit &fe = faces[cur_face];
+      if (fe.emit_verts >= 3 || fe.cut) return fail("cm_store_vtx");
+      int v = fe.emit_verts;
+      if (sid == svpos_out->sig_id) {
+        if (m[4].str() != "float" || row != 0 || col < 0 || col > 3) return fail("cm_svpos_slot");
+        auto sit = lin_sums.find(m[5].str());
+        if (sit == lin_sums.end() || sit->second.terms.size() != 4) return fail("cm_svpos_not_lin");
+        int psid = sit->second.terms[0].sid;
+        const DxilSigElem *pin = in_by_id[psid];
+        if (!pin || pin->comp_type != 9 || pin->rows != 1 || pin->cols != 4) return fail("cm_pos_in_type");
+        if (fe.pos_sid >= 0 && fe.pos_sid != psid) return fail("cm_pos_sid_mismatch");
+        fe.pos_sid = psid;
+        // Classify row-vector vs col-vector linear form for component `col`:
+        bool col_seen[4] = {};
+        uint32_t regs_by_incol[4] = {};
+        bool all_lane_eq_out = true, all_reg_eq = true, all_lane_eq_incol = true;
+        uint32_t r0 = sit->second.terms[0].reg;
+        for (const auto &t : sit->second.terms) {
+          if (t.sid != psid || t.vtx != v || t.col < 0 || t.col > 3 || col_seen[t.col]) return fail("cm_svpos_terms");
+          col_seen[t.col] = true;
+          regs_by_incol[t.col] = t.reg;
+          if (t.lane != col) all_lane_eq_out = false;
+          if (t.reg != r0) all_reg_eq = false;
+          if (t.lane != t.col) all_lane_eq_incol = false;
+        }
+        if (all_lane_eq_out) {
+          if (!fe.mat_set) {
+            fe.row_vec = true;
+            for (int k = 0; k < 4; k++) fe.mat_regs[k] = regs_by_incol[k];
+            fe.mat_set = true;
+          } else {
+            if (!fe.row_vec) return fail("cm_mat_kind_mix");
+            for (int k = 0; k < 4; k++) if (fe.mat_regs[k] != regs_by_incol[k]) return fail("cm_mat_reg_mix");
+          }
+        } else if (all_reg_eq && all_lane_eq_incol) {
+          if (!fe.mat_set) {
+            fe.row_vec = false;
+            for (int k = 0; k < 4; k++) fe.mat_regs[k] = UINT32_MAX;
+            fe.mat_set = true;
+          } else if (fe.row_vec) {
+            return fail("cm_mat_kind_mix");
+          }
+          if (fe.mat_regs[col] != UINT32_MAX && fe.mat_regs[col] != r0) return fail("cm_mat_reg_col");
+          fe.mat_regs[col] = r0;
+        } else {
+          return fail("cm_mat_layout");
+        }
+        fe.svpos_stored[v][col] = true;
+      } else {
+        auto oit = out_by_id.find(sid);
+        if (oit == out_by_id.end() || sid == rtidx_out->sig_id) return fail("cm_store_unknown_sid");
+        auto lit = loads.find(m[5].str());
+        if (lit == loads.end()) return fail("cm_pt_not_load");
+        const LoadIn &L = lit->second;
+        if (L.ty != m[4].str() || L.row != row || L.col != col || L.vtx != v) return fail("cm_pt_mismatch");
+        auto iit = in_by_id.find(L.sid);
+        if (iit == in_by_id.end() || iit->second->comp_type != oit->second->comp_type ||
+            iit->second->rows < oit->second->rows || iit->second->cols < oit->second->cols)
+          return fail("cm_pt_in_compat");
+        auto [sit_src, inserted] = out_src_in_sid.emplace(sid, L.sid);
+        if (!inserted && sit_src->second != L.sid) return fail("cm_pt_src_change");
+        if (!fe.pt_stores[v].emplace(sid, row, col).second) return fail("cm_pt_dup");
+      }
+    } else if (l == "call void @dx.op.emitStream(i32 97, i8 0)") {
+      if (cur_face >= 6) return fail("cm_emit_face");
+      FaceEmit &fe = faces[cur_face];
+      if (!check_emit_vert_complete(fe, fe.emit_verts)) return fail("cm_emit_incomplete");
+      fe.emit_verts++;
+      total_emits++;
+    } else if (l == "call void @dx.op.cutStream(i32 98, i8 0)") {
+      if (cur_face >= 6) return fail("cm_cut_face");
+      FaceEmit &fe = faces[cur_face];
+      if (fe.emit_verts != 3 || fe.cut) return fail("cm_cut_bad");
+      fe.cut = true;
+      fe.seen = true;
+      total_cuts++;
+      cur_face++;
+    } else if (l == "call void @dx.op.emitThenCutStream(i32 99, i8 0)") {
+      if (cur_face >= 6) return fail("cm_emitcut_face");
+      FaceEmit &fe = faces[cur_face];
+      if (fe.emit_verts != 2 || fe.cut || !check_emit_vert_complete(fe, 2)) return fail("cm_emitcut_bad");
+      fe.emit_verts = 3;
+      fe.cut = true;
+      fe.seen = true;
+      total_emits++;
+      total_cuts++;
+      cur_face++;
+    } else if (l == "ret void") {
+      if (cur_face != 6) return fail("cm_ret_face");
+      saw_ret = true;
+    } else {
+      return fail("cm_body_line:" + l.substr(0, 80));
+    }
+  }
+
+  if (!saw_ret || cur_face != 6 || total_emits != 18 || total_cuts != 6) return fail("cm_counts");
+  int pos_sid = faces[0].pos_sid;
+  bool row_vec = faces[0].row_vec;
+  uint32_t base_reg = faces[0].mat_regs[0];
+  if (pos_sid < 0 || !faces[0].mat_set) return fail("cm_no_pos");
+  if ((uint64_t)(base_reg + 24) * 16ull > (uint64_t)cb_sz) return fail("cm_cb_bounds");
+  for (int f = 0; f < 6; f++) {
+    const FaceEmit &fe = faces[f];
+    if (!fe.seen || fe.emit_verts != 3 || !fe.cut || fe.pos_sid != pos_sid || fe.row_vec != row_vec)
+      return fail("cm_face_mismatch");
+    for (int k = 0; k < 4; k++)
+      if (fe.mat_regs[k] != base_reg + (uint32_t)f * 4u + (uint32_t)k) return fail("cm_mat_stride");
+    if (f > 0 && fe.pt_stores[0] != faces[0].pt_stores[0]) return fail("cm_pt_asym");
+  }
+  plan->passthrough.clear();
+  plan->pos_copies.clear();
+  for (const auto &o : gs_out) {
+    if (o.sig_id == svpos_out->sig_id || o.sig_id == rtidx_out->sig_id) continue;
+    auto sit_src = out_src_in_sid.find(o.sig_id);
+    if (sit_src == out_src_in_sid.end()) return fail("cm_pt_unwritten");
+    bool any = false;
+    for (const auto &st : faces[0].pt_stores[0]) if (std::get<0>(st) == o.sig_id) { any = true; break; }
+    if (!any) return fail("cm_pt_unwritten");
+    if (sit_src->second == pos_sid) {
+      if (o.comp_type != 9 || o.rows != 1 || o.cols < 1 || o.cols > 4) return fail("cm_pos_copy_shape");
+      // Verify every component 0..cols-1 of this pos_copy output was stored.
+      for (int c = 0; c < o.cols; c++)
+        if (!faces[0].pt_stores[0].count({o.sig_id, 0, c})) return fail("cm_pos_copy_partial");
+      plan->pos_copies.push_back(o);
+    } else {
+      const DxilSigElem *in_e = in_by_id[sit_src->second];
+      if (!in_e || in_e->rows != o.rows || in_e->cols != o.cols || in_e->comp_type != o.comp_type)
+        return fail("cm_pt_shape_mismatch");
+      plan->passthrough.emplace_back(*in_e, o);
+    }
+  }
+
+  plan->cb_range_id = (uint32_t)cb_rid;
+  plan->cb_reg = (uint32_t)cb_rg;
+  plan->cb_space = (uint32_t)cb_sp;
+  plan->cb_size = (uint32_t)cb_sz;
+  plan->base_reg = base_reg;
+  plan->face_count = 6;
+  plan->row_vec = row_vec;
+  plan->pos_in = *in_by_id[pos_sid];
+  plan->svpos_out = *svpos_out;
+  plan->rtidx_out = *rtidx_out;
+  return true;
+}
+
+thread_local const GsCubemapPlan *g_cm_plan = nullptr;
+thread_local uint32_t g_cm_alt_space = 0;
+thread_local bool g_cm_vs_matched = false;
+thread_local std::string g_cm_vs_why;
+
+int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
+  g_cm_vs_matched = false;
+  g_cm_vs_why.clear();
+  auto vfail = [&](const std::string &r) -> int { g_cm_vs_why = r; return 0; };
+  const GsCubemapPlan *plan = g_cm_plan;
+  if (!plan) return vfail("cm_no_plan");
+  auto lines = split_lines(ir);
+  MdTable md = parse_md_table(lines);
+
+  auto sm_it = md.named.find("dx.shaderModel");
+  if (sm_it == md.named.end()) return vfail("cm_vs_no_sm");
+  auto sm_refs = split_md_fields(sm_it->second);
+  int sm_id = -1;
+  if (sm_refs.size() != 1 || !parse_md_ref(sm_refs[0], &sm_id) || !md.nodes.count(sm_id)) return vfail("cm_vs_bad_sm");
+  auto sm_f = split_md_fields(md.nodes[sm_id]);
+  std::string stage;
+  if (sm_f.empty() || !parse_md_str(sm_f[0], &stage) || stage != "vs") return vfail("cm_vs_not_vs");
+
+  auto ep_it = md.named.find("dx.entryPoints");
+  if (ep_it == md.named.end()) return vfail("cm_vs_no_ep");
+  auto ep_refs = split_md_fields(ep_it->second);
+  int ep_id = -1;
+  if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !md.nodes.count(ep_id)) return vfail("cm_vs_bad_ep");
+  auto ep = split_md_fields(md.nodes[ep_id]);
+  if (ep.size() != 5) return vfail("cm_vs_ep_len");
+  int sigs_id = -1;
+  if (!parse_md_ref(ep[2], &sigs_id) || !md.nodes.count(sigs_id)) return vfail("cm_vs_bad_sigs");
+  auto sigs = split_md_fields(md.nodes[sigs_id]);
+  if (sigs.size() != 3 || sigs[1] == "null") return vfail("cm_vs_no_out");
+  int in_id = -1, out_id = -1;
+  std::vector<DxilSigElem> vs_in, vs_out;
+  if (sigs[0] != "null") {
+    if (!parse_md_ref(sigs[0], &in_id) || !parse_sig_list(md, in_id, &vs_in)) return vfail("cm_vs_parse_in");
+  }
+  if (!parse_md_ref(sigs[1], &out_id) || !parse_sig_list(md, out_id, &vs_out)) return vfail("cm_vs_parse_out");
+
+  // Record existing SV_InstanceID (if any, rewritten via udiv 6); reject if VS already writes SV_Position/SV_RenderTargetArrayIndex.
+  int max_in_sid = -1, max_in_row = -1, existing_inst_sid = -1;
+  for (const auto &v : vs_in) {
+    if (v.sem_kind == 2) {
+      if (existing_inst_sid >= 0) return vfail("cm_vs_dup_instid");
+      existing_inst_sid = v.sig_id;
+    }
+    if (v.sig_id > max_in_sid) max_in_sid = v.sig_id;
+    if (v.start_row >= 0 && v.start_row + v.rows - 1 > max_in_row) max_in_row = v.start_row + v.rows - 1;
+  }
+  for (const auto &v : vs_out) {
+    if (v.sem_kind == 3 || v.sem_kind == 4) return vfail("cm_vs_has_svpos_or_rtidx");
+  }
+
+  // Match pos_in and every pass-through element in VS output signature.
+  auto find_vs_out = [&](const DxilSigElem &g) -> int {
+    for (size_t i = 0; i < vs_out.size(); i++) {
+      const auto &v = vs_out[i];
+      if (v.sem_kind == g.sem_kind && ci_eq(v.name, g.name) && v.sem_indices == g.sem_indices &&
+          v.comp_type == g.comp_type && v.rows == g.rows && v.cols == g.cols)
+        return (int)i;
+    }
+    return -1;
+  };
+  int vs_pos_idx = find_vs_out(plan->pos_in);
+  if (vs_pos_idx < 0) return vfail("cm_vs_missing_pos");
+  const int vs_pos_sid = vs_out[vs_pos_idx].sig_id;
+
+  std::map<int, const DxilSigElem *> vs_pt_gs_out; // vs_out index -> gs_out elem
+  for (const auto &[gin, gout] : plan->passthrough) {
+    int vi = find_vs_out(gin);
+    if (vi < 0) return vfail("cm_vs_missing_pt:" + gin.name);
+    vs_pt_gs_out[vi] = &gout;
+  }
+  std::set<int> dropped_sids;
+  for (size_t i = 0; i < vs_out.size(); i++) {
+    if ((int)i != vs_pos_idx && !vs_pt_gs_out.count((int)i)) dropped_sids.insert(vs_out[i].sig_id);
+  }
+  // Renumber kept VS output elements densely 0..K-1, then pos_copies, then SV_RenderTargetArrayIndex.
+  std::map<int, int> out_sid_remap;
+  int next_out_sid = 0;
+  for (size_t i = 0; i < vs_out.size(); i++) {
+    if (!dropped_sids.count(vs_out[i].sig_id)) out_sid_remap[vs_out[i].sig_id] = next_out_sid++;
+  }
+  const int new_pos_sid = out_sid_remap[vs_pos_sid];
+  std::vector<int> pos_copy_sids;
+  pos_copy_sids.reserve(plan->pos_copies.size());
+  for (size_t k = 0; k < plan->pos_copies.size(); k++) pos_copy_sids.push_back(next_out_sid++);
+  const int rtidx_sid = next_out_sid;
+
+  // Locate single function body and single `ret void`, plus all 4 pos_in stores in the ret basic block.
+  size_t def_line = std::string::npos, end_line = std::string::npos, ret_line = std::string::npos;
+  int def_count = 0, ret_count = 0;
+  for (size_t i = 0; i < lines.size(); i++) {
+    std::string l = trim_ws(lines[i]);
+    if (l.rfind("define ", 0) == 0) {
+      def_count++;
+      def_line = i;
+    } else if (def_line != std::string::npos && end_line == std::string::npos && l == "}") {
+      end_line = i;
+    } else if (def_line != std::string::npos && end_line == std::string::npos && l == "ret void") {
+      ret_count++;
+      ret_line = i;
+    }
+  }
+  if (def_count != 1 || ret_count != 1 || ret_line == std::string::npos) return vfail("cm_vs_ret_count");
+
+  size_t bb_start = ret_line;
+  while (bb_start > def_line + 1) {
+    std::string t = trim_ws(lines[bb_start - 1]);
+    if (size_t semi = t.find(';'); semi != std::string::npos) t = trim_ws(t.substr(0, semi));
+    if (!t.empty() && t.back() == ':') break;
+    bb_start--;
+  }
+
+  static const std::regex re_vs_store_any(
+      R"(^call void @dx\.op\.storeOutput\.([a-z0-9]+)\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), ([a-z0-9]+) ([^)]+)\)$)");
+  static const std::regex re_vs_load_inst(
+      R"(^(%[\w.]+) = call i32 @dx\.op\.loadInput\.i32\(i32 4, i32 (\d+), i32 0, i8 0, i32 undef\)$)");
+  std::string pos_val[4];
+  bool pos_seen[4] = {};
+  std::set<size_t> remove_lines;
+  std::map<size_t, std::string> rewrite_lines;
+  for (size_t i = def_line + 1; i < end_line; i++) {
+    std::string l = lines[i];
+    if (size_t semi = l.find(';'); semi != std::string::npos) l.resize(semi);
+    l = trim_ws(l);
+    std::smatch m;
+    if (existing_inst_sid >= 0 && std::regex_match(l, m, re_vs_load_inst) &&
+        atoi(m[2].str().c_str()) == existing_inst_sid) {
+      std::string raw_var = "%d3dmtl_cm_raw_" + std::to_string(i);
+      rewrite_lines[i] = "  " + raw_var + " = call i32 @dx.op.loadInput.i32(i32 4, i32 " +
+                         std::to_string(existing_inst_sid) + ", i32 0, i8 0, i32 undef)\n  " +
+                         m[1].str() + " = udiv i32 " + raw_var + ", 6";
+      continue;
+    }
+    if (!std::regex_match(l, m, re_vs_store_any)) continue;
+    int sid = atoi(m[2].str().c_str()), row = atoi(m[3].str().c_str()), col = atoi(m[4].str().c_str());
+    if (sid == vs_pos_sid) {
+      if (i < bb_start || i > ret_line || row != 0 || col < 0 || col > 3 || m[5].str() != "float" || pos_seen[col])
+        return vfail("cm_vs_pos_store");
+      pos_seen[col] = true;
+      pos_val[col] = trim_ws(m[6].str());
+      remove_lines.insert(i);
+    } else if (dropped_sids.count(sid)) {
+      remove_lines.insert(i);
+    } else if (auto rit = out_sid_remap.find(sid); rit != out_sid_remap.end() && rit->second != sid) {
+      rewrite_lines[i] = "  call void @dx.op.storeOutput." + m[1].str() + "(i32 5, i32 " +
+                         std::to_string(rit->second) + ", i32 " + m[3].str() + ", i8 " + m[4].str() +
+                         ", " + m[5].str() + " " + trim_ws(m[6].str()) + ")";
+    }
+  }
+  for (int c = 0; c < 4; c++) if (!pos_seen[c]) return vfail("cm_vs_pos_missing_col");
+
+  // Find or allocate CBV range_id for (plan->cb_reg, g_cm_alt_space).
+  int existing_res_id = -1;
+  std::string srv_slot = "null", uav_slot = "null", cbv_slot = "null", smp_slot = "null";
+  std::vector<std::string> existing_cb_refs;
+  int max_cb_rid = -1;
+  int reuse_cb_rid = -1;
+  if (ep[3] != "null") {
+    if (!parse_md_ref(ep[3], &existing_res_id) || !md.nodes.count(existing_res_id)) return vfail("cm_vs_bad_res");
+    auto rf = split_md_fields(md.nodes[existing_res_id]);
+    if (rf.size() != 4) return vfail("cm_vs_res_len");
+    srv_slot = rf[0]; uav_slot = rf[1]; cbv_slot = rf[2]; smp_slot = rf[3];
+    if (cbv_slot != "null") {
+      int cbl_id = -1;
+      if (!parse_md_ref(cbv_slot, &cbl_id) || !md.nodes.count(cbl_id)) return vfail("cm_vs_cbl_ref");
+      existing_cb_refs = split_md_fields(md.nodes[cbl_id]);
+      for (const std::string &cr : existing_cb_refs) {
+        int cid = -1;
+        if (!parse_md_ref(cr, &cid) || !md.nodes.count(cid)) return vfail("cm_vs_cb_ref");
+        auto cf = split_md_fields(md.nodes[cid]);
+        if (cf.size() < 7) return vfail("cm_vs_cb_fields");
+        int64_t rid = -1, sp = -1, rg = -1, cnt = -1, sz = -1;
+        if (!parse_md_int(cf[0], "i32", &rid) || !parse_md_int(cf[3], "i32", &sp) ||
+            !parse_md_int(cf[4], "i32", &rg) || !parse_md_int(cf[5], "i32", &cnt) ||
+            !parse_md_int(cf[6], "i32", &sz))
+          return vfail("cm_vs_cb_ints");
+        if (rid > max_cb_rid) max_cb_rid = (int)rid;
+        if ((uint32_t)sp == g_cm_alt_space && plan->cb_reg >= (uint32_t)rg &&
+            (uint64_t)(plan->cb_reg - (uint32_t)rg) < (uint64_t)cnt) {
+          if ((uint32_t)sz < plan->cb_size) return vfail("cm_vs_cb_too_small");
+          reuse_cb_rid = (int)rid;
+        }
+      }
+    }
+  }
+  const int use_cb_rid = (reuse_cb_rid >= 0) ? reuse_cb_rid : (max_cb_rid + 1);
+  const int inst_sid = (existing_inst_sid >= 0) ? existing_inst_sid : (max_in_sid + 1);
+  const int inst_row = max_in_row + 1;
+
+  // Build fresh metadata nodes.
+  int next_id = md.max_id + 1;
+  std::vector<std::string> extra;
+  auto get_idx_md = [&](const std::vector<int> &indices) -> int {
+    std::string want;
+    for (size_t k = 0; k < indices.size(); k++) {
+      if (k) want += ", ";
+      want += "i32 " + std::to_string(indices[k]);
+    }
+    for (const auto &[id, content] : md.nodes)
+      if (trim_ws(content) == want) return id;
+    int id = next_id++;
+    extra.push_back("!" + std::to_string(id) + " = !{" + want + "}");
+    md.nodes[id] = want;
+    return id;
+  };
+  const int zero_idx_md = get_idx_md({0});
+
+  // Input signature: reuse as-is if SV_InstanceID already exists, else append SV_InstanceID.
+  std::string new_in_ref = sigs[0];
+  if (existing_inst_sid < 0) {
+    int inst_elem_md = next_id++;
+    extra.push_back("!" + std::to_string(inst_elem_md) + " = !{i32 " + std::to_string(inst_sid) +
+                    ", !\"SV_InstanceID\", i8 5, i8 2, !" + std::to_string(zero_idx_md) +
+                    ", i8 0, i32 1, i8 1, i32 " + std::to_string(inst_row) + ", i8 0, null}");
+    std::string new_in_elems;
+    for (size_t i = 0; i < vs_in.size(); i++) {
+      if (i) new_in_elems += ", ";
+      new_in_elems += "!" + std::to_string(vs_in[i].md_id);
+    }
+    if (!new_in_elems.empty()) new_in_elems += ", ";
+    new_in_elems += "!" + std::to_string(inst_elem_md);
+    int new_in_list = next_id++;
+    extra.push_back("!" + std::to_string(new_in_list) + " = !{" + new_in_elems + "}");
+    new_in_ref = "!" + std::to_string(new_in_list);
+  }
+
+  // Output signature: pass-through outputs (using GS output rows/cols) + SV_Position + pos_copies + SV_RenderTargetArrayIndex.
+  std::string new_out_elems;
+  auto append_out = [&](int md_id) {
+    if (!new_out_elems.empty()) new_out_elems += ", ";
+    new_out_elems += "!" + std::to_string(md_id);
+  };
+  for (size_t vi = 0; vi < vs_out.size(); vi++) {
+    const auto &v = vs_out[vi];
+    if ((int)vi == vs_pos_idx) {
+      int pos_md = next_id++;
+      extra.push_back("!" + std::to_string(pos_md) + " = !{i32 " + std::to_string(new_pos_sid) +
+                      ", !\"SV_Position\", i8 9, i8 3, !" + std::to_string(zero_idx_md) +
+                      ", i8 " + std::to_string(plan->svpos_out.interp) + ", i32 1, i8 4, i32 " +
+                      std::to_string(plan->svpos_out.start_row) + ", i8 " +
+                      std::to_string(plan->svpos_out.start_col) + ", null}");
+      append_out(pos_md);
+    } else if (auto pit = vs_pt_gs_out.find((int)vi); pit != vs_pt_gs_out.end()) {
+      const DxilSigElem *go = pit->second;
+      const int nsid = out_sid_remap[v.sig_id];
+      if (nsid == v.sig_id && ci_eq(v.name, go->name) && v.sem_indices == go->sem_indices &&
+          v.start_row == go->start_row && v.start_col == go->start_col && v.interp == go->interp) {
+        append_out(v.md_id);
+      } else {
+        int idx_md = (v.sem_indices == go->sem_indices) ? v.idx_md_id : get_idx_md(go->sem_indices);
+        int pt_md = next_id++;
+        extra.push_back("!" + std::to_string(pt_md) + " = !{i32 " + std::to_string(nsid) + ", !\"" + go->name +
+                        "\", i8 " + std::to_string(go->comp_type) + ", i8 " + std::to_string(go->sem_kind) +
+                        ", !" + std::to_string(idx_md) + ", i8 " + std::to_string(go->interp) +
+                        ", i32 " + std::to_string(go->rows) + ", i8 " + std::to_string(go->cols) +
+                        ", i32 " + std::to_string(go->start_row) + ", i8 " + std::to_string(go->start_col) +
+                        ", " + v.ext_field + "}");
+        append_out(pt_md);
+      }
+    }
+  }
+  for (size_t k = 0; k < plan->pos_copies.size(); k++) {
+    const DxilSigElem &pc = plan->pos_copies[k];
+    int idx_md = get_idx_md(pc.sem_indices);
+    int pc_md = next_id++;
+    extra.push_back("!" + std::to_string(pc_md) + " = !{i32 " + std::to_string(pos_copy_sids[k]) + ", !\"" + pc.name +
+                    "\", i8 9, i8 " + std::to_string(pc.sem_kind) + ", !" + std::to_string(idx_md) +
+                    ", i8 " + std::to_string(pc.interp) + ", i32 1, i8 " + std::to_string(pc.cols) +
+                    ", i32 " + std::to_string(pc.start_row) + ", i8 " + std::to_string(pc.start_col) + ", null}");
+    append_out(pc_md);
+  }
+  int rtidx_md = next_id++;
+  extra.push_back("!" + std::to_string(rtidx_md) + " = !{i32 " + std::to_string(rtidx_sid) +
+                  ", !\"SV_RenderTargetArrayIndex\", i8 " + std::to_string(plan->rtidx_out.comp_type) +
+                  ", i8 4, !" + std::to_string(zero_idx_md) + ", i8 " + std::to_string(plan->rtidx_out.interp) +
+                  ", i32 1, i8 1, i32 " + std::to_string(plan->rtidx_out.start_row) + ", i8 " +
+                  std::to_string(plan->rtidx_out.start_col) + ", null}");
+  append_out(rtidx_md);
+
+  int new_out_list = next_id++;
+  extra.push_back("!" + std::to_string(new_out_list) + " = !{" + new_out_elems + "}");
+  int new_sigs = next_id++;
+  extra.push_back("!" + std::to_string(new_sigs) + " = !{" + new_in_ref + ", !" +
+                  std::to_string(new_out_list) + ", " + sigs[2] + "}");
+
+  // Resources metadata: append GS CB if not already present.
+  std::string new_res_ref = ep[3];
+  std::string cb_ty_name = "%dx.types.d3dmtl_cb_" + std::to_string(plan->cb_size);
+  const bool use_addrspace2 = ir.find("addrspace(2)* undef") != std::string::npos;
+  const std::string cb_ptr_suffix = use_addrspace2 ? " addrspace(2)* undef" : "* undef";
+  bool need_cb_type = false;
+  if (reuse_cb_rid < 0) {
+    need_cb_type = true;
+    int new_cb_md = next_id++;
+    extra.push_back("!" + std::to_string(new_cb_md) + " = !{i32 " + std::to_string(use_cb_rid) + ", " +
+                    cb_ty_name + cb_ptr_suffix + ", !\"D3DMTL_GS_CB\", i32 " + std::to_string(g_cm_alt_space) +
+                    ", i32 " + std::to_string(plan->cb_reg) + ", i32 1, i32 " + std::to_string(plan->cb_size) +
+                    ", null}");
+    std::string cbl_joined;
+    for (const std::string &cr : existing_cb_refs) {
+      if (!cbl_joined.empty()) cbl_joined += ", ";
+      cbl_joined += cr;
+    }
+    if (!cbl_joined.empty()) cbl_joined += ", ";
+    cbl_joined += "!" + std::to_string(new_cb_md);
+    int new_cbl = next_id++;
+    extra.push_back("!" + std::to_string(new_cbl) + " = !{" + cbl_joined + "}");
+    int new_res_id = next_id++;
+    extra.push_back("!" + std::to_string(new_res_id) + " = !{" + srv_slot + ", " + uav_slot + ", !" +
+                    std::to_string(new_cbl) + ", " + smp_slot + "}");
+    new_res_ref = "!" + std::to_string(new_res_id);
+  }
+
+  // Set SFI0 bit 0x200 (512: VPAndRTArrayIndexFromAnyShaderFeedingRasterizer).
+  constexpr int64_t kFlagVpRtArrayIdx = 512;
+  int new_props = next_id++;
+  if (ep[4] == "null") {
+    extra.push_back("!" + std::to_string(new_props) + " = !{i32 0, i64 512}");
+  } else {
+    int old_props_id = -1;
+    if (!parse_md_ref(ep[4], &old_props_id) || !md.nodes.count(old_props_id)) return vfail("cm_vs_bad_props");
+    auto pf = split_md_fields(md.nodes[old_props_id]);
+    if (pf.size() & 1) return vfail("cm_vs_props_odd");
+    bool patched = false;
+    for (size_t i = 0; i < pf.size(); i += 2) {
+      int64_t tag = -1, fl = 0;
+      if (parse_md_int(pf[i], "i32", &tag) && tag == 0 && parse_md_int(pf[i + 1], "i64", &fl)) {
+        pf[i + 1] = "i64 " + std::to_string(fl | kFlagVpRtArrayIdx);
+        patched = true;
+        break;
+      }
+    }
+    if (!patched) pf.insert(pf.begin(), {"i32 0", "i64 512"});
+    std::string joined;
+    for (size_t i = 0; i < pf.size(); i++) { if (i) joined += ", "; joined += pf[i]; }
+    extra.push_back("!" + std::to_string(new_props) + " = !{" + joined + "}");
+  }
+
+  // Generate projection epilogue right before `ret void`.
+  std::string epi;
+  epi += "  %d3dmtl_cm_iid = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(inst_sid) + ", i32 0, i8 0, i32 undef)\n";
+  epi += "  %d3dmtl_cm_face = urem i32 %d3dmtl_cm_iid, 6\n";
+  epi += "  %d3dmtl_cm_f4 = shl i32 %d3dmtl_cm_face, 2\n";
+  for (int k = 0; k < 4; k++)
+    epi += "  %d3dmtl_cm_r" + std::to_string(k) + " = add i32 %d3dmtl_cm_f4, " + std::to_string(plan->base_reg + (uint32_t)k) + "\n";
+  epi += "  %d3dmtl_cm_cb = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 " + std::to_string(use_cb_rid) +
+         ", i32 " + std::to_string(plan->cb_reg) + ", i1 false)\n";
+  for (int k = 0; k < 4; k++) {
+    epi += "  %d3dmtl_cm_m" + std::to_string(k) + " = call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle %d3dmtl_cm_cb, i32 %d3dmtl_cm_r" + std::to_string(k) + ")\n";
+    for (int l = 0; l < 4; l++)
+      epi += "  %d3dmtl_cm_m" + std::to_string(k) + "_" + std::to_string(l) + " = extractvalue %dx.types.CBufRet.f32 %d3dmtl_cm_m" + std::to_string(k) + ", " + std::to_string(l) + "\n";
+  }
+  for (int c = 0; c < 4; c++) {
+    // Match GS FMA order: ((py * m1) + px * m0) + pz * m2 + pw * m3
+    auto mref = [&](int row_k, int col_c) -> std::string {
+      return plan->row_vec ? ("%d3dmtl_cm_m" + std::to_string(row_k) + "_" + std::to_string(col_c))
+                           : ("%d3dmtl_cm_m" + std::to_string(col_c) + "_" + std::to_string(row_k));
+    };
+    std::string cs = std::to_string(c);
+    epi += "  %d3dmtl_cm_t0_" + cs + " = fmul fast float " + mref(1, c) + ", " + pos_val[1] + "\n";
+    epi += "  %d3dmtl_cm_t1_" + cs + " = call float @dx.op.tertiary.f32(i32 46, float " + pos_val[0] + ", float " + mref(0, c) + ", float %d3dmtl_cm_t0_" + cs + ")\n";
+    epi += "  %d3dmtl_cm_t2_" + cs + " = call float @dx.op.tertiary.f32(i32 46, float " + pos_val[2] + ", float " + mref(2, c) + ", float %d3dmtl_cm_t1_" + cs + ")\n";
+    epi += "  %d3dmtl_cm_o" + cs + " = call float @dx.op.tertiary.f32(i32 46, float " + pos_val[3] + ", float " + mref(3, c) + ", float %d3dmtl_cm_t2_" + cs + ")\n";
+    epi += "  call void @dx.op.storeOutput.f32(i32 5, i32 " + std::to_string(new_pos_sid) + ", i32 0, i8 " + cs + ", float %d3dmtl_cm_o" + cs + ")\n";
+  }
+  for (size_t k = 0; k < plan->pos_copies.size(); k++) {
+    for (int c = 0; c < plan->pos_copies[k].cols; c++) {
+      epi += "  call void @dx.op.storeOutput.f32(i32 5, i32 " + std::to_string(pos_copy_sids[k]) +
+             ", i32 0, i8 " + std::to_string(c) + ", float " + pos_val[c] + ")\n";
+    }
+  }
+  epi += "  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(rtidx_sid) + ", i32 0, i8 0, i32 %d3dmtl_cm_face)\n";
+
+  // Patch !dx.entryPoints and !dx.resources lines.
+  lines[md.node_line[ep_id]] = "!" + std::to_string(ep_id) + " = !{" + ep[0] + ", " + ep[1] + ", !" +
+                               std::to_string(new_sigs) + ", " + new_res_ref + ", !" + std::to_string(new_props) + "}";
+  bool updated_dx_res = false;
+  if (reuse_cb_rid < 0) {
+    for (std::string &ln : lines) {
+      if (trim_ws(ln).rfind("!dx.resources = !{", 0) == 0) {
+        ln = "!dx.resources = !{" + new_res_ref + "}";
+        updated_dx_res = true;
+        break;
+      }
+    }
+  }
+
+  std::string text;
+  text.reserve(ir.size() + epi.size() + 1024);
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (remove_lines.count(i)) continue;
+    // Drop stale !dx.viewIdState since input/output signature counts changed (optional in DXIL 1.0).
+    if (trim_ws(lines[i]).rfind("!dx.viewIdState = ", 0) == 0) continue;
+    if (i == ret_line) text += epi;
+    if (auto rw = rewrite_lines.find(i); rw != rewrite_lines.end()) text += rw->second;
+    else text += lines[i];
+    if (i + 1 < lines.size()) text += '\n';
+  }
+  if (!text.empty() && text.back() != '\n') text += '\n';
+  if (reuse_cb_rid < 0 && !updated_dx_res) {
+    size_t ep_pos = text.find("!dx.entryPoints = ");
+    if (ep_pos != std::string::npos) text.insert(ep_pos, "!dx.resources = !{" + new_res_ref + "}\n");
+    else text += "!dx.resources = !{" + new_res_ref + "}\n";
+  }
+  for (const std::string &e : extra) { text += e; text += '\n'; }
+
+  // Ensure needed DXIL struct types are declared before `define `.
+  auto ensure_type = [&](const std::string &name, const std::string &decl) {
+    if (text.find(name + " = type ") != std::string::npos) return;
+    size_t at = text.find("\ndefine ");
+    if (at == std::string::npos) at = text.find("define ");
+    if (at != std::string::npos) text.insert(at == 0 ? 0 : at + 1, decl + "\n");
+  };
+  ensure_type("%dx.types.Handle", "%dx.types.Handle = type { i8* }");
+  ensure_type("%dx.types.CBufRet.f32", "%dx.types.CBufRet.f32 = type { float, float, float, float }");
+  if (need_cb_type) ensure_type(cb_ty_name, cb_ty_name + " = type { [" + std::to_string(plan->cb_size) + " x i8] }");
+
+  // Ensure needed @dx.op.* declarations + attributes are present.
+  int max_attr = 10;
+  static const std::regex attr_re(R"(attributes #(\d+) =)");
+  for (auto it = std::sregex_iterator(text.begin(), text.end(), attr_re); it != std::sregex_iterator(); ++it)
+    max_attr = std::max(max_attr, std::stoi((*it)[1]));
+  const std::string a_rw = "#" + std::to_string(max_attr + 1);
+  const std::string a_ro = "#" + std::to_string(max_attr + 2);
+  const std::string a_rn = "#" + std::to_string(max_attr + 3);
+  bool need_rw = false, need_ro = false, need_rn = false;
+  std::string decls;
+  auto ensure_decl = [&](const char *needle, const std::string &line, bool &flag, const std::string &attr) {
+    if (text.find(needle) == std::string::npos) { decls += line + " " + attr + "\n"; flag = true; }
+  };
+  ensure_decl("declare i32 @dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)", need_rn, a_rn);
+  ensure_decl("declare %dx.types.Handle @dx.op.createHandle(", "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)", need_ro, a_ro);
+  ensure_decl("declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(", "declare %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32, %dx.types.Handle, i32)", need_ro, a_ro);
+  ensure_decl("declare float @dx.op.tertiary.f32(", "declare float @dx.op.tertiary.f32(i32, float, float, float)", need_rn, a_rn);
+  ensure_decl("declare void @dx.op.storeOutput.f32(", "declare void @dx.op.storeOutput.f32(i32, i32, i32, i8, float)", need_rw, a_rw);
+  ensure_decl("declare void @dx.op.storeOutput.i32(", "declare void @dx.op.storeOutput.i32(i32, i32, i32, i8, i32)", need_rw, a_rw);
+  if (!decls.empty()) {
+    std::string attrs;
+    if (need_rw) attrs += "attributes " + a_rw + " = { nounwind }\n";
+    if (need_ro) attrs += "attributes " + a_ro + " = { nounwind readonly }\n";
+    if (need_rn) attrs += "attributes " + a_rn + " = { nounwind readnone }\n";
+    size_t at = text.find("\nattributes ");
+    if (at == std::string::npos) at = text.find("\n!");
+    if (at == std::string::npos) return vfail("cm_vs_no_attr_pos");
+    text.insert(at + 1, decls + attrs);
+  }
+
+  g_cm_vs_matched = true;
+  ir = std::move(text);
+  return 6;
+}
+
+} // namespace
+
+bool dxil_disassemble(const void *code, size_t size, std::string *out);
+
+// D3D12MTL_GS_COLLAPSE=0 turns it off; needs libdxcompiler.dylib.
+bool gs_passthrough_collapse_enabled() {
+  static const bool on = env_flag_on("D3D12MTL_GS_COLLAPSE") && dxc().library;
+  return on;
+}
+
+// D3D12MTL_GS_CUBEMAP_COLLAPSE=0 turns it off; requires gs_passthrough_collapse_enabled().
+bool gs_cubemap_collapse_enabled() {
+  static const bool on = env_flag_on("D3D12MTL_GS_CUBEMAP_COLLAPSE") && gs_passthrough_collapse_enabled();
+  return on;
+}
+
+bool dxil_peek_cubemap_gs_cb(const void *gs_code, size_t gs_size, uint32_t *cb_reg, uint32_t *cb_space, uint32_t *face_count) {
+  if (!gs_code || !gs_size) return false;
+  std::string gs_ir;
+  if (!dxil_disassemble(gs_code, gs_size, &gs_ir)) return false;
+  while (!gs_ir.empty() && gs_ir.back() == 0) gs_ir.pop_back();
+  GsCubemapPlan plan;
+  if (!analyze_cubemap_gs(gs_ir, &plan, nullptr)) return false;
+  if (cb_reg) *cb_reg = plan.cb_reg;
+  if (cb_space) *cb_space = plan.cb_space;
+  if (face_count) *face_count = plan.face_count;
+  return true;
+}
+
+bool dxil_collapse_cubemap_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size,
+                              uint32_t alt_cb_space, std::vector<uint8_t> *out_vs, uint32_t *out_inst_mult, std::string &err) {
+  err.clear();
+  if (!vs_code || !vs_size || !gs_code || !gs_size || !out_vs) return false;
+  std::string gs_ir;
+  if (!dxil_disassemble(gs_code, gs_size, &gs_ir)) { err = "cm_gs_disasm"; return false; }
+  while (!gs_ir.empty() && gs_ir.back() == 0) gs_ir.pop_back();
+  GsCubemapPlan plan;
+  std::string gs_why;
+  if (!analyze_cubemap_gs(gs_ir, &plan, &gs_why)) { err = gs_why; return false; }
+  g_cm_plan = &plan;
+  g_cm_alt_space = alt_cb_space;
+  g_cm_vs_matched = false;
+  g_cm_vs_why.clear();
+  int replaced = 0;
+  std::string xerr;
+  bool ok = transform(vs_code, vs_size, out_vs, &replaced, xerr, rewrite_vs_for_cubemap_gs, "D3D12MTL_DUMP_GS_CM_IR");
+  bool matched = g_cm_vs_matched;
+  std::string vs_why = g_cm_vs_why;
+  g_cm_plan = nullptr;
+  g_cm_vs_matched = false;
+  g_cm_vs_why.clear();
+  if (!matched) { err = "cm_vs:" + vs_why; return false; }
+  if (!ok || replaced <= 0) { err = "cm_xform:" + xerr; return false; }
+  if (out_inst_mult) *out_inst_mult = plan.face_count;
+  return true;
+}
+
+bool dxil_collapse_passthrough_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size,
+                                  std::vector<uint8_t> *out_vs, std::string &err) {
+  err.clear();
+  if (!vs_code || !vs_size || !gs_code || !gs_size || !out_vs) return false;
+  std::string gs_ir;
+  if (!dxil_disassemble(gs_code, gs_size, &gs_ir)) return false;
+  GsPassthroughPlan plan;
+  if (!analyze_passthrough_gs(gs_ir, &plan, nullptr)) return false;
+  g_gs_plan = &plan;
+  g_gs_vs_matched = false;
+  g_gs_vs_why.clear();
+  int replaced = 0;
+  std::string xerr;
+  bool ok = transform(vs_code, vs_size, out_vs, &replaced, xerr, rewrite_vs_for_passthrough_gs, "D3D12MTL_DUMP_GS_COLLAPSE_IR");
+  bool matched = g_gs_vs_matched;
+  g_gs_plan = nullptr;
+  g_gs_vs_matched = false;
+  g_gs_vs_why.clear();
+  if (!matched) return false;
+  if (!ok) { err = xerr; return false; }
+  if (replaced == 0) out_vs->assign((const uint8_t *)vs_code, (const uint8_t *)vs_code + vs_size);
+  return true;
 }
 
 // D3D12MTL_PS_RETURN_DISCARD=0 turns it off; it needs libdxcompiler.dylib.

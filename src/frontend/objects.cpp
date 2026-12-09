@@ -343,10 +343,14 @@ UINT64 STDMETHODCALLTYPE Fence::GetCompletedValue() {
   return a.value;
 }
 
-bool Fence::wait(UINT64 value, UINT64 timeout_ms) {
+bool Fence::wait_value(UINT64 value, UINT64 timeout_ms, UINT64 *out_completed) {
   d3dmtl_event_op a = {event_, value, timeout_ms};
-  return backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &a) == D3DMTL_OK;
+  const bool ok = backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &a) == D3DMTL_OK;
+  if (out_completed) *out_completed = a.value;
+  return ok;
 }
+
+bool Fence::wait(UINT64 value, UINT64 timeout_ms) { return wait_value(value, timeout_ms, nullptr); }
 
 #ifdef _WIN32
 // D3D12MTL_PROFILE=1: how often the game waits on the CPU for the GPU (a fence event not yet
@@ -404,16 +408,19 @@ static void note_waiter_thread(bool with_event) {
 
 HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 Value, HANDLE hEvent) {
 #ifdef _WIN32
-  if (GetCompletedValue() < Value) note_waiter_thread(hEvent != nullptr);
-#endif
-  if (!hEvent) return wait(Value, UINT64_MAX) ? S_OK : E_FAIL;
-#ifdef _WIN32
+  const UINT64 cur = GetCompletedValue();
+  if (cur < Value) note_waiter_thread(hEvent != nullptr);
+  if (!hEvent) return cur >= Value ? S_OK : (wait(Value, UINT64_MAX) ? S_OK : E_FAIL);
   // Games wait on a Win32 event: already-reached values set it at once, others go to the fence's
   // waiter thread.
-  if (GetCompletedValue() >= Value) {
+  if (cur >= Value) {
     SetEvent(hEvent);
     return S_OK;
   }
+#else
+  if (!hEvent) return wait(Value, UINT64_MAX) ? S_OK : E_FAIL;
+#endif
+#ifdef _WIN32
   HANDLE ev = nullptr;
   if (!DuplicateHandle(GetCurrentProcess(), hEvent, GetCurrentProcess(), &ev, 0, FALSE, DUPLICATE_SAME_ACCESS)) return E_FAIL;
   {
@@ -441,10 +448,10 @@ void Fence::waiter_loop() {
     }
     UINT64 v = waits_.begin()->first;
     lk.unlock();
-    // Short timeout: a request for a lower value may arrive meanwhile (requests are almost always
-    // increasing, so this rarely matters); reaching v wakes the wait at once.
-    wait(v, 4);
-    UINT64 done = GetCompletedValue();
+    // Bounded timeout: a request for a lower value may arrive meanwhile (requests are almost always
+    // increasing, so this rarely matters); reaching v wakes the wait at once and returns signaledValue.
+    UINT64 done = 0;
+    wait_value(v, 16, &done);
     lk.lock();
     while (!waits_.empty() && waits_.begin()->first <= done) {
       SetEvent(waits_.begin()->second.first);

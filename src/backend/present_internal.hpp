@@ -17,6 +17,8 @@ struct FlowState;
 
 struct SwapChain {
   std::deque<uint64_t> latency_marks; // D3D12MTL_MAX_FRAME_LATENCY: queue timeline value after each present
+  double pace_last = 0.0;             // adaptive presentAfterMinimumDuration: last present time
+  double pace_ema = 0.0;              // asymmetric EMA of frame period (seconds)
   Device *device;
   void *metal_view = nullptr;
   CAMetalLayer *layer = nil;
@@ -90,12 +92,14 @@ id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, 
 void ensure_app_lifecycle_observers();
 std::string pacing_state_text();
 bool pacing_display_sync(uint32_t sync_interval);
+void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_t sync_interval);
 void pacing_after_present(SwapChain *S, Queue *q);
 void capture_guard(SwapChain *S);
 bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src);
 
 // framegen.mm entry points used by present.mm
 void fg_queue_idle(SwapChain *S);
+void fg_capture_present_bg(SwapChain *S, Queue *q, id<MTLTexture> src);
 void fg_invalidate_history(SwapChain *S);
 void fg_destroy(SwapChain *S);
 bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src);

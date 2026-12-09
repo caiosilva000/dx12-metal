@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <map>
 #include <unordered_map>
 #include <tuple>
@@ -241,13 +242,22 @@ struct Queue {
   };
   std::vector<PendingWait> pending_waits;
   std::deque<DeferredOp> deferred;
-  // Track B (D3D12MTL_CB_BATCH): coalesce consecutive ready CBs into multi-CB commits.
+  // Track B (D3D12MTL_CB_BATCH): coalesce consecutive ready CBs (and their fence signals) into multi-CB commits.
   struct BatchedCb {
     id<MTL4CommandBuffer> cb = nil;
     uint64_t submit_id = 0;
   };
+  struct BatchedSig {
+    id<MTLSharedEvent> ev = nil;
+    uint64_t val = 0;
+  };
   std::vector<BatchedCb> batched_cbs;
+  std::vector<BatchedSig> batched_signals;
+  std::unordered_map<const void *, uint64_t> self_signaled; // highest value this queue itself signaled per MTLSharedEvent
+  void *open_batch = nullptr; // backend.mm OpenBatch*: open CB + Replayer kept across consecutive submits
+  std::atomic<bool> has_batched{false};
   uint64_t batched_draws = 0, batched_dispatches = 0, batched_encoders = 0;
+  uint32_t trim_tick = 0;
   // Command buffers committed and finished (feedback) on this queue: how much work the GPU has queued.
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
   std::atomic<bool> waited_since_commit{false};
@@ -359,6 +369,35 @@ struct Queue {
     return [device->mtl newCommandAllocator];
   }
 
+  // OpenBatch merges multiple submits into one MTL4CommandBuffer and allocator; size-matching
+  // against the first submit's byte count would reject every pooled batch allocator. Pick the
+  // MRU finished allocator in the largest 1 MB size bucket (<= cap) so batch allocators stay
+  // warm and zero-fault resident without churn.
+  id<MTL4CommandAllocator> acquire_batch_allocator() {
+    uint64_t completed = timeline.signaledValue;
+    const uint64_t cap = allocator_cap();
+    size_t best = SIZE_MAX;
+    uint64_t best_bucket = 0;
+    double best_ts = -1.0;
+    for (size_t i = 0; i < allocators.size(); i++) {
+      if (allocators[i].done_at > completed) continue;
+      const uint64_t sz = allocators[i].alloc.allocatedSize;
+      if (cap && sz > cap) continue;
+      const uint64_t bucket = sz >> 20; // 1 MB buckets for MRU tie-break
+      const double ts = allocators[i].last_used;
+      if (best == SIZE_MAX || bucket > best_bucket || (bucket == best_bucket && ts > best_ts)) {
+        best = i; best_bucket = bucket; best_ts = ts;
+      }
+    }
+    if (best != SIZE_MAX) {
+      id<MTL4CommandAllocator> a = allocators[best].alloc;
+      allocators.erase(allocators.begin() + best);
+      [a reset];
+      return a;
+    }
+    return [device->mtl newCommandAllocator];
+  }
+
   // Frees finished upload chunks beyond what steady state needs (oversized one-off uploads and
   // idle chunks past 64 MB) and reclaims command allocators that either exceed D3D12MTL_ALLOC_CAP_MB
   // or have sat unused for >= 5 s past D3D12MTL_ALLOC_POOL_MB (avoiding steady-state churn).
@@ -387,19 +426,20 @@ struct Queue {
     const uint64_t pool_cap = allocator_pool_cap();
     if (pool_cap) {
       const double now = CACurrentMediaTime();
-      constexpr double kStaleSec = 5.0;
+      constexpr double kStaleSec = 10.0;
       size_t idle_cnt = 0;
       uint64_t total_bytes = 0;
       for (const auto &a : allocators) {
         total_bytes += a.alloc.allocatedSize;
         if (a.done_at <= completed) idle_cnt++;
       }
-      while (idle_cnt > 2 && (total_bytes > pool_cap || allocators.size() > 16)) {
+      while (idle_cnt > 2 && (total_bytes > pool_cap || allocators.size() > 64)) {
+        const double stale = (allocators.size() > 64 && idle_cnt > 8) ? 2.0 : kStaleSec;
         size_t victim = SIZE_MAX;
         uint64_t victim_sz = 0;
         for (size_t i = 0; i < allocators.size(); i++) {
           if (allocators[i].done_at > completed) continue;
-          if (now - allocators[i].last_used < kStaleSec) continue;
+          if (now - allocators[i].last_used < stale) continue;
           const uint64_t sz = allocators[i].alloc.allocatedSize;
           if (victim == SIZE_MAX || sz > victim_sz) { victim = i; victim_sz = sz; }
         }
@@ -458,12 +498,16 @@ struct Pipeline;
 // A pipeline being compiled on a background thread (shader.mm, D3D12MTL_ASYNC_PSO): the PSO handle the
 // game got is a proxy whose `async` points here until the real pipeline exists.
 struct AsyncPso {
+  enum State : uint8_t { Queued = 0, Running = 1, Done = 2 };
   std::mutex m;
   std::condition_variable cv;
   std::atomic<Pipeline *> real{nullptr};
-  bool done = false;
+  std::function<Pipeline *()> create; // moved out when claimed by worker or wait()
+  uint8_t state = Queued;
+  bool destroy_on_done = false;       // set by pso_destroy() if still Queued/Running
   Pipeline *ready() const { return real.load(std::memory_order_acquire); }
-  Pipeline *wait(); // blocks until compiled (shader.mm)
+  Pipeline *wait(); // claims & runs inline if still Queued, else blocks until Done (shader.mm)
+  void destroy_async(); // deletes real now if Done, else defers deletion to compiler thread
 };
 Pipeline *resolve_pso(Pipeline *p, bool can_skip);
 extern std::atomic<uint64_t> g_async_psos, g_async_late, g_async_waits, g_async_wait_us, g_async_skips; // shader.mm // shader.mm: the real pipeline, or the proxy (a placeholder) to skip
@@ -488,7 +532,8 @@ struct Pipeline {
   // Geometry shader emulated by a mesh pipeline (draws are drawMeshThreadgroups): the vertex
   // shader's output size and the geometry shader's input primitives per mesh threadgroup.
   bool gs = false;
-  uint32_t gs_vertex_size = 0, gs_max_prims = 0;
+  uint32_t gs_vertex_size = 0, gs_max_prims = 0, gs_instance_count = 1;
+  uint32_t gs_inst_mult = 1; // >1 when a multi-face projection GS (e.g. 6-face cubemap) was collapsed into instanced VS
   // Tessellation emulated the same way (draw_tess): the hull shader's reflection; gs_max_prims is the
   // domain shader's input primitives per mesh threadgroup.
   bool tess = false;
@@ -503,6 +548,7 @@ using GraphicsPipeline = Pipeline;
 
 MTL4CommitOptions *commit_options(Queue *q);
 void flush_queue_waits_now(Queue *q);
+void flush_batched_cbs(Queue *q);
 bool trace_sync();
 bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 bool a64_rov();            // D3D12MTL_A64_ROV (default 0, opt-in): pixel shaders use rasterizer-ordered raw buffer
@@ -523,6 +569,13 @@ bool dxil_disassemble(const void *code, size_t size, std::string *out);
 bool cull_distance_fix();
 bool dxil_uses_cull_distance(const void *code, size_t size); // dxil_patch.cpp: SV_CullDistance -> SV_ClipDistance
 bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool gs_passthrough_collapse_enabled(); // dxil_patch.cpp: collapse pass-through triangle GS into VS (D3D12MTL_GS_COLLAPSE)
+bool dxil_collapse_passthrough_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size,
+                                  std::vector<uint8_t> *out_vs, std::string &err);
+bool gs_cubemap_collapse_enabled(); // dxil_patch.cpp: collapse 6-face cubemap projection GS into 6x instanced VS (D3D12MTL_GS_CUBEMAP_COLLAPSE)
+bool dxil_peek_cubemap_gs_cb(const void *gs_code, size_t gs_size, uint32_t *cb_reg, uint32_t *cb_space, uint32_t *face_count);
+bool dxil_collapse_cubemap_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size,
+                              uint32_t alt_cb_space, std::vector<uint8_t> *out_vs, uint32_t *out_inst_mult, std::string &err);
 bool ps_return_fix(); // dxil_patch.cpp: early returns -> discards in pixel shaders of PSOs that write no attachment
 bool dxil_ps_returns_to_discards(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool vsm_earlyz_enabled(); // dxil_patch.cpp: plain textureLoad check before unused-result 32-bit texture UMax (D3D12MTL_VSM_EARLYZ)
@@ -636,6 +689,12 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a);
 // recorded at replay and used by the next present.
 void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion,
                id<MTLTexture> hudless = nil);
+// Optional G-buffer burst capture for FG training (active only when D3D12MTL_FG_CAPTURE_DIR is set).
+bool fg_capture_enabled();
+void fg_capture_record_upscale(Device *d, Queue *q, id<MTL4CommandBuffer> cb,
+                               const d3dmtl_cmd_metalfx_upscale *c,
+                               id<MTLTexture> depth, id<MTLTexture> motion,
+                               NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h);
 
 inline bool emulate_atomic64(const Device *d) {
   static const bool force = getenv("D3D12MTL_ATOMIC64_EMU") && getenv("D3D12MTL_ATOMIC64_EMU")[0] == '2';

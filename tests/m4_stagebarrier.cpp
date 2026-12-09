@@ -651,6 +651,184 @@ int main() {
     ei_args->Release();
   }
 
+  // ---- Test 12: ExecuteIndirect(DISPATCH) batching RAW/WAR + concurrent burst ----
+  // ---- Test 13: frag_only late_pass_ + mid-pass non-target barrier keeps render pass open (KEEP_LATE_PASS) ----
+  {
+    ID3D12Resource *ei_dargs = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 512, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource *t12_src = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 24 * 64 * 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource *t12_dst = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 24 * 64 * 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+    uint8_t *um = nullptr;
+    HR(up->Map(0, nullptr, (void **)&um));
+    uint32_t *u32 = reinterpret_cast<uint32_t *>(um);
+    for (UINT i = 0; i < 24 * 64; i++) u32[i] = 100u + i;
+    const UINT one_args[3] = {1, 1, 1};
+    const UINT zero_args[3] = {0, 0, 0};
+    memcpy(um + 8192, one_args, sizeof(one_args));
+    memcpy(um + 8224, zero_args, sizeof(zero_args));
+    memset(um + 16384, 0, 24 * 64 * 4);
+    up->Unmap(0, nullptr);
+
+    D3D12_INDIRECT_ARGUMENT_DESC dad = {};
+    dad.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC dsd = {};
+    dsd.ByteStride = 12;
+    dsd.NumArgumentDescs = 1;
+    dsd.pArgumentDescs = &dad;
+    ID3D12CommandSignature *dsig = nullptr;
+    HR(g.dev->CreateCommandSignature(&dsd, nullptr, __uuidof(ID3D12CommandSignature), (void **)&dsig));
+
+    g.begin();
+    ID3D12DescriptorHeap *heaps[1] = {srv_heap};
+    g.list->SetDescriptorHeaps(1, heaps);
+    g.list->CopyBufferRegion(t12_src, 0, up, 0, 24 * 64 * 4);
+    g.list->CopyBufferRegion(t12_dst, 0, up, 16384, 24 * 64 * 4);
+    D3D12_RESOURCE_BARRIER b12[2] = {
+        transition(t12_src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        transition(t12_dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    };
+    g.list->ResourceBarrier(2, b12);
+
+    g.list->SetComputeRootSignature(cs_root);
+    g.list->SetPipelineState(cs_inc);
+    // 16 rounds of RAW (blit->EI with no app barrier) + WAR (EI->blit zeroing args with no app barrier),
+    // using a distinct 16-byte slot per round to avoid unbarriered Blit-to-Blit WAW across rounds.
+    for (UINT r = 0; r < 16; r++) {
+      const UINT64 slot = (UINT64)r * 16;
+      g.list->CopyBufferRegion(ei_dargs, slot, up, 8192, 12);
+      UINT k[2] = {r + 1u, 64u};
+      g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
+      g.list->SetComputeRootUnorderedAccessView(1, t12_src->GetGPUVirtualAddress() + (UINT64)r * 256);
+      g.list->SetComputeRootUnorderedAccessView(2, t12_dst->GetGPUVirtualAddress() + (UINT64)r * 256);
+      g.list->ExecuteIndirect(dsig, 1, ei_dargs, slot, nullptr, 0);
+      g.list->CopyBufferRegion(ei_dargs, slot, up, 8224, 12);
+    }
+    // 8 back-to-back direct indirect dispatches sharing args_buf concurrently (offset 256)
+    g.list->CopyBufferRegion(ei_dargs, 256, up, 8192, 12);
+    D3D12_RESOURCE_BARRIER ab = transition(ei_dargs, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    g.list->ResourceBarrier(1, &ab);
+    for (UINT r = 16; r < 24; r++) {
+      UINT k[2] = {r + 1u, 64u};
+      g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
+      g.list->SetComputeRootUnorderedAccessView(1, t12_src->GetGPUVirtualAddress() + (UINT64)r * 256);
+      g.list->SetComputeRootUnorderedAccessView(2, t12_dst->GetGPUVirtualAddress() + (UINT64)r * 256);
+      g.list->ExecuteIndirect(dsig, 1, ei_dargs, 256, nullptr, 0);
+    }
+    D3D12_RESOURCE_BARRIER rb12 = transition(t12_dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &rb12);
+    g.list->CopyBufferRegion(rb, 0, t12_dst, 0, 24 * 64 * 4);
+
+    // T13: Compute + UAV barrier + ClearUAV(green) -> frag_only late_pass_ Render (left half green) -> mid-pass UAV barrier -> right half red
+    D3D12_CPU_DESCRIPTOR_HANDLE r0 = rtv_at(0);
+    D3D12_RESOURCE_BARRIER rt_b = transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    g.list->ResourceBarrier(1, &rt_b);
+    UINT k13[2] = {7u, N};
+    g.list->SetComputeRootSignature(cs_root);
+    g.list->SetPipelineState(cs_inc);
+    g.list->SetComputeRoot32BitConstants(0, 2, k13, 0);
+    g.list->SetComputeRootUnorderedAccessView(1, bufA->GetGPUVirtualAddress());
+    g.list->SetComputeRootUnorderedAccessView(2, bufB->GetGPUVirtualAddress());
+    g.list->Dispatch(N / 64, 1, 1);
+    D3D12_RESOURCE_BARRIER ub13 = uav_barrier(bufB);
+    g.list->ResourceBarrier(1, &ub13);
+    g.list->ClearUnorderedAccessViewFloat(gpu_at(srv_heap, 2), cpu_at(cpu_heap, 2), tex_u8, green, 0, nullptr);
+    D3D12_RESOURCE_BARRIER tb13 = transition(tex_u8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    g.list->ResourceBarrier(1, &tb13);
+
+    g.list->OMSetRenderTargets(1, &r0, FALSE, nullptr);
+    g.list->RSSetViewports(1, &vp);
+    D3D12_RECT sc_l = {0, 0, (LONG)(W / 2), (LONG)H};
+    D3D12_RECT sc_r = {(LONG)(W / 2), 0, (LONG)W, (LONG)H};
+    g.list->RSSetScissorRects(1, &sc_l);
+    g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g.list->SetGraphicsRootSignature(tex_root);
+    g.list->SetPipelineState(pso_tex);
+    g.list->SetGraphicsRootDescriptorTable(0, gpu_at(srv_heap, 8));
+    g.list->DrawInstanced(3, 1, 0, 0);
+    // Mid-pass non-target barrier while late_pass_ has unsynced_compute_ == true: must keep pass open!
+    g.list->ResourceBarrier(1, &ub13);
+    g.list->RSSetScissorRects(1, &sc_r);
+    g.list->SetGraphicsRootSignature(fs_root);
+    g.list->SetPipelineState(pso_solid);
+    g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
+    g.list->DrawInstanced(3, 1, 0, 0);
+    tb13 = transition(tex_u8, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    g.list->ResourceBarrier(1, &tb13);
+    rt_b = transition(rt0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &rt_b);
+    D3D12_TEXTURE_COPY_LOCATION d13 = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, s13 = {rt0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    d13.PlacedFootprint = {32768, {DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 1, 256}};
+    g.list->CopyTextureRegion(&d13, 0, 0, 0, &s13, nullptr);
+    g.submit_and_wait();
+
+    uint8_t *m = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&m));
+    const uint32_t *out12 = reinterpret_cast<const uint32_t *>(m);
+    UINT bad_t12 = 0, bad_t13 = 0;
+    for (UINT r = 0; r < 24; r++)
+      for (UINT j = 0; j < 64; j++) {
+        const UINT src_idx = r * 64 + (63u - j);
+        if (out12[r * 64 + j] != cpu_step(100u + src_idx, r + 1u)) bad_t12++;
+      }
+    for (UINT y = 0; y < H; y++)
+      for (UINT x = 0; x < W; x++) {
+        const uint8_t *p = m + 32768 + y * 256 + x * 4;
+        if (x < W / 2) {
+          if (p[0] != 0 || p[1] != 255 || p[2] != 0) bad_t13++;
+        } else {
+          if (p[0] != 255 || p[1] != 0 || p[2] != 0) bad_t13++;
+        }
+      }
+    rb->Unmap(0, nullptr);
+    CHECK(bad_t12 == 0 && bad_t13 == 0, "wave2 T12(ei_disp_batch)=%u T13(keep_late_pass)=%u", bad_t12, bad_t13);
+
+    dsig->Release();
+    t12_dst->Release();
+    t12_src->Release();
+    ei_dargs->Release();
+  }
+
+  // ---- Test 14: Layered 3D RTV clear (D3D12MTL_LAYERED_CLEAR) ----
+  {
+    D3D12_RESOURCE_DESC d3r = {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0, 32, 32, 16, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    ID3D12Resource *rt_3d = nullptr;
+    HR(g.dev->CreateCommittedResource(&hp_def, D3D12_HEAP_FLAG_NONE, &d3r, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&rt_3d));
+    D3D12_RENDER_TARGET_VIEW_DESC rvd = {};
+    rvd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+    rvd.Texture3D = {0, 0, 16};
+    g.dev->CreateRenderTargetView(rt_3d, &rvd, rtv_at(2));
+
+    g.begin();
+    const float c_init[4] = {1.0f, 0.0f, 0.5f, 1.0f};
+    const float c_final[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    // Two consecutive layered clears test defer() replacement + single layered flush on COPY_SOURCE transition.
+    g.list->ClearRenderTargetView(rtv_at(2), c_init, 0, nullptr);
+    g.list->ClearRenderTargetView(rtv_at(2), c_final, 0, nullptr);
+    D3D12_RESOURCE_BARRIER b14 = transition(rt_3d, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &b14);
+    D3D12_TEXTURE_COPY_LOCATION d14 = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}},
+                                s14 = {rt_3d, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+    d14.PlacedFootprint = {0, {DXGI_FORMAT_R16G16B16A16_FLOAT, 32, 32, 16, 256}};
+    g.list->CopyTextureRegion(&d14, 0, 0, 0, &s14, nullptr);
+    g.submit_and_wait();
+
+    uint8_t *m = nullptr;
+    HR(rb->Map(0, nullptr, (void **)&m));
+    UINT bad_t14 = 0;
+    for (UINT z = 0; z < 16; z++)
+      for (UINT y = 0; y < 32; y++)
+        for (UINT x = 0; x < 32; x++) {
+          const uint16_t *h4 = reinterpret_cast<const uint16_t *>(m + (SIZE_T)(z * 32 + y) * 256 + x * 8);
+          if (h4[0] != 0x3400 || h4[1] != 0x3800 || h4[2] != 0x3A00 || h4[3] != 0x3C00) bad_t14++;
+        }
+    rb->Unmap(0, nullptr);
+    CHECK(bad_t14 == 0, "layered 3D RTV clear T14: bad=%u", bad_t14);
+    rt_3d->Release();
+  }
+
   rb->Release(); up->Release(); bufOut->Release(); bufB->Release(); bufA->Release();
   tex_3d->Release(); tex_u8->Release(); tex_f16->Release(); tex_u32->Release(); rt1->Release(); rt0->Release();
   cpu_heap->Release(); srv_heap->Release(); rtv_heap->Release();

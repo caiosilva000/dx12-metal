@@ -134,13 +134,24 @@ MetalfxReplayResult metalfx_encode_upscale(
     bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
   } key;
   memset(&key, 0, sizeof(key));
-  // Sizes from the textures themselves: a game may state an upscale size a few pixels larger than
-  // its output texture (Lies of P: 1728x1120 for a 1728x1117 window), and a scaler made for the
-  // larger size wrote nothing: a black scene under the UI.
+  // Clamp scaler dimensions to the active viewport and texture bounds:
+  // - Lies of P may pass c->out_h=1120 for a 1728x1117 output texture (output.height wins).
+  // - Stellar Blade passes c->out_h=1117 and a 1728x1117 dilated motion texture with a 1728x1120
+  //   pooled output texture; sizing the scaler to 1120 violates MetalFX's outputResolutionMotionVectors
+  //   contract (motion.height < outputHeight) and stretches Y.
+  const bool disp_mv = (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0;
+  NSUInteger out_w = (c->out_w && c->out_w < output.width) ? c->out_w : output.width;
+  NSUInteger out_h = (c->out_h && c->out_h < output.height) ? c->out_h : output.height;
+  if (disp_mv) {
+    out_w = std::min<NSUInteger>(out_w, motion.width);
+    out_h = std::min<NSUInteger>(out_h, motion.height);
+  }
+  const NSUInteger max_in_w = std::min<NSUInteger>({color.width, out_w, disp_mv ? color.width : motion.width});
+  const NSUInteger max_in_h = std::min<NSUInteger>({color.height, out_h, disp_mv ? color.height : motion.height});
   key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat,
          reactive ? reactive.pixelFormat : MTLPixelFormatInvalid, output.pixelFormat,
-         color.width, color.height, output.width, output.height, auto_exposure,
-         (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0, (c->flags & D3DMTL_MFX_JITTERED_MV) != 0};
+         max_in_w, max_in_h, out_w, out_h, auto_exposure,
+         disp_mv, (c->flags & D3DMTL_MFX_JITTERED_MV) != 0};
   // Never destroyed: game threads may still present while the process exits.
   static std::mutex &lock = *new std::mutex;
   static auto &scalers = *new std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>>;
@@ -203,9 +214,9 @@ MetalfxReplayResult metalfx_encode_upscale(
       if (!fences[fi]) fences[fi] = [d->mtl newFence];
     cur_fence = fences[fence_slot++ & 3u];
   }
-  const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : color.width, color.width);
-  const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : color.height, color.height);
-  const float scale_ratio = (float)output.width / (float)std::max<NSUInteger>(1, in_w);
+  const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : max_in_w, max_in_w);
+  const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : max_in_h, max_in_h);
+  const float scale_ratio = (float)out_w / (float)std::max<NSUInteger>(1, in_w);
 
   // DXM-SR after MetalFX. D3D12MTL_MFX_SR (live, default 1; 0 off). D3D12MTL_MFX_NN (live, default 1; 0 = v4).
   const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0;
@@ -219,7 +230,7 @@ MetalfxReplayResult metalfx_encode_upscale(
   DxmCnnState::Scratch *cnn_sc = nullptr;
   id<MTL4ArgumentTable> cnn_args = nil;
   DxmCnnState *cnn = sr_on
-                         ? dxm_cnn_for(d, q, output.pixelFormat, output.width, output.height, &cnn_sc, &cnn_args)
+                         ? dxm_cnn_for(d, q, output.pixelFormat, out_w, out_h, &cnn_sc, &cnn_args)
                          : nullptr;
 
   id<MTLTexture> cur_mfx = (cnn && cnn_sc) ? cnn_sc->mfx_out[cnn_sc->mfx_slot % 3u] : nil;
@@ -242,6 +253,8 @@ MetalfxReplayResult metalfx_encode_upscale(
   sc.fence = cur_fence;
   signal_fence(cur_fence);
   [sc encodeToCommandBuffer:cb];
+  if (fg_capture_enabled())
+    fg_capture_record_upscale(d, q, cb, c, depth, motion, in_w, in_h, out_w, out_h);
   if (mark_ts) mark_ts("MetalFX upscale");
   res.encoded = true;
   res.extra_encoders = 1;
@@ -274,9 +287,8 @@ MetalfxReplayResult metalfx_encode_upscale(
       id<MTLTexture> hist_dst = cnn_sc->v2_hist[cur_h];
       id<MTLTexture> hist_prv = cnn_sc->v2_has_hist ? cnn_sc->v2_hist[prv_h] : cur_mfx;
 
-      const bool disp_mv = (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0;
-      const NSUInteger mv_w = disp_mv ? output.width : std::max<NSUInteger>(1, in_w);
-      const NSUInteger mv_h = disp_mv ? output.height : std::max<NSUInteger>(1, in_h);
+      const NSUInteger mv_w = disp_mv ? out_w : std::max<NSUInteger>(1, in_w);
+      const NSUInteger mv_h = disp_mv ? out_h : std::max<NSUInteger>(1, in_h);
 
       DxmSrV2Params *vp = nullptr;
       uint64_t vp_va = alloc_upload(sizeof(DxmSrV2Params), 16, (void **)&vp);
@@ -331,12 +343,12 @@ MetalfxReplayResult metalfx_encode_upscale(
       [cnn_args setAddress:cnn->weights_v2_tnr.gpuAddress atIndex:0];
       [cnn_args setAddress:vp_va atIndex:1];
       [after setArgumentTable:cnn_args];
-      [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
+      [after dispatchThreadgroups:MTLSizeMake((out_w + 15) / 16, (out_h + 15) / 16, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
       if (!direct_write) {
         [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [after copyFromTexture:cnn_sc->cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(output.width, output.height, 1)
+                    sourceSize:MTLSizeMake(out_w, out_h, 1)
                      toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
       }
       [after barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
@@ -370,12 +382,12 @@ MetalfxReplayResult metalfx_encode_upscale(
       else if (use_v5) [cnn_args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
       [cnn_args setAddress:p_va atIndex:1];
       [after setArgumentTable:cnn_args];
-      [after dispatchThreadgroups:MTLSizeMake((output.width + 15) / 16, (output.height + 15) / 16, 1)
+      [after dispatchThreadgroups:MTLSizeMake((out_w + 15) / 16, (out_h + 15) / 16, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
       if (!direct_write) {
         [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [after copyFromTexture:cnn_sc->cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(output.width, output.height, 1)
+                    sourceSize:MTLSizeMake(out_w, out_h, 1)
                      toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
       }
       [after barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
@@ -385,7 +397,7 @@ MetalfxReplayResult metalfx_encode_upscale(
     }
     res.extra_encoders++;
   }
-  hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)output.width, (uint32_t)output.height,
+  hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h,
                    cnn != nullptr && cnn_sc != nullptr);
   return res;
 }

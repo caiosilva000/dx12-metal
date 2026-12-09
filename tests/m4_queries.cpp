@@ -13,11 +13,14 @@ int main() {
   HR(g.init());
   const bool fake = getenv("D3D12MTL_OCCLUSION_FAKE") != nullptr;
   D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, 8, 0};
-  ID3D12QueryHeap *occ = nullptr, *ts = nullptr;
+  ID3D12QueryHeap *occ = nullptr, *ts = nullptr, *big = nullptr;
   HR(g.dev->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&occ));
+  qd.Count = 65536;
+  HR(g.dev->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&big));
+  qd.Count = 8;
   qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
   HR(g.dev->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&ts));
-  ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+  ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 512, D3D12_RESOURCE_STATE_COPY_DEST);
   ID3D12Resource *gpu = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COPY_DEST);
 
   D3D12_ROOT_PARAMETER rp = {};
@@ -80,12 +83,13 @@ int main() {
     g.list->SetGraphicsRoot32BitConstant(0, 0, 0);
     g.list->DrawInstanced(6, 1, 0, 0); // the occluder: the pass opens before any query
   };
-  auto query = [&](D3D12_QUERY_TYPE t, UINT i, UINT quad) {
-    g.list->BeginQuery(occ, t, i);
+  auto query_on = [&](ID3D12QueryHeap *h, D3D12_QUERY_TYPE t, UINT i, UINT quad) {
+    g.list->BeginQuery(h, t, i);
     g.list->SetGraphicsRoot32BitConstant(0, quad, 0);
     g.list->DrawInstanced(6, 1, 0, 0);
-    g.list->EndQuery(occ, t, i);
+    g.list->EndQuery(h, t, i);
   };
+  auto query = [&](D3D12_QUERY_TYPE t, UINT i, UINT quad) { query_on(occ, t, i, quad); };
 
   g.begin();
   setup();
@@ -129,6 +133,26 @@ int main() {
   g.list->DrawInstanced(6, 1, 0, 0);
   g.submit_and_wait();
 
+  // Fourth submit: 65,536-slot occlusion heap (UE4 / Stellar Blade ring buffer) across 128 KB chunk
+  // boundaries and Apple Silicon's 256 KB (32,768-slot) hardware visibilityResultBuffer offset wrap.
+  g.begin();
+  setup();
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 0, 2);     // visible (chunk 0)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 1, 1);     // hidden  (chunk 0)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16382, 1); // hidden  (chunk 0 tail)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16383, 2); // visible (chunk 0 tail)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16384, 2); // visible (chunk 1 head)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16385, 1); // hidden  (chunk 1 head)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 32767, 2); // visible (right before 256 KB)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 32768, 2); // visible (at 256 KB HW wrap)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 57561, 2); // visible (Stellar Blade failing idx)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 57562, 1); // hidden  (chunk 3)
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 0, 2, rb, 256);
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 16382, 4, rb, 272); // spans chunk 0 -> 1
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 32767, 2, rb, 304); // spans chunk 1 -> 2
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 57561, 2, rb, 320); // chunk 3 (> 256 KB)
+  g.submit_and_wait();
+
   uint64_t *v = nullptr;
   HR(rb->Map(0, nullptr, (void **)&v));
   const uint64_t full = 1u << 24, pixels = W / 4 * H / 2;
@@ -144,6 +168,15 @@ int main() {
   if (!fake)
     CHECK(v[20] == pixels && v[21] == pixels && v[22] == 0, "resolves in an open pass: visible %llu, again %llu, hidden %llu",
           (unsigned long long)v[20], (unsigned long long)v[21], (unsigned long long)v[22]);
+  const uint64_t exp_vis = fake ? full : pixels, exp_hid = fake ? full : 0;
+  // Indices in v (bytes 256..336 -> v[32..41]): [0, 1, 16382, 16383, 16384, 16385, 32767, 32768, 57561, 57562]
+  CHECK(v[32] == exp_vis && v[33] == exp_hid &&
+        v[34] == exp_hid && v[35] == exp_vis && v[36] == exp_vis && v[37] == exp_hid &&
+        v[38] == exp_vis && v[39] == exp_vis && v[40] == exp_vis && v[41] == exp_hid,
+        "65536-slot chunked occlusion heap (0,1,16382..16385,32767,32768,57561,57562): got [%llu,%llu | %llu,%llu,%llu,%llu | %llu,%llu | %llu,%llu]",
+        (unsigned long long)v[32], (unsigned long long)v[33], (unsigned long long)v[34], (unsigned long long)v[35],
+        (unsigned long long)v[36], (unsigned long long)v[37], (unsigned long long)v[38], (unsigned long long)v[39],
+        (unsigned long long)v[40], (unsigned long long)v[41]);
   for (int part = 0; part < 2; part++) {
     const uint64_t *t = v + part * 8 + 4;
     bool ts_ok = true;
@@ -152,7 +185,7 @@ int main() {
           (unsigned long long)t[3]);
   }
   rb->Unmap(0, nullptr);
-  rb->Release(); gpu->Release(); occ->Release(); ts->Release();
+  rb->Release(); gpu->Release(); occ->Release(); big->Release(); ts->Release();
   rtvs->Release(); dsvs->Release(); rt->Release(); ds->Release(); pso->Release(); root->Release();
   g.release();
   return finish("m4_queries");

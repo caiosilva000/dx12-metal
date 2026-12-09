@@ -97,6 +97,9 @@ verb=${1:-}; shift || true
 #   -dxm-dxmsync / -dxm-no-dxmsync       DXMsync hybrid macOS sync (default on; -dxm-no-dxmsync falls
 #                                        back to Protium fsync; hybrid direct-futex + KWAIT_BLOCK queue,
 #                                        0 spurious wakeups, atomic WaitAll & exact PulseEvent; requires patched ntdll.so + wineserver)
+#   -dxm-malloc-compact / -dxm-no-malloc-compact  set MallocSpaceEfficient=1 so macOS XZone malloc keeps
+#                                        metadata below 0x110000000 and large non-relocatable x64/Denuvo
+#                                        executables (e.g. Stellar Blade) can map at 0x140000000 (default auto)
 #   -dxm-fsync-stats[=<s>]               log how threads sleep and wake every <s> seconds (10)
 #   -dxm-env:NAME=value                  any D3D12MTL_*, D3D12METAL_*, DXMT_*, MTL_*, WINE_FSYNC_*, WINE_DXMSYNC_* or FEX_* variable
 #   -dxm-print                           print the result in steam-tool.log and do not start the game
@@ -191,6 +194,8 @@ for a in "$@"; do
         -dxm-no-fsync) export PROTON_NO_FSYNC=1 WINEDXMSYNC=0; D3D12METAL_DXMSYNC=0 ;;
         -dxm-dxmsync) D3D12METAL_DXMSYNC=1 ;;
         -dxm-no-dxmsync) D3D12METAL_DXMSYNC=0; export WINEDXMSYNC=0 ;;
+        -dxm-malloc-compact) D3D12METAL_MALLOC_COMPACT=1 ;;
+        -dxm-no-malloc-compact) D3D12METAL_MALLOC_COMPACT=0 ;;
         -dxm-fsync-stats) export WINE_FSYNC_STATS=10 ;;
         -dxm-fsync-stats=*) export WINE_FSYNC_STATS=${a#*=} ;;
         -dxm-env:*)
@@ -328,6 +333,57 @@ case $verb in
                 game_exe=$(ls -S "$(dirname "$bin_dll")"/*.exe 2>/dev/null | head -1)
             fi
         fi
+        # On macOS 15+/26/27 ARM64, XZone Malloc randomly places an 8 KB Malloc Metadata page in
+        # 0x120000000..0x160000000 before main(), colliding with large fixed-base / RELOCS_STRIPPED
+        # x64 executables (e.g. Denuvo-packed Stellar Blade at 0x140000000..0x155fa3000) and causing
+        # STATUS_CONFLICTING_ADDRESSES (0xc0000018). MallocSpaceEfficient=1 switches libsystem_malloc
+        # to the compact magazine allocator below 0x110000000, leaving ~1.3 GB free above 0x113000000.
+        mc_mode=${D3D12METAL_MALLOC_COMPACT:-auto}
+        mc_hit=""
+        if [ -z "${MallocSpaceEfficient:-}" ]; then
+            if [ "$mc_mode" = 1 ]; then
+                export MallocSpaceEfficient=1
+                mc_hit="forced"
+            elif [ "$mc_mode" = auto ]; then
+                mc_cands=()
+                [ -f "${1:-}" ] && mc_cands+=("$1")
+                [ -n "${game_exe:-}" ] && [ -f "$game_exe" ] && [ "$game_exe" != "${1:-}" ] && mc_cands+=("$game_exe")
+                if [ -z "${game_exe:-}" ]; then
+                    mc_dir=${exe_dir:-$(dirname "${1:-.}")}
+                    mc_big=$(find "$mc_dir" -maxdepth 4 -iname "*.exe" -size +16M -print0 2>/dev/null | xargs -0 ls -S 2>/dev/null | head -1)
+                    [ -n "${mc_big:-}" ] && [ -f "$mc_big" ] && [ "$mc_big" != "${1:-}" ] && mc_cands+=("$mc_big")
+                fi
+                if [ "${#mc_cands[@]}" -gt 0 ]; then
+                    mc_hit=$("$PY" -I -c '
+import os, struct, sys
+for p in sys.argv[1:]:
+    try:
+        with open(p, "rb") as f:
+            if f.read(2) != b"MZ": continue
+            f.seek(0x3c)
+            pe = struct.unpack("<I", f.read(4))[0]
+            f.seek(pe)
+            if f.read(4) != b"PE\0\0": continue
+            hdr = f.read(20)
+            if len(hdr) < 20: continue
+            _, _, _, _, _, optsz, chars = struct.unpack("<HHIIIHH", hdr)
+            opt = f.read(min(optsz, 256))
+            if len(opt) < 160: continue
+            if struct.unpack_from("<H", opt, 0)[0] != 0x20b: continue
+            imgbase = struct.unpack_from("<Q", opt, 24)[0]
+            imgsz = struct.unpack_from("<I", opt, 56)[0]
+            num_dd = struct.unpack_from("<I", opt, 108)[0]
+            reloc_rva, reloc_sz = struct.unpack_from("<II", opt, 152) if num_dd > 5 else (0, 0)
+            if imgbase >= 0x100000000 and imgsz >= 16 * 1024 * 1024 and ((chars & 1) or reloc_rva == 0 or reloc_sz == 0):
+                print(f"{os.path.basename(p)} ({imgsz / 1048576:.1f} MB)")
+                break
+    except Exception:
+        pass
+' "${mc_cands[@]}" 2>/dev/null || true)
+                    [ -n "$mc_hit" ] && export MallocSpaceEfficient=1
+                fi
+            fi
+        fi
         # Mouselook (patches/wine-winemac-mouselook-protium-0.6.1.patch, ported from Recall, Apache-2.0):
         # while a game hides and confines or re-centres the cursor, the Mac pointer is frozen and the
         # mouse's own motion (GCMouse, every report) reaches the game, without Wine warping the pointer
@@ -448,11 +504,12 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         fi
         { echo "=== $(date '+%F %T') d3d12-metal ($mode) $verb: $*";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
+          [ -n "${mc_hit:-}" ] && echo "malloc: MallocSpaceEfficient=1 (fixed-base PE: $mc_hit)";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
