@@ -8,6 +8,7 @@
 #import <MetalFX/MetalFX.h>
 #include "../common/formats.hpp"
 #include "../common/stages.hpp"
+#include "../common/flight_recorder.h"
 #include "../common/metal4_safety.h"
 #import <objc/runtime.h>
 #include <dispatch/dispatch.h>
@@ -1344,10 +1345,62 @@ private:
   id<MTLBuffer> vis_want_ = nil; // buffer for the next render pass
   bool vis_on_ = false;          // a query is open at vis_off_
   uint64_t vis_off_ = 0;
+  // MUL-12: GPU timestamps recorded inside an active encoder, resolved right when the encoder closes.
+  struct PendingTsResolve { uint32_t slot; uint64_t dst_va; };
+  std::vector<PendingTsResolve> ts_resolve_pending_;
+
+  void flush_ts_resolves() {
+    if (ts_resolve_pending_.empty() || !queue_->query_ts_heap) return;
+    for (const auto &r : ts_resolve_pending_) {
+      [cb_ resolveCounterHeap:queue_->query_ts_heap
+                    withRange:NSMakeRange(r.slot, 1)
+                   intoBuffer:MTL4BufferRangeMake(r.dst_va, 8)
+                    waitFence:nil
+                  updateFence:nil];
+    }
+    ts_resolve_pending_.clear();
+  }
 
   void query(const d3dmtl_cmd_query *c) {
     id<MTLBuffer> b = borrow<id<MTLBuffer>>(c->buffer);
     if (!b) return;
+    // MUL-12: Real D3D12 GPU timestamp query via MTL4CounterHeap (clamped <= 4096 per MUL-04).
+    if (c->pad == D3DMTL_QUERY_KIND_TIMESTAMP) {
+      if (c->offset + 8 > b.length || queue_->query_ts_failed) return;
+      constexpr uint32_t kQueryTsCap = 4096u;
+      if (!queue_->query_ts_heap) {
+        MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
+        hd.type = MTL4CounterHeapTypeTimestamp;
+        hd.count = kQueryTsCap;
+        NSError *err = nil;
+        queue_->query_ts_heap = [queue_->device->mtl newCounterHeapWithDescriptor:hd error:&err];
+        if (!queue_->query_ts_heap) {
+          BERR("GPU timestamp counter heap failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+          queue_->query_ts_failed = true;
+          return;
+        }
+      }
+      const uint32_t slot = queue_->query_ts_next++ & (kQueryTsCap - 1u);
+      const uint64_t dst_va = b.gpuAddress + c->offset;
+      if (kind_ == Kind::Render && render_) {
+        [render_ writeTimestampWithGranularity:MTL4TimestampGranularityPrecise afterStage:MTLStageFragment
+                                      intoHeap:queue_->query_ts_heap atIndex:slot];
+        ts_resolve_pending_.push_back({slot, dst_va});
+      } else if (kind_ == Kind::Compute && compute_) {
+        [compute_ writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
+                                       intoHeap:queue_->query_ts_heap atIndex:slot];
+        ts_resolve_pending_.push_back({slot, dst_va});
+      } else {
+        [cb_ writeTimestampIntoHeap:queue_->query_ts_heap atIndex:slot];
+        [cb_ resolveCounterHeap:queue_->query_ts_heap
+                      withRange:NSMakeRange(slot, 1)
+                     intoBuffer:MTL4BufferRangeMake(dst_va, 8)
+                      waitFence:nil
+                    updateFence:nil];
+      }
+      d3d12mtl::tessera_flight_log(d3d12mtl::FLIGHT_TIMESTAMP, slot, dst_va, 0);
+      return;
+    }
     if (c->offset >= 262144) {
       static std::atomic<bool> logged{false};
       if (!logged.exchange(true))
@@ -1390,12 +1443,19 @@ private:
   void resolve_now(const d3dmtl_cmd_resolve_queries *c) {
     id<MTLBuffer> src = borrow<id<MTLBuffer>>(c->src), dst = borrow<id<MTLBuffer>>(c->dst);
     if (!src || !dst || c->dst_offset + (uint64_t)c->count * 8 > dst.length) return;
+    // MUL-12: flush any pending encoder-level timestamp counter resolves before reading src on the GPU.
+    if ((c->binary & D3DMTL_RESOLVE_TIMESTAMP) && !ts_resolve_pending_.empty()) end_encoder();
     g_query_resolves++;
-    struct { uint64_t src, dst; uint32_t n, binary; } p = {src.gpuAddress + c->src_offset, dst.gpuAddress + c->dst_offset,
-                                                           c->count, c->binary ? 1u : 0u};
+    static const uint64_t gpu_ts_freq = [queue_->device->mtl queryTimestampFrequency];
+    struct { uint64_t src, dst; uint32_t n, binary, freq_lo, freq_hi; } p = {
+        src.gpuAddress + c->src_offset, dst.gpuAddress + c->dst_offset,
+        c->count,
+        (c->binary & D3DMTL_RESOLVE_TIMESTAMP) ? D3DMTL_RESOLVE_TIMESTAMP : (c->binary ? 1u : 0u),
+        (uint32_t)(gpu_ts_freq & 0xffffffffu),
+        (uint32_t)(gpu_ts_freq >> 32)};
     // D3D12MTL_OCCLUSION_FAKE (live; at start the front end then makes no visibility buffers): every
     // query reads as fully visible, the queries still counted (fast A/B of occlusion culling in a game).
-    if (live_value("D3D12MTL_OCCLUSION_FAKE", 0) != 0) p.binary |= 2;
+    if (!(c->binary & D3DMTL_RESOLVE_TIMESTAMP) && live_value("D3D12MTL_OCCLUSION_FAKE", 0) != 0) p.binary |= 2;
     void *cpu;
     const uint64_t base = up_.alloc(sizeof(p), 16, &cpu);
     memcpy(cpu, &p, sizeof(p));
@@ -2647,8 +2707,29 @@ private:
     uint32_t isize = gfx_.ib.index_type == MTLIndexTypeUInt32 ? 4 : 2;
     uint64_t first = (uint64_t)ci->start_index * isize;
     if (first >= gfx_.ib.size) return;
+    const uint64_t ib_va = gfx_.ib.va + first;
+    // MUL-09 (FB23291220): Metal 4 drawIndexedPrimitives requires 4-byte aligned indexBuffer VA even
+    // for R16_UINT. When StartIndexLocation is odd ((ib_va & 3) == 2), back up by 2 bytes to the
+    // 4-byte aligned address and pass indexStart=1 via indirect arguments (0 copies, 0 encoder split).
+    if ((ib_va & 3ull) != 0ull && gfx_.ib.index_type == MTLIndexTypeUInt16 && ib_va >= gfx_.ib.va + 2ull) {
+      const uint64_t aligned_va = ib_va - 2ull;
+      void *icpu = nullptr;
+      const uint64_t ind_va = up_.alloc(sizeof(MTLDrawIndexedPrimitivesIndirectArguments), 16, &icpu);
+      auto *ia = static_cast<MTLDrawIndexedPrimitivesIndirectArguments *>(icpu);
+      ia->indexCount = ci->index_count;
+      ia->instanceCount = ci->instance_count * imult;
+      ia->indexStart = 1u;
+      ia->baseVertex = ci->base_vertex;
+      ia->baseInstance = ci->start_instance;
+      [render_ drawIndexedPrimitives:(MTLPrimitiveType)ci->primitive
+                           indexType:MTLIndexTypeUInt16
+                         indexBuffer:aligned_va
+                   indexBufferLength:gfx_.ib.size - (aligned_va - gfx_.ib.va)
+                      indirectBuffer:ind_va];
+      return;
+    }
     [render_ drawIndexedPrimitives:(MTLPrimitiveType)ci->primitive indexCount:ci->index_count
-                         indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:gfx_.ib.va + first
+                         indexType:(MTLIndexType)gfx_.ib.index_type indexBuffer:ib_va
                  indexBufferLength:gfx_.ib.size - first instanceCount:ci->instance_count * imult
                         baseVertex:ci->base_vertex baseInstance:ci->start_instance];
   }
@@ -3968,6 +4049,7 @@ private:
       noattach_w_ = noattach_h_ = 0;
       noattach_has_depth_ = false;
     }
+    if (!ts_resolve_pending_.empty()) flush_ts_resolves();
     if (tsprof_ && kind_ != Kind::None) {
       const Pipeline *ps = kind_ == Kind::Compute ? cmp_.pso : gfx_.pso;
       std::string ops;
@@ -4652,11 +4734,23 @@ NSString *const kEiPrepareSource = @
 "  ulong blas = *(device const ulong *)(s + 56);\n"
 "  *(device ulong *)(d + 64) = blas ? *(device const ulong *)blas : 0ul;\n"
 "}\n"
-"// ResolveQueryData (occlusion): copy the visibility counts, then zero them (the passes accumulate).\n"
-"struct ResolveQ { ulong src, dst; uint n, binary; };\n"
+"// ResolveQueryData (occlusion & MUL-12 GPU timestamps): converts hardware ticks -> ns (0 stays 0).\n"
+"struct ResolveQ { ulong src, dst; uint n, binary, freq_lo, freq_hi; };\n"
 "kernel void resolve_queries(device const ResolveQ &p [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
 "  if (i >= p.n) return;\n"
 "  device ulong *s = (device ulong *)p.src + i;\n"
+"  if (p.binary & 4u) {\n"
+"    ulong ticks = *s;\n"
+"    ulong freq = (ulong(p.freq_hi) << 32) | ulong(p.freq_lo);\n"
+"    ulong ns = 0ul;\n"
+"    if (ticks != 0ul && freq != 0ul) {\n"
+"      ulong sec = ticks / freq;\n"
+"      ulong rem = ticks % freq;\n"
+"      ns = sec * 1000000000ul + (rem * 1000000000ul) / freq;\n"
+"    }\n"
+"    *((device ulong *)p.dst + i) = ns;\n"
+"    return;\n"
+"  }\n"
 "  ulong v = p.binary & 2 ? 1ul << 24 : *s;\n"
 "  *((device ulong *)p.dst + i) = p.binary & 1 ? (v ? 1ul : 0ul) : v;\n"
 "  *s = 0;\n"
@@ -5281,6 +5375,70 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
 // black and so did every frame.
 std::atomic<uint64_t> g_zero_flushes{0}, g_zero_wait_us{0}, g_submit_us{0}, g_submits{0};
 
+// MUL-07: Lazy Zero-on-Read pre-pass — if a newly created single-mip/single-slice private RT/DSV
+// in zero_pending receives a whole-resource CLEAR_RTV/CLEAR_DSV before any draw/dispatch/copy in
+// this submit, skip the redundant eager zero_queue render pass (100% sound, 0 bandwidth wasted).
+static void prune_already_cleared_zero_pending(Device *d, const d3dmtl_stream *streams, uint32_t count) {
+  static const bool enabled = !getenv("D3D12MTL_LAZY_ZERO") || atoi(getenv("D3D12MTL_LAZY_ZERO")) != 0;
+  if (!enabled || !streams || !count) return;
+  std::lock_guard<std::mutex> g(d->zero_lock);
+  if (d->zero_pending.empty()) return;
+  std::unordered_set<const void *> cleared;
+  bool stop = false;
+  for (uint32_t si = 0; si < count && !stop; si++) {
+    const uint8_t *p = reinterpret_cast<const uint8_t *>((uintptr_t)streams[si].data);
+    const uint8_t *end = p + streams[si].size;
+    while (p + sizeof(d3dmtl_cmd_header) <= end) {
+      auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+      if (h->size < sizeof(d3dmtl_cmd_header) || p + h->size > end) break;
+      switch (h->op) {
+      case D3DMTL_CMD_CLEAR_RTV: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_clear_rtv *>(h);
+        if (c->num_rects == 0 && c->level == 0 && c->slice == 0 && c->texture)
+          cleared.insert((__bridge const void *)borrow<id<MTLTexture>>(c->texture));
+        break;
+      }
+      case D3DMTL_CMD_CLEAR_DSV: {
+        auto *c = reinterpret_cast<const d3dmtl_cmd_clear_dsv *>(h);
+        if (c->num_rects == 0 && c->dsv.level == 0 && c->dsv.slice == 0 && c->dsv.texture) {
+          id<MTLTexture> t = borrow<id<MTLTexture>>(c->dsv.texture);
+          const bool need_d = has_depth(t.pixelFormat), need_s = has_stencil(t.pixelFormat);
+          const bool clr_d = (c->flags & D3DMTL_CLEAR_DEPTH) != 0;
+          const bool clr_s = (c->flags & D3DMTL_CLEAR_STENCIL) != 0;
+          if ((!need_d || clr_d) && (!need_s || clr_s)) cleared.insert((__bridge const void *)t);
+        }
+        break;
+      }
+      case D3DMTL_CMD_DRAW:
+      case D3DMTL_CMD_DRAW_INDEXED:
+      case D3DMTL_CMD_DISPATCH:
+      case D3DMTL_CMD_DISPATCH_MESH:
+      case D3DMTL_CMD_EXECUTE_INDIRECT:
+      case D3DMTL_CMD_COPY_BUFFER:
+      case D3DMTL_CMD_COPY_TEX_TO_BUF:
+      case D3DMTL_CMD_COPY_BUF_TO_TEX:
+      case D3DMTL_CMD_COPY_TEX_TO_TEX:
+      case D3DMTL_CMD_RESOLVE:
+      case D3DMTL_CMD_CLEAR_UAV:
+        stop = true;
+        break;
+      default:
+        break;
+      }
+      if (stop) break;
+      p += h->size;
+    }
+  }
+  if (cleared.empty()) return;
+  d->zero_pending.erase(
+      std::remove_if(d->zero_pending.begin(), d->zero_pending.end(),
+                     [&](id<MTLTexture> t) {
+                       return t && t.mipmapLevelCount == 1 && t.arrayLength == 1 && t.depth == 1 &&
+                              cleared.count((__bridge const void *)t) != 0;
+                     }),
+      d->zero_pending.end());
+}
+
 void zero_new_textures(Device *d, Queue *q) {
   std::lock_guard<std::mutex> g(d->zero_lock);
   if (d->zero_pending.empty() && d->a64_init_pending.empty()) {
@@ -5697,6 +5855,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     if (!q->batched_cbs.empty()) flush_batched_cbs_locked(q);
     if (needs_zero_textures(q->device, q)) {
       flush_batched_cbs_locked(q);
+      d3d12mtl::tessera_flight_log(d3d12mtl::FLIGHT_SUBMIT, a->count, (uint64_t)(uintptr_t)q, q->submits);
+      prune_already_cleared_zero_pending(q->device, reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams), a->count);
       zero_new_textures(q->device, q);
     }
     auto *ob = static_cast<OpenBatch *>(q->open_batch);
@@ -5742,6 +5902,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   id<MTL4CommandAllocator> alloc = q->acquire_allocator(stream_bytes, &alloc_peak);
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
+  d3d12mtl::tessera_flight_log(d3d12mtl::FLIGHT_SUBMIT, a->count, (uint64_t)(uintptr_t)q, q->submits);
+  prune_already_cleared_zero_pending(q->device, reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams), a->count);
   zero_new_textures(q->device, q); // ordered on the GPU before this submit commits
   SubmitSummary sum;
   {

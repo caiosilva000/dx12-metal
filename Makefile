@@ -21,7 +21,7 @@ FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pip
 BACKEND  := $(B)/obj/backend.o $(B)/obj/metalfx.o $(B)/obj/raytracing.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/dxm_fg_next.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o
 HEADERS  := $(wildcard include/*.h src/common/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred $(B)/m4_constdiv d3d11
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred $(B)/m4_constdiv $(B)/m4_p2_checks d3d11
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -205,6 +205,7 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m4_dxm_fg
 	MTL_DEBUG_LAYER=1 $(B)/m4_vrs_pred
 	MTL_DEBUG_LAYER=1 D3D12MTL_NO_SHADER_CACHE=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_constdiv
+	MTL_DEBUG_LAYER=1 $(B)/m4_p2_checks
 	$(MAKE) -f d3d11.mk test
 	@if [ -f "$(HOME)/projects/protium-release/runtime-d3d12mtl/lib/external/libvulkan.1.dylib" ]; then $(MAKE) -f vulkan.mk test; fi
 

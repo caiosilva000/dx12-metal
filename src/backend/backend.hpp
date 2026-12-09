@@ -319,6 +319,10 @@ struct Queue {
   std::vector<std::string> ts_labels;
   uint32_t ts_next = 0;
   bool ts_failed = false; // a GPU event wait (queue_wait) was queued since the last commit
+  // MUL-12: real D3D12_QUERY_TYPE_TIMESTAMP counter heap (clamped <= 4096 per MUL-04).
+  id<MTL4CounterHeap> query_ts_heap;
+  uint32_t query_ts_next = 0;
+  bool query_ts_failed = false;
   struct Pooled {
     id<MTL4CommandAllocator> alloc;
     uint64_t done_at;

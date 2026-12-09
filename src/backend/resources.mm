@@ -52,8 +52,58 @@ bool has_stencil(MTLPixelFormat f) {
 
 uint64_t views_made() { return g_views_made.load(); }
 
+// MUL-11 (KK_WORKAROUND_20): 95% WorkingSet E_OUTOFMEMORY cap on macOS < 27 (or explicit
+// D3D12MTL_VRAM_CAP_PCT) to prevent jetsam / kernel kills under UMA pressure.
+static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
+  static const int cap_pct = [] {
+    if (const char *e = getenv("D3D12MTL_VRAM_CAP_PCT")) return std::clamp(atoi(e), 0, 100);
+    if (@available(macOS 27.0, *)) return 0; // macOS 27+ has improved UMA pager; opt-in via env
+    return 95;
+  }();
+  if (cap_pct <= 0 || !d || !d->mtl) return false;
+  const uint64_t limit = (uint64_t)d->mtl.recommendedMaxWorkingSetSize * (uint64_t)cap_pct / 100ull;
+  if (!limit) return false;
+  if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
+  // Reclaim deferred graves & temporary pools before rejecting.
+  reap_graves(d);
+  d->trim_zero_buf(true);
+  evict_mem_lib_cache_pressure();
+  if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
+  BERR("VRAM cap (%d%% of %.0f MB): rejecting %.1f MB allocation (allocated=%.0f MB)",
+       cap_pct, (double)d->mtl.recommendedMaxWorkingSetSize / 1048576.0,
+       (double)add_bytes / 1048576.0, (double)d->mtl.currentAllocatedSize / 1048576.0);
+  return true;
+}
+
+// MUL-09: one-time probe verifying placement-sparse mip-tail support on first sparse texture.
+static void probe_sparse_tail_once(Device *d) {
+  static std::once_flag once;
+  std::call_once(once, [d] {
+    if (@available(macOS 26.4, *)) {
+      if (!d || !d->mtl || !d->mtl.supportsPlacementSparse) return;
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                    width:256 height:256 mipmapped:YES];
+      td.storageMode = MTLStorageModePrivate;
+      td.usage = MTLTextureUsageShaderRead;
+      td.placementSparsePageSize = MTLSparsePageSize64;
+      id<MTLTexture> tex = [d->mtl newTextureWithDescriptor:td];
+      if (!tex || tex.tailSizeInBytes == 0) return;
+      MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+      hd.type = MTLHeapTypePlacement;
+      hd.size = std::max<NSUInteger>(65536, tex.tailSizeInBytes);
+      hd.storageMode = MTLStorageModePrivate;
+      hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+      id<MTLHeap> heap = [d->mtl newHeapWithDescriptor:hd];
+      if (!heap) return;
+      BLOG("MUL-09 sparse mip-tail probe: firstMip=%lu tailBytes=%lu (placement-sparse ready)",
+           (unsigned long)tex.firstMipmapInTail, (unsigned long)tex.tailSizeInBytes);
+    }
+  });
+}
+
 uint32_t heap_create(d3dmtl_heap_create *a) {
   Device *d = dev(a->device);
+  if (exceeds_working_set_cap(d, a->size + 65536)) return D3DMTL_E_OUTOFMEMORY;
   MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
   hd.type = MTLHeapTypePlacement;
   hd.size = a->size + 65536;
@@ -131,6 +181,7 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
     d->add(b);
   }
   if (!b) {
+    if (exceeds_working_set_cap(d, padded)) return D3DMTL_E_OUTOFMEMORY;
     b = [d->mtl newBufferWithLength:padded options:opts];
     if (!b) return D3DMTL_E_OUTOFMEMORY;
     d->add(b);
@@ -241,6 +292,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
       a->sparse_tile_w = (uint32_t)ts.width; a->sparse_tile_h = (uint32_t)ts.height; a->sparse_tile_d = (uint32_t)ts.depth;
       a->first_mip_in_tail = (uint32_t)t.firstMipmapInTail;
       a->tail_size_bytes = (uint32_t)t.tailSizeInBytes;
+      if (t.tailSizeInBytes > 0) probe_sparse_tail_once(d);
       a->placed = 0;
       a->resource_id = t.gpuResourceID._impl;
       a->texture = retain(t);
@@ -250,7 +302,24 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   }
   // Shader-writable textures without lossless compression: a UAV-written texture read back
   // through a descriptor returned stale contents while a blit of it saw the written data.
-  if (usage & MTLTextureUsageShaderWrite) td.allowGPUOptimizedContents = NO;
+  if (usage & MTLTextureUsageShaderWrite) {
+    td.allowGPUOptimizedContents = NO;
+  } else {
+    // MUL-07: opt-in hardware Lossy RT compression (-dxm-lossy-rt / D3D12MTL_LOSSY_RT=1),
+    // STRICTLY gated on Apple8+ (M2/M3/M4+) — NEVER enabled on Apple7 (M1).
+    static const bool want_lossy_rt = getenv("D3D12MTL_LOSSY_RT") && atoi(getenv("D3D12MTL_LOSSY_RT")) != 0;
+    const auto pf = (MTLPixelFormat)a->pixel_format;
+    const bool lossy_fmt = pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB ||
+                           pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB ||
+                           pf == MTLPixelFormatRGB10A2Unorm || pf == MTLPixelFormatRG11B10Float ||
+                           pf == MTLPixelFormatRGBA16Float;
+    if (want_lossy_rt && d->apple_family >= 8 && !in_heap && !added_rt &&
+        (usage & MTLTextureUsageRenderTarget) && td.storageMode == MTLStorageModePrivate &&
+        a->sample_count <= 1 && lossy_fmt) {
+      td.compressionType = MTLTextureCompressionTypeLossy;
+      td.allowGPUOptimizedContents = YES;
+    }
+  }
   if (size_only) {
     MTLSizeAndAlign sa = [d->mtl heapTextureSizeAndAlignWithDescriptor:td];
     a->heap_size = sa.size;
@@ -270,6 +339,8 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
     }
     placed_fallback("texture", [d->mtl heapTextureSizeAndAlignWithDescriptor:td].size, a->heap_offset, heap.size);
   }
+  if (exceeds_working_set_cap(d, (uint64_t)[d->mtl heapTextureSizeAndAlignWithDescriptor:td].size))
+    return D3DMTL_E_OUTOFMEMORY;
   t = [d->mtl newTextureWithDescriptor:td];
   if (!t && added_rt) { // a format Metal will not render to: no zeroing clear then
     usage &= ~MTLTextureUsageRenderTarget;

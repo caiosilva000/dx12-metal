@@ -146,8 +146,9 @@ MetalfxReplayResult metalfx_encode_upscale(
     out_w = std::min<NSUInteger>(out_w, motion.width);
     out_h = std::min<NSUInteger>(out_h, motion.height);
   }
-  const NSUInteger max_in_w = std::min<NSUInteger>({color.width, out_w, disp_mv ? color.width : motion.width});
-  const NSUInteger max_in_h = std::min<NSUInteger>({color.height, out_h, disp_mv ? color.height : motion.height});
+  const NSUInteger max_in_w = std::min<NSUInteger>({color.width, depth.width, out_w, disp_mv ? color.width : motion.width});
+  const NSUInteger max_in_h = std::min<NSUInteger>({color.height, depth.height, out_h, disp_mv ? color.height : motion.height});
+  if (!max_in_w || !max_in_h || !out_w || !out_h) return {};
   key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat,
          reactive ? reactive.pixelFormat : MTLPixelFormatInvalid, output.pixelFormat,
          max_in_w, max_in_h, out_w, out_h, auto_exposure,
@@ -416,6 +417,21 @@ bool metalfx_encode_denoise(
                    spec_hit = tex(c->specular_hit_distance), strength_mask = tex(c->denoise_strength_mask),
                    trans_overlay = tex(c->transparency_overlay);
     if (!color || !depth || !motion || !diffuse || !specular || !normal || !rough || !output) return false;
+    // MUL-08: validate depth/motion bounds match color dimensions before creating MetalFX denoiser.
+    if (depth.width < color.width || depth.height < color.height ||
+        motion.width < color.width || motion.height < color.height ||
+        diffuse.width < color.width || diffuse.height < color.height ||
+        specular.width < color.width || specular.height < color.height ||
+        normal.width < color.width || normal.height < color.height ||
+        rough.width < color.width || rough.height < color.height) {
+      static std::atomic<int> logged_mismatch{0};
+      if (logged_mismatch++ < 5)
+        BERR("MetalFX denoiser: input texture size mismatch (color=%lux%lu depth=%lux%lu motion=%lux%lu)",
+             (unsigned long)color.width, (unsigned long)color.height,
+             (unsigned long)depth.width, (unsigned long)depth.height,
+             (unsigned long)motion.width, (unsigned long)motion.height);
+      return false;
+    }
     if (exposure && exposure.pixelFormat != MTLPixelFormatR16Float) exposure = nil;
     auto valid_opt = [&](id<MTLTexture> t) -> id<MTLTexture> {
       return (t && t.textureType == MTLTextureType2D && t.width == color.width && t.height == color.height &&

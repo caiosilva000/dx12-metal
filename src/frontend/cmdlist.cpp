@@ -733,6 +733,16 @@ void STDMETHODCALLTYPE CommandList::BeginQuery(ID3D12QueryHeap *heap, D3D12_QUER
 void STDMETHODCALLTYPE CommandList::EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) {
   auto *q = static_cast<QueryHeap *>(heap);
   if (!q || !q->has_visibility() || index >= q->desc().Count) return;
+  if (type == D3D12_QUERY_TYPE_TIMESTAMP && q->is_timestamp()) {
+    Resource *chunk = q->visibility_chunk(index);
+    if (!chunk) return;
+    auto *c = emit<d3dmtl_cmd_query>(D3DMTL_CMD_QUERY);
+    c->buffer = chunk->handle();
+    c->offset = (uint64_t)(index % QueryHeap::kVisChunkQueries) * 8;
+    c->begin = 0;
+    c->pad = D3DMTL_QUERY_KIND_TIMESTAMP;
+    return;
+  }
   if (type != D3D12_QUERY_TYPE_OCCLUSION && type != D3D12_QUERY_TYPE_BINARY_OCCLUSION) return;
   Resource *chunk = q->visibility_chunk(index);
   if (!chunk) return;
@@ -740,14 +750,17 @@ void STDMETHODCALLTYPE CommandList::EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_
   c->buffer = chunk->handle();
   c->offset = (uint64_t)(index % QueryHeap::kVisChunkQueries) * 8;
   c->begin = 0;
+  c->pad = D3DMTL_QUERY_KIND_OCCLUSION;
 }
 
 void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT start, UINT n,
                                                      ID3D12Resource *dst, UINT64 offset) {
   if (!heap || !dst || !n) return;
   auto *qh = static_cast<QueryHeap *>(heap);
-  if (qh->has_visibility() && (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) &&
-      start < qh->desc().Count) {
+  const bool occ = !qh->is_timestamp() &&
+                   (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION);
+  const bool ts = qh->is_timestamp() && (type == D3D12_QUERY_TYPE_TIMESTAMP);
+  if (qh->has_visibility() && (occ || ts) && start < qh->desc().Count) {
     UINT rem = std::min<UINT>(n, qh->desc().Count - start);
     UINT cur = start;
     UINT64 cur_dst = offset;
@@ -762,7 +775,7 @@ void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D1
       r->dst = static_cast<Resource *>(dst)->handle();
       r->dst_offset = cur_dst;
       r->count = take;
-      r->binary = type == D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+      r->binary = ts ? D3DMTL_RESOLVE_TIMESTAMP : (type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ? 1u : 0u);
       cur += take;
       cur_dst += (uint64_t)take * 8;
       rem -= take;

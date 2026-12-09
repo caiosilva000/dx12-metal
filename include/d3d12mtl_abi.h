@@ -890,8 +890,9 @@ struct d3dmtl_cmd_fill_u64 {
   uint32_t count, stride;
 };
 
-/* Occlusion query begin (begin = 1) or end: counts samples into the query heap's visibility buffer at
- * offset (8 bytes per query) while the render passes run with it as their visibilityResultBuffer. */
+/* Occlusion / timestamp query (pad = 0: occlusion begin/end; pad = 1: GPU timestamp EndQuery). */
+#define D3DMTL_QUERY_KIND_OCCLUSION 0u
+#define D3DMTL_QUERY_KIND_TIMESTAMP 1u
 struct d3dmtl_cmd_query {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle buffer;
@@ -899,8 +900,8 @@ struct d3dmtl_cmd_query {
   uint32_t begin, pad;
 };
 
-/* ResolveQueryData of occlusion queries: count 64-bit values from the visibility buffer to dst (binary:
- * 0 or 1), then zero them there (the passes accumulate). */
+/* ResolveQueryData: occlusion (binary 0/1) or GPU timestamp (binary = D3DMTL_RESOLVE_TIMESTAMP). */
+#define D3DMTL_RESOLVE_TIMESTAMP 4u
 struct d3dmtl_cmd_resolve_queries {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle src, dst;

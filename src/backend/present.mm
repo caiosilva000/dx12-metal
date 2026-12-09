@@ -18,6 +18,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include "present_internal.hpp"
+#include "../common/flight_recorder.h"
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <sys/sysctl.h>
@@ -831,6 +832,7 @@ static void stall_dump(SwapChain *S, double idle) {
   }
   mach_port_deallocate(mach_task_self(), me);
   vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof(thread_t));
+  d3d12mtl::tessera_flight_dump(stderr);
 }
 static void stall_note_present(SwapChain *S) {
   g_present_t.store(CACurrentMediaTime());
@@ -1156,6 +1158,7 @@ id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, 
 static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *generated) {
   ensure_app_lifecycle_observers();
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
+  d3d12mtl::tessera_flight_log(d3d12mtl::FLIGHT_PRESENT, a->sync_interval, a->flags, S ? S->presents : 0);
   Queue *q = que(a->queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(a->texture);
   if (a->flags & D3DMTL_PRESENT_FG_CYCLE) fg_cycle_hotkey_mode("Win32");

@@ -672,6 +672,10 @@ public:
   HRESULT init();
   const D3D12_QUERY_HEAP_DESC &desc() const { return desc_; }
   bool has_visibility() const { return !vis_chunks_.empty(); }
+  bool is_timestamp() const {
+    return desc_.Type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP ||
+           desc_.Type == D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
+  }
   Resource *visibility_chunk(UINT index) const {
     const UINT ci = index / kVisChunkQueries;
     return ci < vis_chunks_.size() ? vis_chunks_[ci] : nullptr;

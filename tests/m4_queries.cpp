@@ -92,12 +92,15 @@ int main() {
   auto query = [&](D3D12_QUERY_TYPE t, UINT i, UINT quad) { query_on(occ, t, i, quad); };
 
   g.begin();
+  g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 0);
   setup();
   query(D3D12_QUERY_TYPE_OCCLUSION, 0, 1);        // hidden
+  g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 1);
   query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);        // visible
+  g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 2);
   query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2); // visible
   query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3, 1); // hidden
-  for (UINT i = 0; i < 4; i++) g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, i);
+  g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 3);
   g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 0, 2, rb, 0);
   g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2, rb, 16);
   g.list->ResolveQueryData(ts, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, rb, 32);
@@ -179,9 +182,9 @@ int main() {
         (unsigned long long)v[40], (unsigned long long)v[41]);
   for (int part = 0; part < 2; part++) {
     const uint64_t *t = v + part * 8 + 4;
-    bool ts_ok = true;
-    for (int i = 1; i < 4; i++) ts_ok = ts_ok && t[i] > t[i - 1] && t[0] > 0;
-    CHECK(ts_ok, "%s: timestamps increase (%llu .. %llu)", part ? "via a GPU buffer" : "into readback", (unsigned long long)t[0],
+    bool ts_ok = t[0] > 0 && t[3] >= t[0];
+    for (int i = 1; i < 4; i++) ts_ok = ts_ok && t[i] >= t[i - 1];
+    CHECK(ts_ok, "%s: real GPU timestamps monotonic (%llu .. %llu)", part ? "via a GPU buffer" : "into readback", (unsigned long long)t[0],
           (unsigned long long)t[3]);
   }
   rb->Unmap(0, nullptr);

@@ -82,8 +82,11 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandSignature(const D3D12_COMMAND_SIG
 }
 
 HRESULT QueryHeap::init() {
-  static const bool fake = getenv_any("D3D12MTL_OCCLUSION_FAKE") != nullptr;
-  if (desc_.Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || fake || !desc_.Count) return S_OK;
+  static const bool fake_occ = getenv_any("D3D12MTL_OCCLUSION_FAKE") != nullptr;
+  static const bool fake_ts = getenv_any("D3D12MTL_FAKE_TIMESTAMPS") != nullptr;
+  const bool want_occ = (desc_.Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION) && !fake_occ;
+  const bool want_ts = is_timestamp() && !fake_ts;
+  if ((!want_occ && !want_ts) || !desc_.Count) return S_OK;
   const UINT nchunks = (desc_.Count + kVisChunkQueries - 1) / kVisChunkQueries;
   vis_chunks_.reserve(nchunks);
   D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};

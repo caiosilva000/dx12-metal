@@ -210,6 +210,7 @@ for a in "$@"; do
         -dxm-colorblind=*) export D3D12MTL_COLORBLIND=${a#-dxm-colorblind=} ;;
         -dxm-lut=*) export D3D12MTL_LUT=${a#-dxm-lut=} ;;
         -dxm-no-dither) export D3D12MTL_DITHER=0 ;;
+        -dxm-lossy-rt) export D3D12MTL_LOSSY_RT=1 ;;
         -dxm-scale-mode=*) export D3D12MTL_SCALE_MODE=${a#-dxm-scale-mode=} ;;
         -dxm-stream-safe) D3D12METAL_CAPTURE=0; D3D12METAL_STREAM_SAFE=1 ;;
         -dxm-ime-abc) export D3D12MTL_IME_ABC=1 ;;
