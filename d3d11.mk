@@ -7,7 +7,7 @@ B := build/d3d11-d3d10
 CFLAGS := -O2 -g -fno-objc-arc -Wall -Wno-unused-function -Wno-deprecated-declarations -mmacosx-version-min=26.0 -ObjC -Isrc/post
 POST_CXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=26.0 -Isrc/post -Isrc/backend
 FW := -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework CoreGraphics \
-      -framework CoreFoundation -framework ColorSync -framework Cocoa -lsqlite3
+      -framework CoreFoundation -framework ColorSync -framework Cocoa -framework IOKit -lsqlite3
 
 HDRS := $(S)/winemetal.h $(S)/winemetal_thunks.h $(S)/airconv_thunks.h $(S)/airconv_public.h \
         $(S)/unix/winemetal_metal4.h $(S)/native/wineunixlib.h src/post/tessera_post.h

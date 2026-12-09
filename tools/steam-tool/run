@@ -37,6 +37,24 @@ verb=${1:-}; shift || true
 #   -dxm-fg-engine=<next|anr>            frame gen engine: next=built-in DXM-FG Next v3.2 (default), anr=legacy ANR FG-V.B20
 #   -dxm-no-anr-fg                       bypass frame generation (1x native present; Option+G / F9 toggles live)
 #   -dxm-api=dx12|dx11|vulkan|dx9|dx8|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
+#   -dxm-fps=<N>                         unified frame-rate cap (works with VSync, tearing & Frame Gen)
+#   -dxm-bg-fps=<N>                      background / Cmd+Tab FPS cap (default 15)
+#   -dxm-chill                           power-saving preset (40 fps cap + eco profile)
+#   -dxm-power=<eco|balanced|perf|auto>  battery/thermal power profile (default auto)
+#   -dxm-battery-hdr=<cap|sdr|off>       EDR brightness cap on battery (default cap ~1.85x)
+#   -dxm-no-thermal-guard / -dxm-no-charger-guard  disable proactive thermal / low-watt USB-C drain guard
+#   -dxm-af=<1..16>                      driver-level anisotropic filtering override (D3D12 & D3D11)
+#   -dxm-lod-bias=<N>                    sampler LOD clamp bias (-4..4)
+#   -dxm-gamma=<N> / -dxm-contrast=<N> / -dxm-vibrance=<N>  zero-cost present color grading
+#   -dxm-colorblind=<protan|deutan|tritan|off>  LMS colorblind Daltonization
+#   -dxm-lut=<path.cube>                 33^3 3D .cube LUT applied in the present pass
+#   -dxm-no-dither                       disable TPDF 8-bit/10-bit gradient dithering
+#   -dxm-scale-mode=<fit|fill|integer|stretch>  aspect / integer scaling mode (default stretch)
+#   -dxm-stream-safe                     disable display capture for OBS/Moonlight/Sunshine (also auto-detected)
+#   -dxm-ime-abc / -dxm-no-ime-abc       auto-switch Vietnamese/CJK keyboard to ABC in-game (default on)
+#   -dxm-dx9 / -dxm-dx9-vulkan / -dxm-no-dx9-vulkan  route DX9 through WineD3D-Vulkan -> Metal 4 (default on for dx9)
+#   -dxm-cache-max-gb=<N>                auto-trim shader/PSO caches to <N> GB after exit (default 4)
+#   -dxm-audio-quality / -dxm-no-bt-hfp / -dxm-audio-downmix / -dxm-net-qos  Wine audio & socket QoS controls
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
@@ -172,8 +190,39 @@ for a in "$@"; do
         -dxm-no-capture) D3D12METAL_CAPTURE=0 ;;
         -dxm-dx11) D3D12METAL_MODE=dx11 ;;
         -dxm-vulkan) D3D12METAL_MODE=vulkan ;;
+        -dxm-dx9) D3D12METAL_MODE=dx9 ;;
+        -dxm-dx9-vulkan) D3D12METAL_DX9_VULKAN=1 ;;
+        -dxm-no-dx9-vulkan) D3D12METAL_DX9_VULKAN=0 ;;
         -dxm-dx8-vulkan) D3D12METAL_DX8_VULKAN=1 ;;
         -dxm-no-dx8-vulkan) D3D12METAL_DX8_VULKAN=0 ;;
+        -dxm-fps=*) export D3D12MTL_FPS_LIMIT=${a#-dxm-fps=} ;;
+        -dxm-bg-fps=*) export D3D12MTL_BG_FPS=${a#-dxm-bg-fps=} ;;
+        -dxm-chill) export D3D12MTL_FPS_LIMIT=40 D3D12MTL_POWER_PROFILE=eco ;;
+        -dxm-power=*) export D3D12MTL_POWER_PROFILE=${a#-dxm-power=} ;;
+        -dxm-battery-hdr=*) export D3D12MTL_BATTERY_HDR=${a#-dxm-battery-hdr=} ;;
+        -dxm-no-thermal-guard) export D3D12MTL_THERMAL_GUARD=0 ;;
+        -dxm-no-charger-guard) export D3D12MTL_CHARGER_GUARD=0 ;;
+        -dxm-af=*) export D3D12MTL_FORCE_AF=${a#-dxm-af=} ;;
+        -dxm-lod-bias=*) export D3D12MTL_LOD_BIAS=${a#-dxm-lod-bias=} ;;
+        -dxm-gamma=*) export D3D12MTL_GAMMA=${a#-dxm-gamma=} ;;
+        -dxm-contrast=*) export D3D12MTL_CONTRAST=${a#-dxm-contrast=} ;;
+        -dxm-vibrance=*) export D3D12MTL_VIBRANCE=${a#-dxm-vibrance=} ;;
+        -dxm-colorblind=*) export D3D12MTL_COLORBLIND=${a#-dxm-colorblind=} ;;
+        -dxm-lut=*) export D3D12MTL_LUT=${a#-dxm-lut=} ;;
+        -dxm-no-dither) export D3D12MTL_DITHER=0 ;;
+        -dxm-scale-mode=*) export D3D12MTL_SCALE_MODE=${a#-dxm-scale-mode=} ;;
+        -dxm-stream-safe) D3D12METAL_CAPTURE=0; D3D12METAL_STREAM_SAFE=1 ;;
+        -dxm-ime-abc) export D3D12MTL_IME_ABC=1 ;;
+        -dxm-no-ime-abc) export D3D12MTL_IME_ABC=0 ;;
+        -dxm-cache-max-gb=*) D3D12METAL_CACHE_MAX_GB=${a#-dxm-cache-max-gb=} ;;
+        -dxm-audio-quality) export WINE_COREAUDIO_HQ=1 ;;
+        -dxm-no-audio-quality) export WINE_COREAUDIO_HQ=0 ;;
+        -dxm-no-bt-hfp) export WINE_COREAUDIO_NO_BT_MIC=1 ;;
+        -dxm-allow-bt-hfp) export WINE_COREAUDIO_NO_BT_MIC=0 ;;
+        -dxm-audio-downmix) export WINE_COREAUDIO_DOWNMIX=1 ;;
+        -dxm-no-audio-downmix) export WINE_COREAUDIO_DOWNMIX=0 ;;
+        -dxm-net-qos) export WINE_SOCKET_QOS=1 ;;
+        -dxm-no-net-qos) export WINE_SOCKET_QOS=0 ;;
         -dxm-no-vi-fonts) D3D12METAL_VI_FONTS=0 ;;
         -dxm-d3d11-metal3) export DXMT_METAL4=0 ;;
         -dxm-d3d11-metal4) export DXMT_METAL4=1 ;;
@@ -201,7 +250,7 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_D3D11_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                D3D12MTL_*|D3D12METAL_*|DXMT_*|FSR4_*|MTL_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_D3D11_*|TESSERA_FORCE_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, DXMT_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
@@ -282,15 +331,16 @@ case $verb in
             case $api in
                 dx12) mode=dx12 ;;
                 vulkan) mode=vulkan ;;
+                dx9) mode=dx9 ;;
                 dx8) mode=dx8 ;;
                 *) mode=dx11 ;;
             esac
             detected_api=$api
         fi
         vk_layer_mode=0
-        if [ "$mode" = vulkan ] || [ "$mode" = dx8 ]; then
+        if [ "$mode" = vulkan ] || [ "$mode" = dx9 ] || [ "$mode" = dx8 ]; then
             export WINE_INSTALL=$STOCK
-            if [ "$mode" = vulkan ] || [ "${D3D12METAL_DX8_VULKAN:-1}" = 1 ]; then
+            if [ "$mode" = vulkan ] || { [ "$mode" = dx9 ] && [ "${D3D12METAL_DX9_VULKAN:-1}" = 1 ]; } || { [ "$mode" = dx8 ] && [ "${D3D12METAL_DX8_VULKAN:-1}" = 1 ]; }; then
                 vk_layer_mode=1
                 vk_ldir="$WINE_INSTALL/share/vulkan/implicit_layer.d"
                 if [ -d "$vk_ldir" ]; then
@@ -519,6 +569,12 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         compat=${STEAM_COMPAT_DATA_PATH:-"$HOME/Library/Application Support/Steam/steamapps/compatdata/$appid"}
         wineserver=${WINE_INSTALL:-$STOCK}/bin/wineserver
         cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; }
+        # V10: stream-safe auto-detection — if OBS/Moonlight/Sunshine is running and user did not
+        # explicitly pass -dxm-capture, turn off display capture so screen recorders don't see black frames.
+        if [ -z "${D3D12METAL_CAPTURE+x}" ] && pgrep -qiE '^(OBS|obs|Moonlight|sunshine)$' 2>/dev/null; then
+            D3D12METAL_CAPTURE=0
+            D3D12METAL_STREAM_SAFE=auto
+        fi
         # A full-screen game window captures the displays (Wine's CaptureDisplaysForFullscreen), so
         # macOS shows its frames directly instead of compositing them: WindowServer took ~22 % of
         # the GPU while compositing Expedition 33 (30 vs 36.5 fps). D3D12METAL_CAPTURE=0 or
@@ -554,8 +610,12 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKLM\System\CurrentControlSet\Control\GraphicsDrivers' /v HwSchMode /t REG_DWORD /d 2 /f >/dev/null 2>&1
             fi
-            if [ "$mode" = dx8 ]; then
-                want_d3d_ren=$([ "${D3D12METAL_DX8_VULKAN:-1}" = 1 ] && echo vulkan || echo gl)
+            if [ "$mode" = dx8 ] || [ "$mode" = dx9 ]; then
+                if [ "$mode" = dx9 ]; then
+                    want_d3d_ren=$([ "${D3D12METAL_DX9_VULKAN:-1}" = 1 ] && echo vulkan || echo gl)
+                else
+                    want_d3d_ren=$([ "${D3D12METAL_DX8_VULKAN:-1}" = 1 ] && echo vulkan || echo gl)
+                fi
                 need_d3d_ren=1
                 if [ -f "$compat/pfx/user.reg" ] && awk -v want="\"renderer\"=\"$want_d3d_ren\"" '
                     /^\[Software\\\\Wine\\\\Direct3D\]/ { in_sec=1; next }
@@ -595,6 +655,12 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         fi
         # Steam's "Stop" kills this script; a game that quits by itself ends up here
         cleanup
+        # M5: asynchronous shader/PSO cache LRU trim after game exit (0 launch overhead).
+        gc_script="$SCRIPT_DIR/cache_gc.py"
+        [ -f "$gc_script" ] || gc_script="$HOME/dx12-metal/tools/cache_gc.py"
+        if [ -f "$gc_script" ] && [ "${D3D12METAL_CACHE_MAX_GB:-4}" != 0 ]; then
+            "$PY" -I "$gc_script" --max-gb "${D3D12METAL_CACHE_MAX_GB:-4}" --quiet >/dev/null 2>&1 &
+        fi
         { echo "=== $(date '+%F %T') game exited ($status); wineserver of $compat/pfx stopped"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         exit $status ;;
     *) exit 0 ;;

@@ -489,17 +489,34 @@ uint32_t sampler_create(d3dmtl_sampler_create *a) {
   for (auto &e : cache)
     if (e.first == key) { a->resource_id = e.second.gpuResourceID._impl; return D3DMTL_OK; }
 
+  // V5: driver-level 16x Anisotropic Filtering override (D3D12MTL_FORCE_AF) & LOD bias (D3D12MTL_LOD_BIAS).
+  static const uint32_t force_af = [] {
+    const char *e = getenv("D3D12MTL_FORCE_AF");
+    if (!e) e = getenv("TESSERA_FORCE_AF");
+    return e ? (uint32_t)std::clamp(atoi(e), 0, 16) : 0u;
+  }();
+  static const float lod_bias = [] {
+    const char *e = getenv("D3D12MTL_LOD_BIAS");
+    if (!e) e = getenv("TESSERA_LOD_BIAS");
+    return e ? std::clamp((float)atof(e), -4.0f, 4.0f) : 0.0f;
+  }();
+
   MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
   uint32_t f = a->filter;
   sd.mipFilter = (f & 0x1) ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
   sd.magFilter = (f & 0x4) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
   sd.minFilter = (f & 0x10) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+  uint32_t reduction = (f >> 7) & 3; // 1 = comparison (2/3 = min/max: not on Metal)
   if (f & 0x40) { // anisotropic
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     sd.mipFilter = MTLSamplerMipFilterLinear;
-    sd.maxAnisotropy = std::clamp<uint32_t>(a->max_anisotropy, 1, 16);
+    sd.maxAnisotropy = std::clamp<uint32_t>(std::max(a->max_anisotropy, force_af), 1, 16);
+  } else if (force_af > 1 && reduction != 1 && (f & 0x15u) != 0u) {
+    // Only upgrade linear-filtered non-comparison samplers (preserves point/LUT/shadow samplers).
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
+    sd.maxAnisotropy = force_af;
   }
-  uint32_t reduction = (f >> 7) & 3; // 1 = comparison (2/3 = min/max: not on Metal)
   if (reduction == 1 && a->comparison >= 1 && a->comparison <= 8)
     sd.compareFunction = (MTLCompareFunction)(a->comparison - 1);
   auto mode = [](uint32_t m) {
@@ -519,7 +536,7 @@ uint32_t sampler_create(d3dmtl_sampler_create *a) {
   sd.borderColor = b[3] < 0.5f ? MTLSamplerBorderColorTransparentBlack
                  : (b[0] + b[1] + b[2]) > 1.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
   if (getenv("D3D12MTL_TEST_BORDER_BLACK")) sd.borderColor = MTLSamplerBorderColorOpaqueBlack; // experiment
-  sd.lodMinClamp = std::max(0.0f, a->min_lod);
+  sd.lodMinClamp = std::clamp(a->min_lod + lod_bias, 0.0f, std::max(0.0f, a->max_lod));
   sd.lodMaxClamp = a->max_lod;
   sd.supportArgumentBuffers = YES;
   id<MTLSamplerState> s = [d->mtl newSamplerStateWithDescriptor:sd];

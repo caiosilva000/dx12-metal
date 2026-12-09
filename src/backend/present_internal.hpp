@@ -31,7 +31,13 @@ struct SwapChain {
   uint32_t color_space = 0; // DXGI_COLOR_SPACE_TYPE (0 = SDR G22_P709, 1 = scRGB, 12 = HDR10 PQ)
   bool edr_capable = false;
   bool hdr10_active = false;
-  id<MTLBuffer> hdr_params = nil; // { headroom, ref_nits, tonemap, pad } for present_pq_edr_fs
+  float hdr_max_mastering = 1000.0f;
+  float hdr_min_mastering = 0.005f;
+  float hdr_max_cll = 1000.0f;
+  float hdr_max_fall = 400.0f;
+  id<MTLBuffer> hdr_params = nil; // PresentParams (64 B): HDR/BT.2390 + grading + colorblind + dither + LUT
+  id<MTLTexture> lut_tex = nil;   // optional 33^3 3D .cube LUT (V4)
+  bool lut_loaded = false;
   std::shared_ptr<std::atomic<float>> edr_headroom = std::make_shared<std::atomic<float>>(1.0f);
   std::shared_ptr<std::atomic<float>> backing_scale = std::make_shared<std::atomic<float>>(0.0f);
   std::shared_ptr<std::atomic<bool>> edr_busy = std::make_shared<std::atomic<bool>>(false);
@@ -92,8 +98,19 @@ bool present_app_active();
 bool upscale_prepare(SwapChain *S, id<MTLTexture> src);
 id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src);
 
-// pacing.mm
+// pacing.mm — lifecycle, power/thermal/charger guards, sleep assertion, IME ASCII guard
+struct PowerThermalSnapshot {
+  int thermal_state = 0; // 0=Nominal, 1=Fair, 2=Serious, 3=Critical
+  bool on_battery = false;
+  int battery_pct = -1;  // -1 = desktop / unknown
+  int adapter_watts = 0;
+  int current_ma = 0;    // signed InstantAmperage (<0 = discharging)
+  bool charger_draining = false;
+  double guard_fps_cap = 0.0;
+};
 void ensure_app_lifecycle_observers();
+PowerThermalSnapshot pacing_power_thermal_snapshot();
+float pacing_battery_edr_cap(float raw_headroom);
 std::string pacing_state_text();
 bool pacing_display_sync(uint32_t sync_interval);
 void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_t sync_interval);

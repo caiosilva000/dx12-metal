@@ -6,6 +6,8 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/ps/IOPowerSources.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -113,7 +115,18 @@ fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]
   uint2 p = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
   return src.read(p);
 }
-struct PqEdrParams { float headroom; float ref_nits; float tonemap; float pad; };
+struct PqEdrParams { float headroom; float ref_nits; float tonemap; float src_peak_nits; };
+static inline float pq_encode_nits(float nits) {
+  float y = clamp(nits * (1.0f / 10000.0f), 0.0f, 1.0f);
+  float p = pow(y, 2610.0f / 16384.0f);
+  return pow((3424.0f / 4096.0f + (2413.0f / 128.0f) * p) / (1.0f + (2392.0f / 128.0f) * p), 2523.0f / 32.0f);
+}
+static inline float pq_decode_nits(float pq) {
+  float p = pow(clamp(pq, 0.0f, 1.0f), 32.0f / 2523.0f);
+  float num = max(p - (3424.0f / 4096.0f), 0.0f);
+  float den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);
+  return 10000.0f * pow(num / den, 16384.0f / 2610.0f);
+}
 fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]],
                                   constant PqEdrParams &P [[buffer(0)]]) {
   uint2 pos = min(uint2(in.pos.xy), uint2(src.get_width() - 1, src.get_height() - 1));
@@ -123,25 +136,34 @@ fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[text
   float3 num = max(p - (3424.0f / 4096.0f), 0.0f);
   float3 den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);
   float3 nits = 10000.0f * pow(num / den, float3(16384.0f / 2610.0f));
-  float3 c2020 = nits * (1.0f / max(P.ref_nits, 1.0f));
-  float3 c709 = float3(
-       1.6604910f * c2020.r - 0.5876411f * c2020.g - 0.0728499f * c2020.b,
-      -0.1245505f * c2020.r + 1.1328999f * c2020.g - 0.0083494f * c2020.b,
-      -0.0181508f * c2020.r - 0.1005789f * c2020.g + 1.1187297f * c2020.b);
-  c709 = select(c709, float3(0.0f), !isfinite(c709));
   float H = clamp(P.headroom, 1.0f, 16.0f);
+  float ref = max(P.ref_nits, 1.0f);
+  // V1: ITU-R BT.2390-10 Hermite EETF in PQ domain.
   if (P.tonemap > 0.5f) {
-    float m = max(c709.r, max(c709.g, c709.b));
-    float K = (H <= 1.25f ? 0.55f : 0.70f) * H;
-    if (m > K) {
-      float span = max(H - K, 1e-4f);
-      float t = m - K;
-      float m_out = K + span * (t / (t + span));
-      c709 *= (m_out / m);
+    float peak_src = clamp(P.src_peak_nits > 1.0f ? P.src_peak_nits : 1000.0f, ref, 10000.0f);
+    float peak_dst = clamp(H * ref, 80.0f, 10000.0f);
+    float E1_lin = max(nits.r, max(nits.g, nits.b));
+    if (peak_src > peak_dst && E1_lin > 1e-4f) {
+      float pq_src_max = max(pq_encode_nits(peak_src), 1e-5f);
+      float maxLum = clamp(pq_encode_nits(peak_dst) / pq_src_max, 0.05f, 1.0f);
+      float E1 = clamp(pq_encode_nits(E1_lin) / pq_src_max, 0.0f, 1.0f);
+      float KS = 1.5f * maxLum - 0.5f;
+      if (E1 > KS) {
+        float b = clamp((E1 - KS) / max(1.0f - KS, 1e-5f), 0.0f, 1.0f);
+        float b2 = b * b, b3 = b2 * b;
+        float E2 = (2.0f * b3 - 3.0f * b2 + 1.0f) * KS + (b3 - 2.0f * b2 + b) * (1.0f - KS) + (-2.0f * b3 + 3.0f * b2) * maxLum;
+        float E2_lin = pq_decode_nits(E2 * pq_src_max);
+        nits *= (E2_lin / E1_lin);
+      }
     }
-    return float4(clamp(c709, -H, H), 1.0f);
   }
-  return float4(clamp(c709, -2.0f, 16.0f), 1.0f);
+  float3 c2020 = nits * (1.0f / ref);
+  float3 cp3 = float3(
+       1.34357825f * c2020.r - 0.28217967f * c2020.g - 0.06139858f * c2020.b,
+      -0.06529745f * c2020.r + 1.07578792f * c2020.g - 0.01049047f * c2020.b,
+       0.00282179f * c2020.r - 0.01959849f * c2020.g + 1.01677671f * c2020.b);
+  cp3 = select(cp3, float3(0.0f), !isfinite(cp3));
+  return float4(clamp(cp3, -H, P.tonemap > 0.5f ? H : 16.0f), 1.0f);
 }
 )";
 
@@ -923,7 +945,28 @@ static void refresh_post_edr_headroom(TesseraPost *P, bool force = false) {
   }
   const float ref_nits = getenv("D3D12MTL_HDR_REF_NITS") ? (float)atof(getenv("D3D12MTL_HDR_REF_NITS")) : 203.0f;
   const float tonemap = getenv("D3D12MTL_HDR_TONEMAP") ? (float)atof(getenv("D3D12MTL_HDR_TONEMAP")) : 1.0f;
-  const float hp[4] = {P->edr_headroom->load(std::memory_order_relaxed), ref_nits, tonemap, 0.0f};
+  float hr_val = P->edr_headroom->load(std::memory_order_relaxed);
+  if (!P->cfg.probe_pixel) {
+    // P6: optional battery EDR headroom cap (saves mini-LED backlight wattage on battery).
+    static double bat_t = 0.0;
+    static bool bat_on = false;
+    const double now_b = CACurrentMediaTime();
+    if (now_b - bat_t >= 2.0) {
+      bat_t = now_b;
+      if (CFTypeRef ps = IOPSCopyPowerSourcesInfo()) {
+        CFStringRef src = IOPSGetProvidingPowerSourceType(ps);
+        bat_on = src && CFEqual(src, CFSTR(kIOPSBatteryPowerValue));
+        CFRelease(ps);
+      }
+    }
+    if (bat_on) {
+      const char *bh = getenv("D3D12MTL_BATTERY_HDR");
+      if (bh && strcasecmp(bh, "sdr") == 0) hr_val = 1.0f;
+      else if (!bh || (strcasecmp(bh, "off") != 0 && strcasecmp(bh, "full") != 0 && strcmp(bh, "0") != 0))
+        hr_val = std::min(hr_val, 1.85f);
+    }
+  }
+  const float hp[4] = {hr_val, ref_nits, tonemap, 1000.0f};
   memcpy(P->hdr_params.contents, hp, sizeof(hp));
 }
 
@@ -961,7 +1004,7 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     if (want_hdr10) {
       if (!P->pso_pq_edr) P->pso_pq_edr = make_present_pso(P, MTLPixelFormatRGBA16Float, true);
       P->layer.pixelFormat = MTLPixelFormatRGBA16Float;
-      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
       if (cs) { P->layer.colorspace = cs; CGColorSpaceRelease(cs); }
       P->layer.wantsExtendedDynamicRangeContent = YES;
       P->hdr10_active = true;

@@ -15,7 +15,7 @@ CXX := clang++
 CXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=26.0 \
             -Isrc/post -Isrc/vulkan -Isrc/backend
 FW := -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore \
-      -framework CoreGraphics -framework Cocoa
+      -framework CoreGraphics -framework Cocoa -framework IOKit
 
 POST_HDRS := src/post/tessera_post.h src/backend/metalfx_cnn.inc src/backend/metalfx_v5_weights.inc \
              src/backend/metalfx_next_weights.inc src/backend/anr_runtime.hpp \

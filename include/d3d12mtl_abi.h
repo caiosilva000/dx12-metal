@@ -453,6 +453,11 @@ struct d3dmtl_swapchain_resize {
   uint32_t width, height;
   uint32_t layer_format;          /* 0 = keep */
   uint32_t color_space;           /* DXGI_COLOR_SPACE_TYPE + 1; 0 = keep */
+  uint32_t hdr_meta_valid;        /* V1: 1 = update HDR10 mastering/CLL metadata */
+  float hdr_max_mastering_nits;
+  float hdr_min_mastering_nits;
+  float hdr_max_cll;
+  float hdr_max_fall;
 };
 
 #define D3DMTL_PRESENT_FG_CYCLE 1u

@@ -8,15 +8,23 @@
 // - Display capture guard (D3D12MTL_CAPTURE_GUARD): Wine's capture after Cmd+Tab.
 #include "present_internal.hpp"
 #import <CoreGraphics/CGGeometry.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/ps/IOPSKeys.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
+#include <strings.h>
 #include <vector>
 
 namespace d3d12mtl::backend {
@@ -25,6 +33,271 @@ static std::atomic<bool> g_app_active{true};
 static std::atomic<bool> g_win_minimized{false};
 static std::atomic<bool> g_win_occluded{false}; // all real game windows are not visible (Mission Control, another Space, covered)
 static std::atomic<double> g_app_fg_resume_at{0.0};
+
+// ---- P11: Display Sleep Prevention Assertion (active only while game is foreground) ----
+static std::mutex &sleep_lock() { static auto *m = new std::mutex; return *m; }
+static IOPMAssertionID g_sleep_assertion = 0;
+
+static void update_sleep_assertion(bool want_awake) {
+  static const bool disabled = getenv("D3D12MTL_NO_SLEEP_GUARD") && atoi(getenv("D3D12MTL_NO_SLEEP_GUARD")) != 0;
+  if (disabled) return;
+  std::lock_guard<std::mutex> g(sleep_lock());
+  if (want_awake && g_sleep_assertion == 0) {
+    IOReturn r = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                                             kIOPMAssertionLevelOn,
+                                             CFSTR("Tessera Gaming Session"),
+                                             &g_sleep_assertion);
+    if (r != kIOReturnSuccess) g_sleep_assertion = 0;
+  } else if (!want_awake && g_sleep_assertion != 0) {
+    IOPMAssertionRelease(g_sleep_assertion);
+    g_sleep_assertion = 0;
+  }
+}
+
+// ---- I1: Auto-ASCII / Vietnamese & CJK IME Guard (Carbon TIS via dlopen, 0 extra link deps) ----
+namespace {
+struct TisApi {
+  bool loaded = false;
+  using FnCopyCur = CFTypeRef (*)();
+  using FnGetProp = void *(*)(CFTypeRef, CFStringRef);
+  using FnCreateList = CFArrayRef (*)(CFDictionaryRef, Boolean);
+  using FnSelect = int32_t (*)(CFTypeRef);
+  FnCopyCur copy_cur = nullptr;
+  FnGetProp get_prop = nullptr;
+  FnCreateList create_list = nullptr;
+  FnSelect select_src = nullptr;
+  CFStringRef prop_id = nullptr;
+  CFTypeRef saved_ime = nullptr;
+  bool switched_to_abc = false;
+
+  bool init() {
+    if (loaded) return copy_cur != nullptr;
+    loaded = true;
+    void *h = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    copy_cur = (FnCopyCur)dlsym(h, "TISCopyCurrentKeyboardInputSource");
+    get_prop = (FnGetProp)dlsym(h, "TISGetInputSourceProperty");
+    create_list = (FnCreateList)dlsym(h, "TISCreateInputSourceList");
+    select_src = (FnSelect)dlsym(h, "TISSelectInputSource");
+    CFStringRef *pid = (CFStringRef *)dlsym(h, "kTISPropertyInputSourceID");
+    if (pid) prop_id = *pid;
+    if (!copy_cur || !get_prop || !create_list || !select_src || !prop_id) {
+      copy_cur = nullptr;
+      return false;
+    }
+    return true;
+  }
+
+  static bool is_ascii_layout(CFStringRef sid) {
+    if (!sid) return true;
+    char buf[128] = {};
+    if (!CFStringGetCString(sid, buf, sizeof(buf), kCFStringEncodingUTF8)) return true;
+    return strcmp(buf, "com.apple.keylayout.ABC") == 0 ||
+           strcmp(buf, "com.apple.keylayout.US") == 0 ||
+           strcmp(buf, "com.apple.keylayout.USInternational-PC") == 0;
+  }
+
+  // Must run on main thread (Carbon HIToolbox requirement).
+  void enforce_abc_main() {
+    static const bool enabled = !getenv("D3D12MTL_IME_ABC") || atoi(getenv("D3D12MTL_IME_ABC")) != 0;
+    if (!enabled || !init()) return;
+    CFTypeRef cur = copy_cur();
+    if (!cur) return;
+    CFStringRef cur_id = (CFStringRef)get_prop(cur, prop_id);
+    if (is_ascii_layout(cur_id)) {
+      CFRelease(cur);
+      return;
+    }
+    const void *keys[1] = {prop_id};
+    const void *vals[1] = {CFSTR("com.apple.keylayout.ABC")};
+    CFDictionaryRef filter = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef list = filter ? create_list(filter, false) : nullptr;
+    if (filter) CFRelease(filter);
+    if (!list || CFArrayGetCount(list) == 0) {
+      if (list) CFRelease(list);
+      const void *vals_us[1] = {CFSTR("com.apple.keylayout.US")};
+      filter = CFDictionaryCreate(kCFAllocatorDefault, keys, vals_us, 1,
+                                  &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      list = filter ? create_list(filter, false) : nullptr;
+      if (filter) CFRelease(filter);
+    }
+    if (list && CFArrayGetCount(list) > 0) {
+      CFTypeRef abc = CFArrayGetValueAtIndex(list, 0);
+      if (select_src(abc) == 0) {
+        if (saved_ime) CFRelease(saved_ime);
+        saved_ime = cur; // transfer ownership
+        cur = nullptr;
+        switched_to_abc = true;
+        char old_buf[128] = {};
+        if (cur_id) CFStringGetCString(cur_id, old_buf, sizeof(old_buf), kCFStringEncodingUTF8);
+        BLOG("IME guard: switched keyboard '%s' -> ABC for game input", old_buf);
+      }
+    }
+    if (list) CFRelease(list);
+    if (cur) CFRelease(cur);
+  }
+
+  void restore_main() {
+    if (!switched_to_abc || !saved_ime || !select_src) return;
+    select_src(saved_ime);
+    CFRelease(saved_ime);
+    saved_ime = nullptr;
+    switched_to_abc = false;
+  }
+};
+TisApi &tis_api() { static auto *t = new TisApi; return *t; }
+} // namespace
+
+// ---- P3 / P4 / P6: Thermal, Battery & Low-Wattage USB-C Charger Drain Guard ----
+static std::atomic<int> g_thermal_state{0};
+static std::atomic<bool> g_on_battery{false};
+static std::atomic<int> g_battery_pct{-1};
+static std::atomic<int> g_adapter_watts{0};
+static std::atomic<int> g_current_ma{0};
+static std::atomic<bool> g_charger_draining{false};
+static std::atomic<double> g_guard_fps_cap{0.0};
+
+static int read_apple_smart_battery_ma() {
+  static io_service_t batt = 0;
+  if (!batt) {
+    batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+  }
+  if (!batt) return 0;
+  CFTypeRef v = IORegistryEntryCreateCFProperty(batt, CFSTR("InstantAmperage"), kCFAllocatorDefault, 0);
+  if (!v) return 0;
+  int64_t ma = 0;
+  if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &ma);
+  CFRelease(v);
+  // IOKit reports InstantAmperage as unsigned 64-bit two's-complement negative int64 when discharging.
+  return (int)std::clamp<int64_t>(ma, -100000, 100000);
+}
+
+static void refresh_power_thermal_state() {
+  static double last_poll = 0.0;
+  static double drain_since = 0.0;
+  static bool logged_drain = false;
+  static int last_logged_thermal = -1;
+  const double now = CACurrentMediaTime();
+  if (now - last_poll < 2.0) return;
+  last_poll = now;
+
+  int thermal = (int)[NSProcessInfo processInfo].thermalState;
+  g_thermal_state.store(thermal, std::memory_order_relaxed);
+  if (thermal != last_logged_thermal) {
+    last_logged_thermal = thermal;
+    if (thermal >= 2)
+      BLOG("thermal guard: macOS thermal state = %s", thermal >= 3 ? "Critical" : "Serious");
+  }
+
+  bool on_bat = false;
+  int pct = -1;
+  if (CFTypeRef ps = IOPSCopyPowerSourcesInfo()) {
+    CFStringRef src = IOPSGetProvidingPowerSourceType(ps);
+    if (src && CFEqual(src, CFSTR(kIOPSBatteryPowerValue))) on_bat = true;
+    if (CFArrayRef list = IOPSCopyPowerSourcesList(ps)) {
+      const CFIndex n = CFArrayGetCount(list);
+      for (CFIndex i = 0; i < n; i++) {
+        CFDictionaryRef desc = IOPSGetPowerSourceDescription(ps, CFArrayGetValueAtIndex(list, i));
+        if (!desc) continue;
+        CFNumberRef cur = (CFNumberRef)CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey));
+        CFNumberRef mx = (CFNumberRef)CFDictionaryGetValue(desc, CFSTR(kIOPSMaxCapacityKey));
+        if (cur && mx) {
+          int c = 0, m = 0;
+          CFNumberGetValue(cur, kCFNumberIntType, &c);
+          CFNumberGetValue(mx, kCFNumberIntType, &m);
+          if (m > 0) pct = std::clamp((c * 100) / m, 0, 100);
+          break;
+        }
+      }
+      CFRelease(list);
+    }
+    CFRelease(ps);
+  }
+  int watts = 0;
+  if (CFDictionaryRef ad = IOPSCopyExternalPowerAdapterDetails()) {
+    if (CFNumberRef wn = (CFNumberRef)CFDictionaryGetValue(ad, CFSTR(kIOPSPowerAdapterWattsKey)))
+      CFNumberGetValue(wn, kCFNumberIntType, &watts);
+    CFRelease(ad);
+  }
+  const int ma = (pct >= 0) ? read_apple_smart_battery_ma() : 0;
+
+  g_on_battery.store(on_bat, std::memory_order_relaxed);
+  g_battery_pct.store(pct, std::memory_order_relaxed);
+  g_adapter_watts.store(watts, std::memory_order_relaxed);
+  g_current_ma.store(ma, std::memory_order_relaxed);
+
+  // P3: Low-Wattage USB-C Charger Drain Guard (ignore 80% Optimized Battery Charging hold 78..82%).
+  const bool charger_guard_on = !getenv("D3D12MTL_CHARGER_GUARD") || atoi(getenv("D3D12MTL_CHARGER_GUARD")) != 0;
+  const bool draining_now = charger_guard_on && !on_bat && watts > 0 && pct >= 0 &&
+                            (pct < 78 || pct > 82) && ma < -300;
+  if (draining_now) {
+    if (drain_since <= 0.0) drain_since = now;
+    if (now - drain_since >= 20.0) {
+      g_charger_draining.store(true, std::memory_order_relaxed);
+      if (!logged_drain) {
+        logged_drain = true;
+        BLOG("charger guard: %dW USB-C charger draining battery (%d mA, %d%%) -> capping FPS to 45",
+             watts, ma, pct);
+      }
+    }
+  } else {
+    drain_since = 0.0;
+    g_charger_draining.store(false, std::memory_order_relaxed);
+    logged_drain = false;
+  }
+
+  // Compute effective automatic FPS ceiling from Power Profile + Thermal Guard + Charger Guard.
+  double cap = 0.0;
+  auto apply_cap = [&](double v) {
+    if (v > 0.0) cap = (cap <= 0.0) ? v : std::min(cap, v);
+  };
+  const char *prof = getenv("D3D12MTL_POWER_PROFILE");
+  if (prof && strcasecmp(prof, "eco") == 0) {
+    apply_cap(on_bat ? 30.0 : 40.0);
+  } else if (prof && strcasecmp(prof, "balanced") == 0) {
+    if (on_bat) apply_cap(60.0);
+  } else if (!prof || strcasecmp(prof, "auto") == 0) {
+    if (on_bat && pct >= 0) {
+      if (pct <= 10) apply_cap(30.0);
+      else if (pct <= 20) apply_cap(40.0);
+    }
+  }
+  const bool thermal_guard_on = !getenv("D3D12MTL_THERMAL_GUARD") || atoi(getenv("D3D12MTL_THERMAL_GUARD")) != 0;
+  if (thermal_guard_on) {
+    if (thermal >= 3) apply_cap(30.0);
+    else if (thermal == 2 && (!prof || strcasecmp(prof, "perf") != 0)) apply_cap(45.0);
+  }
+  if (g_charger_draining.load(std::memory_order_relaxed)) {
+    apply_cap(45.0);
+  }
+  g_guard_fps_cap.store(cap, std::memory_order_relaxed);
+}
+
+PowerThermalSnapshot pacing_power_thermal_snapshot() {
+  refresh_power_thermal_state();
+  PowerThermalSnapshot s;
+  s.thermal_state = g_thermal_state.load(std::memory_order_relaxed);
+  s.on_battery = g_on_battery.load(std::memory_order_relaxed);
+  s.battery_pct = g_battery_pct.load(std::memory_order_relaxed);
+  s.adapter_watts = g_adapter_watts.load(std::memory_order_relaxed);
+  s.current_ma = g_current_ma.load(std::memory_order_relaxed);
+  s.charger_draining = g_charger_draining.load(std::memory_order_relaxed);
+  s.guard_fps_cap = g_guard_fps_cap.load(std::memory_order_relaxed);
+  return s;
+}
+
+float pacing_battery_edr_cap(float raw_headroom) {
+  refresh_power_thermal_state();
+  if (!g_on_battery.load(std::memory_order_relaxed)) return raw_headroom;
+  const char *mode = getenv("D3D12MTL_BATTERY_HDR");
+  if (mode && (strcasecmp(mode, "off") == 0 || strcasecmp(mode, "full") == 0 || strcmp(mode, "0") == 0))
+    return raw_headroom;
+  if (mode && strcasecmp(mode, "sdr") == 0)
+    return 1.0f;
+  // Default on battery ("cap"): preserve crisp HDR pop while capping XDR backlight surge at 1.85x.
+  return std::min(raw_headroom, 1.85f);
+}
 
 // Main-thread helper: returns true only when the app has at least one real visible non-miniaturized
 // window (>= 64x64, ignoring tiny Wine helper/message windows) and ALL of them are occluded.
@@ -65,12 +338,26 @@ static bool app_windows_occluded(NSUInteger *out_state = nullptr) {
 void ensure_app_lifecycle_observers() {
   static std::once_flag once;
   std::call_once(once, [] {
+    // I1: disable macOS Press-and-Hold accent popup process-locally so holding WASD/E never hijacks keys.
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"ApplePressAndHoldEnabled": @NO}];
+    update_sleep_assertion(true);
+    std::atexit([] {
+      update_sleep_assertion(false);
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (g_app_active.load(std::memory_order_acquire)) tis_api().enforce_abc_main();
+    });
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (!nc) return;
     NSOperationQueue *mq = [NSOperationQueue mainQueue];
+    [nc addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *) {
+      g_thermal_state.store((int)[NSProcessInfo processInfo].thermalState, std::memory_order_relaxed);
+    }];
     auto on_resign = ^(NSNotification *) {
       g_app_active.store(false, std::memory_order_release);
       g_app_fg_resume_at.store(CACurrentMediaTime() + 0.65, std::memory_order_release);
+      update_sleep_assertion(false);
+      tis_api().restore_main();
     };
     auto on_active = ^(NSNotification *) {
       g_app_active.store(true, std::memory_order_release);
@@ -80,11 +367,17 @@ void ensure_app_lifecycle_observers() {
       if (g_win_occluded.exchange(occluded) != occluded)
         BLOG("window %s on activate (occlusion state %#lx)", occluded ? "hidden" : "visible again", (unsigned long)st);
       g_app_fg_resume_at.store(CACurrentMediaTime() + 0.65, std::memory_order_release);
+      update_sleep_assertion(!occluded);
+      tis_api().enforce_abc_main();
     };
     [nc addObserverForName:@"NSApplicationWillResignActiveNotification" object:nil queue:mq usingBlock:on_resign];
     [nc addObserverForName:@"NSApplicationDidResignActiveNotification" object:nil queue:mq usingBlock:on_resign];
     [nc addObserverForName:@"NSApplicationWillBecomeActiveNotification" object:nil queue:mq usingBlock:on_active];
     [nc addObserverForName:@"NSApplicationDidBecomeActiveNotification" object:nil queue:mq usingBlock:on_active];
+    [nc addObserverForName:@"NSApplicationWillTerminateNotification" object:nil queue:mq usingBlock:^(NSNotification *) {
+      update_sleep_assertion(false);
+      tis_api().restore_main();
+    }];
     // Mission Control / Exposé, another Space, or a covering window: CAMetalLayer hands out no drawable for an
     // invisible window until nextDrawable times out (1 s each), and frame generation asks for 2-3 a frame. While
     // all real app windows are occluded, presents are skipped like those of an inactive app.
@@ -152,7 +445,14 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
       (getenv("D3D12MTL_PACE_LOG") && getenv("D3D12MTL_PACE_LOG")[0] == '1') ||
       (getenv("D3D12MTL_PROFILE") && getenv("D3D12MTL_PROFILE")[0] == '1');
   const int pace_mode = (int)live_value("D3D12MTL_FRAME_PACE", 1);
-  const double fps_limit = live_value("D3D12MTL_FPS_LIMIT", 0);
+  double fps_limit = live_value("D3D12MTL_FPS_LIMIT", 0);
+  if (!S->probe) {
+    refresh_power_thermal_state();
+    const double guard_cap = g_guard_fps_cap.load(std::memory_order_relaxed);
+    if (guard_cap >= 10.0) {
+      fps_limit = (fps_limit >= 10.0) ? std::min(fps_limit, guard_cap) : guard_cap;
+    }
+  }
   const double pace_frac = live_value("D3D12MTL_PACE_FRAC", 0.92);
   const double pace_margin_ms = live_value("D3D12MTL_PACE_MARGIN_MS", 2.5);
 

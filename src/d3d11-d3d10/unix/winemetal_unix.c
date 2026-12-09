@@ -217,6 +217,25 @@ _MTLDevice_newSamplerState(void *obj) {
   sampler_desc.lodMaxClamp = info->lod_max_clamp;
   sampler_desc.lodMinClamp = info->lod_min_clamp;
   sampler_desc.maxAnisotropy = info->max_anisotroy;
+  /* V5: optional driver-level anisotropic filtering override for D3D10/11 linear samplers. */
+  static int force_af = -1;
+  if (force_af < 0) {
+    const char *e = getenv("D3D12MTL_FORCE_AF");
+    if (!e) e = getenv("TESSERA_FORCE_AF");
+    force_af = e ? atoi(e) : 0;
+    if (force_af < 0) force_af = 0;
+    if (force_af > 16) force_af = 16;
+  }
+  if (force_af > 1 && sampler_desc.compareFunction == MTLCompareFunctionNever &&
+      (sampler_desc.minFilter == MTLSamplerMinMagFilterLinear ||
+       sampler_desc.magFilter == MTLSamplerMinMagFilterLinear) &&
+      sampler_desc.mipFilter != MTLSamplerMipFilterNotMipmapped &&
+      (NSUInteger)force_af > sampler_desc.maxAnisotropy) {
+    sampler_desc.minFilter = MTLSamplerMinMagFilterLinear;
+    sampler_desc.magFilter = MTLSamplerMinMagFilterLinear;
+    sampler_desc.mipFilter = MTLSamplerMipFilterLinear;
+    sampler_desc.maxAnisotropy = (NSUInteger)force_af;
+  }
   sampler_desc.lodAverage = info->lod_average;
   sampler_desc.normalizedCoordinates = info->normalized_coords;
   sampler_desc.supportArgumentBuffers = info->support_argument_buffers;

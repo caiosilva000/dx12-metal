@@ -61,38 +61,126 @@ NSString *const kPresentSource = @
 "vertex V present_vs(uint vid [[vertex_id]]) {\n"
 "  float2 uv = float2((vid << 1) & 2, vid & 2);\n"
 "  V v; v.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); return v; }\n"
-"struct Args { texture2d<float> src; };\n"
-"fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
-"  return src.read(uint2(in.pos.xy));\n"
+"struct PresentParams {\n"
+"  float headroom, ref_nits, tonemap, src_peak_nits;\n"
+"  float gamma, contrast, vibrance, dither_amp;\n"
+"  uint colorblind_mode, lut_enabled, frame_idx, scale_nearest;\n"
+"  float vp_x, vp_y, vp_w, vp_h;\n"
+"};\n"
+"static inline float ign_noise(float2 p, uint f) {\n"
+"  float2 q = p + float2(float(f & 63u) * 5.588238f, float((f >> 6u) & 63u) * 7.123456f);\n"
+"  float n1 = fract(52.9829189f * fract(dot(q, float2(0.06711056f, 0.00583715f))));\n"
+"  float n2 = fract(52.9829189f * fract(dot(q + float2(17.0f, 31.0f), float2(0.06711056f, 0.00583715f))));\n"
+"  return (n1 + n2) - 1.0f;\n"
 "}\n"
-"struct PqEdrParams { float headroom; float ref_nits; float tonemap; float pad; };\n"
+"static inline float3 apply_daltonize(float3 c, uint mode) {\n"
+"  float L = 17.8824f * c.r + 43.5161f * c.g + 4.11935f * c.b;\n"
+"  float M = 3.45565f * c.r + 27.1554f * c.g + 3.86714f * c.b;\n"
+"  float S = 0.0299566f * c.r + 0.184309f * c.g + 1.46709f * c.b;\n"
+"  float l = L, m = M, s = S;\n"
+"  if (mode == 1u) l = 2.02344f * M - 2.52581f * S;\n"
+"  else if (mode == 2u) m = 0.494207f * L + 1.24827f * S;\n"
+"  else if (mode == 3u) s = -0.395913f * L + 0.801109f * M;\n"
+"  float3 sim = float3(\n"
+"       0.0809444f * l - 0.130504f * m + 0.116721f * s,\n"
+"      -0.0102485f * l + 0.0540193f * m - 0.113615f * s,\n"
+"      -0.000365297f * l - 0.00412161f * m + 0.693511f * s);\n"
+"  float3 err = c - sim;\n"
+"  float3 shift = float3(0.0f, 0.7f * err.r + err.g, 0.7f * err.r + err.b);\n"
+"  return c + shift;\n"
+"}\n"
+"static inline float3 apply_post_fx(float3 c, constant PresentParams &P, texture3d<float> lut, float2 pos, bool hdr) {\n"
+"  if (P.lut_enabled != 0u) {\n"
+"    constexpr sampler ls(filter::linear, address::clamp_to_edge);\n"
+"    float3 lc = lut.sample(ls, clamp(c, 0.0f, 1.0f)).rgb;\n"
+"    c = hdr ? mix(c, lc, float3(all(c <= 1.0f))) : lc;\n"
+"  }\n"
+"  if (fabs(P.contrast - 1.0f) > 1e-4f) c = (c - 0.5f) * P.contrast + 0.5f;\n"
+"  if (fabs(P.vibrance) > 1e-4f) {\n"
+"    float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
+"    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));\n"
+"    float sat = mx - mn;\n"
+"    c = mix(float3(l), c, 1.0f + P.vibrance * (1.0f - clamp(sat, 0.0f, 1.0f)));\n"
+"  }\n"
+"  if (fabs(P.gamma - 1.0f) > 1e-4f) c = sign(c) * pow(max(abs(c), 1e-6f), float3(1.0f / max(P.gamma, 0.1f)));\n"
+"  if (P.colorblind_mode >= 1u && P.colorblind_mode <= 3u) c = apply_daltonize(c, P.colorblind_mode);\n"
+"  if (P.dither_amp > 0.0f) c += ign_noise(pos, P.frame_idx) * P.dither_amp;\n"
+"  return hdr ? c : clamp(c, 0.0f, 1.0f);\n"
+"}\n"
+"static inline float4 sample_src(texture2d<float> src, constant PresentParams &P, float2 pos) {\n"
+"  float2 local = pos - float2(P.vp_x, P.vp_y);\n"
+"  uint sw = src.get_width(), sh = src.get_height();\n"
+"  if (uint(P.vp_w + 0.5f) == sw && uint(P.vp_h + 0.5f) == sh) {\n"
+"    uint2 sp = min(uint2(max(local, 0.0f)), uint2(sw - 1u, sh - 1u));\n"
+"    return src.read(sp);\n"
+"  }\n"
+"  float2 uv = local / max(float2(P.vp_w, P.vp_h), 1.0f);\n"
+"  if (P.scale_nearest != 0u) {\n"
+"    uint2 sp = min(uint2(clamp(uv * float2(sw, sh), 0.0f, float2(sw - 1u, sh - 1u))), uint2(sw - 1u, sh - 1u));\n"
+"    return src.read(sp);\n"
+"  }\n"
+"  constexpr sampler lin(filter::linear, address::clamp_to_edge);\n"
+"  return src.sample(lin, uv);\n"
+"}\n"
+"static inline float pq_encode_nits(float nits) {\n"
+"  float y = clamp(nits * (1.0f / 10000.0f), 0.0f, 1.0f);\n"
+"  float p = pow(y, 2610.0f / 16384.0f);\n"
+"  return pow((3424.0f / 4096.0f + (2413.0f / 128.0f) * p) / (1.0f + (2392.0f / 128.0f) * p), 2523.0f / 32.0f);\n"
+"}\n"
+"static inline float pq_decode_nits(float pq) {\n"
+"  float p = pow(clamp(pq, 0.0f, 1.0f), 32.0f / 2523.0f);\n"
+"  float num = max(p - (3424.0f / 4096.0f), 0.0f);\n"
+"  float den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);\n"
+"  return 10000.0f * pow(num / den, 16384.0f / 2610.0f);\n"
+"}\n"
+"fragment float4 present_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+"                           texture3d<float> lut [[texture(1)]], constant PresentParams &P [[buffer(0)]]) {\n"
+"  float4 s = sample_src(src, P, in.pos.xy);\n"
+"  bool any_fx = P.lut_enabled != 0u || P.colorblind_mode != 0u || P.dither_amp > 0.0f ||\n"
+"                fabs(P.gamma - 1.0f) > 1e-4f || fabs(P.contrast - 1.0f) > 1e-4f || fabs(P.vibrance) > 1e-4f;\n"
+"  if (any_fx) s.rgb = apply_post_fx(s.rgb, P, lut, in.pos.xy, false);\n"
+"  return s;\n"
+"}\n"
 "fragment float4 present_pq_edr_fs(V in [[stage_in]], texture2d<float> src [[texture(0)]],\n"
-"                                  constant PqEdrParams &P [[buffer(0)]]) {\n"
-"  float4 s = src.read(uint2(in.pos.xy));\n"
+"                                  texture3d<float> lut [[texture(1)]], constant PresentParams &P [[buffer(0)]]) {\n"
+"  float4 s = sample_src(src, P, in.pos.xy);\n"
 "  float3 pq = clamp(s.rgb, 0.0f, 1.0f);\n"
 "  float3 p = pow(pq, float3(32.0f / 2523.0f));\n"
 "  float3 num = max(p - (3424.0f / 4096.0f), 0.0f);\n"
 "  float3 den = max((2413.0f / 128.0f) - (2392.0f / 128.0f) * p, 1e-6f);\n"
 "  float3 nits = 10000.0f * pow(num / den, float3(16384.0f / 2610.0f));\n"
-"  float3 c2020 = nits * (1.0f / max(P.ref_nits, 1.0f));\n"
-"  float3 c709 = float3(\n"
-"       1.6604910f * c2020.r - 0.5876411f * c2020.g - 0.0728499f * c2020.b,\n"
-"      -0.1245505f * c2020.r + 1.1328999f * c2020.g - 0.0083494f * c2020.b,\n"
-"      -0.0181508f * c2020.r - 0.1005789f * c2020.g + 1.1187297f * c2020.b);\n"
-"  c709 = select(c709, float3(0.0f), !isfinite(c709));\n"
 "  float H = clamp(P.headroom, 1.0f, 16.0f);\n"
+"  float ref = max(P.ref_nits, 1.0f);\n"
+"  // V1: ITU-R BT.2390-10 Hermite EETF in PQ domain (preserves hue & highlight roll-off).\n"
 "  if (P.tonemap > 0.5f) {\n"
-"    float m = max(c709.r, max(c709.g, c709.b));\n"
-"    float K = (H <= 1.25f ? 0.55f : 0.70f) * H;\n"
-"    if (m > K) {\n"
-"      float span = max(H - K, 1e-4f);\n"
-"      float t = m - K;\n"
-"      float m_out = K + span * (t / (t + span));\n"
-"      c709 *= (m_out / m);\n"
+"    float peak_src = clamp(P.src_peak_nits, ref, 10000.0f);\n"
+"    float peak_dst = clamp(H * ref, 80.0f, 10000.0f);\n"
+"    float E1_lin = max(nits.r, max(nits.g, nits.b));\n"
+"    if (peak_src > peak_dst && E1_lin > 1e-4f) {\n"
+"      float pq_src_max = max(pq_encode_nits(peak_src), 1e-5f);\n"
+"      float maxLum = clamp(pq_encode_nits(peak_dst) / pq_src_max, 0.05f, 1.0f);\n"
+"      float E1 = clamp(pq_encode_nits(E1_lin) / pq_src_max, 0.0f, 1.0f);\n"
+"      float KS = 1.5f * maxLum - 0.5f;\n"
+"      if (E1 > KS) {\n"
+"        float b = clamp((E1 - KS) / max(1.0f - KS, 1e-5f), 0.0f, 1.0f);\n"
+"        float b2 = b * b, b3 = b2 * b;\n"
+"        float E2 = (2.0f * b3 - 3.0f * b2 + 1.0f) * KS + (b3 - 2.0f * b2 + b) * (1.0f - KS) + (-2.0f * b3 + 3.0f * b2) * maxLum;\n"
+"        float E2_lin = pq_decode_nits(E2 * pq_src_max);\n"
+"        nits *= (E2_lin / E1_lin);\n"
+"      }\n"
 "    }\n"
-"    return float4(clamp(c709, -H, H), 1.0f);\n"
 "  }\n"
-"  return float4(clamp(c709, -2.0f, 16.0f), 1.0f);\n"
+"  float3 c2020 = nits * (1.0f / ref);\n"
+"  // V1: direct BT.2020 -> Extended Linear Display P3 (native wide gamut on Apple XDR / Studio Display).\n"
+"  float3 cp3 = float3(\n"
+"       1.34357825f * c2020.r - 0.28217967f * c2020.g - 0.06139858f * c2020.b,\n"
+"      -0.06529745f * c2020.r + 1.07578792f * c2020.g - 0.01049047f * c2020.b,\n"
+"       0.00282179f * c2020.r - 0.01959849f * c2020.g + 1.01677671f * c2020.b);\n"
+"  cp3 = select(cp3, float3(0.0f), !isfinite(cp3));\n"
+"  bool any_fx = P.lut_enabled != 0u || P.colorblind_mode != 0u ||\n"
+"                fabs(P.gamma - 1.0f) > 1e-4f || fabs(P.contrast - 1.0f) > 1e-4f || fabs(P.vibrance) > 1e-4f;\n"
+"  if (any_fx) cp3 = apply_post_fx(cp3, P, lut, in.pos.xy, true);\n"
+"  return float4(clamp(cp3, -H, P.tonemap > 0.5f ? H : 16.0f), 1.0f);\n"
 "}\n"
 "struct OsdV { float4 pos [[position]]; float2 uv; };\n"
 "vertex OsdV present_osd_vs(uint vid [[vertex_id]]) {\n"
@@ -297,17 +385,20 @@ bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src) {
 }
 
 static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
-  // Both scRGB (cs == 1) and decoded HDR10 PQ (cs == 12, decoded by present_pq_edr_fs into linear
-  // Extended sRGB nits/203.0) present through Apple's native kCGColorSpaceExtendedLinearSRGB EDR path.
-  // That guarantees 0.0 = pure 0-nit black and >1.0 = true XDR highlights in BOTH Composited and Direct modes.
+  // V1: HDR10 PQ (cs == 12) decodes BT.2020 -> Extended Linear Display P3 for full wide-gamut XDR
+  // coverage without double-tonemapping; scRGB (cs == 1) uses Extended Linear sRGB; SDR uses sRGB.
   const bool edr = (cs == 12 || cs == 1);
-  CFStringRef name = edr ? kCGColorSpaceExtendedLinearSRGB : kCGColorSpaceSRGB;
+  CFStringRef name = (cs == 12) ? kCGColorSpaceExtendedLinearDisplayP3
+                   : (cs == 1)  ? kCGColorSpaceExtendedLinearSRGB
+                                : kCGColorSpaceSRGB;
   CGColorSpaceRef space = CGColorSpaceCreateWithName(name);
   layer.colorspace = space;
   CGColorSpaceRelease(space);
   layer.wantsExtendedDynamicRangeContent = edr;
   layer.EDRMetadata = nil;
-  BLOG("swap chain: colour space %u (%s)", cs, cs == 12 ? "HDR10 PQ -> Extended Linear EDR" : cs == 1 ? "scRGB, EDR" : "SDR sRGB");
+  BLOG("swap chain: colour space %u (%s)", cs,
+       cs == 12 ? "HDR10 PQ -> Extended Linear Display P3 EDR (BT.2390)"
+       : cs == 1 ? "scRGB, Extended Linear sRGB EDR" : "SDR sRGB");
 }
 
 static void refresh_edr_headroom(SwapChain *S, bool force = false) {
@@ -348,16 +439,189 @@ static void refresh_edr_headroom(SwapChain *S, bool force = false) {
   });
 }
 
+struct PresentParamsCPU {
+  float headroom, ref_nits, tonemap, src_peak_nits;
+  float gamma, contrast, vibrance, dither_amp;
+  uint32_t colorblind_mode, lut_enabled, frame_idx, scale_nearest;
+  float vp_x, vp_y, vp_w, vp_h;
+};
+
+static id<MTLTexture> dummy_lut_texture(Device *d) {
+  static std::mutex &lk = *new std::mutex;
+  static std::unordered_map<const void *, id<MTLTexture>> &m = *new std::unordered_map<const void *, id<MTLTexture>>;
+  std::lock_guard<std::mutex> g(lk);
+  const void *k = (__bridge const void *)d->mtl;
+  if (auto it = m.find(k); it != m.end()) return it->second;
+  MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+  td.textureType = MTLTextureType3D;
+  td.pixelFormat = MTLPixelFormatRGBA16Float;
+  td.width = td.height = td.depth = 1;
+  td.usage = MTLTextureUsageShaderRead;
+  td.storageMode = MTLStorageModeShared;
+  id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+  if (t) {
+    uint16_t px[4] = {0, 0, 0, 0x3c00};
+    [t replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel:0 slice:0 withBytes:px bytesPerRow:8 bytesPerImage:8];
+    d->add(t);
+    d->commit_residency();
+  }
+  m[k] = t;
+  return t;
+}
+
+static id<MTLTexture> load_cube_lut_3d(Device *d, const char *path) {
+  if (!path || !*path) return nil;
+  FILE *f = fopen(path, "r");
+  if (!f) { BERR("LUT: failed to open '%s'", path); return nil; }
+  int sz = 0;
+  std::vector<float> vals;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '#' || *s == '\n' || *s == '\r' || !*s) continue;
+    if (strncmp(s, "LUT_3D_SIZE", 11) == 0) {
+      sz = atoi(s + 11);
+      if (sz < 2 || sz > 65) { fclose(f); BERR("LUT: invalid LUT_3D_SIZE %d", sz); return nil; }
+      vals.reserve((size_t)sz * sz * sz * 3);
+      continue;
+    }
+    if (isalpha((unsigned char)*s)) continue;
+    float r = 0, g = 0, b = 0;
+    if (sscanf(s, "%f %f %f", &r, &g, &b) == 3) {
+      vals.push_back(r); vals.push_back(g); vals.push_back(b);
+    }
+  }
+  fclose(f);
+  if (sz < 2 || vals.size() < (size_t)sz * sz * sz * 3) {
+    BERR("LUT: incomplete .cube data in '%s' (got %zu triplets, want %zu)", path, vals.size() / 3, (size_t)sz * sz * sz);
+    return nil;
+  }
+  std::vector<uint16_t> f16((size_t)sz * sz * sz * 4);
+  auto f2h = [](float x) -> uint16_t { __fp16 h = (__fp16)x; uint16_t u; memcpy(&u, &h, 2); return u; };
+  for (size_t i = 0; i < (size_t)sz * sz * sz; i++) {
+    f16[i * 4 + 0] = f2h(vals[i * 3 + 0]);
+    f16[i * 4 + 1] = f2h(vals[i * 3 + 1]);
+    f16[i * 4 + 2] = f2h(vals[i * 3 + 2]);
+    f16[i * 4 + 3] = 0x3c00;
+  }
+  MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+  td.textureType = MTLTextureType3D;
+  td.pixelFormat = MTLPixelFormatRGBA16Float;
+  td.width = td.height = td.depth = (NSUInteger)sz;
+  td.usage = MTLTextureUsageShaderRead;
+  td.storageMode = MTLStorageModeShared;
+  id<MTLTexture> tex = [d->mtl newTextureWithDescriptor:td];
+  if (tex) {
+    [tex replaceRegion:MTLRegionMake3D(0, 0, 0, (NSUInteger)sz, (NSUInteger)sz, (NSUInteger)sz)
+           mipmapLevel:0 slice:0 withBytes:f16.data()
+           bytesPerRow:(NSUInteger)sz * 8 bytesPerImage:(NSUInteger)sz * (NSUInteger)sz * 8];
+    d->add(tex);
+    d->commit_residency();
+    BLOG("LUT: loaded %dx%dx%d 3D .cube LUT from '%s'", sz, sz, sz, path);
+  }
+  return tex;
+}
+
+static uint32_t parse_colorblind_mode() {
+  const char *e = getenv("D3D12MTL_COLORBLIND");
+  if (!e || !*e) return 0u;
+  if (strcasecmp(e, "protan") == 0 || strcasecmp(e, "protanopia") == 0 || strcmp(e, "1") == 0) return 1u;
+  if (strcasecmp(e, "deutan") == 0 || strcasecmp(e, "deuteranopia") == 0 || strcmp(e, "2") == 0) return 2u;
+  if (strcasecmp(e, "tritan") == 0 || strcasecmp(e, "tritanopia") == 0 || strcmp(e, "3") == 0) return 3u;
+  return 0u;
+}
+
+static MTLViewport compute_present_viewport(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+                                            bool *out_nearest, bool *out_need_clear) {
+  *out_nearest = false;
+  *out_need_clear = false;
+  MTLViewport vp = {0, 0, (double)dst_w, (double)dst_h, 0, 1};
+  const char *sm = getenv("D3D12MTL_SCALE_MODE");
+  if (!sm || !*sm || strcasecmp(sm, "stretch") == 0 || !src_w || !src_h || !dst_w || !dst_h) return vp;
+  if (strcasecmp(sm, "integer") == 0) {
+    const uint32_t k = std::max(1u, std::min(dst_w / src_w, dst_h / src_h));
+    const double vw = (double)(src_w * k), vh = (double)(src_h * k);
+    if (vw <= dst_w && vh <= dst_h) {
+      vp.originX = std::floor(((double)dst_w - vw) * 0.5);
+      vp.originY = std::floor(((double)dst_h - vh) * 0.5);
+      vp.width = vw;
+      vp.height = vh;
+      *out_nearest = true;
+      *out_need_clear = (vw < dst_w || vh < dst_h);
+      return vp;
+    }
+  }
+  const double sa = (double)src_w / (double)src_h;
+  const double da = (double)dst_w / (double)dst_h;
+  if (strcasecmp(sm, "fit") == 0) {
+    if (std::fabs(sa - da) > 1e-3) {
+      if (sa > da) {
+        vp.height = std::round((double)dst_w / sa);
+        vp.originY = std::floor(((double)dst_h - vp.height) * 0.5);
+      } else {
+        vp.width = std::round((double)dst_h * sa);
+        vp.originX = std::floor(((double)dst_w - vp.width) * 0.5);
+      }
+      *out_need_clear = true;
+    }
+  } else if (strcasecmp(sm, "fill") == 0) {
+    if (std::fabs(sa - da) > 1e-3) {
+      if (sa > da) {
+        vp.width = std::round((double)dst_h * sa);
+        vp.originX = std::floor(((double)dst_w - vp.width) * 0.5);
+      } else {
+        vp.height = std::round((double)dst_w / sa);
+        vp.originY = std::floor(((double)dst_h - vp.height) * 0.5);
+      }
+    }
+  }
+  return vp;
+}
+
+static void write_present_params(SwapChain *S, const MTLViewport &vp, bool scale_nearest, MTLPixelFormat dst_fmt) {
+  if (!S || !S->hdr_params) return;
+  if (!S->lut_loaded) {
+    S->lut_loaded = true;
+    if (const char *lp = getenv("D3D12MTL_LUT")) S->lut_tex = load_cube_lut_3d(S->device, lp);
+  }
+  const float raw_hr = S->edr_headroom->load(std::memory_order_relaxed);
+  const float eff_hr = S->probe ? raw_hr : pacing_battery_edr_cap(raw_hr);
+  const bool dither_on = !S->probe && (live_value("D3D12MTL_DITHER", 1.0) > 0.5);
+  float dither_amp = 0.0f;
+  if (dither_on && !S->hdr10_active) {
+    if (dst_fmt == MTLPixelFormatBGRA8Unorm || dst_fmt == MTLPixelFormatRGBA8Unorm ||
+        dst_fmt == MTLPixelFormatBGRA8Unorm_sRGB || dst_fmt == MTLPixelFormatRGBA8Unorm_sRGB)
+      dither_amp = 1.0f / 255.0f;
+    else if (dst_fmt == MTLPixelFormatRGB10A2Unorm || dst_fmt == MTLPixelFormatBGR10A2Unorm)
+      dither_amp = 1.0f / 1023.0f;
+  }
+  PresentParamsCPU p{};
+  p.headroom = eff_hr;
+  p.ref_nits = (float)live_value("D3D12MTL_HDR_REF_NITS", 203.0);
+  p.tonemap = (float)live_value("D3D12MTL_HDR_TONEMAP", 1.0);
+  p.src_peak_nits = std::max(S->hdr_max_cll, S->hdr_max_mastering);
+  if (p.src_peak_nits < 203.0f) p.src_peak_nits = 1000.0f;
+  p.gamma = (float)live_value("D3D12MTL_GAMMA", 1.0);
+  p.contrast = (float)live_value("D3D12MTL_CONTRAST", 1.0);
+  p.vibrance = (float)live_value("D3D12MTL_VIBRANCE", 0.0);
+  p.dither_amp = dither_amp;
+  p.colorblind_mode = parse_colorblind_mode();
+  p.lut_enabled = S->lut_tex ? 1u : 0u;
+  p.frame_idx = (uint32_t)S->presents;
+  p.scale_nearest = scale_nearest ? 1u : 0u;
+  p.vp_x = (float)vp.originX;
+  p.vp_y = (float)vp.originY;
+  p.vp_w = (float)vp.width;
+  p.vp_h = (float)vp.height;
+  memcpy(S->hdr_params.contents, &p, sizeof(p));
+}
+
 void update_hdr_params(SwapChain *S) {
   if (!S || !S->hdr_params) return;
   if (S->hdr10_active) refresh_edr_headroom(S);
-  const float p[4] = {
-      S->edr_headroom->load(std::memory_order_relaxed),
-      (float)live_value("D3D12MTL_HDR_REF_NITS", 203.0),
-      (float)live_value("D3D12MTL_HDR_TONEMAP", 1.0),
-      0.0f,
-  };
-  memcpy(S->hdr_params.contents, p, sizeof(p));
+  MTLViewport vp = {0, 0, (double)std::max(1u, S->width), (double)std::max(1u, S->height), 0, 1};
+  write_present_params(S, vp, false, S->layer ? S->layer.pixelFormat : MTLPixelFormatBGRA8Unorm);
 }
 
 static void sync_swapchain_hdr10_mode(SwapChain *S, id<MTLTexture> src) {
@@ -417,7 +681,7 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
     return D3DMTL_E_FAIL;
   }
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-  atd.maxTextureBindCount = 1;
+  atd.maxTextureBindCount = 2;
   atd.maxBufferBindCount = 1;
   NSError *err = nil;
   id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
@@ -447,14 +711,23 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   S->color_space = init_cs;
   S->edr_capable = screen_supports_edr();
   S->hdr10_active = false;
-  S->hdr_params = [d->mtl newBufferWithLength:16 options:MTLResourceStorageModeShared];
+  S->hdr_params = [d->mtl newBufferWithLength:sizeof(PresentParamsCPU) options:MTLResourceStorageModeShared];
   if (S->hdr_params) {
-    const float init_hdr[4] = {1.0f, 203.0f, 1.0f, 0.0f};
-    memcpy(S->hdr_params.contents, init_hdr, sizeof(init_hdr));
+    PresentParamsCPU init_p{};
+    init_p.headroom = 1.0f;
+    init_p.ref_nits = 203.0f;
+    init_p.tonemap = 1.0f;
+    init_p.src_peak_nits = 1000.0f;
+    init_p.gamma = 1.0f;
+    init_p.contrast = 1.0f;
+    init_p.vp_w = (float)std::max(1u, a->width);
+    init_p.vp_h = (float)std::max(1u, a->height);
+    memcpy(S->hdr_params.contents, &init_p, sizeof(init_p));
     d->add(S->hdr_params);
     d->commit_residency();
     [S->args setAddress:S->hdr_params.gpuAddress atIndex:0];
   }
+  if (id<MTLTexture> dlut = dummy_lut_texture(d)) [S->args setTexture:dlut.gpuResourceID atIndex:1];
   refresh_edr_headroom(S, true);
   if (probing) {
     S->probe = [d->mtl newBufferWithLength:16 options:MTLResourceStorageModeShared];
@@ -598,6 +871,7 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   fg_queue_idle(S); // frame generation work still reads our textures and presents drawables
   fg_destroy(S);
   if (S->hdr_params) { S->device->remove(S->hdr_params); S->hdr_params = nil; }
+  if (S->lut_tex) { S->device->remove(S->lut_tex); S->lut_tex = nil; }
   const MacdrvFunctions *m = macdrv();
   if (m && m->view_release_metal_view && S->metal_view) m->view_release_metal_view(S->metal_view);
   delete S;
@@ -634,6 +908,15 @@ static void capture_tick(SwapChain *S) {
 
 uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
+  if (a->hdr_meta_valid) {
+    if (a->hdr_max_mastering_nits >= 80.0f) S->hdr_max_mastering = a->hdr_max_mastering_nits;
+    if (a->hdr_min_mastering_nits >= 0.0f) S->hdr_min_mastering = a->hdr_min_mastering_nits;
+    if (a->hdr_max_cll >= 80.0f) S->hdr_max_cll = a->hdr_max_cll;
+    if (a->hdr_max_fall > 0.0f) S->hdr_max_fall = a->hdr_max_fall;
+    BLOG("swap chain: HDR10 metadata updated (MaxMastering=%.0f MaxCLL=%.0f MaxFALL=%.0f)",
+         S->hdr_max_mastering, S->hdr_max_cll, S->hdr_max_fall);
+    if (!a->width && !a->color_space && !a->layer_format) return D3DMTL_OK;
+  }
   fg_queue_idle(S);
   if (a->color_space) S->color_space = a->color_space - 1;
   const bool want_hdr10 = (S->color_space == 12);
@@ -745,17 +1028,25 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
 
 // Draw `tex` into `drawable` (full-screen triangle), in a new render encoder of `cb`.
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable) {
+  bool scale_nearest = false, need_clear = false;
+  MTLViewport vp = compute_present_viewport((uint32_t)tex.width, (uint32_t)tex.height,
+                                            (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height,
+                                            &scale_nearest, &need_clear);
+  write_present_params(S, vp, scale_nearest, drawable.texture.pixelFormat);
   MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
   pass.colorAttachments[0].texture = drawable.texture;
-  pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  pass.colorAttachments[0].loadAction = need_clear ? MTLLoadActionClear : MTLLoadActionDontCare;
+  pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
   [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
   [S->args setTexture:tex.gpuResourceID atIndex:0];
+  if (id<MTLTexture> lt = S->lut_tex ? S->lut_tex : dummy_lut_texture(S->device))
+    [S->args setTexture:lt.gpuResourceID atIndex:1];
   if (S->hdr_params) [S->args setAddress:S->hdr_params.gpuAddress atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
-  [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
+  [enc setViewport:vp];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];
@@ -979,9 +1270,15 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     if (id<MTLResidencySet> rs = q->device->residency) [cb useResidencySet:rs];
     shown = upscale_encode(S, q, cb, src);
   }
+  bool scale_nearest = false, need_clear = false;
+  MTLViewport vp = compute_present_viewport((uint32_t)shown.width, (uint32_t)shown.height,
+                                            (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height,
+                                            &scale_nearest, &need_clear);
+  write_present_params(S, vp, scale_nearest, drawable.texture.pixelFormat);
   MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
   pass.colorAttachments[0].texture = drawable.texture;
-  pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+  pass.colorAttachments[0].loadAction = need_clear ? MTLLoadActionClear : MTLLoadActionDontCare;
+  pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
   // Wait for the application's rendering into the back buffer (earlier submits on this queue).
@@ -989,9 +1286,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (upscale) [enc waitForFence:S->up_fence beforeEncoderStages:MTLStageFragment];
   [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
   [S->args setTexture:shown.gpuResourceID atIndex:0];
+  if (id<MTLTexture> lt = S->lut_tex ? S->lut_tex : dummy_lut_texture(S->device))
+    [S->args setTexture:lt.gpuResourceID atIndex:1];
   if (S->hdr_params) [S->args setAddress:S->hdr_params.gpuAddress atIndex:0];
   [enc setArgumentTable:S->args atStages:MTLRenderStageFragment];
-  [enc setViewport:(MTLViewport){0, 0, (double)drawable.texture.width, (double)drawable.texture.height, 0, 1}];
+  [enc setViewport:vp];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];

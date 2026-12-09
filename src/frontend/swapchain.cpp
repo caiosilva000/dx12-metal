@@ -315,7 +315,30 @@ public:
     color_space_ = cs;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE, UINT, void *) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void *meta) override {
+    if (type == DXGI_HDR_METADATA_TYPE_HDR10 && meta && size >= sizeof(DXGI_HDR_METADATA_HDR10)) {
+      const auto *m = reinterpret_cast<const DXGI_HDR_METADATA_HDR10 *>(meta);
+      // DXGI HDR10 MaxMasteringLuminance is in 1 nit units (some games pass 0.0001 nit units > 10000).
+      float max_m = (float)m->MaxMasteringLuminance;
+      if (max_m > 10000.0f) max_m *= 0.0001f;
+      if (max_m < 80.0f) max_m = 1000.0f;
+      float min_m = (float)m->MinMasteringLuminance * 0.0001f;
+      float max_cll = (float)m->MaxContentLightLevel;
+      if (max_cll < 80.0f) max_cll = max_m;
+      float max_fall = (float)m->MaxFrameAverageLightLevel;
+      d3dmtl_swapchain_resize a = {};
+      a.swapchain = handle_;
+      a.hdr_meta_valid = 1;
+      a.hdr_max_mastering_nits = max_m;
+      a.hdr_min_mastering_nits = min_m;
+      a.hdr_max_cll = max_cll;
+      a.hdr_max_fall = max_fall;
+      backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a);
+      D3D12MTL_LOG("SetHDRMetaData(HDR10): maxM=%.0f minM=%.4f MaxCLL=%.0f MaxFALL=%.0f",
+                   max_m, min_m, max_cll, max_fall);
+    }
+    return S_OK;
+  }
 
 private:
   // Switch the display to w x h (if it is not already) and make the window cover it.

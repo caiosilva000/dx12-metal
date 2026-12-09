@@ -14,8 +14,8 @@ to_os=${TESSERA_TO_OSLIST:-macos}
 install_one() { # <folder> <display name> <mode>
   local dst="$base/$1"
   mkdir -p "$dst"
-  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$dst/"
-  chmod +x "$dst/run" "$dst/apple_hw.py"
+  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$src/../cache_gc.py" "$dst/"
+  chmod +x "$dst/run" "$dst/apple_hw.py" "$dst/cache_gc.py"
   mkdir -p "$dst/linux-engine" && cp "$src/../linux-engine/run.sh" "$dst/linux-engine/"  # the Linux engine (EAC games)
   chmod +x "$dst/run"
   sed -e "s|\"d3d12-metal\"|\"$1\"|" -e "s|\"display_name\" \".*\"|\"display_name\" \"$2\"|" -e "s|\"to_oslist\" \".*\"|\"to_oslist\" \"$to_os\"|" \

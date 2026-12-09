@@ -7,6 +7,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include "backend.hpp"
+#include "present_internal.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -464,6 +465,19 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   if (!hud_init()) return;
   hud.calls++; // real frames: one present call each
   const double now = CACurrentMediaTime();
+  // P11: rolling 120-frame window for live 1% low FPS telemetry.
+  static double frame_prev_t = 0.0;
+  static double dt_ring[120] = {};
+  static unsigned dt_pos = 0, dt_cnt = 0;
+  if (frame_prev_t > 0.0) {
+    const double fdt = now - frame_prev_t;
+    if (fdt >= 0.001 && fdt <= 1.0) {
+      dt_ring[dt_pos] = fdt;
+      dt_pos = (dt_pos + 1u) % 120u;
+      if (dt_cnt < 120u) dt_cnt++;
+    }
+  }
+  frame_prev_t = now;
   if (hud.last == 0) { hud.last = now; hud.calls_at_last = hud.calls; hud.gen_at_last = fg_generated; return; }
   if (now - hud.last < 0.5) return;
   const double dt = now - hud.last;
@@ -555,6 +569,32 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   if (fg_active) {
     snprintf(b, sizeof(b), "%.0f -> %.0f fps", real_fps, real_fps + gen_fps);
     lines.push_back({"io.github.tessera-macos.fgfps", "Base -> Output", b});
+  }
+  // P11: 1% low FPS + macOS thermal / battery / charger guard status.
+  if (dt_cnt >= 16u) {
+    double tmp[120];
+    memcpy(tmp, dt_ring, dt_cnt * sizeof(double));
+    const unsigned idx99 = std::min(dt_cnt - 1u, (unsigned)std::floor(dt_cnt * 0.99));
+    std::nth_element(tmp, tmp + idx99, tmp + dt_cnt);
+    const double p99_ms = tmp[idx99] * 1000.0;
+    const double low1_fps = tmp[idx99] > 1e-6 ? (1.0 / tmp[idx99]) : 0.0;
+    snprintf(b, sizeof(b), "%.0f fps (%.1f ms)", low1_fps, p99_ms);
+    lines.push_back({"io.github.tessera-macos.low1", "1% Low", b, low1_fps < 30.0 ? kHudOrange : UINT32_MAX});
+  }
+  {
+    const PowerThermalSnapshot pt = pacing_power_thermal_snapshot();
+    static const char *const kTherm[] = {"Nominal", "Fair", "Serious", "Critical"};
+    const char *tn = kTherm[std::clamp(pt.thermal_state, 0, 3)];
+    uint32_t tcol = pt.thermal_state >= 3 || pt.charger_draining ? kHudRed
+                  : pt.thermal_state == 2 ? kHudOrange : UINT32_MAX;
+    if (pt.charger_draining) {
+      snprintf(b, sizeof(b), "%s  Drain %dW (%d%%)", tn, pt.adapter_watts, pt.battery_pct);
+    } else if (pt.battery_pct >= 0) {
+      snprintf(b, sizeof(b), "%s  %s %d%%", tn, pt.on_battery ? "Bat" : "AC", pt.battery_pct);
+    } else {
+      snprintf(b, sizeof(b), "%s  AC", tn);
+    }
+    lines.push_back({"io.github.tessera-macos.thermal", "Thermal / Power", b, tcol});
   }
   hud_set_lines(lines);
   static int n;
