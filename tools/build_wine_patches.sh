@@ -74,8 +74,8 @@ fi
 if [ "$DO_ENGINE" = 1 ]; then
     for p in "$REPO"/patches/wine-engine/*.patch; do
         [ -f "$p" ] || continue
-        # 0018 builds on DualSense bus_iohid.c; skip if --engine-only
-        if [ "$DO_DUALSENSE" = 0 ] && [[ "$(basename "$p")" == 0018-* ]]; then
+        # 0018 builds on DualSense bus_iohid.c and 0022 builds on DualSense coreaudio.c; skip if --engine-only
+        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]]; }; then
             continue
         fi
         PATCHES+=("$p")

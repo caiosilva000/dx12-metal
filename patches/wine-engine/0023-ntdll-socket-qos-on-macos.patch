@@ -1,0 +1,77 @@
+From: Tessera-macos <tessera@local>
+Subject: [PATCH] ntdll/unix: Set macOS SO_NET_SERVICE_TYPE QoS on game UDP/TCP sockets
+
+- N2: Tag UDP sockets with NET_SERVICE_TYPE_VO (WMM AC_VO) and TCP sockets with
+  NET_SERVICE_TYPE_AV (WMM AC_VI) on bind/connect (WINE_SOCKET_QOS=1 default, =0 disables;
+  optional WINE_SOCKET_NODELAY=1 for TCP_NODELAY).
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -1657,7 +1657,47 @@
+ }
+ #endif
+ 
++#ifdef SO_NET_SERVICE_TYPE
++/* N2: macOS BSD Socket QoS (WINE_SOCKET_QOS, default on = 1; 0 disables).
++ * Tags UDP game sockets with NET_SERVICE_TYPE_VO (WMM AC_VO) and TCP game sockets with
++ * NET_SERVICE_TYPE_AV (WMM AC_VI) so macOS Wi-Fi & routers prioritize game traffic over bulk transfers. */
++static int socket_qos_mode(void)
++{
++    static int mode = -1;
++    if (mode == -1)
++    {
++        const char *env = getenv( "WINE_SOCKET_QOS" );
++        if (!env || !*env) mode = 1;
++        else if (env[0] == '0' && !env[1]) mode = 0;
++        else if (env[0] == '2' || env[0] == 'v' || env[0] == 'V') mode = 2;
++        else mode = 1;
++    }
++    return mode;
++}
+ 
++static void apply_socket_qos( HANDLE handle )
++{
++    int mode = socket_qos_mode();
++    int stype, svc;
++    if (mode <= 0) return;
++    stype = get_sock_type( handle );
++    if (stype == SOCK_DGRAM) svc = NET_SERVICE_TYPE_VO;
++    else if (stype == SOCK_STREAM) svc = (mode >= 2) ? NET_SERVICE_TYPE_VO : NET_SERVICE_TYPE_AV;
++    else return;
++    do_setsockopt( handle, NULL, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, sizeof(svc) );
++    if (stype == SOCK_STREAM)
++    {
++        const char *nd = getenv( "WINE_SOCKET_NODELAY" );
++        if (nd && nd[0] == '1')
++        {
++            static const int one = 1;
++            do_setsockopt( handle, NULL, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one) );
++        }
++    }
++}
++#endif
++
++
+ /* WINE_DUALSTACK_IPV4_OPTIONS=0 turns the counterparts below off: the host's refusal is handed
+  * on as it was, for a program that does worse with the counterpart than with WSAEINVAL. Read once. */
+ static BOOL ipv4_option_counterparts_enabled(void)
+@@ -1826,12 +1866,17 @@
+             const struct afd_bind_params *params = in_buffer;
+ 
+             if (params->unknown) FIXME( "bind: got unknown %#x\n", params->unknown );
+-
++#ifdef SO_NET_SERVICE_TYPE
++            apply_socket_qos( handle );
++#endif
+             status = STATUS_BAD_DEVICE_TYPE;
+             break;
+         }
+ 
+         case IOCTL_AFD_WINE_CONNECT:
++#ifdef SO_NET_SERVICE_TYPE
++            apply_socket_qos( handle );
++#endif
+ #ifdef TCP_NOOPT
+             if (tcp_noopt_enabled() && get_sock_type( handle ) == SOCK_STREAM)
+             {
