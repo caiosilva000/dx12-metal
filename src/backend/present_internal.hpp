@@ -17,8 +17,10 @@ struct FlowState;
 
 struct SwapChain {
   std::deque<uint64_t> latency_marks; // D3D12MTL_MAX_FRAME_LATENCY: queue timeline value after each present
+  int reflex_latency = -1;            // GAP-D-01: PE-side NVAPI Reflex / SetMaximumFrameLatency override (-1 = unset)
   double pace_last = 0.0;             // adaptive presentAfterMinimumDuration: last present time
   double pace_ema = 0.0;              // asymmetric EMA of frame period (seconds)
+  double fps_cap_next_t = 0.0;        // GAP-D-08 / P5: unified high-precision FPS cap deadline (works with tearing & FG)
   Device *device;
   void *metal_view = nullptr;
   CAMetalLayer *layer = nil;
@@ -31,8 +33,10 @@ struct SwapChain {
   bool hdr10_active = false;
   id<MTLBuffer> hdr_params = nil; // { headroom, ref_nits, tonemap, pad } for present_pq_edr_fs
   std::shared_ptr<std::atomic<float>> edr_headroom = std::make_shared<std::atomic<float>>(1.0f);
+  std::shared_ptr<std::atomic<float>> backing_scale = std::make_shared<std::atomic<float>>(0.0f);
   std::shared_ptr<std::atomic<bool>> edr_busy = std::make_shared<std::atomic<bool>>(false);
   double edr_poll_t = 0.0;
+  bool bg_demoted = false;
   // D3D12MTL_PRESENT_PROBE=1: copy drawable pixel (4,4) of every present into `probe` and print
   // the last one when the swap chain goes away. Proves what reached the window (tests only).
   id<MTLBuffer> probe;

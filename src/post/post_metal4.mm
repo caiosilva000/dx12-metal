@@ -202,19 +202,41 @@ kernel void flow_search(texture2d<float, access::read> cur [[texture(0)]],
     }
   out.write(float4(float2(bd), 0, 0), g);
 }
+inline float3 pq_encode_scrgb(float3 linear) {
+  float3 y = max(linear, 0.0f) * (80.0f / 10000.0f);
+  float3 p = pow(clamp(y, 0.0f, 1.0f), float3(2610.0f / 16384.0f));
+  return pow((3424.0f / 4096.0f + (2413.0f / 128.0f) * p) / (1.0f + (2392.0f / 128.0f) * p),
+             float3(2523.0f / 32.0f));
+}
+inline float3 pq_decode_scrgb(float3 code) {
+  float3 p = pow(clamp(code, 0.0f, 1.0f), float3(32.0f / 2523.0f));
+  return pow(max(p - 3424.0f / 4096.0f, 0.0f) / max(2413.0f / 128.0f - (2392.0f / 128.0f) * p, 1e-7f),
+             float3(16384.0f / 2610.0f)) * (10000.0f / 80.0f);
+}
 kernel void fg_prep_inputs(texture2d<float, access::read> src [[texture(0)]],
                            texture2d<float, access::read> mv_low [[texture(1)]],
                            texture2d<float, access::write> color_out [[texture(2)]],
                            texture2d<float, access::write> depth_out [[texture(3)]],
                            texture2d<float, access::write> mv_out [[texture(4)]],
+                           constant FlowP &p [[buffer(0)]],
                            uint2 g [[thread_position_in_grid]]) {
   if (g.x >= color_out.get_width() || g.y >= color_out.get_height()) return;
   uint2 sp = min(g, uint2(src.get_width() - 1, src.get_height() - 1));
-  color_out.write(src.read(sp), g);
+  float4 c = src.read(sp);
+  // GAP-D-02: DxmFgRuntime operates in perceptual space; encode scRGB linear -> PQ on import.
+  if (p.has_init != 0u) c.rgb = pq_encode_scrgb(select(c.rgb, float3(0.0f), !isfinite(c.rgb)));
+  color_out.write(c, g);
   depth_out.write(float4(0.5f, 0.f, 0.f, 0.f), g);
   uint2 mp = min(g / 4u, uint2(mv_low.get_width() - 1, mv_low.get_height() - 1));
   float2 mv = mv_low.read(mp).xy;
   mv_out.write(float4(mv * 4.0f, 0.f, 0.f), g);
+}
+kernel void fg_pq_to_scrgb(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           uint2 g [[thread_position_in_grid]]) {
+  if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
+  float4 c = src.read(g);
+  dst.write(float4(pq_decode_scrgb(c.rgb), c.a), g);
 }
 )";
 
@@ -296,12 +318,14 @@ struct FlowFgState {
   uint32_t w = 0, h = 0;
   anr::Encoding enc = anr::Encoding::SRGB8;
   bool use_next = true;
-  id<MTLComputePipelineState> pso_luma = nil, pso_down = nil, pso_search = nil, pso_prep = nil;
+  bool scrgb_pq = false;
+  id<MTLComputePipelineState> pso_luma = nil, pso_down = nil, pso_search = nil, pso_prep = nil, pso_pq_scrgb = nil;
   id<MTLTexture> pyr[2][3] = {};
   id<MTLTexture> mv[3] = {};
   id<MTLTexture> anr_color = nil, anr_depth = nil, anr_motion = nil;
   id<MTLTexture> gen[2] = {};
-  id<MTL4ArgumentTable> args[8] = {};
+  id<MTLTexture> gen_pq[2] = {};
+  id<MTL4ArgumentTable> args[10] = {};
   id<MTLBuffer> flow_params = nil;
   int cur = 0;
   unsigned frame_slot = 0;
@@ -344,6 +368,12 @@ struct TesseraPost {
   id<MTLBuffer> cnn_params = nil;
   id<MTLBuffer> probe_buf = nil;
   bool hdr10_active = false;
+  bool scrgb_active = false;
+  std::shared_ptr<std::atomic<float>> edr_headroom = std::make_shared<std::atomic<float>>(4.0f);
+  std::shared_ptr<std::atomic<bool>> edr_busy = std::make_shared<std::atomic<bool>>(false);
+  double edr_poll_t = 0.0;
+  double last_present_t = 0.0;
+  double dt_ema = 1.0 / 60.0;
 
   // Private copy + FXAA + MetalFX 4 Spatial + DXM-SR scratch textures
   id<MTLTexture> priv_src = nil;
@@ -472,6 +502,7 @@ bool ensure_fg_state(TesseraPost *P, uint32_t w, uint32_t h, TesseraColorSpace c
     if (P->fg->anr_depth) P->dev.remove(P->fg->anr_depth);
     if (P->fg->anr_motion) P->dev.remove(P->fg->anr_motion);
     for (id<MTLTexture> t : P->fg->gen) if (t) P->dev.remove(t);
+    for (id<MTLTexture> t : P->fg->gen_pq) if (t) P->dev.remove(t);
     if (P->fg->flow_params) P->dev.remove(P->fg->flow_params);
     P->fg.reset();
   }
@@ -482,15 +513,18 @@ bool ensure_fg_state(TesseraPost *P, uint32_t w, uint32_t h, TesseraColorSpace c
   F->h = h;
   F->enc = enc;
   F->use_next = want_next;
+  F->scrgb_pq = want_next && (enc == anr::Encoding::SCRGB16);
 
   MTLPixelFormat fg_cfmt = (enc == anr::Encoding::PQ10) ? MTLPixelFormatRGB10A2Unorm
                          : (enc == anr::Encoding::SCRGB16) ? MTLPixelFormatRGBA16Float
                          : MTLPixelFormatRGBA8Unorm;
+  // GAP-D-02: when scRGB runs through DxmFgRuntime via PQ round-trip, use perceptual RGB10A2Unorm internally.
+  MTLPixelFormat rt_cfmt = F->scrgb_pq ? MTLPixelFormatRGB10A2Unorm : fg_cfmt;
 
   std::string err_str;
   if (want_next) {
     auto rt = std::make_unique<d3d12mtl::backend::DxmFgRuntime>();
-    if (!rt->initialize(P->dev.mtl, P->dev.compiler, w, h, fg_cfmt,
+    if (!rt->initialize(P->dev.mtl, P->dev.compiler, w, h, rt_cfmt,
                         [P](id<MTLAllocation> a) { P->dev.add(a); },
                         [P](id<MTLAllocation> a) { P->dev.remove(a); },
                         err_str)) {
@@ -532,6 +566,7 @@ bool ensure_fg_state(TesseraPost *P, uint32_t w, uint32_t h, TesseraColorSpace c
   F->pso_down = mk(@"flow_down");
   F->pso_search = mk(@"flow_search");
   F->pso_prep = mk(@"fg_prep_inputs");
+  F->pso_pq_scrgb = mk(@"fg_pq_to_scrgb");
 
   auto mk_tex = [&](MTLPixelFormat fmt, uint32_t tw, uint32_t th) -> id<MTLTexture> {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:std::max(1u, tw)
@@ -556,7 +591,11 @@ bool ensure_fg_state(TesseraPost *P, uint32_t w, uint32_t h, TesseraColorSpace c
   F->anr_motion = mk_tex(MTLPixelFormatRG16Float, w, h);
   F->gen[0] = mk_tex(fg_cfmt, w, h);
   F->gen[1] = mk_tex(fg_cfmt, w, h);
-  F->flow_params = [P->dev.mtl newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+  if (F->scrgb_pq) {
+    F->gen_pq[0] = mk_tex(MTLPixelFormatRGB10A2Unorm, w, h);
+    F->gen_pq[1] = mk_tex(MTLPixelFormatRGB10A2Unorm, w, h);
+  }
+  F->flow_params = [P->dev.mtl newBufferWithLength:5 * 16 options:MTLResourceStorageModeShared];
   if (F->flow_params) P->dev.add(F->flow_params);
 
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
@@ -844,6 +883,50 @@ void tessera_post_resize(TesseraPost *P, uint32_t w, uint32_t h) {
   }
 }
 
+void tessera_post_wait_event(TesseraPost *P, id<MTLSharedEvent> event, uint64_t value) {
+  if (!P || !P->q.mtl || !event || value == 0) return;
+  [P->q.mtl waitForEvent:event value:value];
+}
+
+static void refresh_post_edr_headroom(TesseraPost *P, bool force = false) {
+  if (!P || !P->hdr_params) return;
+  // Preserve deterministic 4.0x headroom for headless probe tests unless explicitly overridden.
+  const char *ov = getenv("TESSERA_POST_HDR_HEADROOM");
+  if (!ov) ov = getenv("D3D12MTL_HDR_HEADROOM");
+  if (ov && atof(ov) >= 1.0) {
+    P->edr_headroom->store((float)std::clamp(atof(ov), 1.0, 16.0), std::memory_order_relaxed);
+  } else if (!P->cfg.probe_pixel) {
+    const double now = CACurrentMediaTime();
+    if ((force || now - P->edr_poll_t >= 0.5) && !P->edr_busy->exchange(true, std::memory_order_acq_rel)) {
+      P->edr_poll_t = now;
+      CAMetalLayer *layer = P->layer;
+      auto hr = P->edr_headroom;
+      auto busy = P->edr_busy;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+          @try {
+            NSScreen *scr = nil;
+            id view = (id)layer.delegate;
+            if (view && [view respondsToSelector:@selector(window)]) {
+              NSWindow *win = ((NSWindow *(*)(id, SEL))objc_msgSend)(view, @selector(window));
+              if (win) scr = win.screen;
+            }
+            if (!scr) scr = [NSScreen mainScreen];
+            const double val = scr ? (double)scr.maximumExtendedDynamicRangeColorComponentValue : 1.0;
+            const float h = val > 1.0 ? (float)std::clamp(val, 1.0, 16.0) : 1.0f;
+            hr->store(h, std::memory_order_relaxed);
+          } @catch (id) {}
+        }
+        busy->store(false, std::memory_order_release);
+      });
+    }
+  }
+  const float ref_nits = getenv("D3D12MTL_HDR_REF_NITS") ? (float)atof(getenv("D3D12MTL_HDR_REF_NITS")) : 203.0f;
+  const float tonemap = getenv("D3D12MTL_HDR_TONEMAP") ? (float)atof(getenv("D3D12MTL_HDR_TONEMAP")) : 1.0f;
+  const float hp[4] = {P->edr_headroom->load(std::memory_order_relaxed), ref_nits, tonemap, 0.0f};
+  memcpy(P->hdr_params.contents, hp, sizeof(hp));
+}
+
 bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocation> backing_alloc,
                           TesseraColorSpace color_space, uint32_t *out_probe_rgba) {
   if (!P || !src_tex || !P->layer) return false;
@@ -871,9 +954,10 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   if (backing_alloc) P->dev.add(backing_alloc);
   P->dev.add(src_tex);
 
-  // Sync HDR10 PQ -> Extended Linear EDR mode.
+  // Sync HDR10 PQ -> Extended Linear EDR and scRGB Linear EDR modes (GAP-D-03).
   const bool want_hdr10 = (color_space == TESSERA_CS_HDR10_PQ) || P->cfg.force_hdr10;
-  if (want_hdr10 != P->hdr10_active) {
+  const bool want_scrgb = !want_hdr10 && (color_space == TESSERA_CS_SCRGB_LINEAR);
+  if (want_hdr10 != P->hdr10_active || want_scrgb != P->scrgb_active) {
     if (want_hdr10) {
       if (!P->pso_pq_edr) P->pso_pq_edr = make_present_pso(P, MTLPixelFormatRGBA16Float, true);
       P->layer.pixelFormat = MTLPixelFormatRGBA16Float;
@@ -881,14 +965,25 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
       if (cs) { P->layer.colorspace = cs; CGColorSpaceRelease(cs); }
       P->layer.wantsExtendedDynamicRangeContent = YES;
       P->hdr10_active = true;
+      P->scrgb_active = false;
+      refresh_post_edr_headroom(P, true);
+    } else if (want_scrgb) {
+      P->layer.pixelFormat = MTLPixelFormatRGBA16Float;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+      if (cs) { P->layer.colorspace = cs; CGColorSpaceRelease(cs); }
+      P->layer.wantsExtendedDynamicRangeContent = YES;
+      P->hdr10_active = false;
+      P->scrgb_active = true;
     } else {
       P->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
       CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
       if (cs) { P->layer.colorspace = cs; CGColorSpaceRelease(cs); }
       P->layer.wantsExtendedDynamicRangeContent = NO;
       P->hdr10_active = false;
+      P->scrgb_active = false;
     }
   }
+  if (P->hdr10_active) refresh_post_edr_headroom(P);
   if (!P->hdr10_active) {
     MTLPixelFormat dfmt = P->layer.pixelFormat ? P->layer.pixelFormat : MTLPixelFormatBGRA8Unorm;
     if (!P->pso_sdr || P->pso_sdr_fmt != dfmt) {
@@ -1057,6 +1152,15 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     P->dev.commit_residency();
   }
 
+  // Track smoothed real-frame interval for adaptive FG frame pacing (GAP-D-04).
+  const double now_present = CACurrentMediaTime();
+  if (P->last_present_t > 0.0) {
+    const double dt = now_present - P->last_present_t;
+    if (dt >= 0.002 && dt <= 0.25) P->dt_ema = 0.8 * P->dt_ema + 0.2 * dt;
+  }
+  P->last_present_t = now_present;
+  double fg_real_min_dur = 0.0;
+
   // Step 2: Optional Optical-Flow Neural Frame Generation (built-in DXM-FG Next v3.2 default, legacy ANR fallback).
   if (P->cfg.fg_mode >= 2 && ensure_fg_state(P, (uint32_t)current.width, (uint32_t)current.height, color_space)) {
     FlowFgState *F = P->fg.get();
@@ -1067,12 +1171,17 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     fp[1] = {4, 0, f_enc, 0.004f};
     fp[2] = {2, 1, f_enc, 0.004f};
     fp[3] = {2, 1, f_enc, 0.004f};
+    fp[4] = {0, F->scrgb_pq ? 1u : 0u, f_enc, 0.0f};
 
     const int cur = F->cur, prev = cur ^ 1;
-    if (F->use_next && F->have_prev) {
-      if (!F->fg_primed) F->dxm_rt->reset_history();
-      else F->dxm_rt->swap_history();
-      F->dxm_rt->set_frame_slot(F->frame_slot++ & 3u);
+    if (F->have_prev) {
+      if (F->use_next) {
+        if (!F->fg_primed) F->dxm_rt->reset_history();
+        else F->dxm_rt->swap_history();
+        F->dxm_rt->set_frame_slot(F->frame_slot++ & 3u);
+      } else if (F->fg_primed && F->anr_rt) {
+        F->anr_rt->swap_history();
+      }
     }
 
     id<MTL4CommandAllocator> fg_alloc = acquire_alloc(P);
@@ -1106,7 +1215,7 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
       step(5, F->pso_search, {F->pyr[cur][0], F->pyr[prev][0], F->mv[1], F->mv[0]}, 3, F->mv[0]);
       id<MTLTexture> dst_col = F->use_next ? F->dxm_rt->current_color() : F->anr_color;
       id<MTLTexture> dst_dep = F->use_next ? F->dxm_rt->current_depth() : F->anr_depth;
-      step(6, F->pso_prep, {current, F->mv[0], dst_col, dst_dep, F->anr_motion}, -1, dst_col);
+      step(6, F->pso_prep, {current, F->mv[0], dst_col, dst_dep, F->anr_motion}, 4, dst_col);
     }
     [ce endEncoding];
 
@@ -1116,7 +1225,7 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
       const double phases_2x[1] = {0.5};
       const double phases_3x[2] = {1.0 / 3.0, 2.0 / 3.0};
       const double *phases = (P->cfg.fg_mode >= 3) ? phases_3x : phases_2x;
-      id<MTLTexture> outs[2] = {F->gen[0], F->gen[1]};
+      id<MTLTexture> outs[2] = {F->scrgb_pq ? F->gen_pq[0] : F->gen[0], F->scrgb_pq ? F->gen_pq[1] : F->gen[1]};
       phase_cnt = F->fg_primed ? (P->cfg.fg_mode >= 3 ? 2u : 1u) : 0u;
       std::string err_str;
       if (F->use_next) {
@@ -1142,6 +1251,21 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
           BERR("ANR FG encode_frame failed: %s", err_str.c_str());
         }
       }
+      // GAP-D-02: decode DxmFgRuntime perceptual PQ outputs back into scRGB linear RGBA16F.
+      if (produced && F->scrgb_pq && F->pso_pq_scrgb) {
+        id<MTL4ComputeCommandEncoder> pce = [fg_cb computeCommandEncoder];
+        [pce barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+        for (unsigned p = 0; p < phase_cnt; p++) {
+          id<MTL4ArgumentTable> a = F->args[7 + p];
+          [a setTexture:F->gen_pq[p].gpuResourceID atIndex:0];
+          [a setTexture:F->gen[p].gpuResourceID atIndex:1];
+          [pce setComputePipelineState:F->pso_pq_scrgb];
+          [pce setArgumentTable:a];
+          [pce dispatchThreadgroups:groups(F->gen[p]) threadsPerThreadgroup:tg];
+        }
+        [pce endEncoding];
+      }
     }
 
     [fg_cb endCommandBuffer];
@@ -1155,19 +1279,20 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     F->cur = prev;
     F->have_prev = true;
 
+    // GAP-D-04: no CPU waitUntilSignaledValue stall — present_single_texture submits FIFO
+    // on the same P->q.mtl queue, and uses EMA frame-period pacing instead of fixed 0.004 s.
     if (produced) {
-      [P->pq_ev waitUntilSignaledValue:val timeoutMS:1000];
-      if (!F->use_next && F->anr_rt) F->anr_rt->swap_history();
+      const double slot_dur = (P->cfg.allow_tearing || P->cfg.probe_pixel)
+                                  ? 0.0
+                                  : std::clamp(P->dt_ema / (double)(phase_cnt + 1), 0.003, 0.050);
+      fg_real_min_dur = slot_dur;
       for (unsigned p = 0; p < phase_cnt; p++) {
         id<CAMetalDrawable> gdraw = [P->layer nextDrawable];
         if (gdraw) {
-          present_single_texture(P, F->gen[p], gdraw, 0.004, false, false, nullptr);
+          present_single_texture(P, F->gen[p], gdraw, slot_dur, false, false, nullptr);
           P->stats.fg_generated_frames++;
         }
       }
-    } else if (F->fg_primed) {
-      [P->pq_ev waitUntilSignaledValue:val timeoutMS:1000];
-      if (!F->use_next && F->anr_rt) F->anr_rt->swap_history();
     }
   }
 
@@ -1177,7 +1302,7 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   const bool sim_stall = (P->cfg.test_stall_ms > 0 && !P->stall_tested && P->stats.presented_frames >= 1);
   if (sim_stall) P->stall_tested = true;
 
-  present_single_texture(P, current, drawable, 0.0, P->cfg.probe_pixel, sim_stall, out_probe_rgba);
+  present_single_texture(P, current, drawable, fg_real_min_dur, P->cfg.probe_pixel, sim_stall, out_probe_rgba);
 
   P->stats.presented_frames++;
   if (did_upscale) P->stats.upscaled_frames++;

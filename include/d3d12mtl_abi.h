@@ -456,6 +456,9 @@ struct d3dmtl_swapchain_resize {
 };
 
 #define D3DMTL_PRESENT_FG_CYCLE 1u
+#define D3DMTL_PRESENT_LATENCY_SET (1u << 1)
+#define D3DMTL_PRESENT_LATENCY_SHIFT 8u
+#define D3DMTL_PRESENT_LATENCY_MASK 0xFFu
 struct d3dmtl_swapchain_present {
   d3dmtl_handle swapchain;
   d3dmtl_handle queue;

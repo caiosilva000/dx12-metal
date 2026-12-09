@@ -53,15 +53,17 @@ configure_ue_engine_ini() {
     fi
     mkdir -p "$(dirname "$ini")"
     touch "$ini"
-    kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0 r.RDG.AsyncCompute=0"
+    kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0"
     # Restrict PreferCompute=1 to UE5 only (UE4.27 SubsurfaceProfile skin scattering uses PS SSS).
     [ "$ue5" = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
     # Sharpening after the upscale: DXM-SR already restores gated detail, so none on top; 0.5 when off.
     def_sharp=0
     [ "${D3D12METAL_DLSS:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
     kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
-    case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*)
-        kvs="$kvs r.MorphTarget.Mode=0"
+    # GAP-D-11: match both Apple M1 and Apple M2 (both lack native 64-bit texture atomics),
+    # and restrict r.RDG.AsyncCompute=0 to M1/M2 so M3/M4/M5 can use native Async Compute.
+    case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*)
+        kvs="$kvs r.RDG.AsyncCompute=0 r.MorphTarget.Mode=0"
         nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
         gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
         [ "${D3D12METAL_LUMEN:-0}" = 1 ] && gi="r.DynamicGlobalIlluminationMethod=1 r.Lumen.TraceMeshSDFs=0 r.Lumen.ScreenProbeGather.DownsampleFactor=32 r.Lumen.ScreenProbeGather.TracingOctahedronResolution=4 r.Lumen.Reflections.Allow=0 r.Lumen.ScreenProbeGather.ShortRangeAO=0"

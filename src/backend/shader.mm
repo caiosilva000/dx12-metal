@@ -20,6 +20,7 @@ typedef id<MTLBuffer> buffer_t;
 
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include <CommonCrypto/CommonDigest.h>
 #import <QuartzCore/QuartzCore.h>
@@ -874,6 +875,28 @@ void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) { // under m
     mem_lib_order().pop_front();
   }
 }
+
+} // namespace
+
+// UMA-01: evict compiled MTLLibrary memory cache down to <= 8 MB under macOS memory pressure
+// (pipelines retain their compiled GPU binaries; subsequent misses reload from disk cache).
+void evict_mem_lib_cache_pressure() {
+  std::lock_guard<std::mutex> g(mem_lib_lock());
+  constexpr uint64_t kPressureCap = 8ull << 20;
+  size_t evicted = 0;
+  while (g_mem_lib_bytes > kPressureCap && mem_lib_order().size() > 1) {
+    auto &f = mem_lib_order().front();
+    mem_lib_cache().erase(f.first);
+    g_mem_lib_bytes -= f.second;
+    g_mem_lib_evicted++;
+    mem_lib_order().pop_front();
+    evicted++;
+  }
+  if (evicted) BLOG("memory pressure: evicted %zu MTLLibrary entries (remaining %.1f MB)", evicted,
+                    (double)g_mem_lib_bytes / (1024.0 * 1024.0));
+}
+
+namespace {
 
 constexpr uint32_t kCacheStageMask = 0xFFu;
 constexpr uint32_t kCacheStageA64Hsr = 0x100u;
@@ -2628,12 +2651,21 @@ public:
     std::lock_guard<std::mutex> g(m_);
     if (stopping_.load(std::memory_order_relaxed)) return 0;
     if (threads_.empty()) {
-      unsigned n = std::max(2u, std::min(6u, std::thread::hardware_concurrency() / 2));
+      unsigned max_workers = 6u;
+      uint64_t mem_bytes = 0;
+      size_t mem_sz = sizeof(mem_bytes);
+      if (sysctlbyname("hw.memsize", &mem_bytes, &mem_sz, nullptr, 0) == 0 && mem_bytes > 0 &&
+          mem_bytes <= (16ull << 30)) {
+        max_workers = 4u; // ECORE-01 / UMA-01: cap LLVM/MSC peak RSS on <=16 GB Macs
+      }
+      unsigned n = std::max(2u, std::min(max_workers, std::thread::hardware_concurrency() / 2));
       if (const char *e = getenv("D3D12MTL_PSO_THREADS")) n = std::max(1, atoi(e));
       num_workers_ = n;
       for (unsigned i = 0; i < n; i++)
         threads_.emplace_back([this] {
-          pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+          // ECORE-01: keep background shader/PSO compilation on Apple Silicon E-cores so
+          // game render/simulation threads keep uncontested P-cores and L2 cache.
+          pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
           pthread_setname_np("d3d12mtl.pso");
           for (;;) {
             std::shared_ptr<AsyncPso> job;

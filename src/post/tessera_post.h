@@ -68,6 +68,8 @@ void tessera_post_config_from_env(TesseraPostConfig *cfg);
 
 #ifdef __OBJC__
 TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, const TesseraPostConfig *cfg);
+// GPU-side wait on caller's shared event before the next tessera_post_present (avoids CPU stall).
+void tessera_post_wait_event(TesseraPost *post, id<MTLSharedEvent> event, uint64_t value);
 // Present `src_tex` through FXAA -> MetalFX Spatial + DXM-SR -> DXM-FG Next / ANR FG -> HDR10 PQ/EDR -> CAMetalLayer.
 // `backing_alloc` (optional) is the backing MTLBuffer/MTLHeap if `src_tex` is a linear buffer-backed view.
 bool tessera_post_present(TesseraPost *post, id<MTLTexture> src_tex, id<MTLAllocation> backing_alloc,

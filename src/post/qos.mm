@@ -14,6 +14,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace {
@@ -41,6 +42,8 @@ bool is_system_helper_thread(const char *name) {
   if (!name || !*name) return false;
   static const char *const kPrefixes[] = {
       "com.apple.", "CVDisplayLink", "caulk", "AURemoteIO", "HALC", "MTL", "gputools", "org.khronos.",
+      "d3d12mtl.pso", "d3d12mtl.present_watchdog", "d3d12mtl.stall_watchdog", "tessera.",
+      "dxmt-compile", "winecoreaudio", "winebus",
   };
   for (const char *p : kPrefixes)
     if (strncmp(name, p, strlen(p)) == 0) return true;
@@ -107,7 +110,7 @@ void tessera_qos_sweep_threads(void) {
 
   tessera_qos_enable();
   static std::mutex &ov_lock = *new std::mutex;
-  static auto &overridden_tids = *new std::unordered_set<uint64_t>;
+  static auto &overrides = *new std::unordered_map<uint64_t, pthread_override_t>;
 
   thread_act_array_t threads = nullptr;
   mach_msg_type_number_t count = 0;
@@ -116,12 +119,30 @@ void tessera_qos_sweep_threads(void) {
   unsigned promoted = 0;
   {
     std::lock_guard<std::mutex> g(ov_lock);
+    // GAP-D-06: prune dead TIDs and release pthread_override_t handles so sweep never stalls at 256.
+    std::unordered_set<uint64_t> live_tids;
+    live_tids.reserve(count);
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+      pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+      if (pt) {
+        uint64_t tid = 0;
+        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0) live_tids.insert(tid);
+      }
+    }
+    for (auto it = overrides.begin(); it != overrides.end();) {
+      if (!live_tids.count(it->first)) {
+        if (it->second) pthread_override_qos_class_end_np(it->second);
+        it = overrides.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (mach_msg_type_number_t i = 0; i < count; i++) {
       pthread_t pt = pthread_from_mach_thread_np(threads[i]);
       if (pt && pt != pthread_self()) {
         uint64_t tid = 0;
-        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0 && !overridden_tids.count(tid) &&
-            overridden_tids.size() < 256) {
+        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0 && !overrides.count(tid) &&
+            overrides.size() < 256) {
           char tname[64] = {};
           pthread_getname_np(pt, tname, sizeof(tname));
           if (!is_system_helper_thread(tname)) {
@@ -136,8 +157,8 @@ void tessera_qos_sweep_threads(void) {
               thread_background_policy_data_t bg = {0};
               thread_policy_set(threads[i], THREAD_BACKGROUND_POLICY, (thread_policy_t)&bg,
                                 THREAD_BACKGROUND_POLICY_COUNT);
-              if (pthread_override_qos_class_start_np(pt, QOS_CLASS_USER_INITIATED, 0)) {
-                overridden_tids.insert(tid);
+              if (pthread_override_t ov = pthread_override_qos_class_start_np(pt, QOS_CLASS_USER_INITIATED, 0)) {
+                overrides.emplace(tid, ov);
                 promoted++;
               }
               if (sp.sched_priority > 0 && sp.sched_priority < 37) {

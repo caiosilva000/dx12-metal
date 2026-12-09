@@ -115,6 +115,8 @@ NSString *const kPresentSource = @
 "  case 'L': return G56(R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,1,1,1,1));\n"
 "  case 'X': return G56(R_(1,0,0,0,1), R_(0,1,0,1,0), R_(0,0,1,0,0), R_(0,1,0,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1));\n"
 "  case 'O': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
+"  case 'D': return G56(R_(1,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,1,1,1,0));\n"
+"  case 'U': return G56(R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
 "  case '1': return G56(R_(0,0,1,0,0), R_(0,1,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,1,1,1,0));\n"
 "  case '2': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(0,0,0,1,0), R_(0,0,1,0,0), R_(0,1,0,0,0), R_(1,1,1,1,1));\n"
 "  case '3': return G56(R_(1,1,1,1,0), R_(0,0,0,0,1), R_(0,1,1,1,0), R_(0,0,0,0,1), R_(0,0,0,0,1), R_(1,1,1,1,0));\n"
@@ -137,7 +139,10 @@ NSString *const kPresentSource = @
 "  if (gx >= 0 && gy >= 0 && gy < 6) {\n"
 "    int ci = gx / 6, cc = gx % 6;\n"
 "    if (cc < 5 && ci < 14) {\n"
-"      const constant char *s = P.mode >= 3 ? \"FG: ANR 3X    \" : \"FG: ANR 2X    \";\n"
+"      const constant char *s = P.mode == 0 ? \"FG: OFF       \"\n"
+"                             : P.mode < 0  ? \"FG: AUTO      \"\n"
+"                             : P.pad0 != 0 ? (P.mode >= 4 ? \"FG: DXM 4X    \" : P.mode == 3 ? \"FG: DXM 3X    \" : \"FG: DXM 2X    \")\n"
+"                                           : (P.mode >= 4 ? \"FG: ANR 4X    \" : P.mode == 3 ? \"FG: ANR 3X    \" : \"FG: ANR 2X    \");\n"
 "      uint g = glyph56(uint(uchar(s[ci])));\n"
 "      if ((g >> uint((5 - gy) * 5 + (4 - cc))) & 1u) { col = float3(0.97, 0.99, 1.0); a = 0.98 * edge; }\n"
 "    }\n"
@@ -313,6 +318,7 @@ static void refresh_edr_headroom(SwapChain *S, bool force = false) {
   S->edr_poll_t = now;
   CAMetalLayer *layer = S->layer;
   auto hr = S->edr_headroom;
+  auto bs = S->backing_scale;
   auto busy = S->edr_busy;
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
@@ -333,6 +339,9 @@ static void refresh_edr_headroom(SwapChain *S, bool force = false) {
         const float prev = hr->exchange(h, std::memory_order_relaxed);
         if (std::fabs(h - prev) >= 0.25f)
           BLOG("swap chain: live EDR headroom %.2fx -> %.2fx", prev, h);
+        NSNumber *sf = scr ? [scr valueForKey:@"backingScaleFactor"] : nil;
+        if (sf && sf.doubleValue >= 0.5 && sf.doubleValue <= 4.0)
+          bs->store((float)sf.doubleValue, std::memory_order_relaxed);
       } @catch (id) {}
     }
     busy->store(false, std::memory_order_release);
@@ -667,7 +676,7 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
     MTLPixelFormat fmt;
     id<MTLRenderPipelineState> pso;
     id<MTLBuffer> buf;
-    id<MTL4ArgumentTable> args[5];
+    id<MTL4ArgumentTable> args[10];
   };
   static std::mutex &lock = *new std::mutex;
   static auto &cache = *new std::vector<OsdCache>;
@@ -701,11 +710,11 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
     rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
     if (!pso) return;
-    id<MTLBuffer> buf = [d->mtl newBufferWithLength:5 * 16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf = [d->mtl newBufferWithLength:10 * 16 options:MTLResourceStorageModeShared];
     if (!buf) return;
     const int modes[5] = {2, 3, 4, 0, -1};
-    for (int i = 0; i < 5; i++) {
-      int32_t cell[4] = {modes[i], 0, 0, 0};
+    for (int i = 0; i < 10; i++) {
+      int32_t cell[4] = {modes[i % 5], i >= 5 ? 1 : 0, 0, 0};
       memcpy((uint8_t *)buf.contents + i * 16, cell, 16);
     }
     d->add(buf);
@@ -713,7 +722,7 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
     atd.maxBufferBindCount = 1;
     item = {dev_key, dst_fmt, pso, buf, {}};
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 10; i++) {
       item.args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
       if (!item.args[i]) return;
       [item.args[i] setAddress:buf.gpuAddress + (uint64_t)(i * 16) atIndex:0];
@@ -723,7 +732,10 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
     cache.push_back(item);
   }
 
-  const int idx = mode >= 4 ? 2 : mode == 3 ? 1 : mode >= 1 ? 0 : mode == 0 ? 3 : 4;
+  const char *eng = getenv("D3D12MTL_FG_ENGINE");
+  const bool is_dxm = !(eng && (strcasecmp(eng, "anr") == 0 || strcasecmp(eng, "legacy") == 0 || strcmp(eng, "0") == 0));
+  const int base_idx = mode >= 4 ? 2 : mode == 3 ? 1 : mode >= 1 ? 0 : mode == 0 ? 3 : 4;
+  const int idx = base_idx + (is_dxm ? 5 : 0);
   const double scale = dst_w >= 2400 ? 2.0 : 1.0;
   [enc setRenderPipelineState:item.pso];
   [enc setArgumentTable:item.args[idx] atStages:MTLRenderStageFragment];
@@ -758,11 +770,16 @@ bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
   CGSize b = S->layer.bounds.size;
   const char *retina = getenv("WINE_MAC_RETINA");
   double k = 1.0; // Wine's Retina mode: the game sees pixels, the layer's bounds are points
-  if (retina && atoi(retina) > 0)
-    if (CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID())) {
+  if (retina && atoi(retina) > 0) {
+    refresh_edr_headroom(S); // asynchronously updates window's NSScreen backingScaleFactor
+    const float cached_scale = S->backing_scale->load(std::memory_order_relaxed);
+    if (cached_scale >= 0.5f) {
+      k = (double)cached_scale;
+    } else if (CGDisplayModeRef m = CGDisplayCopyDisplayMode(CGMainDisplayID())) {
       if (CGDisplayModeGetWidth(m)) k = (double)CGDisplayModeGetPixelWidth(m) / CGDisplayModeGetWidth(m);
       CGDisplayModeRelease(m);
     }
+  }
   const NSUInteger ow = (NSUInteger)lround(b.width * k), oh = (NSUInteger)lround(b.height * k);
   const bool want = live_value("D3D12MTL_UPSCALE", 0) > 0 && ow > src.width && oh > src.height && ow <= 16384 && oh <= 16384;
   if (!want) {
@@ -851,21 +868,31 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   Queue *q = que(a->queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(a->texture);
   if (a->flags & D3DMTL_PRESENT_FG_CYCLE) fg_cycle_hotkey_mode("Win32");
+  if (a->flags & D3DMTL_PRESENT_LATENCY_SET) {
+    const uint32_t lat = (a->flags >> D3DMTL_PRESENT_LATENCY_SHIFT) & D3DMTL_PRESENT_LATENCY_MASK;
+    S->reflex_latency = lat ? (int)lat : -1;
+  }
 
-  // Cmd+Tab freeze guard: while the app is inactive or minimized, never contend on CAMetalLayer
-  // drawables or ANR worker semaphores (which deadlock against Wine's synchronous main-thread
-  // activation messages). Keep the Win32 present thread moving smoothly at ~60 Hz instead.
+  // Cmd+Tab freeze & power guard: while the app is inactive or minimized, never contend on
+  // CAMetalLayer drawables or ANR worker semaphores, demote P-core overrides so background
+  // apps & battery aren't starved, and throttle present loop to D3D12MTL_BG_FPS (default 15 fps).
   if (!present_app_active() && !S->probe) {
     S->layer.displaySyncEnabled = NO;
     fg_invalidate_history(S);
+    if (!S->bg_demoted) {
+      S->bg_demoted = true;
+      demote_pcore_overrides();
+    }
     if (fg_capture_enabled() && src) {
       fg_capture_present_bg(S, q, src);
     } else {
-      usleep(16000);
+      const double bg_fps = std::clamp(live_value("D3D12MTL_BG_FPS", 15.0), 1.0, 120.0);
+      usleep((useconds_t)llround(1000000.0 / bg_fps));
     }
     S->presents++;
     return D3DMTL_OK;
   }
+  S->bg_demoted = false;
 
   sync_swapchain_hdr10_mode(S, src);
   update_hdr_params(S);

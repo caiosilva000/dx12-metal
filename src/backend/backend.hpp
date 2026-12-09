@@ -139,6 +139,7 @@ struct Device {
 
   std::mutex zero_buf_lock;
   id<MTLBuffer> zero_buf;
+  double zero_buf_last_used = 0.0;
   id<MTLBuffer> zeros(uint64_t bytes) {
     id<MTLBuffer> old = nil;
     id<MTLBuffer> cur = nil;
@@ -152,10 +153,23 @@ struct Device {
         memset(zero_buf.contents, 0, size);
         add(zero_buf);
       }
+      zero_buf_last_used = CACurrentMediaTime();
       cur = zero_buf;
     }
     if (old) device_bury(this, old);
     return cur;
+  }
+  void trim_zero_buf(bool force = false) {
+    id<MTLBuffer> old = nil;
+    {
+      std::lock_guard<std::mutex> g(zero_buf_lock);
+      if (zero_buf && zero_buf.length > (16ull << 20) &&
+          (force || (CACurrentMediaTime() - zero_buf_last_used) > 15.0)) {
+        old = zero_buf;
+        zero_buf = nil;
+      }
+    }
+    if (old) device_bury(this, old);
   }
 
   id<MTLBuffer> tess_tables; // MSC's tessellator lookup tables, made with the first tessellation pipeline
@@ -193,7 +207,8 @@ struct Device {
   // MetalFX temporal denoised scaler (DLSS ray reconstruction), per configuration
   std::mutex denoise_lock;
   std::vector<std::pair<std::array<uint64_t, 15>, id<MTL4FXTemporalDenoisedScaler>>> denoisers;
-  id<MTLFence> denoise_fence;
+  id<MTLFence> denoise_fences[4] = {};
+  uint32_t denoise_fence_idx = 0;
   void add(id<MTLAllocation> a) {
     if (!a) return;
     std::lock_guard<std::mutex> g(residency_stage_lock);
@@ -244,6 +259,8 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 // FXAA (D3D12MTL_AA, live) in -> out, same size and format: false when off
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted; // shader.mm
+void evict_mem_lib_cache_pressure(); // shader.mm: drop in-memory MTLLibrary cache on macOS memory pressure
+void demote_pcore_overrides();       // backend.mm: release P-core QoS overrides on background/eco mode
 uint64_t allocator_cap();      // per-allocator cap in bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live, default 16)
 uint64_t allocator_pool_cap(); // total idle allocator pool cap in bytes, 0 = legacy 64-count cap (D3D12MTL_ALLOC_POOL_MB, live, default 64)
 extern std::atomic<uint64_t> g_allocators_dropped;
@@ -309,7 +326,7 @@ struct Queue {
     double last_used = 0.0;
   };
   std::vector<Pooled> allocators;
-  struct Chunk { id<MTLBuffer> buf; uint64_t done_at; };
+  struct Chunk { id<MTLBuffer> buf; uint64_t done_at; double last_used = 0.0; };
   std::vector<Chunk> chunks;
   // Encoders snapshot argument table bindings when a draw is encoded, so one table per queue
   // serves every draw (verified by tests/m1_triangle: two draws, two root constant values).
@@ -433,22 +450,29 @@ struct Queue {
     return [device->mtl newCommandAllocator];
   }
 
-  // Frees finished upload chunks beyond what steady state needs (oversized one-off uploads and
-  // idle chunks past 64 MB) and reclaims command allocators that either exceed D3D12MTL_ALLOC_CAP_MB
-  // or have sat unused for >= 5 s past D3D12MTL_ALLOC_POOL_MB (avoiding steady-state churn).
+  // UMA-01 / G7: Reverse MRU reuse keeps 1-2 hot upload chunks warm at the tail while burst chunks
+  // from map loading cool at the front and are reclaimed after 10 s idle (or immediately under memory pressure).
   void trim_chunks() {
     uint64_t completed = timeline.signaledValue, idle = 0;
+    const double now = CACurrentMediaTime();
+    const uint32_t pressure = device->mem_pressure.load(std::memory_order_acquire);
+    const uint64_t idle_budget = pressure >= 1u ? (4ull << 20) : (32ull << 20);
+    size_t kept_warm = 0;
     for (size_t i = chunks.size(); i-- > 0;) {
       if (chunks[i].done_at > completed) continue;
       uint64_t len = chunks[i].buf.length;
-      if (len > kUploadChunk || idle + len > (64ull << 20)) {
+      const bool cold = (chunks[i].last_used > 0.0 && (now - chunks[i].last_used) > (pressure >= 1u ? 2.0 : 10.0));
+      if (len > kUploadChunk || idle + len > idle_budget || (cold && kept_warm >= 1)) {
         device->remove(chunks[i].buf);
         device->unregister_buffer(chunks[i].buf);
         chunks.erase(chunks.begin() + i);
       } else {
         idle += len;
+        kept_warm++;
       }
     }
+    if (pressure >= 1u) device->trim_zero_buf(true);
+    else device->trim_zero_buf(false);
     const uint64_t cap = allocator_cap();
     if (cap) {
       for (size_t i = allocators.size(); i-- > 0;) {
@@ -509,7 +533,8 @@ struct Queue {
 
   id<MTLBuffer> acquire_chunk(uint64_t min_size) {
     uint64_t completed = timeline.signaledValue;
-    for (size_t i = 0; i < chunks.size(); i++) {
+    // UMA-01: reverse MRU scan so 1-2 hot chunks stay reused while old loading-burst chunks age out.
+    for (size_t i = chunks.size(); i-- > 0;) {
       if (chunks[i].done_at <= completed && chunks[i].buf.length >= min_size) {
         id<MTLBuffer> b = chunks[i].buf;
         chunks.erase(chunks.begin() + i);

@@ -264,6 +264,12 @@ static LatencyFrameReport g_reports[64];
 static uint32_t g_report_head;
 
 struct SleepModeParams { NvU32 version; uint8_t bLowLatencyMode, bLowLatencyBoost, bUseMarkersToOptimize; NvU32 minimumIntervalUs; };
+static void notify_d3d12_reflex_latency(int max_frames) {
+  HMODULE mod = GetModuleHandleW(L"d3d12.dll");
+  if (!mod) return;
+  auto fn = reinterpret_cast<void(WINAPI *)(int)>(reinterpret_cast<void *>(GetProcAddress(mod, "d3d12mtl_set_reflex_latency")));
+  if (fn) fn(max_frames);
+}
 NvAPI_Status __cdecl D3D_SetSleepMode(void *dev, SleepModeParams *p) {
   if (!dev || !p) return NVAPI_INVALID_ARGUMENT;
   const bool on = !!p->bLowLatencyMode;
@@ -274,6 +280,8 @@ NvAPI_Status __cdecl D3D_SetSleepMode(void *dev, SleepModeParams *p) {
   g_low_latency = on;
   g_low_latency_boost = !!p->bLowLatencyBoost;
   g_min_interval_us = p->minimumIntervalUs;
+  // GAP-D-01: cross the PE -> Unix boundary via d3d12.dll export (SetEnvironmentVariableA alone stays in PEB).
+  notify_d3d12_reflex_latency(on ? 1 : 0);
   SetEnvironmentVariableA("D3D12MTL_MAX_FRAME_LATENCY", on ? "1" : "0");
   return NVAPI_OK;
 }
@@ -292,8 +300,18 @@ NvAPI_Status __cdecl D3D_Sleep(void *dev) {
     const uint64_t target = g_last_sleep_us + (uint64_t)g_min_interval_us;
     if (now < target) {
       const uint64_t rem = target - now;
-      if (rem > 1500) Sleep((DWORD)((rem - 1000) / 1000));
-      while (qpc_us() < target) SwitchToThread();
+      // GAP-D-01: use high-resolution waitable timer instead of busy-spinning SwitchToThread() for 1.5 ms/frame.
+      static thread_local HANDLE tl_timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+      if (tl_timer && rem > 300) {
+        LARGE_INTEGER due;
+        due.QuadPart = -((LONGLONG)(rem - 200) * 10LL); // 100 ns units, leave <=200 us final trim
+        if (SetWaitableTimer(tl_timer, &due, 0, nullptr, nullptr, FALSE)) {
+          WaitForSingleObject(tl_timer, 50);
+        }
+      } else if (rem > 1500) {
+        Sleep((DWORD)((rem - 1000) / 1000));
+      }
+      while (qpc_us() < target) YieldProcessor();
     }
   }
   g_last_sleep_us = qpc_us();

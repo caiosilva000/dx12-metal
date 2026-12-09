@@ -3,9 +3,11 @@
 // app caches into it, and atomically flushes serialized KosmicKrisp shader data on disk.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "vk_cache.hpp"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mutex>
 #include <string>
@@ -109,6 +111,8 @@ struct DiskPipelineCache {
   std::string path;
   size_t last_saved_size = 0;
   uint64_t pipelines_created = 0;
+  uint64_t pipelines_since_flush = 0;
+  std::atomic<bool> flush_in_flight{false};
   PFN_vkCreatePipelineCache create_fn = nullptr;
   PFN_vkDestroyPipelineCache destroy_fn = nullptr;
   PFN_vkGetPipelineCacheData get_data_fn = nullptr;
@@ -165,14 +169,26 @@ void disk_cache_note_pipelines(DiskPipelineCache *cache, VkPipelineCache app_cac
     cache->merge_fn(cache->device, cache->handle, 1, &app_cache);
   }
   cache->pipelines_created += count;
-  if (cache->pipelines_created % 64 == 0) {
+  cache->pipelines_since_flush += count;
+  // GAP-D-07: use >= 64 threshold (batch count > 1 could skip % 64 == 0) and write off the render thread.
+  if (cache->pipelines_since_flush >= 64 && !cache->flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
+    cache->pipelines_since_flush = 0;
     size_t sz = 0;
     if (cache->get_data_fn(cache->device, cache->handle, &sz, nullptr) == VK_SUCCESS && sz > cache->last_saved_size) {
-      std::vector<uint8_t> buf(sz);
-      if (cache->get_data_fn(cache->device, cache->handle, &sz, buf.data()) == VK_SUCCESS && sz > 0) {
-        if (write_file_atomic(cache->path, buf.data(), sz)) cache->last_saved_size = sz;
+      auto buf = std::make_shared<std::vector<uint8_t>>(sz);
+      if (cache->get_data_fn(cache->device, cache->handle, &sz, buf->data()) == VK_SUCCESS && sz > 0) {
+        buf->resize(sz);
+        cache->last_saved_size = sz;
+        std::string path = cache->path;
+        auto flag = &cache->flush_in_flight;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+          write_file_atomic(path, buf->data(), buf->size());
+          flag->store(false, std::memory_order_release);
+        });
+        return;
       }
     }
+    cache->flush_in_flight.store(false, std::memory_order_release);
   }
 }
 

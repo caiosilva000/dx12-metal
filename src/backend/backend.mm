@@ -18,6 +18,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <malloc/malloc.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <map>
 #include <unordered_map>
@@ -140,7 +141,8 @@ public:
   void set_done_at(uint64_t v) { done_at_ = v; }
   ~Uploader() {
     const uint64_t done = done_at_ ? done_at_ : q_->submits + 1;
-    for (id<MTLBuffer> b : used_) q_->chunks.push_back({b, done}); // the submit in progress
+    const double now = CACurrentMediaTime();
+    for (id<MTLBuffer> b : used_) q_->chunks.push_back({b, done, now}); // the submit in progress
   }
   // Like alloc, also giving the chunk and the offset in it (for copies out of upload memory).
   uint64_t alloc_in(uint64_t size, uint64_t align, void **cpu, id<MTLBuffer> *buf, uint64_t *off) {
@@ -5559,12 +5561,22 @@ static void promote_critical_game_thread(const char *role) {
 
 static bool is_system_helper_thread(const char *name) {
   if (!name || !*name) return false;
+  // ECORE-01 / A3: exclude OS helpers, background shader/PSO compilers, and CoreAudio/HID RT threads
+  // so the 2 s P-core sweep never steals P-cores for shader compilation or disrupts audio workgroups.
   static const char *const kPrefixes[] = {
       "com.apple.", "CVDisplayLink", "caulk", "AURemoteIO", "HALC", "MTL", "gputools", "org.khronos.",
+      "d3d12mtl.pso", "d3d12mtl.present_watchdog", "d3d12mtl.stall_watchdog", "tessera.",
+      "dxmt-compile", "winecoreaudio", "winebus",
   };
   for (const char *p : kPrefixes)
     if (strncmp(name, p, strlen(p)) == 0) return true;
   return false;
+}
+
+static std::mutex &pcore_ov_lock() { static auto *m = new std::mutex; return *m; }
+static std::unordered_map<uint64_t, pthread_override_t> &pcore_overrides() {
+  static auto *m = new std::unordered_map<uint64_t, pthread_override_t>;
+  return *m;
 }
 
 static void sweep_game_threads_to_pcores() {
@@ -5576,8 +5588,6 @@ static void sweep_game_threads_to_pcores() {
     return;
 
   ensure_foreground_task_policy();
-  static std::mutex &ov_lock = *new std::mutex;
-  static auto &overridden_tids = *new std::unordered_set<uint64_t>;
 
   thread_act_array_t threads = nullptr;
   mach_msg_type_number_t count = 0;
@@ -5586,12 +5596,31 @@ static void sweep_game_threads_to_pcores() {
   unsigned newly_promoted = 0;
   size_t total_promoted = 0;
   {
-    std::lock_guard<std::mutex> g(ov_lock);
+    std::lock_guard<std::mutex> g(pcore_ov_lock());
+    auto &overrides = pcore_overrides();
+    // GAP-D-06: collect live TIDs and prune dead threads so overrides never leak or wedge at 256.
+    std::unordered_set<uint64_t> live_tids;
+    live_tids.reserve(count);
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+      pthread_t pt = pthread_from_mach_thread_np(threads[i]);
+      if (pt) {
+        uint64_t tid = 0;
+        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0) live_tids.insert(tid);
+      }
+    }
+    for (auto it = overrides.begin(); it != overrides.end();) {
+      if (!live_tids.count(it->first)) {
+        if (it->second) pthread_override_qos_class_end_np(it->second);
+        it = overrides.erase(it);
+      } else {
+        ++it;
+      }
+    }
     for (mach_msg_type_number_t i = 0; i < count; i++) {
       pthread_t pt = pthread_from_mach_thread_np(threads[i]);
       if (pt && pt != pthread_self()) {
         uint64_t tid = 0;
-        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0 && !overridden_tids.count(tid) && overridden_tids.size() < 256) {
+        if (pthread_threadid_np(pt, &tid) == 0 && tid != 0 && !overrides.count(tid) && overrides.size() < 256) {
           char tname[64] = {};
           pthread_getname_np(pt, tname, sizeof(tname));
           if (!is_system_helper_thread(tname)) {
@@ -5607,8 +5636,8 @@ static void sweep_game_threads_to_pcores() {
                 qcls == QOS_CLASS_UNSPECIFIED || sp.sched_priority < 37) {
               thread_background_policy_data_t bg = {0};
               thread_policy_set(threads[i], THREAD_BACKGROUND_POLICY, (thread_policy_t)&bg, THREAD_BACKGROUND_POLICY_COUNT);
-              if (pthread_override_qos_class_start_np(pt, QOS_CLASS_USER_INITIATED, 0)) {
-                overridden_tids.insert(tid);
+              if (pthread_override_t ov = pthread_override_qos_class_start_np(pt, QOS_CLASS_USER_INITIATED, 0)) {
+                overrides.emplace(tid, ov);
                 newly_promoted++;
               }
               if (sp.sched_priority > 0 && sp.sched_priority < 37) {
@@ -5621,11 +5650,11 @@ static void sweep_game_threads_to_pcores() {
       }
       mach_port_deallocate(mach_task_self(), threads[i]);
     }
-    total_promoted = overridden_tids.size();
+    total_promoted = overrides.size();
   }
   vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
   if (newly_promoted > 0)
-    BLOG("P-core QoS sweep: promoted %u game worker thread%s off E-cores -> user-initiated (tracked %zu/%u threads)",
+    BLOG("P-core QoS sweep: promoted %u game worker thread%s off E-cores -> user-initiated (tracked %zu/%u live)",
          newly_promoted, newly_promoted == 1 ? "" : "s", total_promoted, (unsigned)count);
 }
 
@@ -6389,6 +6418,11 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
       unsigned long f = dispatch_source_get_data(src);
       uint32_t lvl = (f & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2u : (f & DISPATCH_MEMORYPRESSURE_WARN) ? 1u : 0u;
       self->mem_pressure.store(lvl, std::memory_order_release);
+      if (lvl >= 1u) {
+        self->trim_zero_buf(true);
+        evict_mem_lib_cache_pressure();
+        malloc_zone_pressure_relief(nullptr, 0);
+      }
     });
     dispatch_resume(src);
   }
@@ -6426,6 +6460,15 @@ void d3d12mtl::backend::Device::stop_residency_heartbeat() {
   }
   heartbeat_cv.notify_all();
   if (heartbeat_thread.joinable()) heartbeat_thread.join();
+}
+
+void d3d12mtl::backend::demote_pcore_overrides() {
+  std::lock_guard<std::mutex> g(pcore_ov_lock());
+  auto &overrides = pcore_overrides();
+  if (overrides.empty()) return;
+  for (auto &kv : overrides)
+    if (kv.second) pthread_override_qos_class_end_np(kv.second);
+  overrides.clear();
 }
 
 // QueueMutex: after 3 s of waiting, logs who holds the lock (once per holder).

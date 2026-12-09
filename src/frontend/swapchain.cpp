@@ -31,6 +31,27 @@ bool hdr_display() {
 
 // Colour space asked for by a vendor library (d3d12mtl_set_output_color_space), -1 = none.
 std::atomic<int> g_output_color_space{-1};
+// Max frame latency asked for by NVAPI Reflex (d3d12mtl_set_reflex_latency), -1 = none.
+std::atomic<int> g_reflex_latency{-1};
+
+static UINT query_monitor_refresh_hz(HWND hwnd) {
+  HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+  if (mon) {
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi)) {
+      DEVMODEW dm = {};
+      dm.dmSize = sizeof(dm);
+      if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24)
+        return dm.dmDisplayFrequency;
+    }
+  }
+  DEVMODEW dm = {};
+  dm.dmSize = sizeof(dm);
+  if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 24)
+    return dm.dmDisplayFrequency;
+  return 60;
+}
 
 bool color_space_ok(DXGI_COLOR_SPACE_TYPE cs, DXGI_FORMAT format) {
   if (cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) return true;
@@ -118,7 +139,13 @@ public:
     a.queue = queue_->handle();
     a.texture = buffers_[index_]->handle();
     a.sync_interval = sync_interval;
-    a.flags = hk_edge ? D3DMTL_PRESENT_FG_CYCLE : 0;
+    uint32_t pflags = hk_edge ? D3DMTL_PRESENT_FG_CYCLE : 0;
+    const int rlat = g_reflex_latency.load(std::memory_order_relaxed);
+    const int eff_lat = rlat >= 0 ? rlat : (latency_explicit_ ? (int)max_latency_ : -1);
+    if (eff_lat >= 0) {
+      pflags |= D3DMTL_PRESENT_LATENCY_SET | (((uint32_t)std::min(eff_lat, 16) & D3DMTL_PRESENT_LATENCY_MASK) << D3DMTL_PRESENT_LATENCY_SHIFT);
+    }
+    a.flags = pflags;
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_PRESENT, &a) != D3DMTL_OK) return DXGI_ERROR_DEVICE_REMOVED;
     index_ = (index_ + 1) % desc_.BufferCount;
     present_count_++;
@@ -167,7 +194,7 @@ public:
     d->BufferDesc.Width = desc_.Width;
     d->BufferDesc.Height = desc_.Height;
     d->BufferDesc.Format = desc_.Format;
-    d->BufferDesc.RefreshRate = {60, 1};
+    d->BufferDesc.RefreshRate = {query_monitor_refresh_hz(hwnd_), 1};
     d->SampleDesc = desc_.SampleDesc;
     d->BufferUsage = desc_.BufferUsage;
     d->BufferCount = desc_.BufferCount;
@@ -185,7 +212,7 @@ public:
   HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC *d) override {
     if (!d) return E_POINTER;
     memset(d, 0, sizeof(*d));
-    d->RefreshRate = {60, 1};
+    d->RefreshRate = {query_monitor_refresh_hz(hwnd_), 1};
     d->Windowed = !fullscreen_;
     return S_OK;
   }
@@ -231,6 +258,21 @@ public:
     HRESULT hr = fac->EnumAdapters(0, &ad);
     fac->Release();
     if (FAILED(hr) || !ad) return DXGI_ERROR_UNSUPPORTED;
+    // GAP-D-08: match the monitor actually containing hwnd_ instead of always returning output 0.
+    HMONITOR want = hwnd_ ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (want) {
+      for (UINT i = 0; ; i++) {
+        IDXGIOutput *cand = nullptr;
+        if (FAILED(ad->EnumOutputs(i, &cand)) || !cand) break;
+        DXGI_OUTPUT_DESC od = {};
+        if (SUCCEEDED(cand->GetDesc(&od)) && od.Monitor == want) {
+          ad->Release();
+          *output = cand;
+          return S_OK;
+        }
+        cand->Release();
+      }
+    }
     hr = ad->EnumOutputs(0, output);
     ad->Release();
     return hr;
@@ -241,7 +283,12 @@ public:
     *n = present_count_;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT n) override { max_latency_ = n; return S_OK; }
+  HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT n) override {
+    if (n < 1 || n > 16) return DXGI_ERROR_INVALID_CALL;
+    max_latency_ = n;
+    latency_explicit_ = true;
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *n) override {
     if (!n) return E_POINTER;
     *n = max_latency_;
@@ -382,6 +429,7 @@ private:
   UINT present_count_ = 0;
   int applied_output_cs_ = -1; // the g_output_color_space value last applied
   UINT max_latency_ = 3;
+  bool latency_explicit_ = false;
   HANDLE latency_event_ = nullptr;
   bool fullscreen_ = false, mode_changed_ = false, hotkey_down_ = false;
   DXGI_COLOR_SPACE_TYPE color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -418,6 +466,12 @@ extern "C" HRESULT WINAPI d3d12mtl_create_swapchain(IUnknown *queue, IDXGIFactor
 extern "C" void WINAPI d3d12mtl_set_output_color_space(int cs) {
   D3D12MTL_LOG("output colour space %d (from a vendor library)", cs);
   g_output_color_space.store(cs, std::memory_order_relaxed);
+}
+
+// GAP-D-01: real PE -> Unix latency bridge for NVAPI Reflex (SetEnvironmentVariableA never reaches Unix getenv).
+extern "C" void WINAPI d3d12mtl_set_reflex_latency(int max_frames) {
+  D3D12MTL_LOG("Reflex max frame latency -> %d", max_frames);
+  g_reflex_latency.store(max_frames, std::memory_order_relaxed);
 }
 
 extern "C" HRESULT WINAPI d3d12mtl_adapter_info(d3dmtl_device_create *out) {

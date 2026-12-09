@@ -486,7 +486,14 @@ bool metalfx_encode_denoise(
         if (d->denoisers.size() >= 2) d->denoisers.erase(d->denoisers.begin());
         d->denoisers.push_back({key, sc});
       }
-      if (!d->denoise_fence) d->denoise_fence = [d->mtl newFence];
+    }
+    // GAP-D-05 / G8: 4-fence ring for DLSS Ray Reconstruction so back-to-back in-flight frames never alias one MTLFence.
+    id<MTLFence> fence = nil;
+    {
+      std::lock_guard<std::mutex> g(d->denoise_lock);
+      uint32_t fi = d->denoise_fence_idx++ & 3u;
+      if (!d->denoise_fences[fi]) d->denoise_fences[fi] = [d->mtl newFence];
+      fence = d->denoise_fences[fi];
     }
     sc.colorTexture = color;
     sc.depthTexture = depth;
@@ -513,8 +520,8 @@ bool metalfx_encode_denoise(
     memcpy(&v2c, c->view_to_clip, sizeof(v2c));
     sc.worldToViewMatrix = w2v;
     sc.viewToClipMatrix = v2c;
-    sc.fence = d->denoise_fence;
-    signal_fence(d->denoise_fence);
+    sc.fence = fence;
+    signal_fence(fence);
     [sc encodeToCommandBuffer:cb];
     return true;
   }

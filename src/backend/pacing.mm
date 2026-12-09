@@ -11,6 +11,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <mach/mach_time.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -172,12 +173,28 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   S->pace_last = now;
 
   double min_dur = 0.0;
-  if (present_fg_allowed() && pacing_display_sync(sync_interval)) {
+  const bool synced = present_fg_allowed() && pacing_display_sync(sync_interval);
+  if (synced) {
     if (pace_mode > 0 && S->pace_ema > (1.0 / 85.0)) {
       min_dur = std::clamp(S->pace_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
     }
-    if (fps_limit >= 15.0) {
-      min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0020));
+    if (fps_limit >= 10.0) {
+      min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0015));
+    }
+  } else if (fps_limit >= 10.0 && present_fg_allowed()) {
+    // GAP-D-08 / P5: honor D3D12MTL_FPS_LIMIT even under -dxm-allow-tearing using mach_wait_until (0 busy-spin).
+    const double period = 1.0 / fps_limit;
+    if (S->fps_cap_next_t <= 0.0 || now - S->fps_cap_next_t > 0.25) {
+      S->fps_cap_next_t = now + period;
+    } else {
+      const double wait_s = S->fps_cap_next_t - now;
+      if (wait_s > 0.0002 && wait_s < 0.25) {
+        static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
+        const uint64_t wait_ns = (uint64_t)(wait_s * 1e9);
+        const uint64_t ticks = (wait_ns * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+        mach_wait_until(mach_absolute_time() + ticks);
+      }
+      S->fps_cap_next_t += period;
     }
   }
 
@@ -231,7 +248,9 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
 // the app is inactive or its window hidden.
 void pacing_after_present(SwapChain *S, Queue *q) {
   if (q) {
-      const int lim = (int)live_value("D3D12MTL_MAX_FRAME_LATENCY", 0);
+      // GAP-D-01: respect explicit D3D12MTL_MAX_FRAME_LATENCY env/live file first, else PE-side NVAPI Reflex / SwapChain override.
+      const int env_lim = (int)live_value("D3D12MTL_MAX_FRAME_LATENCY", -1.0);
+      const int lim = env_lim >= 0 ? env_lim : (S->reflex_latency >= 0 ? S->reflex_latency : 0);
       S->latency_marks.push_back(q->submits);
       while ((int)S->latency_marks.size() > std::max(lim, 1) + 8) S->latency_marks.pop_front();
       // How many presented frames the GPU has not finished yet (before any wait), and the time waited.

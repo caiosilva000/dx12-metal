@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <stdatomic.h>
 #include <os/lock.h>
@@ -143,7 +144,8 @@ dxmt_m4_post_wanted(void) {
 @interface DXMTM4PostEntry : NSObject {
 @public
   TesseraPost *post;
-  id<MTLTexture> snap;
+  id<MTLTexture> snap[3];
+  unsigned snap_idx;
 }
 @end
 
@@ -153,7 +155,8 @@ dxmt_m4_post_wanted(void) {
     tessera_post_destroy(post);
     post = NULL;
   }
-  [snap release];
+  for (int i = 0; i < 3; i++)
+    [snap[i] release];
   [super dealloc];
 }
 @end
@@ -250,6 +253,7 @@ dxmt_m4_commit_residency(DXMTM4State *s) {
   id<MTLBuffer> bump;
   uint8_t *bump_ptr;
   uint64_t done_value;
+  double last_used_t;
   NSMutableArray *extra; /* overflow bump buffers */
   id<MTL4ArgumentTable> vertex_table, fragment_table, object_table, mesh_table, compute_table;
 }
@@ -418,7 +422,8 @@ hz_find(DXMTM4Queue *q, const void *key, BOOL insert) {
   DXMTM4Slot *slot = nil;
   os_unfair_lock_lock(&lock);
   uint64_t signaled = recycle.signaledValue;
-  for (NSUInteger i = 0; i < pool.count; i++) {
+  /* UMA-01: reverse MRU scan keeps 1-2 hot slots reused while loading-burst slots age out. */
+  for (NSUInteger i = pool.count; i-- > 0;) {
     DXMTM4Slot *s = pool[i];
     if (s->done_value <= signaled) {
       slot = [s retain];
@@ -428,7 +433,12 @@ hz_find(DXMTM4Queue *q, const void *key, BOOL insert) {
   }
   os_unfair_lock_unlock(&lock);
   if (slot) {
-    [slot->allocator reset];
+    if (slot->allocator.allocatedSize > (16u << 20)) {
+      [slot->allocator release];
+      slot->allocator = [device newCommandAllocator];
+    } else {
+      [slot->allocator reset];
+    }
     [slot->extra removeAllObjects];
     return [slot autorelease];
   }
@@ -445,10 +455,42 @@ hz_find(DXMTM4Queue *q, const void *key, BOOL insert) {
 }
 
 - (void)returnSlot:(DXMTM4Slot *)slot value:(uint64_t)value {
+  const double now = CACurrentMediaTime();
   slot->done_value = value;
+  slot->last_used_t = now;
+  NSMutableArray *evict = nil;
   os_unfair_lock_lock(&lock);
   [pool addObject:slot];
+  /* UMA-01: reclaim finished cold slots (>10 s idle, keeping >=2 warm) to return 4 MB bumps + allocators to OS. */
+  if (pool.count > 2) {
+    uint64_t signaled = recycle.signaledValue;
+    NSUInteger keep = 0;
+    for (NSUInteger i = pool.count; i-- > 0;) {
+      DXMTM4Slot *s = pool[i];
+      if (s->done_value > signaled)
+        continue;
+      if (keep < 2 || (now - s->last_used_t) < 10.0) {
+        keep++;
+      } else {
+        if (!evict)
+          evict = [[NSMutableArray alloc] init];
+        [evict addObject:s];
+        [pool removeObjectAtIndex:i];
+      }
+    }
+  }
   os_unfair_lock_unlock(&lock);
+  if (evict) {
+    os_unfair_lock_lock(&state->lock);
+    for (DXMTM4Slot *s in evict) {
+      if (s->bump) {
+        [state->residency removeAllocation:s->bump];
+        state->dirty = YES;
+      }
+    }
+    os_unfair_lock_unlock(&state->lock);
+    [evict release];
+  }
 }
 @end
 
@@ -688,6 +730,7 @@ struct dxmt_present_op {
 
   struct dxmt_post_pending {
     DXMTM4PostEntry *entry;
+    id<MTLTexture> snap;
     id<MTLDrawable> drawable;
     CAMetalLayer *layer;
     TesseraColorSpace cs;
@@ -711,20 +754,23 @@ struct dxmt_present_op {
       DXMTM4PostEntry *entry = dxmt_m4_post_entry_for(queue->device, layer);
       if (!entry || !entry->post)
         continue;
-      if (!entry->snap || entry->snap.width != dtex.width || entry->snap.height != dtex.height ||
-          entry->snap.pixelFormat != dtex.pixelFormat) {
-        [entry->snap release];
+      unsigned slot_i = entry->snap_idx++ % 3u;
+      if (!entry->snap[slot_i] || entry->snap[slot_i].width != dtex.width ||
+          entry->snap[slot_i].height != dtex.height ||
+          entry->snap[slot_i].pixelFormat != dtex.pixelFormat) {
+        [entry->snap[slot_i] release];
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:dtex.pixelFormat
                                                                                       width:dtex.width
                                                                                      height:dtex.height
                                                                                   mipmapped:NO];
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-        entry->snap = [queue->device newTextureWithDescriptor:td];
+        entry->snap[slot_i] = [queue->device newTextureWithDescriptor:td];
       }
-      if (!entry->snap)
+      id<MTLTexture> snap = entry->snap[slot_i];
+      if (!snap)
         continue;
-      [self makeResident:entry->snap];
+      [self makeResident:snap];
       id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
       [ce barrierAfterQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit
                       beforeStages:MTLStageBlit
@@ -734,7 +780,7 @@ struct dxmt_present_op {
               sourceLevel:0
              sourceOrigin:MTLOriginMake(0, 0, 0)
                sourceSize:MTLSizeMake(dtex.width, dtex.height, 1)
-                toTexture:entry->snap
+                toTexture:snap
          destinationSlice:0
          destinationLevel:0
         destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -745,6 +791,7 @@ struct dxmt_present_op {
                                  ? TESSERA_CS_HDR10_PQ
                                  : TESSERA_CS_SDR_SRGB;
       post_ops[post_count].entry = [entry retain];
+      post_ops[post_count].snap = [snap retain];
       post_ops[post_count].drawable = op.drawable; /* ownership transfers from presents */
       post_ops[post_count].layer = [layer retain];
       post_ops[post_count].cs = cs;
@@ -848,14 +895,17 @@ struct dxmt_present_op {
     os_unfair_lock_unlock(&lock);
 
     if (post_count > 0) {
-      [queue->recycle waitUntilSignaledValue:value timeoutMS:2000];
+      // GAP-C-21: GPU-side queue wait instead of CPU waitUntilSignaledValue pipeline flush;
+      // 3-slot snap ring guarantees zero cross-frame hazard while keeping CPU & GPU overlapped.
       for (unsigned i = 0; i < post_count; i++) {
         /* Release DXMT's source drawable first so the layer pool has drawables for post_present */
         [post_ops[i].drawable release];
-        tessera_post_present(post_ops[i].entry->post, post_ops[i].entry->snap, nil, post_ops[i].cs, NULL);
+        tessera_post_wait_event(post_ops[i].entry->post, queue->recycle, value);
+        tessera_post_present(post_ops[i].entry->post, post_ops[i].snap, nil, post_ops[i].cs, NULL);
         CGSize cur = post_ops[i].layer.drawableSize;
         if (cur.width != post_ops[i].orig_size.width || cur.height != post_ops[i].orig_size.height)
           post_ops[i].layer.drawableSize = post_ops[i].orig_size;
+        [post_ops[i].snap release];
         [post_ops[i].layer release];
         [post_ops[i].entry release];
       }
