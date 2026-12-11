@@ -5,9 +5,10 @@ Tessera-macos (tên cũ dx12-metal) là **một** Steam tool duy nhất, tự nh
 | Game dùng | Chạy bằng |
 |---|---|
 | Direct3D 12 | lớp D3D12 → Metal 4 của dự án (MetalFX + DXM-SR, frame gen ANR) |
-| Direct3D 10 / 11 | lớp `d3d11-d3d10` → Metal 4 của dự án (chuyển từ DXMT; `-dxm-d3d11-metal3` để về Metal 3) |
+| Direct3D 10 / 11 | lớp `d3d11-d3d10` → Metal 4 của dự án (`-dxm-d3d11-metal3` để về Metal 3) |
 | Vulkan | KosmicKrisp (Vulkan → Metal, có sẵn trong Protium) |
-| Direct3D 8 / 9, OpenGL | wined3d của Wine |
+| Direct3D 8 / 9 | `mtld3d` → Metal 4 của dự án (`-dxm-mtld3d-metal3` về Metal 3, `-dxm-no-mtld3d` về WineD3D-Vulkan/OpenGL) |
+| OpenGL | wined3d của Wine |
 
 Trong Steam chọn **Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)** ở mục Compatibility. Muốn ép một đường thì thêm
 `-dxm-api=dx12`, `dx11`, `vulkan` hoặc `dx9`. Nếu game D3D12 thoát ngay trong 30 giây đầu, lần sau tool tự chuyển sang
@@ -40,8 +41,7 @@ Sau đó trong **Steam**:
 4. Chọn **`Tessera-macos (D3D12 / D3D11 / Vulkan -> Metal)`**.
 5. Bấm **Play**. Lần đầu tải lâu (vài phút) vì phải dịch shader; các lần sau nhanh.
 
-Công cụ thứ hai **Metal via Direct3D 11 (DXMT, stable)** là runtime của Protium chạy game bằng
-Direct3D 11. Chỉ dùng dự phòng cho game nào không chạy được bằng D3D12.
+Công cụ thứ hai **`d3d12-metal-dx11`** chạy cố định đường Direct3D 11/10 → Metal 4 (`d3d11-d3d10`). Chỉ cần dùng nếu muốn ép D3D11 cho game không tự nhận đúng.
 
 ## ② Dán vào ô Launch Options của Steam
 
@@ -53,7 +53,7 @@ Vào **Properties… → General → Launch Options**. Steam trên Mac không nh
 | **Mặc định:** Nanite bật (giả lập trên M1), upscale MetalFX bật | *(để trống)* |
 | Thêm fps khi bật Nanite (bóng CSM nhẹ hơn) | `%command% -dxm-fast-shadows` |
 | **Game bị treo lúc tải** (Nanite giả lập còn thử nghiệm) | `%command% -dxm-no-nanite` |
-| Hiện HUD tối giản (API, CPU/GPU % + W; chỉ hiện DXM-SR/FG/HDR khi bật) | `%command% -dxm-hud` |
+| Hiện HUD tối giản (API + số `shader tasks`, `CPU usage` / `GPU usage` % + W; chỉ hiện DXM-SR/FG/HDR khi bật) | `%command% -dxm-hud` |
 | Hiện HUD tối ưu đầy đủ (thêm shader, MHz, passes/draws/barriers, Submit CPU, 1% Low, VRAM, nhiệt) | `%command% -dxm-hud-opt` |
 | Tắt hook DLSS → MetalFX / ANR (FSR và XeSS luôn chạy DLL gốc của game) | `%command% -dxm-no-dlss` |
 | **Game không có frame gen** (như Elden Ring): bật frame gen ANR | `%command% -dxm-fg` |
@@ -73,15 +73,25 @@ mặc định thì xoá trống ô Launch Options.
 
 ## Game đã thử (MacBook Pro M1 Pro 16 GB)
 
+### Direct3D 12 → Metal 4
+
 | Game | Kết quả |
 |---|---|
-| **Clair Obscur: Expedition 33** (`1903340`) | Chơi được (`0` lỗi GPU). `16.80 fps` Native AA (`1728×1117`, `+22.8%`); bật DLSS/`DXM-SR Next`: **32–38 fps** gốc; bật **ANR 2x / 3x**: **~57 / 77–99 fps** hiển thị. |
+| **Clair Obscur: Expedition 33** (`1903340`) | Chơi được (`0` lỗi GPU). `16.80 fps` Native AA (`1728×1117`, `+22.8%`); bật DLSS/`DXM-SR Next`: **32–38 fps** gốc; bật **ANR 2x / 3x**: **~57 / 77–99 fps** hiển thị. Đã vá 4 điểm nghẽn lớn: **(1)** `pacing_heavy_gpu()` tự nâng `MAX_FRAME_LATENCY 1→2` + `cb_batch_limit=1` + tắt `EARLY_KICK` khi `<33 fps` để hết bong bóng rảnh GPU; **(2)** patch Wine `0027`–`0028` sửa lỗi thrash cache `thcache` (nâng `64→512` slot) & gộp đổi priority phía client; **(3)** patch `0029` lọc spam báo cáo DualSense Edge 1000 Hz khi rảnh (`~217k` RPC/30 s); **(4)** gỡ trần `StreamingPoolSize=256/1500` cũ và thêm `MTLTextureViewPool` (lưu ý ở cảnh Native Epic nặng `~128k–137k` `ExecuteIndirect`/2 s, chu kỳ submit RHI của UE5.4 vẫn có thể giữ GPU ở `~79–87%` ở `20–22 fps`). |
 | **Lies of P** (`1627720`) | Chơi được (`0` lỗi GPU). Native `1728×1080` High (`+85.8%`): **33.3 fps** không giới hạn / khóa **30.0 fps** mượt tuyệt đối (`sd 0.00 ms`); bật Frame Gen: **48–58+ fps**. |
 | **Cyberpunk 2077** (`1091500`) | Chơi được (`0` lỗi GPU). `1728×1117` DLSS Quality (`DXM-SR Next`): **~30–40 fps** gốc → **~56+ fps (`2x`) / 75+ fps (`3x`)** qua `nvngx.dll` + `nvapi64.dll`; FSR và XeSS chạy DLL gốc. |
 | **ELDEN RING** (`1245620`) | Chơi được (`0` lỗi GPU). Native `1728×1117` Limgrave: **33.5–34.4 fps** (`+25%`); `-dxm-upscale`: **36.8+ fps**; `-dxm-fg`: **56.8 (`2x`) / 79.6+ fps (`3x`)**. Chơi offline hoặc thêm `-dxm-linux` cho EAC Linux. |
 | **Stellar Blade** (`3489700`) | Chơi được (`0` lỗi GPU, tự né lỗi địa chỉ Denuvo). Eidos 7 Beach Native AA `1728×1117`: **23.1–23.6 fps** (`+69–73%`); tăng mượt khi bật DLSS/MetalFX hoặc ANR FG. |
 | **Black Myth: Wukong** (`2358720`) | Chơi được (`0` lỗi GPU, tự xử lý PE cố định `707.8 MB` bằng patch `0024` + tự bật `mscoree.dll` cho USharp + chống tràn stack/LMDB khi biên dịch `65k` PSO). Native `1728×1117` Low không FG: **17.7–18.3 fps** (`1% Low 16 fps`, giảm **34.8%** frametime trung bình, giảm **53.6%** CPU submit; `76 fps` Main Menu); mượt hơn khi bật DLSS/MetalFX + ANR FG. |
 | **The Witcher 3: Wild Hunt (Next-Gen)** (`292030`) | Chơi được (`0` lỗi GPU, bản Steam Patch 5.0 chỉ có DX12). Hỗ trợ đầy đủ **NVIDIA HairWorks** (tóc hiển thị đầy đủ, không lỗi qua `VS+HS+DS+GS+PS`, RGB32 typed buffer và Stream Output), **nhưng khuyến nghị KHÔNG nên bật NVIDIA HairWorks dù có thể bật được** vì giả lập tessellation + geometry shader trên Apple Silicon tốn thêm `~54 ms/frame` (giảm gần một nửa FPS: **`16.8 fps`** tắt HairWorks → **`8.6 fps`** bật HairWorks All ở `1728×1117` Ultra+ Native DLAA). Nên tắt HairWorks và chọn DLSS Quality/Balanced để chơi mượt. |
+
+### Direct3D 11 & Direct3D 9 → Metal 4
+
+| Game | Kết quả |
+|---|---|
+| **Batman: Arkham Knight** (`208650`) | Chơi mượt (`0` lỗi GPU, qua `d3d11-d3d10`). Benchmark `1728×1117` Fullscreen **Max Settings** (High LOD/Shadow/Texture, 16× Aniso, AA/Motion Blur/CA/Film Grain On) + bật 2 hiệu ứng NVIDIA GameWorks cuối (**Enhanced Rain: On**, **Enhanced Light Shafts: On**, tắt V-Sync, trần 90 FPS): **`57.11 fps` trung bình** (`Min 35.71`, `Max 90.43` chạm trần 90, `99%` `33.5 ms`, `0` shader biên dịch mới, `7.48 GB` RAM peak, `thermal = 0`). Hai hiệu ứng *Interactive Smoke/Fog* và *Interactive Paper Debris* cần NVIDIA PhysX CUDA nên giữ Off. |
+| **Devil May Cry 5** (`601150`) | Chơi rất mượt (`0` lỗi GPU, tự động định tuyến sang D3D11 → Metal 4 + giữ `TargetPlatform=DirectX11`, `UseOptimizeShader=Enable`, toàn bộ đồ hoạ **`HIGHEST`** + `Anisotropic16`). Gameplay 3D thực tế (Prologue — Qliphoth, Nero, `1734×1129`): **`88.8–103.1 fps`** ổn định (**`99%` GPU**, `9.61–11.12 ms/f` GPU, chỉ `2.24–2.49 ms/f` pure CPU encode, **`0`** giật >50 ms ở cửa sổ ổn định, `6.40 GB` RAM, `thermal = 0`); menu **`117.2–119.8 fps`** (`p99 10.5 ms`). |
+| **Grim Dawn** (`219990`) | Chơi mượt (`0` lỗi GPU, tự nhận D3D11 qua DLL cùng thư mục, tự thêm `/x64` tránh crash `0xc0000005` sai CWD và tự bật đa luồng trong `options.txt`, giữ `High/Ultra`). **D3D11 (`winemetal.so` Metal 4):** **`118.3 fps`** (`0` giật >50 ms ổn định, GPU `4.32–4.84 ms/f`, `975 MB` RAM / `0 MB` nén). **D3D9 (`mtld3d.so` Metal 4, `-dxm-api=dx9 /d3d9`):** khoá cứng **`120.0 fps`** ở **`173k draws/s`**, giảm **`11.6%` CPU** (`118.1% → 104.4%`, tiết kiệm `1.0 ms` CPU/frame), `1.12–1.20 GB` RAM / `0 MB` nén. |
 
 ## Tuỳ chọn (file `d3d12-metal.conf`)
 
@@ -129,11 +139,11 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |
 | `-dxm-no-mouselook` | Tắt chế độ chuột kiểu Recall (mặc định: game nhận chuyển động chuột trực tiếp khi ẩn con trỏ; lần đầu macOS có thể hỏi quyền Input Monitoring) |
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |
-| `-dxm-hud` / `-dxm-no-hud` | Metal HUD **tối giản** (3–6 dòng: dòng 1 API `D3D12`/`D3D11`/`Vulkan`/`D3D9`/`D3D8`, dòng 2 `CPU % + W`, dòng 3 `GPU % + W`; các dòng `DXM-SR` độ phân giải input, `DXM-FG` `2x`/`3x`, `HDR` chỉ xuất hiện khi thực sự bật) |
+| `-dxm-hud` / `-dxm-no-hud` | Metal HUD **tối giản** (3–6 dòng: dòng 1 API `D3D12`/`D3D11`/`Vulkan`/`D3D9`/`D3D8` + số `shader tasks`, dòng 2 `CPU usage % + W`, dòng 3 `GPU usage % + W`; bỏ dòng HUD cũ của D3D11 và chữ `Metal 4`; các dòng `DXM-SR` độ phân giải input, `DXM-FG` `2x`/`3x`, `HDR` chỉ xuất hiện khi thực sự bật) |
 | `-dxm-hud-opt` / `-dxm-hud-full` | Metal HUD **chế độ tối ưu đầy đủ** (`D3D12MTL_HUD_DETAIL=1`): hiện thêm số shader đang biên dịch, FEX, xung `MHz` CPU/GPU, số passes/render/barriers, draws/dispatches, `Submit CPU ms/f`, `1% Low`, `VRAM/Lib`, preset + độ phân giải `in -> out`, `Base -> Output fps` FG, mức EDR và `Thermal / Power` |
 | `-dxm-retina` | Độ phân giải Retina thật |
 | `-dxm-dx11` | Chạy game qua đường `d3d11-d3d10` (Direct3D 11 / 10 → Metal 4) thay cho D3D12 |
-| `-dxm-d3d11-metal3` | Với game D3D11/D3D10: chuyển về backend Metal 3 dự phòng (`DXMT_METAL4=0`) |
+| `-dxm-d3d11-metal3` | Với game D3D11/D3D10: chuyển về backend Metal 3 dự phòng (`TESSERA_D3D11_METAL4=0`) |
 | `-dxm-profile` | Ghi thống kê GPU vào log mỗi 2 giây |
 | `-dxm-profile-ms=<ms>` | Ghi thêm mọi lần submit chậm hơn `<ms>` mili giây, kèm tên shader |
 | `-dxm-no-shader-cache` | Dịch lại toàn bộ shader (rất chậm, chỉ để thử nghiệm) |
@@ -142,14 +152,14 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-no-fsync` | Tắt cả DXMsync và fsync của Wine (chỉ để so sánh; mặc định đang bật DXMsync) |
 | `-dxm-dxmsync` / `-dxm-no-dxmsync` | Bật / tắt **DXMsync v3.3** (mặc định **bật**; thêm `-dxm-no-dxmsync` nếu muốn quay về `fsync` của Protium để so sánh A/B). DXMsync là bộ đồng bộ lai direct-futex + hàng đợi `KWAIT_BLOCK` trên macOS của Tessera: 0 wake-up thừa, hết thundering herd, direct-futex cả cho alertable single-object (`WaitForSingleObjectEx`), adaptive mutex spin, `WaitAll` nguyên tử, `PulseEvent` chính xác và phục hồi an toàn sau `SIGKILL` |
 | `-dxm-fsync-stats[=<giây>]` | Ghi vào log thống kê các luồng của game ngủ và thức thế nào (mặc định mỗi 10 giây; hỗ trợ cả `fsync` lẫn `DXMsync`) |
-| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*`, `WINE_FSYNC_*`, `WINE_DXMSYNC_*`, `WINEDXMSYNC`, `WINE_THREAD_INFO_CACHE`, `WINE_THREAD_PRIO_*` hoặc `WINE_YIELD_COALESCE` bất kỳ (ví dụ `-dxm-env:WINE_THREAD_INFO_CACHE=0`, `-dxm-env:WINE_FSYNC_PRECACHE=0`, `-dxm-env:WINE_YIELD_COALESCE=0`, `-dxm-env:WINE_THREAD_PRIO_COALESCE_US=0` để tắt thử từng tối ưu Wine CPU/RPC). Biến tên khác sẽ bị từ chối. |
+| `-dxm-env:TÊN=giá_trị` | Đặt một biến `D3D12MTL_*`, `D3D12METAL_*`, `TESSERA_*`, `MTL_*`, `WINE_FSYNC_*`, `WINE_DXMSYNC_*`, `WINEDXMSYNC`, `WINE_THREAD_INFO_CACHE`, `WINE_THREAD_PRIO_*` hoặc `WINE_YIELD_COALESCE` bất kỳ (ví dụ `-dxm-env:WINE_THREAD_INFO_CACHE=0`, `-dxm-env:WINE_FSYNC_PRECACHE=0`, `-dxm-env:WINE_YIELD_COALESCE=0`, `-dxm-env:WINE_THREAD_PRIO_COALESCE_US=0` để tắt thử từng tối ưu Wine CPU/RPC). Biến tên khác sẽ bị từ chối. |
 | `-dxm-linux` / `-dxm-no-linux` | Chạy game bằng engine Linux (game có Easy Anti-Cheat như Elden Ring) / giữ cách chạy thường. Mặc định: mọi game chạy cách thường; muốn dùng engine Linux thì thêm `-dxm-linux` |
 | `-dxm-fps=<N>` / `-dxm-bg-fps=<N>` / `-dxm-chill` | Giới hạn FPS (hoạt động cả khi bật tearing) / giới hạn FPS khi ở nền (mặc định 15) / chế độ tiết kiệm pin 40 fps |
 | `-dxm-power=<eco\|balanced\|perf\|auto>` / `-dxm-battery-hdr=<cap\|sdr\|off>` | Hồ sơ điện năng pin/nhiệt (tự bảo vệ quá nhiệt và chống tụt pin khi cắm sạc USB-C nhỏ) / giới hạn sáng XDR khi dùng pin |
 | `-dxm-af=<1..16>` / `-dxm-gamma`/`-contrast`/`-vibrance=<N>` / `-dxm-lut=<file.cube>` | Ép lọc vân bề mặt 16× AF / chỉnh màu, hỗ trợ mù màu (`-dxm-colorblind=protan\|deutan\|tritan`) và nạp 3D LUT `.cube` (0 pass phụ) |
 | `-dxm-scale-mode=<fit\|fill\|integer\|stretch>` / `-dxm-stream-safe` | Giữ tỉ lệ khung hình hoặc phóng nguyên điểm ảnh (`integer`) / tắt capture màn hình khi quay OBS, Moonlight, Sunshine (tự phát hiện) |
 | `-dxm-ime-abc` / `-dxm-no-ime-abc` | Tự chuyển bộ gõ tiếng Việt/CJK sang ABC khi vào game và khôi phục khi Alt-Tab/thoát (mặc định bật) |
-| `-dxm-dx9` / `-dxm-lossy-rt` | Chạy game Direct3D 9 qua Vulkan Metal 4 / nén lossy render target tiết kiệm VRAM (chỉ áp dụng M2 trở lên) |
+| `-dxm-dx9` / `-dxm-mtld3d-metal3` / `-dxm-lossy-rt` | Chạy game Direct3D 9 qua `mtld3d` Metal 4 mặc định (`-dxm-mtld3d-metal3` về Metal 3, `-dxm-no-mtld3d` về WineD3D-Vulkan) / nén lossy render target tiết kiệm VRAM (chỉ áp dụng M2 trở lên) |
 | `-dxm-cache-max-gb=<N>` | Tự dọn cache shader/PSO vượt quá `<N>` GB sau khi thoát game (mặc định 4 GB; chạy thủ công `python3 ~/dx12-metal/tools/cache_gc.py`) |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 
@@ -243,5 +253,5 @@ Cách dùng: trong menu đồ hoạ chọn **DLSS** làm upscaler (Tessera-macos
 - Trên Mac `<= 16 GB` UMA, các bản sao shader tạm khi biên dịch PSO được tách sang malloc zone riêng `d3d12mtl.pso_jobs` (kèm deduplication DXIL + xả nền tự động) và giới hạn pool allocator mặc định ở `128 MB` (`256 MB` trên máy `> 16 GB`) để giảm phân mảnh RAM mà không làm chậm tốc độ tải shader.
 
 **Cập nhật các phần lấy từ dự án khác:** chạy `tools/update_upstream.sh --check` để xem có bản mới không
-(launcher của Protium, DirectX-Headers, DXC; DXMT chỉ báo). Chạy `tools/update_upstream.sh` (không có
+(launcher của Protium, DirectX-Headers, DXC). Chạy `tools/update_upstream.sh` (không có
 `--check`) thì nó tự cập nhật, build lại, chạy test; chỉ khi test qua hết mới commit và push lên GitHub, còn hỏng thì trả lại như cũ.

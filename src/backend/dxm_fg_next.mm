@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// DXM-FG Next v3.2 — Built-in Apple Silicon Metal 4 Neural Frame Generation Runtime.
+// DXM-FG Next v5.3 — Built-in Apple Silicon Metal 4 Neural Frame Generation Runtime.
 #include "dxm_fg_next.hpp"
 
 #include <algorithm>
@@ -13,7 +13,7 @@ namespace {
 
 #include "dxm_fg_next_weights.inc"
 
-static_assert(sizeof(kDxmFgNextWeights) == 2008u * sizeof(uint16_t), "DXM-FG Next weight table size");
+static_assert(sizeof(kDxmFgNextWeights) == 2092u * sizeof(uint16_t), "DXM-FG Next v5.3 weight table size");
 
 NSString *const kDxmFgNextShaderSource = @R"(
 #include <metal_stdlib>
@@ -37,8 +37,10 @@ using namespace metal;
 #define DXM_FG_OFF_HH_B    1828u
 #define DXM_FG_OFF_S1_W    1836u
 #define DXM_FG_OFF_S1_B    1964u
-#define DXM_FG_OFF_SH_W    1972u
-#define DXM_FG_OFF_SH_B    2004u
+#define DXM_FG_OFF_S2_W    1972u
+#define DXM_FG_OFF_S2_B    2036u
+#define DXM_FG_OFF_SH_W    2044u
+#define DXM_FG_OFF_SH_B    2084u
 
 struct DxmFgParams {
     uint  width;
@@ -53,14 +55,18 @@ struct DxmFgParams {
     float mv_scale_x;
     float mv_scale_y;
     float hud_thresh;
+    uint  mv_w;
+    uint  mv_h;
+    uint  pad0;
+    uint  pad1;
 };
 
 constant sampler kLinClamp(coord::pixel, filter::linear, address::clamp_to_edge);
 
 inline float norm_log_depth(float z, uint rev) {
     float zc = isfinite(z) ? clamp(z, 0.0f, 1.0f) : (rev ? 0.0f : 1.0f);
-    float near_z = rev ? zc : (1.0f - zc);
-    return 1.0f - log2(1.0f + 1023.0f * near_z) * 0.1f;
+    if (rev) return 1.0f - log2(1.0f + 255.0f * zc) * (1.0f / 8.0f);
+    return log2(1.0f + 63.0f * zc) * (1.0f / 6.0f);
 }
 
 inline float luma3(float3 c) {
@@ -92,19 +98,26 @@ inline float4 sample_px(texture2d<float, access::sample> t, float2 px) {
     return t.sample(kLinClamp, clamp(px, float2(0.0f), hi) + 0.5f);
 }
 
-// Stage 1a: Half-res color + foreground-depth-dilated backward flow mv10
+inline half4 sample_px_h(texture2d<half, access::sample> t, float2 px) {
+    float2 hi = float2(float(t.get_width() - 1), float(t.get_height() - 1));
+    return t.sample(kLinClamp, clamp(px, float2(0.0f), hi) + 0.5f);
+}
+
+// Stage 1a: Half-res color + foreground-depth-dilated backward flow mv10 (DRS-aware) + clear scene counter
 kernel void fg_prepare_half(
-    texture2d<float, access::sample> color0  [[texture(0)]],
-    texture2d<float, access::sample> color1  [[texture(1)]],
-    texture2d<float, access::read>   depth0  [[texture(2)]],
-    texture2d<float, access::read>   depth1  [[texture(3)]],
-    texture2d<float, access::read>   motion1 [[texture(4)]],
-    texture2d<half,  access::write>  h_img0  [[texture(5)]],
-    texture2d<half,  access::write>  h_img1  [[texture(6)]],
-    texture2d<half,  access::write>  h_mv10  [[texture(7)]],
-    constant DxmFgParams &p                  [[buffer(0)]],
-    uint2 gid                                [[thread_position_in_grid]])
+    texture2d<float, access::sample> color0    [[texture(0)]],
+    texture2d<float, access::sample> color1    [[texture(1)]],
+    texture2d<float, access::read>   depth0    [[texture(2)]],
+    texture2d<float, access::read>   depth1    [[texture(3)]],
+    texture2d<float, access::read>   motion1   [[texture(4)]],
+    texture2d<half,  access::write>  h_img0    [[texture(5)]],
+    texture2d<half,  access::write>  h_img1    [[texture(6)]],
+    texture2d<half,  access::write>  h_mv10    [[texture(7)]],
+    device uint                     *scene_buf [[buffer(0)]],
+    constant DxmFgParams            &p         [[buffer(1)]],
+    uint2 gid                                  [[thread_position_in_grid]])
 {
+    if (gid.x == 0u && gid.y == 0u) scene_buf[0] = 0u;
     if (gid.x >= p.hw || gid.y >= p.hh) return;
 
     float2 fc = float2(gid) * 2.0f + 0.5f;
@@ -132,7 +145,12 @@ kernel void fg_prepare_half(
     if (d01 < best_ld1) { best_ld1 = d01; best_c = p01; }
     if (d11 < best_ld1) { best_ld1 = d11; best_c = p11; }
 
-    float2 mv = motion1.read(best_c).xy;
+    uint2 mc = best_c;
+    if (p.mv_w != 0u && p.mv_h != 0u && (p.mv_w != p.width || p.mv_h != p.height)) {
+        mc = min(uint2((float2(best_c) + 0.5f) * float2(p.mv_w, p.mv_h) / float2(p.width, p.height)),
+                 uint2(p.mv_w - 1u, p.mv_h - 1u));
+    }
+    float2 mv = motion1.read(mc).xy;
     mv = select(mv, float2(0.0f), !isfinite(mv)) * float2(p.mv_scale_x, p.mv_scale_y);
 
     h_img0.write(half4(half3(c0), half(ld0)), gid);
@@ -197,14 +215,15 @@ inline float2 q_to_h(int qx, int qy, uint qw, uint qh) {
 }
 
 kernel void fg_down_quarter(
-    texture2d<float, access::sample> h_img0  [[texture(0)]],
-    texture2d<float, access::sample> h_img1  [[texture(1)]],
-    texture2d<float, access::sample> h_mv    [[texture(2)]],
-    texture2d<float, access::sample> h_cue   [[texture(3)]],
-    texture2d<half,  access::write>  q_mv_in [[texture(4)]],
-    device half4                    *q_in    [[buffer(0)]],
-    constant DxmFgParams &p                  [[buffer(1)]],
-    uint2 gid                                [[thread_position_in_grid]])
+    texture2d<float, access::sample> h_img0    [[texture(0)]],
+    texture2d<float, access::sample> h_img1    [[texture(1)]],
+    texture2d<float, access::sample> h_mv      [[texture(2)]],
+    texture2d<float, access::sample> h_cue     [[texture(3)]],
+    texture2d<half,  access::write>  q_mv_in   [[texture(4)]],
+    device half4                    *q_in      [[buffer(0)]],
+    device atomic_uint              *scene_buf [[buffer(1)]],
+    constant DxmFgParams            &p         [[buffer(2)]],
+    uint2 gid                                  [[thread_position_in_grid]])
 {
     if (gid.x >= p.qw || gid.y >= p.qh) return;
 
@@ -215,6 +234,11 @@ kernel void fg_down_quarter(
     float4 mv_h = sample_px(h_mv, hc);
     float4 cue = sample_px(h_cue, hc);
 
+    float3 raw_d = abs(i1.rgb - i0.rgb);
+    if ((raw_d.x + raw_d.y + raw_d.z) > 0.75f && cue.x > 0.55f) {
+        atomic_fetch_add_explicit(&scene_buf[0], 1u, memory_order_relaxed);
+    }
+
     float2 raw10_q = mv_h.xy * 0.5f;
     float2 raw01_q = mv_h.zw * 0.5f;
     float2 mv10_q = raw10_q;
@@ -222,7 +246,7 @@ kernel void fg_down_quarter(
 
     float2 wpos = hc + mv_h.xy;
     bool in_b = (wpos.x >= 2.0f && wpos.x <= float(p.hw) - 3.0f && wpos.y >= 2.0f && wpos.y <= float(p.hh) - 3.0f);
-    if (in_b && cue.x > 0.16f && abs(cue.w) < 0.15f && length(mv_h.xy) < 8.0f) {
+    if (in_b && cue.x > 0.16f && abs(cue.w) < 0.15f) {
         const int ox[5] = {0, -1, 1, 0, 0};
         const int oy[5] = {0, 0, 0, -1, 1};
         float3 t1[5];
@@ -249,6 +273,19 @@ kernel void fg_down_quarter(
                 c = c * (1.0f / 15.0f) + 0.002f * float(abs(dx) + abs(dy));
                 if (c < best_c) { best_c = c; best_dx = dx; best_dy = dy; }
             }
+        }
+        const int outer_dx[8] = {-10, 10, 0, 0, -10, -10, 10, 10};
+        const int outer_dy[8] = {0, 0, -10, 10, -10, 10, -10, 10};
+        for (int oi = 0; oi < 8; ++oi) {
+            int dx = outer_dx[oi], dy = outer_dy[oi];
+            float c = 0.0f;
+            for (int k = 0; k < 5; ++k) {
+                float3 s0 = sample_px(h_img0, q_to_h(qx + ox[k] + dx, qy + oy[k] + dy, p.qw, p.qh)).rgb;
+                float3 d = abs(t1[k] - s0);
+                c += (d.x + d.y + d.z);
+            }
+            c = c * (1.0f / 15.0f) + 0.002f * float(abs(dx) + abs(dy));
+            if (c < best_c) { best_c = c; best_dx = dx; best_dy = dy; }
         }
         float fine_c = 1e9f;
         int fine_dx = best_dx, fine_dy = best_dy;
@@ -429,8 +466,8 @@ kernel void fg_q_conv3_head(
     }
 
     float4 mv_in = q_mv_in.read(gid);
-    float2 mv10_ref = mv_in.xy + 8.0f * safe_tanh2(float2(head[0], head[1]));
-    float2 mv01_ref = mv_in.zw + 8.0f * safe_tanh2(float2(head[2], head[3]));
+    float2 mv10_ref = mv_in.xy + 12.0f * safe_tanh2(float2(head[0], head[1]));
+    float2 mv01_ref = mv_in.zw + 12.0f * safe_tanh2(float2(head[2], head[3]));
     q_mv_ref.write(half4(half2(mv10_ref), half2(mv01_ref)), gid);
     q_occ_ctx.write(half4(half(sigmoid_f(head[4])), half(sigmoid_f(head[5])),
                           half(safe_tanh(head[6])), half(safe_tanh(head[7]))), gid);
@@ -544,14 +581,13 @@ kernel void fg_refine_half(
     float d_d = h_img1.read(uint2(gid.x, yd)).w;
     bool d_edge = max(max(abs(d_c - d_l), abs(d_c - d_r)), max(abs(d_c - d_u), abs(d_c - d_d))) > 0.08f;
     bool has_mv = (abs(mv_i.x) + abs(mv_i.y)) > 0.25f;
-    bool keep_mv10 = oob_i || (abs(d_c - w0_i.w) > 0.08f) || (d_edge && has_mv);
     float3 d_i = abs(i1_here.rgb - w0_i.rgb);
     float err_b_i = (d_i.x + d_i.y + d_i.z) * (1.0f / 3.0f);
-    float large_mv_fade = 1.0f - smoothstep(12.0f, 24.0f, length(mv_i.xy));
-    float mv_gate = keep_mv10 ? 0.0f : smoothstep(0.025f, 0.08f, err_b_i) * large_mv_fade;
+    bool keep_mv10 = oob_i || (abs(d_c - w0_i.w) > 0.08f) || (d_edge && has_mv);
+    float mv_gate = keep_mv10 ? 0.0f : smoothstep(0.025f, 0.08f, err_b_i);
 
-    float2 mv10_full = (mv_i.xy + mv_gate * (qmv_delta.xy + 2.5f * safe_tanh2(float2(head[0], head[1])))) * 2.0f;
-    float2 mv01_full = (qmv.zw + 2.5f * safe_tanh2(float2(head[2], head[3]))) * 2.0f;
+    float2 mv10_full = (mv_i.xy + mv_gate * (qmv_delta.xy + 4.0f * safe_tanh2(float2(head[0], head[1])))) * 2.0f;
+    float2 mv01_full = (qmv.zw + 4.0f * safe_tanh2(float2(head[2], head[3]))) * 2.0f;
     float occ0 = sigmoid_f(head[4] + (qoc.x - 0.5f) * 4.0f);
     float occ1 = sigmoid_f(head[5] + (qoc.y - 0.5f) * 4.0f);
     float ctx0 = safe_tanh(head[6] + qoc.z);
@@ -568,12 +604,12 @@ inline uint pack_splat_idx(int prio, uint sx, uint sy) {
 }
 
 kernel void fg_splat_clear(
-    device uint         *splat_buf [[buffer(0)]],
-    constant DxmFgParams &p        [[buffer(1)]],
-    uint gid                       [[thread_position_in_grid]])
+    device uint4        *splat_buf4 [[buffer(0)]],
+    constant DxmFgParams &p         [[buffer(1)]],
+    uint gid                        [[thread_position_in_grid]])
 {
-    uint n = p.hw * p.hh;
-    if (gid < n) splat_buf[gid] = 0x7FFFFFFFu;
+    uint n4 = (p.hw * p.hh + 3u) >> 2;
+    if (gid < n4) splat_buf4[gid] = uint4(0x7FFFFFFFu);
 }
 
 kernel void fg_splat_phase(
@@ -588,7 +624,7 @@ kernel void fg_splat_phase(
     if (gid.x >= p.hw || gid.y >= p.hh) return;
 
     float d1 = h_img1.read(gid).w;
-    float4 mv = h_mv_out.read(gid);
+    float2 mv = h_mv_out.read(gid).xy;
 
     int dst1_x = int(floor(float(gid.x) + (1.0f - p.alpha) * (mv.x * 0.5f) + 0.5f));
     int dst1_y = int(floor(float(gid.y) + (1.0f - p.alpha) * (mv.y * 0.5f) + 0.5f));
@@ -600,20 +636,39 @@ kernel void fg_splat_phase(
 }
 
 kernel void fg_splat_resolve(
-    const device uint             *splat_buf [[buffer(0)]],
-    constant DxmFgParams          &p         [[buffer(1)]],
-    texture2d<float, access::read> h_mv_out  [[texture(0)]],
-    texture2d<float, access::read> h_img1    [[texture(1)]],
-    texture2d<half,  access::write> h_mv_t   [[texture(2)]],
-    uint2 gid                                [[thread_position_in_grid]])
+    const device uint              *splat_buf [[buffer(0)]],
+    constant DxmFgParams           &p         [[buffer(1)]],
+    texture2d<half, access::sample> h_mv_out  [[texture(0)]],
+    texture2d<half, access::read>   h_img1    [[texture(1)]],
+    texture2d<half, access::sample> h_occ_out [[texture(2)]],
+    texture2d<half, access::write>  h_mv_t    [[texture(3)]],
+    texture2d<half, access::write>  h_aux_t   [[texture(4)]],
+    uint2 gid                                 [[thread_position_in_grid]])
 {
     if (gid.x >= p.hw || gid.y >= p.hh) return;
 
+    int x = int(gid.x), y = int(gid.y);
+    int wmax = int(p.hw) - 1, hmax = int(p.hh) - 1;
     uint v = splat_buf[gid.y * p.hw + gid.x];
     bool was_hole = (v == 0x7FFFFFFFu);
+
+    int min_p = 127, max_p = -1;
+    uint nb5[5] = {
+        v,
+        splat_buf[uint(y) * p.hw + uint(max(x - 1, 0))],
+        splat_buf[uint(y) * p.hw + uint(min(x + 1, wmax))],
+        splat_buf[uint(max(y - 1, 0)) * p.hw + uint(x)],
+        splat_buf[uint(min(y + 1, hmax)) * p.hw + uint(x)],
+    };
+    for (int k = 0; k < 5; ++k) {
+        if (nb5[k] != 0x7FFFFFFFu) {
+            int dp = int(nb5[k] >> 24);
+            min_p = min(min_p, dp);
+            max_p = max(max_p, dp);
+        }
+    }
+
     if (was_hole) {
-        int x = int(gid.x), y = int(gid.y);
-        int wmax = int(p.hw) - 1, hmax = int(p.hh) - 1;
         const int strides[5] = {1, 3, 7, 15, 31};
         int best_d = -10;
         for (int si = 0; si < 5; ++si) {
@@ -642,34 +697,38 @@ kernel void fg_splat_resolve(
     }
 
     float2 mv10_t;
-    float d_t, valid;
+    float d_t;
     if (v == 0x7FFFFFFFu) {
-        mv10_t = h_mv_out.read(gid).xy;
-        d_t = h_img1.read(gid).w;
-        valid = 0.0f;
+        mv10_t = float2(h_mv_out.read(gid).xy);
+        d_t = float(h_img1.read(gid).w);
     } else {
         uint2 src = uint2(min(v & 4095u, p.hw - 1u), min((v >> 12) & 4095u, p.hh - 1u));
-        mv10_t = h_mv_out.read(src).xy;
-        d_t = h_img1.read(src).w;
-        valid = 1.0f;
-        if (was_hole) {
-            float d_here = h_img1.read(gid).w;
-            if (d_t < d_here - 0.05f) {
-                mv10_t = h_mv_out.read(gid).xy;
-                d_t = d_here;
-                valid = 0.0f;
-            }
-        }
+        mv10_t = float2(h_mv_out.read(src).xy);
+        d_t = float(h_img1.read(src).w);
     }
-    h_mv_t.write(half4(half2(mv10_t), half(d_t), half(valid)), gid);
+
+    float alpha = p.alpha;
+    float one_m = 1.0f - alpha;
+    float2 hp0 = float2(gid) + alpha * (mv10_t * 0.5f);
+    float2 hp1 = float2(gid) - one_m * (mv10_t * 0.5f);
+    half4 oc_p0 = sample_px_h(h_occ_out, hp0);
+    half4 oc_p1 = sample_px_h(h_occ_out, hp1);
+    half occ0_w = oc_p1.x;
+    half occ1_w = oc_p0.y;
+    half ctx_mix = mix(oc_p1.z, oc_p0.w, half(alpha));
+    float2 m01_at_p0 = float2(sample_px_h(h_mv_out, hp0).zw);
+    float2 m10_at_p1 = float2(sample_px_h(h_mv_out, hp1).xy);
+    float err0 = safe_tanh(0.25f * length(mv10_t + m01_at_p0));
+    float err1 = safe_tanh(0.25f * length(mv10_t - m10_at_p1));
+
+    bool is_edge = (was_hole || (max_p - min_p >= 4));
+    half ctx_packed = is_edge ? (ctx_mix + half(48.0h)) : ctx_mix;
+
+    h_mv_t.write(half4(half2(mv10_t), half(d_t), ctx_packed), gid);
+    h_aux_t.write(half4(occ0_w, occ1_w, half(err0), half(err1)), gid);
 }
 
-// Stage 4: Full-Res 1px-Silhouette-Snapped Warped-Depth Neural Phase Synthesis
-inline half4 sample_px_h(texture2d<half, access::sample> t, float2 px) {
-    float2 hi = float2(float(t.get_width() - 1), float(t.get_height() - 1));
-    return t.sample(kLinClamp, clamp(px, float2(0.0f), hi) + 0.5f);
-}
-
+// Stage 4: Ultra-Fast Full-Res Synthesis + Fused De-Ghost + Early-Out HUD + Scene-Cut Guard
 inline float read_log_depth_near(texture2d<float, access::read> dtex, float2 px, uint w, uint h, uint rev) {
     uint ix = uint(clamp(int(floor(px.x + 0.5f)), 0, int(w) - 1));
     uint iy = uint(clamp(int(floor(px.y + 0.5f)), 0, int(h) - 1));
@@ -679,50 +738,86 @@ inline float read_log_depth_near(texture2d<float, access::read> dtex, float2 px,
 kernel void fg_synth_phase(
     texture2d<half,  access::sample> color0    [[texture(0)]],
     texture2d<half,  access::sample> color1    [[texture(1)]],
-    texture2d<half,  access::sample> h_mv      [[texture(2)]],
-    texture2d<half,  access::sample> h_occ     [[texture(3)]],
-    texture2d<float, access::read>   depth0    [[texture(4)]],
-    texture2d<float, access::read>   depth1    [[texture(5)]],
-    texture2d<half,  access::sample> h_mv_t    [[texture(6)]],
-    texture2d<half,  access::write>  out_tex   [[texture(7)]],
-    constant half *W                           [[buffer(0)]],
-    constant DxmFgParams &p                    [[buffer(1)]],
+    texture2d<half,  access::sample> h_aux_t   [[texture(2)]],
+    texture2d<float, access::read>   depth0    [[texture(3)]],
+    texture2d<float, access::read>   depth1    [[texture(4)]],
+    texture2d<half,  access::sample> h_mv_t    [[texture(5)]],
+    texture2d<half,  access::write>  out_tex   [[texture(6)]],
+    texture2d<half,  access::sample> h_img0    [[texture(7)]],
+    texture2d<half,  access::sample> h_img1    [[texture(8)]],
+    constant half                   *W         [[buffer(0)]],
+    constant DxmFgParams            &p         [[buffer(1)]],
+    const device uint               *scene_buf [[buffer(2)]],
     uint2 gid                                  [[thread_position_in_grid]])
 {
     if (gid.x >= p.width || gid.y >= p.height) return;
+
+    if ((p.flags & 2u) != 0u && scene_buf[0] * 100u > p.qw * p.qh * 55u) {
+        half3 snap = clamp((p.alpha < 0.5f ? color0.read(gid).rgb : color1.read(gid).rgb), half3(0.0h), half3(1.0h));
+        out_tex.write(half4(snap, half(1.0h)), gid);
+        return;
+    }
 
     float2 ffp = float2(gid);
     float2 hp_f = ffp * 0.5f - 0.25f;
     float alpha = p.alpha;
     float one_m = 1.0f - alpha;
 
-    float2 hcl = clamp(hp_f, float2(0.0f), float2(float(p.hw - 1u), float(p.hh - 1u)));
-    uint hx0 = uint(floor(hcl.x));
-    uint hy0 = uint(floor(hcl.y));
-    uint hx1 = min(hx0 + 1u, p.hw - 1u);
-    uint hy1 = min(hy0 + 1u, p.hh - 1u);
+    half4 mt = sample_px_h(h_mv_t, hp_f);
+    float2 mv10_t = float2(mt.xy);
+    half ctx_mix = mt.w;
+    half4 aux = sample_px_h(h_aux_t, hp_f);
+    bool reused_d = false;
+    float d0_w = 0.0f, d1_w = 0.0f;
 
-    float4 t00 = float4(h_mv_t.read(uint2(hx0, hy0)));
-    float4 t10 = float4(h_mv_t.read(uint2(hx1, hy0)));
-    float4 t01 = float4(h_mv_t.read(uint2(hx0, hy1)));
-    float4 t11 = float4(h_mv_t.read(uint2(hx1, hy1)));
+    if (mt.w > half(1.5h)) {
+        float2 hcl = clamp(hp_f, float2(0.0f), float2(float(p.hw - 1u), float(p.hh - 1u)));
+        uint hx0 = uint(floor(hcl.x));
+        uint hy0 = uint(floor(hcl.y));
+        uint hx1 = min(hx0 + 1u, p.hw - 1u);
+        uint hy1 = min(hy0 + 1u, p.hh - 1u);
 
-    float2 mv_near = t00.xy, mv_far = t00.xy;
-    float d_near = t00.z, d_far = t00.z;
-    if (t10.z < d_near) { d_near = t10.z; mv_near = t10.xy; }
-    if (t01.z < d_near) { d_near = t01.z; mv_near = t01.xy; }
-    if (t11.z < d_near) { d_near = t11.z; mv_near = t11.xy; }
-    if (t10.z > d_far)  { d_far  = t10.z; mv_far  = t10.xy; }
-    if (t01.z > d_far)  { d_far  = t01.z; mv_far  = t01.xy; }
-    if (t11.z > d_far)  { d_far  = t11.z; mv_far  = t11.xy; }
+        uint2 c00 = uint2(hx0, hy0), c10 = uint2(hx1, hy0), c01 = uint2(hx0, hy1), c11 = uint2(hx1, hy1);
+        float4 t00 = float4(h_mv_t.read(c00));
+        float4 t10 = float4(h_mv_t.read(c10));
+        float4 t01 = float4(h_mv_t.read(c01));
+        float4 t11 = float4(h_mv_t.read(c11));
 
-    float2 mv10_t;
-    if (d_far - d_near > 0.04f) {
-        float dn0 = read_log_depth_near(depth0, ffp + alpha * mv_near, p.width, p.height, p.depth_rev);
-        float dn1 = read_log_depth_near(depth1, ffp - one_m * mv_near, p.width, p.height, p.depth_rev);
-        mv10_t = (max(dn0, dn1) < d_near + 0.08f) ? mv_near : mv_far;
-    } else {
-        mv10_t = float2(sample_px_h(h_mv_t, hp_f).xy);
+        float2 mv_near = t00.xy, mv_far = t00.xy;
+        float d_near = t00.z, d_far = t00.z;
+        float w_near = t00.w, w_far = t00.w;
+        uint2 near_c = c00, far_c = c00;
+        if (t10.z < d_near) { d_near = t10.z; mv_near = t10.xy; w_near = t10.w; near_c = c10; }
+        if (t01.z < d_near) { d_near = t01.z; mv_near = t01.xy; w_near = t01.w; near_c = c01; }
+        if (t11.z < d_near) { d_near = t11.z; mv_near = t11.xy; w_near = t11.w; near_c = c11; }
+        if (t10.z > d_far)  { d_far  = t10.z; mv_far  = t10.xy; w_far  = t10.w; far_c  = c10; }
+        if (t01.z > d_far)  { d_far  = t01.z; mv_far  = t01.xy; w_far  = t01.w; far_c  = c01; }
+        if (t11.z > d_far)  { d_far  = t11.z; mv_far  = t11.xy; w_far  = t11.w; far_c  = c11; }
+
+        if (d_far - d_near > 0.04f) {
+            float dn0 = read_log_depth_near(depth0, ffp + alpha * mv_near, p.width, p.height, p.depth_rev);
+            float dn1 = read_log_depth_near(depth1, ffp - one_m * mv_near, p.width, p.height, p.depth_rev);
+            if (max(dn0, dn1) < d_near + 0.08f) {
+                mv10_t = mv_near;
+                aux = h_aux_t.read(near_c);
+                ctx_mix = half(w_near > 1.5f ? (w_near - 48.0f) : w_near);
+                d0_w = dn0;
+                d1_w = dn1;
+                reused_d = true;
+            } else {
+                mv10_t = mv_far;
+                aux = h_aux_t.read(far_c);
+                ctx_mix = half(w_far > 1.5f ? (w_far - 48.0f) : w_far);
+            }
+        } else {
+            float c00w = t00.w > 1.5f ? (t00.w - 48.0f) : t00.w;
+            float c10w = t10.w > 1.5f ? (t10.w - 48.0f) : t10.w;
+            float c01w = t01.w > 1.5f ? (t01.w - 48.0f) : t01.w;
+            float c11w = t11.w > 1.5f ? (t11.w - 48.0f) : t11.w;
+            float fx = hcl.x - float(hx0);
+            float fy = hcl.y - float(hy0);
+            ctx_mix = half(mix(mix(c00w, c10w, fx), mix(c01w, c11w, fx), fy));
+        }
     }
 
     float2 p0 = ffp + alpha * mv10_t;
@@ -732,76 +827,188 @@ kernel void fg_synth_phase(
     half3 w1 = clamp(sample_px_h(color1, p1).rgb, half3(0.0h), half3(1.0h));
     half3 adiff = abs(w1 - w0);
 
-    float d0_w = read_log_depth_near(depth0, p0, p.width, p.height, p.depth_rev);
-    float d1_w = read_log_depth_near(depth1, p1, p.width, p.height, p.depth_rev);
+    if (!reused_d) {
+        d0_w = read_log_depth_near(depth0, p0, p.width, p.height, p.depth_rev);
+        d1_w = read_log_depth_near(depth1, p1, p.width, p.height, p.depth_rev);
+    }
     float depth_diff = safe_tanh(10.0f * (d1_w - d0_w));
 
     float oob0 = (p0.x < 0.0f || p0.x > float(p.width - 1u) || p0.y < 0.0f || p0.y > float(p.height - 1u)) ? 1.0f : 0.0f;
     float oob1 = (p1.x < 0.0f || p1.x > float(p.width - 1u) || p1.y < 0.0f || p1.y > float(p.height - 1u)) ? 1.0f : 0.0f;
 
-    float2 hp0 = p0 * 0.5f - 0.25f;
-    float2 hp1 = p1 * 0.5f - 0.25f;
-    half4 oc_p0 = sample_px_h(h_occ, hp0);
-    half4 oc_p1 = sample_px_h(h_occ, hp1);
-    half occ0_w = oc_p1.x;
-    half occ1_w = oc_p0.y;
-    half ctx_mix = mix(oc_p1.z, oc_p0.w, half(alpha));
-
-    float2 m01_at_p0 = float2(sample_px_h(h_mv, hp0).zw);
-    float2 m10_at_p1 = float2(sample_px_h(h_mv, hp1).xy);
-    float err0 = safe_tanh(0.25f * length(mv10_t + m01_at_p0));
-    float err1 = safe_tanh(0.25f * length(mv10_t - m10_at_p1));
+    half occ0_w = aux.x;
+    half occ1_w = aux.y;
+    half err0 = aux.z;
+    half err1 = aux.w;
 
     half4 x0 = half4(w0, occ0_w);
     half4 x1 = half4(w1, occ1_w);
-    half4 x2 = half4(half(depth_diff), half(err0), half(err1), half(alpha - 0.5f));
+    half4 x2 = half4(half(depth_diff), err0, err1, half(alpha - 0.5f));
     half4 x3 = half4(adiff, ctx_mix);
 
     constant half4 *s1w = (constant half4 *)(W + DXM_FG_OFF_S1_W);
     constant half4 *s1b = (constant half4 *)(W + DXM_FG_OFF_S1_B);
+    constant half4 *s2w = (constant half4 *)(W + DXM_FG_OFF_S2_W);
+    constant half4 *s2b = (constant half4 *)(W + DXM_FG_OFF_S2_B);
     constant half4 *shw = (constant half4 *)(W + DXM_FG_OFF_SH_W);
     constant half  *shb = W + DXM_FG_OFF_SH_B;
 
-    half a[8];
+    half a1[8];
     for (uint oc = 0; oc < 8; ++oc) {
         uint wo = oc * 4u;
-        a[oc] = dot(x0, s1w[wo + 0u]) + dot(x1, s1w[wo + 1u])
-              + dot(x2, s1w[wo + 2u]) + dot(x3, s1w[wo + 3u]);
+        a1[oc] = dot(x0, s1w[wo + 0u]) + dot(x1, s1w[wo + 1u])
+               + dot(x2, s1w[wo + 2u]) + dot(x3, s1w[wo + 3u]);
     }
-    half4 h0 = lrelu4(half4(a[0], a[1], a[2], a[3]) + s1b[0]);
-    half4 h1 = lrelu4(half4(a[4], a[5], a[6], a[7]) + s1b[1]);
+    half4 h0 = lrelu4(half4(a1[0], a1[1], a1[2], a1[3]) + s1b[0]);
+    half4 h1 = lrelu4(half4(a1[4], a1[5], a1[6], a1[7]) + s1b[1]);
 
-    half head0 = shb[0] + dot(h0, shw[0]) + dot(h1, shw[1]);
-    half head1 = shb[1] + dot(h0, shw[2]) + dot(h1, shw[3]);
-    half head2 = shb[2] + dot(h0, shw[4]) + dot(h1, shw[5]);
-    half head3 = shb[3] + dot(h0, shw[6]) + dot(h1, shw[7]);
+    half a2[8];
+    for (uint oc = 0; oc < 8; ++oc) {
+        uint wo = oc * 2u;
+        a2[oc] = dot(h0, s2w[wo + 0u]) + dot(h1, s2w[wo + 1u]);
+    }
+    half4 g0 = lrelu4(half4(a2[0], a2[1], a2[2], a2[3]) + s2b[0]) + h0;
+    half4 g1 = lrelu4(half4(a2[4], a2[5], a2[6], a2[7]) + s2b[1]) + h1;
+
+    half head0 = shb[0] + dot(g0, shw[0]) + dot(g1, shw[1]);
+    half head1 = shb[1] + dot(g0, shw[2]) + dot(g1, shw[3]);
+    half head2 = shb[2] + dot(g0, shw[4]) + dot(g1, shw[5]);
+    half head3 = shb[3] + dot(g0, shw[6]) + dot(g1, shw[7]);
+    half head4 = shb[4] + dot(g0, shw[8]) + dot(g1, shw[9]);
 
     float prior = log((alpha + 0.05f) / (1.05f - alpha))
                 + 2.0f * float(occ1_w - occ0_w)
-                + 8.0f * depth_diff
+                + 4.0f * depth_diff
                 + 8.0f * (oob0 - oob1);
     half w_blend = half(sigmoid_f(float(head0) + prior));
     half3 base = mix(w0, w1, w_blend);
     half3 delta = half(0.25h) * safe_tanh_h3(half3(head1, head2, head3));
-    half3 lo = clamp(min(w0, w1) - half3(0.06h), half3(0.0h), half3(1.0h));
-    half3 hi = clamp(max(w0, w1) + half3(0.06h), half3(0.0h), half3(1.0h));
+    half3 lo = clamp(min(w0, w1) - half3(0.08h), half3(0.0h), half3(1.0h));
+    half3 hi = clamp(max(w0, w1) + half3(0.08h), half3(0.0h), half3(1.0h));
     half3 rgb = clamp(base + delta, lo, hi);
+
+    half adiff_max = max(adiff.x, max(adiff.y, adiff.z));
+    half err_max = max(err0, err1);
+    float conf = clamp(float(adiff_max) * 2.0f + 0.5f * (oob0 + oob1) + 0.55f * float(err_max), 0.0f, 1.0f);
+    if (conf > 0.05f) {
+        half3 bw0 = sample_px_h(h_img0, p0 * 0.5f - 0.25f).rgb;
+        half3 bw1 = sample_px_h(h_img1, p1 * 0.5f - 0.25f).rgb;
+        half3 b_mix = mix(bw0, bw1, w_blend);
+        float g_conf = smoothstep(0.05f, 0.30f, conf);
+        half w_dg = half(sigmoid_f(float(head4) - 1.2f) * g_conf);
+        rgb = mix(rgb, b_mix, w_dg);
+
+        // Clean-room Bidirectional Photometrically-Gated Laplacian High-Frequency Detail Restore:
+        // Recovers fine full-res detail attenuated by half-res de-ghosting ONLY from the frame(s)
+        // whose low-frequency structure agrees with the synthesized output (zero disocclusion ghosting).
+        if ((p.flags & 4u) != 0u && w_dg > half(1e-3h)) {
+            half3 hf0 = w0 - bw0;
+            half3 hf1 = w1 - bw1;
+            float e0 = float(abs(bw0.x - rgb.x) + abs(bw0.y - rgb.y) + abs(bw0.z - rgb.z)) * (1.0f / 3.0f);
+            float e1 = float(abs(bw1.x - rgb.x) + abs(bw1.y - rgb.y) + abs(bw1.z - rgb.z)) * (1.0f / 3.0f);
+            float g0 = 2.0f * one_m * (1.0f - oob0) * saturate(1.0f - 7.0f * e0);
+            float g1 = 2.0f * alpha * (1.0f - oob1) * saturate(1.0f - 7.0f * e1);
+            float gsum = g0 + g1;
+            if (gsum > 1e-4f) {
+                float gnorm = min(gsum, 1.0f) / gsum;
+                half3 hf = half(gnorm * g0) * hf0 + half(gnorm * g1) * hf1;
+                rgb = clamp(rgb + half(0.85h) * w_dg * hf, lo, hi);
+            }
+        }
+    }
+
+    // Coherent Full-Res Real-Frame Blend: locks non-occluded coherent surfaces directly to true
+    // full-res linear interpolation mix(w0, w1, alpha), eliminating neural drift on sharp textures.
+    if ((p.flags & 4u) != 0u && (oob0 + oob1) < 0.5f) {
+        float l1_01 = float(adiff.x + adiff.y + adiff.z) * (1.0f / 3.0f);
+        float w_real = saturate(1.0f - 11.0f * l1_01) * saturate(1.0f - 3.5f * float(err_max));
+        if (w_real > 1e-3f) {
+            half3 lin_real = mix(w0, w1, half(alpha));
+            rgb = mix(rgb, lin_real, half(0.75f * w_real));
+        }
+    }
 
     if ((p.flags & 1u) != 0u) {
         half3 d0c = color0.read(gid).rgb;
         half3 d1c = color1.read(gid).rgb;
         half3 dd = abs(d1c - d0c);
         half max_d = max(dd.x, max(dd.y, dd.z));
-        float z0h = norm_log_depth(depth0.read(gid).x, p.depth_rev);
-        float z1h = norm_log_depth(depth1.read(gid).x, p.depth_rev);
         half th = max(half(p.hud_thresh), half(1e-4h));
-        half static_w = (abs(z1h - z0h) < 0.005f)
-            ? (half(1.0h) - smoothstep(half(0.25h) * th, th, max_d))
-            : half(0.0h);
-        rgb = mix(rgb, clamp(d1c, half3(0.0h), half3(1.0h)), static_w);
+        if (max_d < th) {
+            float z0h = norm_log_depth(depth0.read(gid).x, p.depth_rev);
+            float z1h = norm_log_depth(depth1.read(gid).x, p.depth_rev);
+            if (abs(z1h - z0h) < 0.005f) {
+                half static_w = half(1.0h) - smoothstep(half(0.25h) * th, th, max_d);
+                rgb = mix(rgb, clamp(d1c, half3(0.0h), half3(1.0h)), static_w);
+            }
+        }
     }
 
     out_tex.write(half4(rgb, half(1.0h)), gid);
+}
+
+struct DxmMenuDetectParams {
+    uint width;
+    uint height;
+    uint slot_index;
+    float ui_thresh;
+};
+
+// 32x32 screen-tile UI/Menu coverage detector (10 stratified interior samples per tile).
+// Dispatched as 4x4 threadgroups of (8, 8, 1) = 1,024 tiles total.
+kernel void fg_menu_detect(
+    texture2d<float, access::read> ui_back   [[texture(0)]],
+    texture2d<float, access::read> hud_less  [[texture(1)]],
+    device atomic_uint            *out_tiles [[buffer(0)]],
+    constant DxmMenuDetectParams  &mp        [[buffer(1)]],
+    uint2 gid                                [[thread_position_in_grid]],
+    uint  tid                                [[thread_index_in_threadgroup]])
+{
+    threadgroup atomic_uint tg_hits;
+    if (tid == 0u) {
+        atomic_store_explicit(&tg_hits, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (gid.x < 32u && gid.y < 32u && mp.width > 0u && mp.height > 0u) {
+        // Sample across the central 94% of the screen (3% margin avoids letterbox/vignette borders).
+        float2 fwh = float2(float(mp.width), float(mp.height));
+        float2 org = fwh * 0.03f;
+        float2 span = fwh * 0.94f;
+        float2 tile_sz = span * (1.0f / 32.0f);
+        float2 tile_min = org + float2(gid) * tile_sz;
+        uint2 hi = uint2(mp.width - 1u, mp.height - 1u);
+
+        // 5x2 = 10 stratified interior points per tile.
+        bool tile_has_ui = false;
+        for (uint sy = 0u; sy < 2u && !tile_has_ui; ++sy) {
+            float fy = (float(sy) + 0.5f) * 0.5f;
+            for (uint sx = 0u; sx < 5u; ++sx) {
+                float fx = (float(sx) + 0.5f) * 0.2f;
+                uint2 c = min(uint2(max(tile_min + float2(fx, fy) * tile_sz, float2(0.0f))), hi);
+                float3 b = ui_back.read(c).rgb;
+                float3 h = hud_less.read(c).rgb;
+                if (all(isfinite(b)) && all(isfinite(h))) {
+                    float3 d = abs(b - h);
+                    if (max(d.x, max(d.y, d.z)) > mp.ui_thresh) {
+                        tile_has_ui = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (tile_has_ui) {
+            atomic_fetch_add_explicit(&tg_hits, 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint h = atomic_load_explicit(&tg_hits, memory_order_relaxed);
+        if (h > 0u) {
+            atomic_fetch_add_explicit(&out_tiles[mp.slot_index], h, memory_order_relaxed);
+        }
+    }
 }
 )";
 
@@ -815,16 +1022,18 @@ struct DxmFgRuntime::Impl {
   id<MTLComputePipelineState> p_prep = nil, p_cues = nil, p_down = nil;
   id<MTLComputePipelineState> p_q1 = nil, p_q2 = nil, p_q3 = nil;
   id<MTLComputePipelineState> p_ref = nil, p_sclear = nil, p_splat = nil, p_sres = nil, p_syn = nil;
+  id<MTLComputePipelineState> p_menu = nil;
 
   id<MTLTexture> hist_color[2] = {};
   id<MTLTexture> hist_depth[2] = {};
   id<MTLTexture> h_img0 = nil, h_img1 = nil, h_mv10 = nil, h_mv_init = nil, h_cue = nil;
   id<MTLTexture> q_mv_in = nil, q_mv_ref = nil, q_occ_ctx = nil;
-  id<MTLTexture> h_mv_out = nil, h_occ_out = nil, h_mv_t = nil;
+  id<MTLTexture> h_mv_out = nil, h_occ_out = nil, h_mv_t = nil, h_aux_t = nil;
 
-  id<MTLBuffer> q_in = nil, q_f1 = nil, q_f2 = nil, splat_buf = nil;
-  id<MTLBuffer> wbuf = nil, pbuf = nil;
+  id<MTLBuffer> q_in = nil, q_f1 = nil, q_f2 = nil, splat_buf = nil, scene_buf = nil;
+  id<MTLBuffer> wbuf = nil, pbuf = nil, mbuf = nil;
   id<MTL4ArgumentTable> argTables[4][20] = {};
+  id<MTL4ArgumentTable> menuArgs[4] = {};
 
   std::vector<id<MTLAllocation>> owned;
   std::function<void(id<MTLAllocation>)> onRemove;
@@ -912,8 +1121,9 @@ bool DxmFgRuntime::initialize(id<MTLDevice> dev, id<MTL4Compiler> compiler, uint
   I.p_splat  = mkPso(@"fg_splat_phase");
   I.p_sres   = mkPso(@"fg_splat_resolve");
   I.p_syn    = mkPso(@"fg_synth_phase");
+  I.p_menu   = mkPso(@"fg_menu_detect");
   if (!I.p_prep || !I.p_cues || !I.p_down || !I.p_q1 || !I.p_q2 || !I.p_q3 ||
-      !I.p_ref || !I.p_sclear || !I.p_splat || !I.p_sres || !I.p_syn) {
+      !I.p_ref || !I.p_sclear || !I.p_splat || !I.p_sres || !I.p_syn || !I.p_menu) {
     release();
     return false;
   }
@@ -953,20 +1163,29 @@ bool DxmFgRuntime::initialize(id<MTLDevice> dev, id<MTL4Compiler> compiler, uint
   I.h_mv_out  = mkTex(MTLPixelFormatRGBA16Float, I.HW, I.HH);
   I.h_occ_out = mkTex(MTLPixelFormatRGBA16Float, I.HW, I.HH);
   I.h_mv_t    = mkTex(MTLPixelFormatRGBA16Float, I.HW, I.HH);
+  I.h_aux_t   = mkTex(MTLPixelFormatRGBA16Float, I.HW, I.HH);
 
   I.q_in      = mkBuf((size_t)I.QW * I.QH * 16 * 2, MTLResourceStorageModePrivate);
   I.q_f1      = mkBuf((size_t)I.QW * I.QH * 16 * 2, MTLResourceStorageModePrivate);
   I.q_f2      = mkBuf((size_t)I.QW * I.QH * 16 * 2, MTLResourceStorageModePrivate);
-  I.splat_buf = mkBuf((size_t)I.HW * I.HH * 4,      MTLResourceStorageModePrivate);
+  I.splat_buf = mkBuf((((size_t)I.HW * I.HH + 3u) & ~size_t(3u)) * 4u, MTLResourceStorageModePrivate);
+  I.scene_buf = mkBuf(16u, MTLResourceStorageModePrivate);
   I.wbuf = [dev newBufferWithBytes:kDxmFgNextWeights length:sizeof(kDxmFgNextWeights) options:MTLResourceStorageModeShared];
   track(I.wbuf);
   // 4 frame slots x 4 param slots (0=pair, 1..3=phases) x 256B = 4 KB
   I.pbuf = mkBuf(4u * 4u * 256u, MTLResourceStorageModeShared);
+  I.mbuf = mkBuf(4u * 64u, MTLResourceStorageModeShared);
 
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
   atd.maxBufferBindCount = 4;
-  atd.maxTextureBindCount = 8;
+  atd.maxTextureBindCount = 10;
   for (int s = 0; s < 4; ++s) {
+    I.menuArgs[s] = [dev newArgumentTableWithDescriptor:atd error:&err];
+    if (!I.menuArgs[s]) {
+      error = "DXM-FG Next menu argument table allocation failed";
+      release();
+      return false;
+    }
     for (int k = 0; k < 20; ++k) {
       I.argTables[s][k] = [dev newArgumentTableWithDescriptor:atd error:&err];
       if (!I.argTables[s][k]) {
@@ -979,8 +1198,8 @@ bool DxmFgRuntime::initialize(id<MTLDevice> dev, id<MTL4Compiler> compiler, uint
 
   if (!I.hist_color[0] || !I.hist_color[1] || !I.hist_depth[0] || !I.hist_depth[1] ||
       !I.h_img0 || !I.h_img1 || !I.h_mv10 || !I.h_mv_init || !I.h_cue ||
-      !I.q_mv_in || !I.q_mv_ref || !I.q_occ_ctx || !I.h_mv_out || !I.h_occ_out || !I.h_mv_t ||
-      !I.q_in || !I.q_f1 || !I.q_f2 || !I.splat_buf || !I.wbuf || !I.pbuf) {
+      !I.q_mv_in || !I.q_mv_ref || !I.q_occ_ctx || !I.h_mv_out || !I.h_occ_out || !I.h_mv_t || !I.h_aux_t ||
+      !I.q_in || !I.q_f1 || !I.q_f2 || !I.splat_buf || !I.scene_buf || !I.wbuf || !I.pbuf || !I.mbuf) {
     error = "DXM-FG Next GPU texture/buffer allocation failed";
     release();
     return false;
@@ -1004,12 +1223,14 @@ void DxmFgRuntime::release() {
     I.hist_depth[i] = nil;
   }
   I.h_img0 = I.h_img1 = I.h_mv10 = I.h_mv_init = I.h_cue = nil;
-  I.q_mv_in = I.q_mv_ref = I.q_occ_ctx = I.h_mv_out = I.h_occ_out = I.h_mv_t = nil;
-  I.q_in = I.q_f1 = I.q_f2 = I.splat_buf = I.wbuf = I.pbuf = nil;
-  for (int s = 0; s < 4; ++s)
+  I.q_mv_in = I.q_mv_ref = I.q_occ_ctx = I.h_mv_out = I.h_occ_out = I.h_mv_t = I.h_aux_t = nil;
+  I.q_in = I.q_f1 = I.q_f2 = I.splat_buf = I.scene_buf = I.wbuf = I.pbuf = I.mbuf = nil;
+  for (int s = 0; s < 4; ++s) {
+    I.menuArgs[s] = nil;
     for (int k = 0; k < 20; ++k) I.argTables[s][k] = nil;
+  }
   I.p_prep = I.p_cues = I.p_down = I.p_q1 = I.p_q2 = I.p_q3 = nil;
-  I.p_ref = I.p_sclear = I.p_splat = I.p_sres = I.p_syn = nil;
+  I.p_ref = I.p_sclear = I.p_splat = I.p_sres = I.p_syn = I.p_menu = nil;
   I.ready = false;
 }
 
@@ -1023,12 +1244,15 @@ void DxmFgRuntime::swap_history() { impl->histCur ^= 1u; }
 
 id<MTLTexture> DxmFgRuntime::current_color() const { return impl->hist_color[impl->histCur]; }
 id<MTLTexture> DxmFgRuntime::current_depth() const { return impl->hist_depth[impl->histCur]; }
+id<MTLTexture> DxmFgRuntime::phase_motion() const { return impl->h_mv_t; }
 
 bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
                                 float mvScaleX, float mvScaleY, bool depthRev,
                                 bool hudLock, float hudThresh,
                                 const double *phases, id<MTLTexture> const *outputs, unsigned phaseCount,
-                                std::string &error, const anr::FrameExtras &extras) {
+                                std::string &error, const anr::FrameExtras &extras,
+                                uint32_t mvW, uint32_t mvH, bool sceneCutGuard,
+                                bool detailRestore) {
   auto &I = *impl;
   if (!I.ready || !cb) {
     error = "DXM-FG Next not initialized";
@@ -1068,11 +1292,13 @@ bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
     base.qw = I.QW;
     base.qh = I.QH;
     base.depth_rev = depthRev ? 1u : 0u;
-    base.flags = hudLock ? 1u : 0u;
+    base.flags = (hudLock ? 1u : 0u) | (sceneCutGuard ? 2u : 0u) | (detailRestore ? 4u : 0u);
     base.alpha = (float)phases[0];
     base.mv_scale_x = mvScaleX;
     base.mv_scale_y = mvScaleY;
     base.hud_thresh = hudThresh;
+    base.mv_w = mvW ? mvW : I.W;
+    base.mv_h = mvH ? mvH : I.H;
     memcpy((uint8_t *)I.pbuf.contents + slotBase, &base, sizeof(base));
     for (unsigned k = 0; k < phaseCount; ++k) {
       DxmFgParams pp = base;
@@ -1119,9 +1345,9 @@ bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
     id<MTLTexture> d1 = I.hist_depth[I.histCur];
 
     // Pair passes (run once per real frame)
-    bindRun(I.p_prep, {c0, c1, d0, d1, motion, I.h_img0, I.h_img1, I.h_mv10}, {{I.pbuf, slotBase}}, I.HW, I.HH);
+    bindRun(I.p_prep, {c0, c1, d0, d1, motion, I.h_img0, I.h_img1, I.h_mv10}, {{I.scene_buf, 0}, {I.pbuf, slotBase}}, I.HW, I.HH);
     bindRun(I.p_cues, {I.h_img0, I.h_img1, I.h_mv10, I.h_mv_init, I.h_cue}, {{I.pbuf, slotBase}}, I.HW, I.HH);
-    bindRun(I.p_down, {I.h_img0, I.h_img1, I.h_mv_init, I.h_cue, I.q_mv_in}, {{I.q_in, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
+    bindRun(I.p_down, {I.h_img0, I.h_img1, I.h_mv_init, I.h_cue, I.q_mv_in}, {{I.q_in, 0}, {I.scene_buf, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
     bindRun(I.p_q1,   {}, {{I.q_in, 0}, {I.q_f1, 0}, {I.wbuf, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
     bindRun(I.p_q2,   {}, {{I.q_f1, 0}, {I.q_f2, 0}, {I.wbuf, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
     bindRun(I.p_q3,   {I.q_mv_in, I.q_mv_ref, I.q_occ_ctx}, {{I.q_f2, 0}, {I.wbuf, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
@@ -1130,10 +1356,10 @@ bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
     // Phase passes (1 for 2x, 2 for 3x, 3 for 4x)
     for (unsigned k = 0; k < phaseCount; ++k) {
       const size_t poff = slotBase + (size_t)(k + 1u) * 256u;
-      bindRun1D(I.p_sclear, {{I.splat_buf, 0}, {I.pbuf, poff}}, I.HW * I.HH);
+      bindRun1D(I.p_sclear, {{I.splat_buf, 0}, {I.pbuf, poff}}, (I.HW * I.HH + 3u) >> 2);
       bindRun(I.p_splat, {I.h_img0, I.h_img1, I.h_mv_out, I.h_occ_out}, {{I.splat_buf, 0}, {I.pbuf, poff}}, I.HW, I.HH);
-      bindRun(I.p_sres,  {I.h_mv_out, I.h_img1, I.h_mv_t}, {{I.splat_buf, 0}, {I.pbuf, poff}}, I.HW, I.HH);
-      bindRun(I.p_syn,   {c0, c1, I.h_mv_out, I.h_occ_out, d0, d1, I.h_mv_t, outputs[k]}, {{I.wbuf, 0}, {I.pbuf, poff}}, I.W, I.H);
+      bindRun(I.p_sres,  {I.h_mv_out, I.h_img1, I.h_occ_out, I.h_mv_t, I.h_aux_t}, {{I.splat_buf, 0}, {I.pbuf, poff}}, I.HW, I.HH);
+      bindRun(I.p_syn,   {c0, c1, I.h_aux_t, d0, d1, I.h_mv_t, outputs[k], I.h_img0, I.h_img1}, {{I.wbuf, 0}, {I.pbuf, poff}, {I.scene_buf, 0}}, I.W, I.H);
       if (extras.exportPhase) {
         stepBarrier();
         extras.exportPhase(ce, k);
@@ -1147,6 +1373,47 @@ bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
     }
     extras.retire(ce);
   }
+  [ce endEncoding];
+  return true;
+}
+
+bool DxmFgRuntime::encode_menu_detect(id<MTL4CommandBuffer> cb, id<MTLTexture> uiBack, id<MTLTexture> hudLess,
+                                      float uiThresh, id<MTLBuffer> outBuf, uint32_t slotIndex,
+                                      std::string &error) {
+  auto &I = *impl;
+  if (!I.ready || !cb || !uiBack || !hudLess || !outBuf) {
+    error = "DXM-FG Next menu detect invalid arguments";
+    return false;
+  }
+  struct MenuP {
+    uint32_t width;
+    uint32_t height;
+    uint32_t slot_index;
+    float ui_thresh;
+  } mp{
+      std::min<uint32_t>((uint32_t)uiBack.width, (uint32_t)hudLess.width),
+      std::min<uint32_t>((uint32_t)uiBack.height, (uint32_t)hudLess.height),
+      slotIndex,
+      uiThresh > 0.0f ? uiThresh : (3.0f / 255.0f),
+  };
+  const unsigned s = I.frameSlot & 3u;
+  memcpy((uint8_t *)I.mbuf.contents + (size_t)s * 64u, &mp, sizeof(mp));
+  ((uint32_t *)outBuf.contents)[slotIndex] = 0u;
+
+  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  if (!ce) {
+    error = "DXM-FG Next menu detect encoder creation failed";
+    return false;
+  }
+  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+  id<MTL4ArgumentTable> at = I.menuArgs[s];
+  [at setTexture:uiBack.gpuResourceID atIndex:0];
+  [at setTexture:hudLess.gpuResourceID atIndex:1];
+  [at setAddress:outBuf.gpuAddress atIndex:0];
+  [at setAddress:I.mbuf.gpuAddress + (size_t)s * 64u atIndex:1];
+  [ce setComputePipelineState:I.p_menu];
+  [ce setArgumentTable:at];
+  [ce dispatchThreadgroups:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
   [ce endEncoding];
   return true;
 }

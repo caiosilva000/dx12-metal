@@ -17,6 +17,93 @@ namespace {
 
 constexpr uint64_t kTypedViewTail = 512;
 std::atomic<uint64_t> g_views_made{0};
+std::atomic<uint64_t> g_views_pooled{0};
+std::atomic<uint64_t> g_views_object{0};
+
+std::mutex &g_view_slab_lock = *new std::mutex;
+std::unordered_map<uint32_t, std::pair<Device *, uint32_t>> &g_view_slabs =
+    *new std::unordered_map<uint32_t, std::pair<Device *, uint32_t>>;
+std::atomic<uint32_t> g_next_view_slab_id{1};
+
+static bool view_pool_enabled() {
+  static const bool on = [] {
+    const char *e = getenv("D3D12MTL_VIEW_POOL");
+    if (e) return e[0] != '0';
+    return true;
+  }();
+  return on;
+}
+
+static inline d3dmtl_handle encode_view_pool_handle(uint32_t global_slab_id, uint32_t slot) {
+  return ((uint64_t)global_slab_id << 20) | ((uint64_t)(slot & 0x7FFFFu) << 1) | 1ull;
+}
+
+static inline bool decode_view_pool_handle(d3dmtl_handle h, uint32_t *out_gid, uint32_t *out_slot) {
+  if ((h & 1ull) == 0) return false;
+  *out_gid = (uint32_t)(h >> 20);
+  *out_slot = (uint32_t)((h >> 1) & 0x7FFFFu);
+  return *out_gid != 0;
+}
+
+// Strict lock order: g_view_slab_lock -> d->grave_lock -> d->view_pool.lock.
+API_AVAILABLE(macos(26.0))
+static bool view_pool_alloc_slot(Device *d, id<MTLTextureViewPool> __strong *out_pool, uint32_t *out_slab_idx,
+                                 uint32_t *out_slot, d3dmtl_handle *out_handle) {
+  auto try_pop = [&]() -> bool {
+    std::lock_guard<std::mutex> g(d->view_pool.lock);
+    for (uint32_t i = 0; i < (uint32_t)d->view_pool.slabs.size(); i++) {
+      auto &s = d->view_pool.slabs[i];
+      if (!s.free_slots.empty()) {
+        uint32_t slot = s.free_slots.back();
+        s.free_slots.pop_back();
+        *out_pool = s.pool;
+        *out_slab_idx = i;
+        *out_slot = slot;
+        *out_handle = encode_view_pool_handle(s.global_id, slot);
+        return true;
+      }
+    }
+    return false;
+  };
+  if (try_pop()) return true;
+  // Reclaim GPU-finished view slots before allocating another 4096-slot pool.
+  view_pool_reap(d);
+  if (try_pop()) return true;
+
+  MTLResourceViewPoolDescriptor *pd = [MTLResourceViewPoolDescriptor new];
+  pd.resourceViewCount = ViewPoolManager::kChunkSlots;
+  pd.label = @"d3d12mtl texture view pool";
+  NSError *err = nil;
+  id<MTLTextureViewPool> pool = [d->mtl newTextureViewPoolWithDescriptor:pd error:&err];
+  if (!pool) {
+    static std::atomic<int> logged{0};
+    if (logged++ < 4)
+      BERR("newTextureViewPoolWithDescriptor failed (%s); falling back to MTLTexture views",
+           err ? err.localizedDescription.UTF8String : "unknown");
+    return false;
+  }
+  const uint32_t gid = g_next_view_slab_id.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> gg(g_view_slab_lock);
+  std::lock_guard<std::mutex> vp(d->view_pool.lock);
+  const uint32_t local_idx = (uint32_t)d->view_pool.slabs.size();
+  ViewPoolManager::Slab slab;
+  slab.pool = pool;
+  slab.global_id = gid;
+  slab.free_slots.reserve(ViewPoolManager::kChunkSlots - 1);
+  for (uint32_t s = ViewPoolManager::kChunkSlots - 1; s >= 1; s--) slab.free_slots.push_back(s);
+  d->view_pool.slabs.push_back(std::move(slab));
+  g_view_slabs[gid] = {d, local_idx};
+  *out_pool = pool;
+  *out_slab_idx = local_idx;
+  *out_slot = 0;
+  *out_handle = encode_view_pool_handle(gid, 0);
+  return true;
+}
+
+static void view_pool_return_immediate(Device *d, uint32_t slab_idx, uint32_t slot) {
+  std::lock_guard<std::mutex> vp(d->view_pool.lock);
+  if (slab_idx < d->view_pool.slabs.size()) d->view_pool.slabs[slab_idx].free_slots.push_back(slot);
+}
 
 void placed_fallback(const char *what, uint64_t size, uint64_t offset, uint64_t heap_size) {
   static std::atomic<int> n{0};
@@ -51,6 +138,56 @@ bool has_stencil(MTLPixelFormat f) {
 }
 
 uint64_t views_made() { return g_views_made.load(); }
+
+void view_pool_stats(uint64_t *pooled, uint64_t *objects) {
+  if (pooled) *pooled = g_views_pooled.load(std::memory_order_relaxed);
+  if (objects) *objects = g_views_object.load(std::memory_order_relaxed);
+}
+
+void view_pool_shutdown(Device *d) {
+  if (!d) return;
+  std::lock_guard<std::mutex> gg(g_view_slab_lock);
+  std::lock_guard<std::mutex> vp(d->view_pool.lock);
+  for (const auto &s : d->view_pool.slabs) g_view_slabs.erase(s.global_id);
+  d->view_pool.slabs.clear();
+  d->view_pool.graves.clear();
+}
+
+void view_pool_reap(Device *d) {
+  if (!d) return;
+  std::lock_guard<std::mutex> gg(d->grave_lock);
+  std::lock_guard<std::mutex> vp(d->view_pool.lock);
+  while (!d->view_pool.graves.empty()) {
+    const auto &gr = d->view_pool.graves.front();
+    bool done = true;
+    for (const auto &w : gr.wait) {
+      if (std::find(d->queues.begin(), d->queues.end(), w.first) == d->queues.end()) continue;
+      uint64_t target = std::min<uint64_t>(w.second, w.first->submits);
+      if (w.first->timeline.signaledValue < target) { done = false; break; }
+    }
+    if (!done) break;
+    if (gr.slab_idx < d->view_pool.slabs.size())
+      d->view_pool.slabs[gr.slab_idx].free_slots.push_back(gr.slot);
+    d->view_pool.graves.pop_front();
+  }
+}
+
+void view_pool_release(d3dmtl_handle h) {
+  uint32_t gid = 0, slot = 0;
+  if (!decode_view_pool_handle(h, &gid, &slot)) return;
+  std::lock_guard<std::mutex> gg(g_view_slab_lock);
+  auto it = g_view_slabs.find(gid);
+  if (it == g_view_slabs.end()) return;
+  Device *d = it->second.first;
+  const uint32_t local_idx = it->second.second;
+  std::lock_guard<std::mutex> dg(d->grave_lock);
+  std::vector<std::pair<Queue *, uint64_t>> wait;
+  wait.reserve(d->queues.size());
+  for (Queue *q : d->queues) wait.push_back({q, q->submits + 1});
+  std::lock_guard<std::mutex> vp(d->view_pool.lock);
+  if (local_idx < d->view_pool.slabs.size())
+    d->view_pool.graves.push_back({local_idx, slot, std::move(wait)});
+}
 
 // MUL-11 (KK_WORKAROUND_20): 95% WorkingSet E_OUTOFMEMORY cap on macOS < 27 (or explicit
 // D3D12MTL_VRAM_CAP_PCT) to prevent jetsam / kernel kills under UMA pressure.
@@ -362,6 +499,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
 // Frees the graves whose queues have finished the work submitted before the destroy.
 // Snapshots grow monotonically per queue, so the oldest graves finish first.
 void reap_graves(Device *d) {
+  {
   std::lock_guard<std::mutex> g(d->grave_lock);
   while (!d->graves.empty()) {
     const Device::Grave &gr = d->graves.front();
@@ -376,6 +514,8 @@ void reap_graves(Device *d) {
     release(gr.h);
     d->graves.pop_front();
   }
+  }
+  view_pool_reap(d);
 }
 
 void device_bury(Device *d, id<MTLAllocation> obj) {
@@ -530,6 +670,29 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
                              resourceOptions:buf.resourceOptions
                                        usage:MTLTextureUsageShaderRead | (a->writable ? MTLTextureUsageShaderWrite : 0)];
   NSUInteger row = (width * a->element_size + align - 1) & ~(NSUInteger)(align - 1);
+  if (view_pool_enabled()) {
+    if (@available(macOS 26.0, *)) {
+      id<MTLTextureViewPool> pool = nil;
+      uint32_t slab_idx = 0, slot = 0;
+      d3dmtl_handle vh = 0;
+      if (view_pool_alloc_slot(d, &pool, &slab_idx, &slot, &vh)) {
+        MTLResourceID rid = [pool setTextureViewFromBuffer:buf descriptor:td offset:base bytesPerRow:row atIndex:slot];
+        if (rid._impl != 0) {
+          static std::atomic<int> logged{0};
+          if (logged++ < 50)
+            BLOG("typed buffer view (pool): format %u, offset %llu, alignment %lu -> view at %llu + %u elements",
+                 a->pixel_format, (unsigned long long)a->offset, (unsigned long)align, (unsigned long long)base, elem_off);
+          a->resource_id = rid._impl;
+          a->element_offset = elem_off;
+          a->view = vh;
+          g_views_made.fetch_add(1, std::memory_order_relaxed);
+          g_views_pooled.fetch_add(1, std::memory_order_relaxed);
+          return D3DMTL_OK;
+        }
+        view_pool_return_immediate(d, slab_idx, slot);
+      }
+    }
+  }
   id<MTLTexture> t = [buf newTextureWithDescriptor:td offset:base bytesPerRow:row];
   if (!t) {
     BERR("typed buffer view (format %u, %u elements at %llu) failed", a->pixel_format, a->elements,
@@ -544,11 +707,42 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
   a->element_offset = elem_off;
   a->view = retain(t);
   g_views_made.fetch_add(1, std::memory_order_relaxed);
+  g_views_object.fetch_add(1, std::memory_order_relaxed);
   return D3DMTL_OK;
 }
 
 uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
+  Device *d = dev(a->device);
   id<MTLTexture> t = borrow<id<MTLTexture>>(a->texture);
+  const bool need_object = (a->view & D3DMTL_TEX_VIEW_NEED_OBJECT) != 0;
+  if (!need_object && view_pool_enabled()) {
+    if (@available(macOS 26.0, *)) {
+      id<MTLTextureViewPool> pool = nil;
+      uint32_t slab_idx = 0, slot = 0;
+      d3dmtl_handle vh = 0;
+      if (view_pool_alloc_slot(d, &pool, &slab_idx, &slot, &vh)) {
+        MTLTextureViewDescriptor *vd = [MTLTextureViewDescriptor new];
+        vd.pixelFormat = (MTLPixelFormat)a->pixel_format;
+        vd.textureType = (MTLTextureType)a->texture_type;
+        vd.levelRange = NSMakeRange(a->level_start, a->level_count);
+        vd.sliceRange = NSMakeRange(a->slice_start, a->slice_count);
+        if (a->pixel_format == MTLPixelFormatX32_Stencil8)
+          vd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleRed,
+                                                     MTLTextureSwizzleZero, MTLTextureSwizzleOne);
+        else
+          vd.swizzle = MTLTextureSwizzleChannelsDefault;
+        MTLResourceID rid = [pool setTextureView:t descriptor:vd atIndex:slot];
+        if (rid._impl != 0) {
+          a->resource_id = rid._impl;
+          a->view = vh;
+          g_views_made.fetch_add(1, std::memory_order_relaxed);
+          g_views_pooled.fetch_add(1, std::memory_order_relaxed);
+          return D3DMTL_OK;
+        }
+        view_pool_return_immediate(d, slab_idx, slot);
+      }
+    }
+  }
   id<MTLTexture> v;
   if (a->pixel_format == MTLPixelFormatX32_Stencil8) // D3D12 stencil SRVs return the value in G
     v = [t newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:(MTLTextureType)a->texture_type
@@ -569,6 +763,7 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   a->resource_id = v.gpuResourceID._impl;
   a->view = retain(v);
   g_views_made.fetch_add(1, std::memory_order_relaxed);
+  g_views_object.fetch_add(1, std::memory_order_relaxed);
   return D3DMTL_OK;
 }
 

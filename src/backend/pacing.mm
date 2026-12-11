@@ -17,6 +17,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
+#include <pthread/qos.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -431,19 +432,111 @@ std::string pacing_state_text() {
 // Always synchronised with the display (2026-12-02): with the game's VSync off, displaySyncEnabled = NO tears
 // visibly in direct-to-display (captured, full screen) presentation; on a 120 Hz panel the sync costs at most
 // ~8 ms of latency. D3D12MTL_ALLOW_TEARING=1 follows the game's sync interval as before.
-bool pacing_display_sync(uint32_t sync_interval) {
+// Always synchronised with the display under Reflex Off/On to prevent tearing in Direct fullscreen.
+// Under Reflex On + Boost (ll_mode >= 2) with game VSync OFF (sync_interval == 0), honors zero-VBlank
+// immediate presentation (cuts 4-16 ms scanout wait; live toggle D3D12MTL_LL_BOOST_NOSYNC=0 disables).
+bool pacing_display_sync(uint32_t sync_interval, int ll_mode) {
   ensure_app_lifecycle_observers();
   static const bool allow_tearing = getenv("D3D12MTL_ALLOW_TEARING") && getenv("D3D12MTL_ALLOW_TEARING")[0] == '1';
-  return (allow_tearing ? sync_interval > 0 : true) && present_fg_allowed();
+  const bool boost_nosync = (ll_mode >= 2) && (live_value("D3D12MTL_LL_BOOST_NOSYNC", 1.0) > 0.0);
+  return ((allow_tearing || boost_nosync) ? sync_interval > 0 : true) && present_fg_allowed();
+}
+
+static std::atomic<int> g_active_ll_mode{0};
+static std::atomic<bool> g_pacing_heavy_gpu{false};
+
+int pacing_active_low_latency() {
+  return g_active_ll_mode.load(std::memory_order_relaxed);
+}
+
+bool pacing_heavy_gpu() {
+  return g_pacing_heavy_gpu.load(std::memory_order_relaxed);
+}
+
+// Effective Apple Low Latency (DXM-LL) mode:
+//   0 = Off, 1 = On (1-frame GPU queue, FG queue depth 1, pre-input pacing, 2 drawables non-FG),
+//   2 = On + Boost (tighter 300 us pacer cushion, real-frame VBlank trim in FG, direct queue, early-kick CB, P-core QoS).
+// Priority: explicit D3D12MTL_LOW_LATENCY env/live -> in-game NVIDIA Reflex SetSleepMode -> Auto On (1).
+int pacing_effective_low_latency(const SwapChain *S) {
+  const int env_ll = (int)live_value("D3D12MTL_LOW_LATENCY", -1.0);
+  int mode = 1;
+  if (env_ll >= 0) mode = std::clamp(env_ll, 0, 2);
+  else if (S && S->reflex_mode >= 0) mode = std::clamp(S->reflex_mode, 0, 2);
+  g_active_ll_mode.store(mode, std::memory_order_relaxed);
+  return mode;
+}
+
+void pacing_note_presented_latency(const std::shared_ptr<std::atomic<float>> &scan_ms,
+                                   const std::shared_ptr<std::atomic<float>> &tot_ms,
+                                   double presented_t, double submit_t, double input_t) {
+  if (presented_t <= 0.0 || !std::isfinite(presented_t)) return;
+  if (scan_ms && submit_t > 0.0 && presented_t >= submit_t) {
+    const float raw = (float)std::clamp((presented_t - submit_t) * 1000.0, 0.5, 250.0);
+    const float prev = scan_ms->load(std::memory_order_relaxed);
+    scan_ms->store(prev <= 0.0f ? raw : prev * 0.85f + raw * 0.15f, std::memory_order_relaxed);
+  }
+  if (tot_ms && input_t > 0.0 && presented_t >= input_t) {
+    const float raw = (float)std::clamp((presented_t - input_t) * 1000.0, 1.0, 350.0);
+    const float prev = tot_ms->load(std::memory_order_relaxed);
+    tot_ms->store(prev <= 0.0f ? raw : prev * 0.85f + raw * 0.15f, std::memory_order_relaxed);
+  }
+}
+
+static void attach_present_latency_handler(id<CAMetalDrawable> drawable,
+                                           std::shared_ptr<std::atomic<float>> scan_keep,
+                                           std::shared_ptr<std::atomic<float>> tot_keep,
+                                           double submit_t, double input_t,
+                                           bool pace_log_on, double min_dur, int pace_mode) {
+  if (!drawable) return;
+  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+    const double pt = d.presentedTime;
+    if (pt <= 0.0) return;
+    pacing_note_presented_latency(scan_keep, tot_keep, pt, submit_t, input_t);
+    if (!pace_log_on) return;
+    static std::mutex &pm = *new std::mutex;
+    static double prev_pt = 0.0, t0 = 0.0, sum = 0.0, sum2 = 0.0;
+    static std::vector<double> &dts = *new std::vector<double>;
+    std::lock_guard<std::mutex> lk(pm);
+    if (t0 == 0.0) t0 = pt;
+    if (prev_pt > 0.0) {
+      const double dt = pt - prev_pt;
+      if (dt > 0.0 && dt < 1.0 && dts.size() < 4096) {
+        dts.push_back(dt);
+        sum += dt;
+        sum2 += dt * dt;
+      }
+    }
+    prev_pt = pt;
+    if (pt - t0 >= 5.0 && dts.size() >= 10) {
+      const size_t n = dts.size();
+      const double mean = sum / (double)n;
+      const double var = std::max(0.0, sum2 / (double)n - mean * mean);
+      const double sd = std::sqrt(var);
+      std::sort(dts.begin(), dts.end());
+      const double p50 = dts[n / 2];
+      const double p95 = dts[std::min(n - 1, (size_t)(n * 0.95))];
+      const double p99 = dts[std::min(n - 1, (size_t)(n * 0.99))];
+      const double mn = dts.front();
+      const double mx = dts.back();
+      BLOG("present pacing: %zu frames, mean %.2f ms (%.1f fps), sd %.2f ms, p50 %.2f, p95 %.2f, p99 %.2f, min %.2f, max %.2f ms (min_dur %.2f ms, mode %d)",
+           n, mean * 1000.0, mean > 0.0 ? 1.0 / mean : 0.0, sd * 1000.0,
+           p50 * 1000.0, p95 * 1000.0, p99 * 1000.0, mn * 1000.0, mx * 1000.0,
+           min_dur * 1000.0, pace_mode);
+      dts.clear();
+      sum = sum2 = 0.0;
+      t0 = pt;
+    }
+  }];
 }
 
 // Adaptive hardware frame pacing (D3D12MTL_FRAME_PACE, live, default 1) and optional FPS cap
 // (D3D12MTL_FPS_LIMIT, live, default 0) via CAMetalDrawable presentAfterMinimumDuration:, plus
-// real CoreAnimation presentedTime telemetry (D3D12MTL_PACE_LOG=1 or D3D12MTL_PROFILE=1).
+// real CoreAnimation presentedTime latency telemetry.
 void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_t sync_interval) {
   static const bool pace_log_on =
       (getenv("D3D12MTL_PACE_LOG") && getenv("D3D12MTL_PACE_LOG")[0] == '1') ||
       (getenv("D3D12MTL_PROFILE") && getenv("D3D12MTL_PROFILE")[0] == '1');
+  const int ll_mode = pacing_effective_low_latency(S);
   const int pace_mode = (int)live_value("D3D12MTL_FRAME_PACE", 1);
   double fps_limit = live_value("D3D12MTL_FPS_LIMIT", 0);
   if (!S->probe) {
@@ -468,14 +561,19 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
       }
     } else if (dt > 0.125) {
       S->pace_ema = 0.0;
+      g_pacing_heavy_gpu.store(false, std::memory_order_relaxed);
     }
+    if (S->pace_ema > 0.030) g_pacing_heavy_gpu.store(true, std::memory_order_relaxed);
+    else if (S->pace_ema > 0.0 && S->pace_ema < 0.024) g_pacing_heavy_gpu.store(false, std::memory_order_relaxed);
   }
   S->pace_last = now;
 
   double min_dur = 0.0;
-  const bool synced = present_fg_allowed() && pacing_display_sync(sync_interval);
+  const bool synced = present_fg_allowed() && pacing_display_sync(sync_interval, ll_mode);
   if (synced) {
-    if (pace_mode > 0 && S->pace_ema > (1.0 / 85.0)) {
+    // Under Apple Low Latency (ll_mode >= 1), skip speculative presentAfterMinimumDuration holds
+    // that add 8-16 ms of CoreAnimation display delay; only honor explicit FPS limits.
+    if (ll_mode == 0 && pace_mode > 0 && S->pace_ema > (1.0 / 85.0)) {
       min_dur = std::clamp(S->pace_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
     }
     if (fps_limit >= 10.0) {
@@ -493,64 +591,45 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
         const uint64_t wait_ns = (uint64_t)(wait_s * 1e9);
         const uint64_t ticks = (wait_ns * (uint64_t)tb.denom) / (uint64_t)tb.numer;
         mach_wait_until(mach_absolute_time() + ticks);
+        S->present_hold_s += wait_s;
       }
       S->fps_cap_next_t += period;
     }
   }
 
-  if (pace_log_on) {
-    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-      const double pt = d.presentedTime;
-      if (pt <= 0.0) return;
-      static std::mutex &pm = *new std::mutex;
-      static double prev_pt = 0.0, t0 = 0.0, sum = 0.0, sum2 = 0.0;
-      static std::vector<double> &dts = *new std::vector<double>;
-      std::lock_guard<std::mutex> lk(pm);
-      if (t0 == 0.0) t0 = pt;
-      if (prev_pt > 0.0) {
-        const double dt = pt - prev_pt;
-        if (dt > 0.0 && dt < 1.0 && dts.size() < 4096) {
-          dts.push_back(dt);
-          sum += dt;
-          sum2 += dt * dt;
-        }
-      }
-      prev_pt = pt;
-      if (pt - t0 >= 5.0 && dts.size() >= 10) {
-        const size_t n = dts.size();
-        const double mean = sum / (double)n;
-        const double var = std::max(0.0, sum2 / (double)n - mean * mean);
-        const double sd = std::sqrt(var);
-        std::sort(dts.begin(), dts.end());
-        const double p50 = dts[n / 2];
-        const double p95 = dts[std::min(n - 1, (size_t)(n * 0.95))];
-        const double p99 = dts[std::min(n - 1, (size_t)(n * 0.99))];
-        const double mn = dts.front();
-        const double mx = dts.back();
-        BLOG("present pacing: %zu frames, mean %.2f ms (%.1f fps), sd %.2f ms, p50 %.2f, p95 %.2f, p99 %.2f, min %.2f, max %.2f ms (min_dur %.2f ms, mode %d)",
-             n, mean * 1000.0, mean > 0.0 ? 1.0 / mean : 0.0, sd * 1000.0,
-             p50 * 1000.0, p95 * 1000.0, p99 * 1000.0, mn * 1000.0, mx * 1000.0,
-             min_dur * 1000.0, pace_mode);
-        dts.clear();
-        sum = sum2 = 0.0;
-        t0 = pt;
-      }
-    }];
+  if (!S->probe || pace_log_on) {
+    const double submit_t = CACurrentMediaTime();
+    const double input_t = (S->last_frame_input_t > 0.0 && S->last_frame_input_t <= submit_t)
+                               ? S->last_frame_input_t
+                               : submit_t;
+    attach_present_latency_handler(drawable, S->ll_scanout_ms, S->ll_total_ms, submit_t, input_t,
+                                   pace_log_on, min_dur, pace_mode);
   }
 
   if (min_dur > 0.001) [drawable presentAfterMinimumDuration:min_dur];
   else [drawable present];
 }
 
-// D3D12MTL_MAX_FRAME_LATENCY (live, 0 = off): the game's present thread waits until at most this many
-// presented frames are still unfinished on the GPU, so the CPU does not run ahead and input reaches the
-// screen sooner (as NVIDIA Reflex / AMD Anti-Lag do). The wait is bounded (100 ms) and skipped while
-// the app is inactive or its window hidden.
+// D3D12MTL_MAX_FRAME_LATENCY (live, 0 = off) & Apple Low Latency (DXM-LL): caps unfinished GPU frames
+// to 1 when Low Latency / Reflex is active and shifts Present stall time to pre-input sleep.
 void pacing_after_present(SwapChain *S, Queue *q) {
   if (q) {
-      // GAP-D-01: respect explicit D3D12MTL_MAX_FRAME_LATENCY env/live file first, else PE-side NVAPI Reflex / SwapChain override.
+      const int ll_mode = pacing_effective_low_latency(S);
+      // Respect explicit D3D12MTL_MAX_FRAME_LATENCY env/live first; otherwise Low Latency enforces 1 in-flight frame
+      // (or 2 when heavily GPU-bound <33 FPS so CPU submission overlaps with GPU execution).
       const int env_lim = (int)live_value("D3D12MTL_MAX_FRAME_LATENCY", -1.0);
-      const int lim = env_lim >= 0 ? env_lim : (S->reflex_latency >= 0 ? S->reflex_latency : 0);
+      const int ll_lim = pacing_heavy_gpu() ? 2 : 1;
+      const int lim = env_lim >= 0 ? env_lim
+                    : (ll_mode >= 1 ? ll_lim : (S->reflex_latency >= 0 ? S->reflex_latency : 0));
+      S->reflex_pacer.set_boost(ll_mode >= 2);
+      if (ll_mode >= 2 && present_app_active() && !S->probe) {
+        // Reflex On + Boost: keep the present/game thread pinned at USER_INTERACTIVE QoS on P-cores.
+        static thread_local bool tl_ll_boosted = false;
+        if (!tl_ll_boosted) {
+          pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+          tl_ll_boosted = true;
+        }
+      }
       S->latency_marks.push_back(q->submits);
       while ((int)S->latency_marks.size() > std::max(lim, 1) + 8) S->latency_marks.pop_front();
       // How many presented frames the GPU has not finished yet (before any wait), and the time waited.
@@ -566,11 +645,46 @@ void pacing_after_present(SwapChain *S, Queue *q) {
           if ((int)S->latency_marks.size() < lim) break;
           if (q->timeline.signaledValue < v) [q->timeline waitUntilSignaledValue:v timeoutMS:100];
         }
-        st_wait += CACurrentMediaTime() - tw;
+        const double w_tl = CACurrentMediaTime() - tw;
+        st_wait += w_tl;
+        S->present_hold_s += w_tl;
       }
-      if (const double now = CACurrentMediaTime(); now - st_t0 > 5) {
-        BLOG("frame latency: limit %d, %.2f presented frames unfinished on the GPU at a present (avg), present waited %.1f ms a frame",
-             lim, st_n ? (double)st_depth / st_n : 0.0, st_n ? st_wait * 1000 / st_n : 0.0);
+      const double now = CACurrentMediaTime();
+      S->last_present_hold_us = (uint32_t)llround(std::clamp(S->present_hold_s, 0.0, 0.250) * 1e6);
+      S->reflex_pacer.on_present_complete((uint64_t)(now * 1e6), S->last_present_hold_us);
+      double slept_s = 0.0;
+      // Standalone Unix pre-input pacer: runs whenever DXM-LL >= 1 and NvAPI_D3D_Sleep did NOT run on this frame
+      // (covers both non-Reflex games and Reflex games that call SetSleepMode without per-frame D3D_Sleep).
+      const bool game_slept = S->reflex_sleep_active;
+      S->reflex_sleep_active = false;
+      const bool standalone_pace = (!game_slept) && present_app_active() && !S->probe &&
+                                   ((ll_mode >= 1 && live_value("D3D12MTL_LATENCY_PACE", 1.0) > 0.0) ||
+                                    live_value("D3D12MTL_LATENCY_PACE", 0.0) > 0.0);
+      if (standalone_pace) {
+        const uint64_t sleep_us = S->reflex_pacer.plan_pre_input_sleep_us(0);
+        if (sleep_us >= 250) {
+          static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
+          const uint64_t ticks = ((sleep_us * 1000ull) * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+          const double t0 = CACurrentMediaTime();
+          mach_wait_until(mach_absolute_time() + ticks);
+          slept_s = std::max(0.0, CACurrentMediaTime() - t0);
+          S->reflex_pacer.note_slept_before_input((uint64_t)(slept_s * 1e6));
+        } else {
+          S->reflex_pacer.note_slept_before_input(0);
+        }
+      } else if (game_slept && ll_mode >= 1) {
+        // Game ran NvAPI_D3D_Sleep right before input sampling; reflect expected pre-input shift in telemetry.
+        slept_s = (double)std::min<uint64_t>(S->reflex_pacer.next_sleep_us, 40000ull) * 1e-6;
+      }
+      const double done_t = CACurrentMediaTime();
+      S->last_present_end_t = done_t;
+      S->last_frame_input_t = (game_slept && ll_mode >= 1) ? (done_t + slept_s) : done_t;
+      if (now - st_t0 > 5) {
+        BLOG("frame latency (DXM-LL=%d): limit %d, %.2f presented frames unfinished on GPU (avg), present waited %.1f ms/f (hold %.2f ms, next sleep %.2f ms, est total %.1f ms, scanout %.1f ms, %llu resets, %llu backoffs)",
+             ll_mode, lim, st_n ? (double)st_depth / st_n : 0.0, st_n ? st_wait * 1000 / st_n : 0.0,
+             S->last_present_hold_us / 1000.0, S->reflex_pacer.next_sleep_us / 1000.0,
+             S->ll_total_ms->load(std::memory_order_relaxed), S->ll_scanout_ms->load(std::memory_order_relaxed),
+             (unsigned long long)S->reflex_pacer.resets, (unsigned long long)S->reflex_pacer.backoffs);
         st_t0 = now; st_wait = 0; st_n = st_depth = 0;
       }
     }

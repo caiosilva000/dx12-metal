@@ -265,6 +265,7 @@ kernel void fg_pq_to_scrgb(texture2d<float, access::read> src [[texture(0)]],
 
 // ---- App Lifecycle Guard (Cmd+Tab protection, safe against dylib teardown) ----
 std::atomic<bool> g_app_active{true};
+std::atomic<uint32_t> g_post_shader_tasks{0};
 
 // ---- Metal Performance HUD custom labels (unified minimal & -dxm-hud-opt layout) ----
 struct HudState {
@@ -311,17 +312,20 @@ struct HudState {
 
     std::string api = api_label.empty() ? "Metal" : api_label;
     if (auto pos = api.find(" -> "); pos != std::string::npos) api = api.substr(0, pos);
-    const std::string &be = backend_label.empty() ? std::string("Metal 4") : backend_label;
+    const uint32_t compiling = g_post_shader_tasks.load(std::memory_order_relaxed);
+    char shader_buf[48];
+    snprintf(shader_buf, sizeof(shader_buf), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
 
     char b[96];
     std::vector<tessera_hud::HudLine> lines;
     if (!detail) {
       // Minimal gaming HUD (3-6 lines):
-      lines.push_back({"io.github.tessera-macos.api", api, be, UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.api", api, shader_buf,
+                       compiling ? tessera_hud::kHudOrange : UINT32_MAX});
       tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, 0.0, cpu_w, false);
-      lines.push_back({"io.github.tessera-macos.cpu", "CPU", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.cpu", "CPU usage", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
       tessera_hud::format_pct_power(b, sizeof(b), gpu_busy_pct, 0.0, gpu_w, false);
-      lines.push_back({"io.github.tessera-macos.gpu", "GPU", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.gpu", "GPU usage", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
       if (upscale_on && st.last_input_w && st.last_input_h) {
         snprintf(b, sizeof(b), "%ux%u", st.last_input_w, st.last_input_h);
         lines.push_back({"io.github.tessera-macos.sr", sr_on ? "DXM-SR" : "MetalFX", b, tessera_hud::kHudGreen});
@@ -335,12 +339,12 @@ struct HudState {
       }
     } else {
       // Full optimization HUD (-dxm-hud-opt):
-      snprintf(b, sizeof(b), "%.1f fps%s", real_fps + gen_fps, aa_on ? "  FXAA" : "");
-      lines.push_back({"io.github.tessera-macos.api", api + " -> " + be, b, UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.api", api, shader_buf,
+                       compiling ? tessera_hud::kHudOrange : UINT32_MAX});
       tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, cpu_mhz, cpu_w, true);
-      lines.push_back({"io.github.tessera-macos.cpu", "CPU", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.cpu", "CPU usage", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
       tessera_hud::format_pct_power(b, sizeof(b), gpu_busy_pct, gpu_mhz, gpu_w, true);
-      lines.push_back({"io.github.tessera-macos.gpu", "GPU", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+      lines.push_back({"io.github.tessera-macos.gpu", "GPU usage", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
       double low1_fps = 0.0, p99_ms = 0.0;
       if (low1.compute(&low1_fps, &p99_ms)) {
         snprintf(b, sizeof(b), "%.0f fps (%.1f ms)", low1_fps, p99_ms);
@@ -1436,6 +1440,23 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     P->hud.update(P->stats, did_upscale, P->cfg.dxm_sr, did_aa, P->cfg.fg_mode, P->cfg.fg_use_next, hdr_mode, edr_hr);
   }
   return true;
+}
+
+void tessera_post_shader_task_add(uint32_t count) {
+  if (count) g_post_shader_tasks.fetch_add(count, std::memory_order_relaxed);
+}
+
+void tessera_post_shader_task_sub(uint32_t count) {
+  if (!count) return;
+  uint32_t cur = g_post_shader_tasks.load(std::memory_order_relaxed);
+  while (cur > 0) {
+    uint32_t next = cur > count ? cur - count : 0u;
+    if (g_post_shader_tasks.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+  }
+}
+
+uint32_t tessera_post_shader_tasks_in_flight(void) {
+  return g_post_shader_tasks.load(std::memory_order_relaxed);
 }
 
 void tessera_post_hud_tick_simple(const char *api_label, const char *backend_label, TesseraColorSpace cs) {

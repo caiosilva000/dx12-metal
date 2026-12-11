@@ -265,7 +265,7 @@ public:
   uint64_t resource_id() const { return resource_id_; } // MTLResourceID of the whole texture
   // MTLResourceID of a texture view (created once per distinct view, kept with the resource).
   uint64_t view_id(uint32_t pixel_format, uint32_t texture_type, uint32_t level_start, uint32_t level_count,
-                   uint32_t slice_start, uint32_t slice_count);
+                   uint32_t slice_start, uint32_t slice_count, bool need_object = false);
   uint32_t texture_type() const { return texture_type_; }
   // Handle of a texture view (for RTVs/DSVs in another format); 0 when the texture itself fits.
   d3dmtl_handle view_handle(uint32_t pixel_format, uint32_t texture_type, uint32_t level, uint32_t slice);
@@ -292,7 +292,7 @@ private:
   Placement place_;           // placed in an MTLHeap (place_.ref holds the ID3D12Heap)
   bool placed_ = false;       // it really lives in the heap (else own memory: the fallback)
   uint32_t texture_type_ = 0; // MTLTextureType
-  struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; };
+  struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; bool is_object = false; };
   std::vector<View> views_;
   std::mutex views_lock_;
 public:

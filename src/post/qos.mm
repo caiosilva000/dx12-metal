@@ -43,10 +43,11 @@ bool is_system_helper_thread(const char *name) {
   static const char *const kPrefixes[] = {
       "com.apple.", "CVDisplayLink", "caulk", "AURemoteIO", "HALC", "MTL", "gputools", "org.khronos.",
       "d3d12mtl.pso", "d3d12mtl.present_watchdog", "d3d12mtl.stall_watchdog", "tessera.",
-      "dxmt-compile", "winecoreaudio", "winebus",
+      "winecoreaudio", "winebus",
   };
   for (const char *p : kPrefixes)
     if (strncmp(name, p, strlen(p)) == 0) return true;
+  if (strstr(name, "-compile") != nullptr) return true;
   return false;
 }
 

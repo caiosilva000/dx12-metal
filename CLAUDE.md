@@ -5,7 +5,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 
 ## What this is
 - **Tessera-macos** (renamed from dx12-metal on 2026-12-02; env names `D3D12MTL_*`/`D3D12METAL_*`, library names and the local checkout `~/Tessera-macos` keep the
-  old name): Direct3D 12 → **Metal 4** and **`d3d11-d3d10`** (Direct3D 10/11 → **Metal 4**, derived from 3Shain/dxmt, `DXMT_METAL4=0` / `-dxm-d3d11-metal3` falls back to Metal 3) for Windows games on Apple Silicon, under Wine, plus one Steam tool
+  old name): Direct3D 12 → **Metal 4** and **`d3d11-d3d10`** (Direct3D 10/11 → **Metal 4**, `TESSERA_D3D11_METAL4=0` / `-dxm-d3d11-metal3` falls back to Metal 3) for Windows games on Apple Silicon, under Wine, plus one Steam tool
   (`tessera-macos`, mode `auto`) that detects each game's API (`tools/steam-tool/detect_api.py`) and runs D3D12 on our
   D3D12 layer, D3D10/11 on our `d3d11-d3d10` Metal 4 layer, Vulkan on KosmicKrisp, D3D8/9/OpenGL on wined3d (the last two from Protium's runtime).
   `-dxm-api=…` forces; a D3D12 start failing within 30 s falls back to D3D11 (`<prefix>/tessera-api`). The old tools
@@ -41,7 +41,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
 - `src/dxgi/`: DXGI.
 - `src/backend/`: the macOS side (`d3d12.so`).
   - `backend.mm`: replay, encoders, barriers, ExecuteIndirect, queue sync, cross-queue `zero_new_textures` sync, Apple Silicon P-core QoS steering, dispatch (`d3d12mtl_backend_call`).
-  - `metalfx.mm`: MetalFX temporal upscale, `DXM-SR` (v4/v5/MS2L-C8/V2 DeepReuse via `metalfx_cnn.inc` + weights), MetalFX temporal denoised scaler (DLSS RR), FXAA (`-dxm-aa`).
+  - `metalfx.mm`: Apple `MTL4FXTemporalScaler` + **`DXM-SR V4.2 TNR`** (`D3D12MTL_MFX_NEXT=3` default: Auto Bayer `2×2` De-Dither pre-pass, every-frame 16-ch context, pan anti-shimmer, YCoCg Chroma Lock, 5-tap Bounded RCAS; `metalfx_cnn.inc` + weights), MetalFX temporal denoised scaler (DLSS RR), FXAA (`-dxm-aa`).
   - `raytracing.mm`: DXR 1.1 BLAS/TLAS descriptors (Metal 4 + Metal 3 bridge), AS graveyard, `rt_prebuild_info`.
   - `resources.mm`: heaps, buffers, textures, tiled resources (Tier 4 sparse), views, samplers, resource graveyard.
   - `metalfx_cnn.inc`: **`DXM-SR`** post-MetalFX shaders: Next V2 TNR DeepReuse / MS2L-C8 (`metalfx_next_weights.inc`), v5 sep8 luma CNN (`metalfx_v5_weights.inc`), and v4 analytical landing + shadow stipple denoiser.
@@ -54,7 +54,7 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - `nanite.mm`: Nanite page-request filtering & readback debugging (`D3D12MTL_NANITE_FIX` / `NANITE_CHECK`).
   - `peek.mm`: per-render-pass frame debugging & thumbnail dumping (`D3D12MTL_PEEK_DIR`).
   - `dxil_patch.cpp`: DXIL rewrites through DXC (Nanite 64-bit atomic emulation, typed-buffer offsets, `MUL-03` 32-bit constant-dividend `Bfrev × 2` fix for macOS 27.3).
-- `src/d3d11-d3d10/` (+ `d3d11.mk`, `tests/m4_d3d11.c`): **Direct3D 11 / 10 → Metal 4** unix library (`winemetal.so`, Objective-C MRC, derived from 3Shain/dxmt LGPL-2.1+): `unix/winemetal_metal4.{h,m}` implements the Metal 4 backend (`DXMT_METAL4=1` default, `DXMT_METAL4=0` falls back to Metal 3 in `unix/winemetal_unix.c`); `airconv_dlopen.c` forwards `SM50*` shader conversion to `winemetal.so.protium` (or `DXMT_AIRCONV_PATH`). Installed into both `runtime-d3d12mtl` and `runtime-stock` by `make -f x64.mk install`.
+- `src/d3d11-d3d10/` (+ `d3d11.mk`, `tests/m4_d3d11.c`): **Direct3D 11 / 10 → Metal 4** unix library (`winemetal.so`, Objective-C MRC, LGPL-2.1+): `unix/winemetal_metal4.{h,m}` implements the Metal 4 backend (`TESSERA_D3D11_METAL4=1` default, `TESSERA_D3D11_METAL4=0` falls back to Metal 3 in `unix/winemetal_unix.c`); `airconv_dlopen.c` forwards `SM50*` shader conversion to `winemetal.so.protium` (or `TESSERA_D3D11_AIRCONV_PATH`). Installed into both `runtime-d3d12mtl` and `runtime-stock` by `make -f x64.mk install`.
 - `src/ags_metal/ags.cpp`: drop-in `amd_ags_x64.dll` (AMD AGS 5.0.x) → HDR10 display + `agsSetDisplayMode` → swap chain colour space
   (Elden Ring offers HDR only through AGS on an AMD GPU; the tool swaps it in and reports vendor AMD).
 - `src/ngx_metalfx/nvngx.cpp` (+ `src/dxgi/ngx_trust.hpp`, `src/nvapi`): NGX core (`nvngx.dll`) for every game that ships `nvngx_dlss.dll` (default on; `-dxm-no-dlss` to opt out): Super Resolution (including `DLSS.Input.Bias.Current.Color.Mask` reactive mask) through MetalFX's temporal scaler + `DXM-SR`, Ray Reconstruction via `MTL4FXTemporalDenoisedScaler`, and DLSS Frame Generation (`sl.dlss_g`, feature 11, 2x & 3x MFG) routed to ANR at present. Native AMD FSR and Intel XeSS DLLs run untouched. Tests `m4_ngx`, `m4_nvapi`, `m4_denoiser`.
@@ -69,16 +69,16 @@ bottom). Open NOTES only for the history of a specific subsystem.
   - options from `d3d12-metal.conf`, and the `-dxm-…` launch flags;
   - UE `Engine.ini` cvars & hardware profile (`ue_config.sh`), DualSense probe & `tessera-pad.conf` (`pad_config.sh`), auto proxy-DLL mod loader & Apple Silicon HW ID (`mods_hw.sh`);
   - installing our `nvngx.dll` / `nvapi64.dll` (DLSS) and `amd_ags_x64.dll` (AGS 5.0 HDR), while restoring any legacy `.orig` FSR/XeSS backups.
-- **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for DXMT/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play through NotProton's Steam hook (its app downloaded into /Applications when missing, the user clicks Install; no CrossOver needed: licence only gates its CrossOver tool; `--no-notproton` or no hook in 10 min →), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`). `tools/uninstall.sh` (`Uninstall Tessera.command`) undoes it (markers `<root>/.tessera-switch`, `.tessera-steamcfg`); saves kept unless `--all`.
+- **`tools/install.sh`** (1-click, `Install Tessera.command`): standalone install, no `Protium.app` at play time: `<root>/runtime-stock` (our runtime with the stock d3d12/dxgi back, for D3D11/Vulkan/wined3d), `<root>/steamplay` (Protium's launcher, vendored GPL-3 in `third_party/protium-steamplay`), `<root>/python`; Steam Play through NotProton's Steam hook (its app downloaded into /Applications when missing, the user clicks Install; no CrossOver needed: licence only gates its CrossOver tool; `--no-notproton` or no hook in 10 min →), else the platform switch + mappings (Protium's own `setup` cannot read Steam's split `appcache/appinfo/` since 2026); blocks Steam updates in `steam.cfg`. `tools/package.sh` packs the runtime for other Macs (`--runtime`). `tools/uninstall.sh` (`Uninstall Tessera.command`) undoes it (markers `<root>/.tessera-switch`, `.tessera-steamcfg`); saves kept unless `--all`.
 - `tools/run_game.sh` (direct Shipping exe) hangs E33 in ~half the runs; the Steam path (its launcher) does not.
 - `tools/update_upstream.sh [--check] [--no-push] [source…]`: new releases of Protium's launcher, DirectX-Headers,
-  DXC (DXMT reported only) → pins moved, rebuilt, both test suites, commit + push only if all pass.
+  DXC → pins moved, rebuilt, both test suites, commit + push only if all pass.
 - `tools/install_steam_tool.sh`, `tools/run_game.sh <appid> [secs]`, `tools/game_status.sh`,
   `tools/fetch_deps.sh`, `tools/doctor.py` (zero-sudo health check), `tools/cache_gc.py` (LRU/OS-build shader/PSO cache GC).
 - `tests/`: `m1…m4_*` run by `make test`; `m5_drawbench` is a benchmark, not in the suite.
 
 ## Build and test
-- `make && make test`: native macOS D3D12 lib + tests plus `d3d11-d3d10` (`make -f d3d11.mk test`, both `DXMT_METAL4=1` and `DXMT_METAL4=0`) under `MTL_DEBUG_LAYER=1`. All must pass.
+- `make && make test`: native macOS D3D12 lib + tests plus `d3d11-d3d10` (`make -f d3d11.mk test`, both `TESSERA_D3D11_METAL4=1` and `TESSERA_D3D11_METAL4=0`) under `MTL_DEBUG_LAYER=1`. All must pass.
 - `make -f x64.mk install`: Windows DLLs plus `d3d12.so` and `d3d11-d3d10`'s `winemetal.so`, installed into
   `~/projects/protium-release/runtime-d3d12mtl` (and `winemetal.so` into `runtime-stock` if present, preserving Protium's original once as `winemetal.so.protium`; **Protium 0.7.0** since
   2026-12-05; 0.6.1 kept as `Protium-0.6.1.app` / `runtime-d3d12mtl-0.6.1`).
@@ -138,8 +138,8 @@ Flags (after `%command%` in Steam Launch Options):
 | `-dxm-profile[-ms=N]` | GPU profile in the log |
 | `-dxm-no-fsync` | Wine fsync off |
 | `-dxm-cvar:NAME=value` | an Unreal console variable written into Engine.ini (rewritten every launch) |
-| `-dxm-d3d11-metal3` / `-dxm-d3d11-metal4` | D3D11/D3D10 (`d3d11-d3d10`): force Metal 3 fallback (`DXMT_METAL4=0`) / Metal 4 (`DXMT_METAL4=1`, default) |
-| `-dxm-env:NAME=value` | any `D3D12MTL_*`, `D3D12METAL_*`, `DXMT_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
+| `-dxm-d3d11-metal3` / `-dxm-d3d11-metal4` | D3D11/D3D10 (`d3d11-d3d10`): force Metal 3 fallback (`TESSERA_D3D11_METAL4=0`) / Metal 4 (`TESSERA_D3D11_METAL4=1`, default) |
+| `-dxm-env:NAME=value` | any `D3D12MTL_*`, `D3D12METAL_*`, `TESSERA_*`, `MTL_*`, `WINE_FSYNC_*` or `FEX_*` variable |
 | `-dxm-foliage=<0..1>` | UE5 grass/foliage density (default 1; 0.5: E33 +11 % at native) |
 | `-dxm-no-capture` | full-screen windows do not capture the displays (default on: else WindowServer composites, ~22 % GPU) |
 | `-dxm-linux` / `-dxm-no-linux` | force the Linux engine (EAC games) / keep the usual path (default: the usual path for every game) |

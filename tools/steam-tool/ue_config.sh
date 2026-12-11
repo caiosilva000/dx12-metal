@@ -20,7 +20,17 @@ configure_ue_engine_ini() {
         *) if [ -d "$exe_dir/Engine/Binaries" ]; then
                extra=("-rdgtransientallocator=0")
                [ "${D3D12METAL_TRANSIENT:-0}" = 1 ] && extra=()
-               ue_exe=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
+               local ue_path_sig="v1:$(stat -f '%m:%z' "${1:-}" 2>/dev/null || echo "")"
+               local ue_path_cache="$data/.ue_exe_cache"
+               if [ "$ue_path_sig" != "v1:" ] && [ -f "$ue_path_cache" ] && [ "$(sed -n '1p' "$ue_path_cache")" = "$ue_path_sig" ]; then
+                   local cached_ship
+                   cached_ship=$(sed -n '2p' "$ue_path_cache")
+                   [ -f "$cached_ship" ] && ue_exe="$cached_ship"
+               fi
+               if [ -z "$ue_exe" ]; then
+                   ue_exe=$(find "$exe_dir" -maxdepth 4 -path "*/Binaries/Win64/*-Shipping.exe" 2>/dev/null | head -1)
+                   [ -n "$ue_exe" ] && [ "$ue_path_sig" != "v1:" ] && printf '%s\n%s\n' "$ue_path_sig" "$ue_exe" > "$ue_path_cache"
+               fi
                [ -n "$ue_exe" ] && ue_project=$(basename "$(dirname "$(dirname "$(dirname "$ue_exe")")")")
            fi ;;
     esac
@@ -58,7 +68,7 @@ configure_ue_engine_ini() {
         [ -d "$local_cfg" ] && ini="$local_cfg/Engine.ini"
     fi
     mkdir -p "$(dirname "$ini")"
-    touch "$ini"
+    [ -f "$ini" ] || : > "$ini"
     kvs="r.LUT.UpdateEveryFrame=1 r.Bloom.CacheKernel=0 r.Bloom.AsyncCompute=0"
     # Restrict PreferCompute=1 to UE5 only (UE4.27 SubsurfaceProfile skin scattering uses PS SSS).
     [ "$ue5" = 1 ] && kvs="r.PostProcessing.PreferCompute=1 $kvs r.MipMapLODBias=-0.5"
@@ -69,9 +79,21 @@ configure_ue_engine_ini() {
     def_sharp=0
     [ "${D3D12METAL_DLSS:-1}" != 1 ] || [ "${D3D12MTL_MFX_SR:-1}" = 0 ] && def_sharp=0.5
     kvs="$kvs r.Tonemapper.Sharpen=${D3D12METAL_SHARPEN:-$def_sharp}"
+    # Cache sysctl brand + memsize once inside $R/logs/.ue_host_hw (~80 B) to avoid 2 forks per launch.
+    local ue_hw_cache="${R:-$HOME/projects/protium-release}/logs/.ue_host_hw"
+    local ue_brand="" ue_mem=0
+    if [ -s "$ue_hw_cache" ]; then
+        . "$ue_hw_cache" 2>/dev/null || true
+    else
+        ue_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")
+        ue_mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+        mkdir -p "$(dirname "$ue_hw_cache")" 2>/dev/null || true
+        printf 'ue_brand=%q\nue_mem=%q\n' "$ue_brand" "$ue_mem" > "$ue_hw_cache" 2>/dev/null || true
+    fi
     # GAP-D-11: match both Apple M1 and Apple M2 (both lack native 64-bit texture atomics),
     # and restrict r.RDG.AsyncCompute=0 to M1/M2 so M3/M4/M5 can use native Async Compute.
-    case $(sysctl -n machdep.cpu.brand_string 2>/dev/null) in *"Apple M1"*|*"Apple M2"*)
+    local need_lumen_clean=0
+    case "$ue_brand" in *"Apple M1"*|*"Apple M2"*)
         kvs="$kvs r.RDG.AsyncCompute=0 r.MorphTarget.Mode=0"
         nanite=0; [ "${D3D12METAL_NANITE:-1}" = 1 ] && nanite=1
         gi="r.DynamicGlobalIlluminationMethod=2 r.SSGI.Quality=3"
@@ -80,7 +102,7 @@ configure_ue_engine_ini() {
         refl="r.ReflectionMethod=2"
         if [ "${D3D12METAL_LUMEN:-0}" = game ]; then
             gi=""; refl=""
-            sed -i "" -E -e '/^[rR]\.(DynamicGlobalIlluminationMethod|SSGI\.Quality|ReflectionMethod|Lumen\.[A-Za-z.]+)=/d' "$ini"
+            need_lumen_clean=1
         fi
         [ "$ue5" = 1 ] && kvs="$kvs r.Nanite=$nanite $gi r.SkinCache.Mode=$skin $refl grass.DensityScale=${D3D12METAL_FOLIAGE:-0.75} foliage.DensityScale=${D3D12METAL_FOLIAGE:-0.75}" ;;
     esac
@@ -91,7 +113,7 @@ configure_ue_engine_ini() {
             kvs="$kvs r.Shadow.Virtual.Enable=1 r.Shadow.Virtual.SMRT.RayCountDirectional=2 r.Shadow.Virtual.SMRT.SamplesPerRayDirectional=4 r.Shadow.Virtual.SMRT.TexelDitherScaleDirectional=0.5"
         fi
     fi
-    if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -le 17179869184 ]; then
+    if [ "${ue_mem:-0}" -le 17179869184 ]; then
         kvs="$kvs r.Streaming.PoolSize=2500"
         [ "$ue5" = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
     fi
@@ -102,6 +124,16 @@ configure_ue_engine_ini() {
             kvs="$kvs r.Nanite.Streaming.StreamingPoolSize=64"
         fi
     fi
+    local ini_sig_file="$data/.ue_ini_sig"
+    local ini_cur_stat ini_want_sig
+    ini_cur_stat=$(stat -f '%m:%z' "$ini" 2>/dev/null || echo "")
+    ini_want_sig="v1:$ini_cur_stat|ue5=$ue5|lumen=${D3D12METAL_LUMEN:-0}|fast=${D3D12METAL_FAST_SHADOWS:-0}|cvar=${D3D12METAL_UE_CVARS:-}|$kvs"
+    if [ -n "$ini_cur_stat" ] && [ -f "$ini_sig_file" ] && [ "$(cat "$ini_sig_file" 2>/dev/null)" = "$ini_want_sig" ]; then
+        [ "$ue5" = 1 ] && chmod 444 "$ini" 2>/dev/null || true
+        return 0
+    fi
+    chmod u+w "$ini" 2>/dev/null || true
+    [ "$need_lumen_clean" = 1 ] && sed -i "" -E -e '/^[rR]\.(DynamicGlobalIlluminationMethod|SSGI\.Quality|ReflectionMethod|Lumen\.[A-Za-z.]+)=/d' "$ini"
     for kv in ${D3D12METAL_UE_CVARS:-}; do # -dxm-cvar: values win over the ones in the file and ours
         key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g'); sed -i "" -e "/^$key=/d" "$ini"
         kvs=$(printf '%s\n' $kvs | grep -v "^$key=" | tr '\n' ' ')
@@ -129,6 +161,9 @@ configure_ue_engine_ini() {
             printf '\n[SystemSettings]\n%s\n' "$kv" >> "$ini"
         fi
     done
+    [ "$ue5" = 1 ] && chmod 444 "$ini" 2>/dev/null || true
+    ini_cur_stat=$(stat -f '%m:%z' "$ini" 2>/dev/null || echo "")
+    [ -n "$ini_cur_stat" ] && printf '%s' "v1:$ini_cur_stat|ue5=$ue5|lumen=${D3D12METAL_LUMEN:-0}|fast=${D3D12METAL_FAST_SHADOWS:-0}|cvar=${D3D12METAL_UE_CVARS:-}|$kvs" > "$ini_sig_file"
 }
 
 configure_ue_hardware_profile() {

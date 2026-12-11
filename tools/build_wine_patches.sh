@@ -34,6 +34,9 @@ DO_DUALSENSE=1
 DO_ENGINE=1
 UNIX_ONLY=0
 ARM64EC_BUILD_DIR=${ARM64EC_BUILD_DIR:-}
+if [ -z "$ARM64EC_BUILD_DIR" ] && [ -d "$HOME/projects/proton-macos-build/wine-arm64ec" ]; then
+    ARM64EC_BUILD_DIR="$HOME/projects/proton-macos-build/wine-arm64ec"
+fi
 APPLY_ONLY=0
 DO_INSTALL=1
 CHECK_ONLY=0
@@ -74,8 +77,8 @@ fi
 if [ "$DO_ENGINE" = 1 ]; then
     for p in "$REPO"/patches/wine-engine/*.patch; do
         [ -f "$p" ] || continue
-        # 0018 builds on DualSense bus_iohid.c and 0022 builds on DualSense coreaudio.c; skip if --engine-only
-        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]]; }; then
+        # 0018/0022/0025/0026 build on mouselook/DualSense patches; skip if --engine-only
+        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]] || [[ "$(basename "$p")" == 0025-* ]] || [[ "$(basename "$p")" == 0026-* ]]; }; then
             continue
         fi
         PATCHES+=("$p")
@@ -174,8 +177,26 @@ fi
 ALL_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" ${PE_TARGETS[@]+"${PE_TARGETS[@]}"} ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"} | awk '!seen[$0]++'))
 
 export PATH="$TOOLCHAIN/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
-say "Building ${#ALL_TARGETS[@]} Wine modules in $BUILD_DIR (-j$JOBS)"
-make -C "$BUILD_DIR" -j"$JOBS" "${ALL_TARGETS[@]}"
+if [ -n "$ARM64EC_BUILD_DIR" ] && [ -d "$ARM64EC_BUILD_DIR" ] && [ "${#PE_TARGETS[@]}" -gt 0 ]; then
+    ARM64EC_SRC="$(dirname "$ARM64EC_BUILD_DIR")/wine-src"
+    if [ -d "$ARM64EC_SRC" ] && [ "$ARM64EC_SRC" != "$BUILD_SRC" ]; then
+        say "Syncing modified files into $ARM64EC_SRC"
+        while IFS= read -r rel; do
+            [ -n "$rel" ] && [ -f "$WINE_SRC/$rel" ] || continue
+            mkdir -p "$ARM64EC_SRC/$(dirname "$rel")"
+            cp -f "$WINE_SRC/$rel" "$ARM64EC_SRC/$rel"
+        done < <(git -C "$WINE_SRC" status --porcelain -uall | awk '{print $NF}')
+    fi
+    NON_PE_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"} | awk 'NF && !seen[$0]++'))
+    DEDUP_PE_TARGETS=($(printf '%s\n' "${PE_TARGETS[@]}" | awk 'NF && !seen[$0]++'))
+    say "Building ${#NON_PE_TARGETS[@]} Unix/bin Wine modules in $BUILD_DIR (-j$JOBS)"
+    make -C "$BUILD_DIR" -j"$JOBS" "${NON_PE_TARGETS[@]}"
+    say "Building ${#DEDUP_PE_TARGETS[@]} ARM64X PE Wine modules in $ARM64EC_BUILD_DIR (-j$JOBS)"
+    make -C "$ARM64EC_BUILD_DIR" -j"$JOBS" "${DEDUP_PE_TARGETS[@]}"
+else
+    say "Building ${#ALL_TARGETS[@]} Wine modules in $BUILD_DIR (-j$JOBS)"
+    make -C "$BUILD_DIR" -j"$JOBS" "${ALL_TARGETS[@]}"
+fi
 
 [ "$DO_INSTALL" = 1 ] || { say "Done (--no-install)."; exit 0; }
 
@@ -196,7 +217,7 @@ try:
     if magic != 0x20b: sys.exit(1)
     dd = opt + 112
     lc_rva, lc_sz = struct.unpack_from('<II', d, dd + 10 * 8)
-    if not lc_rva or lc_sz < 0xc8: sys.exit(1)
+    if not lc_rva or lc_sz < 0xd0: sys.exit(1)
     nsec = struct.unpack_from('<H', d, pe + 6)[0]
     optsz = struct.unpack_from('<H', d, pe + 20)[0]
     sec0 = opt + optsz
@@ -205,8 +226,8 @@ try:
         vsize, va, rsize, raw = struct.unpack_from('<IIII', d, sec0 + i * 40 + 8)
         if va <= lc_rva < va + max(vsize, rsize):
             lc_off = lc_rva - va + raw; break
-    if lc_off is None or lc_off + 0xc8 > len(d): sys.exit(1)
-    chpe = struct.unpack_from('<Q', d, lc_off + 0xc0)[0]
+    if lc_off is None or lc_off + 0xd0 > len(d): sys.exit(1)
+    chpe = struct.unpack_from('<Q', d, lc_off + 0xc8)[0]
     sys.exit(0 if chpe != 0 else 1)
 except Exception:
     sys.exit(1)

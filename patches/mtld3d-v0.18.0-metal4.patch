@@ -1,0 +1,2839 @@
+diff --git a/unix/unix/build.rs b/unix/unix/build.rs
+index edac2b6..688e1cc 100644
+--- a/unix/unix/build.rs
++++ b/unix/unix/build.rs
+@@ -1,4 +1,6 @@
+ const DELEGATE_FORWARD: &str = "src/metal/macdrv/wine/delegate_forward.m";
++const MTL4_BRIDGE: &str = "src/metal/mtl4_bridge.m";
++const MTL4_BRIDGE_HEADER: &str = "src/metal/mtl4_bridge.h";
+ 
+ fn main() {
+     println!("cargo::rustc-check-cfg=cfg(perf_tracking)");
+@@ -23,8 +25,14 @@ fn main() {
+     // so a message send whose Objective-C exception has to be caught keeps
+     // its `@try` and the send together in Objective-C.
+     println!("cargo:rerun-if-changed={DELEGATE_FORWARD}");
++    println!("cargo:rerun-if-changed={MTL4_BRIDGE}");
++    println!("cargo:rerun-if-changed={MTL4_BRIDGE_HEADER}");
++    println!("cargo:rustc-link-lib=framework=Metal");
++    println!("cargo:rustc-link-lib=framework=MetalFX");
++    println!("cargo:rustc-link-lib=framework=QuartzCore");
+     cc::Build::new()
+         .file(DELEGATE_FORWARD)
++        .file(MTL4_BRIDGE)
+         .flag("-fobjc-exceptions")
+         .flag("-fno-objc-arc")
+         .warnings_into_errors(true)
+diff --git a/unix/unix/src/metal.rs b/unix/unix/src/metal.rs
+index 8dac2e9..a6370f6 100644
+--- a/unix/unix/src/metal.rs
++++ b/unix/unix/src/metal.rs
+@@ -18,6 +18,7 @@ pub mod handle;
+ mod layer;
+ mod letterbox;
+ mod macdrv;
++pub mod mtl4;
+ mod null_texture;
+ mod pipeline;
+ mod present;
+diff --git a/unix/unix/src/metal/device.rs b/unix/unix/src/metal/device.rs
+index 80f2851..8dfac35 100644
+--- a/unix/unix/src/metal/device.rs
++++ b/unix/unix/src/metal/device.rs
+@@ -169,7 +169,7 @@ pub fn create_command_queue(
+     present_debug: PresentDebugFlags,
+ ) -> Option<DeviceCaps> {
+     let device = pinned_device()?;
+-    let queue = device.newCommandQueue()?;
++    let queue = super::mtl4::new_command_queue(&device)?;
+     let queue_label = objc2_foundation::NSString::from_str("mtld3d");
+     queue.setLabel(Some(&queue_label));
+     // The record takes the queue's retain before the presenter thread
+diff --git a/unix/unix/src/metal/macdrv/cursor_overlay.rs b/unix/unix/src/metal/macdrv/cursor_overlay.rs
+index 7f42d77..f142d06 100644
+--- a/unix/unix/src/metal/macdrv/cursor_overlay.rs
++++ b/unix/unix/src/metal/macdrv/cursor_overlay.rs
+@@ -796,7 +796,7 @@ impl Overlay {
+             mtld3d_shared::log_once_warn!(target: LOG_TARGET, "cursor: game layer has no device; create deferred");
+             return None;
+         };
+-        let Some(queue) = device.newCommandQueue() else {
++        let Some(queue) = crate::metal::mtl4::new_command_queue(&device) else {
+             mtld3d_shared::log_once_warn!(target: LOG_TARGET, "cursor: command queue allocation failed; create deferred");
+             return None;
+         };
+@@ -987,7 +987,7 @@ impl Overlay {
+             return false;
+         };
+         if self.queue.device().registryID() != device.registryID() {
+-            let Some(queue) = device.newCommandQueue() else {
++            let Some(queue) = crate::metal::mtl4::new_command_queue(&device) else {
+                 mtld3d_shared::log_once_warn!(target: LOG_TARGET, "cursor: handoff queue allocation failed");
+                 return false;
+             };
+diff --git a/unix/unix/src/metal/mtl4.rs b/unix/unix/src/metal/mtl4.rs
+new file mode 100644
+index 0000000..2074f06
+--- /dev/null
++++ b/unix/unix/src/metal/mtl4.rs
+@@ -0,0 +1,172 @@
++//! Safe Rust bindings to `mtl4_bridge.m` (native Metal 4 backend for `mtld3d-unix`).
++
++use core::ffi::c_void;
++
++use objc2::{rc::Retained, runtime::ProtocolObject};
++use objc2_foundation::{NSError, NSString};
++use objc2_metal::{
++    MTLCommandBuffer, MTLCommandQueue, MTLCompileOptions, MTLDevice, MTLFunction, MTLLibrary,
++    MTLRenderPipelineDescriptor, MTLRenderPipelineState,
++};
++use objc2_metal_fx::{MTLFXSpatialScaler, MTLFXSpatialScalerDescriptor};
++
++unsafe extern "C" {
++    fn mtld3d_m4_enabled(device: *mut c_void) -> bool;
++    fn mtld3d_m4_new_queue(device: *mut c_void) -> *mut c_void;
++    fn mtld3d_m4_new_library(
++        device: *mut c_void,
++        ns_source: *const c_void,
++        compile_options: *const c_void,
++        out_error: *mut *mut c_void,
++    ) -> *mut c_void;
++    fn mtld3d_m4_tag_function(fn_obj: *const c_void, lib_obj: *const c_void, ns_name: *const c_void);
++    fn mtld3d_m4_new_render_pso(
++        device: *mut c_void,
++        render_pipeline_desc: *const c_void,
++        out_error: *mut *mut c_void,
++    ) -> *mut c_void;
++    fn mtld3d_m4_new_spatial_scaler(
++        device: *mut c_void,
++        spatial_scaler_desc: *const c_void,
++    ) -> *mut c_void;
++    fn mtld3d_m4_encode_spatial_scaler(cmd_buf: *const c_void, scaler: *const c_void) -> bool;
++}
++
++#[inline]
++pub fn is_enabled(device: &ProtocolObject<dyn MTLDevice>) -> bool {
++    let raw = core::ptr::from_ref(device).cast_mut().cast::<c_void>();
++    // SAFETY: read-only capability query on a live `MTLDevice`.
++    unsafe { mtld3d_m4_enabled(raw) }
++}
++
++/// Create a Metal 4 command queue (`MtlD3DM4Queue` wrapping `MTL4CommandQueue`) when enabled,
++/// falling back seamlessly to `device.newCommandQueue()` when `TESSERA_MTLD3D_METAL4=0`.
++pub fn new_command_queue(
++    device: &ProtocolObject<dyn MTLDevice>,
++) -> Option<Retained<ProtocolObject<dyn MTLCommandQueue>>> {
++    let raw = core::ptr::from_ref(device).cast_mut().cast::<c_void>();
++    // SAFETY: returns a +1 retained `MtlD3DM4Queue` implementing `MTLCommandQueue` selectors, or NULL.
++    let q = unsafe { mtld3d_m4_new_queue(raw) };
++    if !q.is_null() {
++        // SAFETY: `q` owns one +1 retain transferred from `mtld3d_m4_new_queue`.
++        return unsafe { Retained::from_raw(q.cast::<ProtocolObject<dyn MTLCommandQueue>>()) };
++    }
++    device.newCommandQueue()
++}
++
++/// Compile MSL source via `MTL4Compiler` when Metal 4 is enabled, falling back to Metal 3.
++pub fn new_library_with_source(
++    device: &ProtocolObject<dyn MTLDevice>,
++    source: &NSString,
++    options: &MTLCompileOptions,
++) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, Retained<NSError>> {
++    if is_enabled(device) {
++        let mut raw_err: *mut c_void = core::ptr::null_mut();
++        // SAFETY: all pointers are live Objective-C objects; returns +1 retained library or +1 retained NSError.
++        let lib = unsafe {
++            mtld3d_m4_new_library(
++                core::ptr::from_ref(device).cast_mut().cast::<c_void>(),
++                core::ptr::from_ref(source).cast::<c_void>(),
++                core::ptr::from_ref(options).cast::<c_void>(),
++                &raw mut raw_err,
++            )
++        };
++        if !lib.is_null() {
++            // SAFETY: +1 retain transferred from `mtld3d_m4_new_library`.
++            return Ok(unsafe { Retained::from_raw(lib.cast::<ProtocolObject<dyn MTLLibrary>>()) }
++                .expect("non-null MTLLibrary"));
++        }
++        if !raw_err.is_null() {
++            // SAFETY: +1 retain transferred via `out_error`.
++            let _ = unsafe { Retained::from_raw(raw_err.cast::<NSError>()) };
++        }
++    }
++    device.newLibraryWithSource_options_error(source, Some(options))
++}
++
++/// Record `(library, entry_name)` metadata on a resolved `MTLFunction` for `MTL4RenderPipelineDescriptor`.
++pub fn tag_function(
++    func: &ProtocolObject<dyn MTLFunction>,
++    library: &ProtocolObject<dyn MTLLibrary>,
++    name: &NSString,
++) {
++    // SAFETY: associates a retained metadata object with `func`.
++    unsafe {
++        mtld3d_m4_tag_function(
++            core::ptr::from_ref(func).cast::<c_void>(),
++            core::ptr::from_ref(library).cast::<c_void>(),
++            core::ptr::from_ref(name).cast::<c_void>(),
++        );
++    }
++}
++
++/// Compile a render pipeline state via `MTL4Compiler` + `MTL4RenderPipelineDescriptor` when Metal 4 is enabled,
++/// falling back cleanly to `device.newRenderPipelineStateWithDescriptor_error(desc)` if needed.
++pub fn new_render_pipeline(
++    device: &ProtocolObject<dyn MTLDevice>,
++    desc: &MTLRenderPipelineDescriptor,
++) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, Retained<NSError>> {
++    if is_enabled(device) {
++        let mut raw_err: *mut c_void = core::ptr::null_mut();
++        // SAFETY: `device` and `desc` are live Objective-C objects; returns +1 retained PSO or NULL.
++        let pso = unsafe {
++            mtld3d_m4_new_render_pso(
++                core::ptr::from_ref(device).cast_mut().cast::<c_void>(),
++                core::ptr::from_ref(desc).cast::<c_void>(),
++                &raw mut raw_err,
++            )
++        };
++        if !pso.is_null() {
++            // SAFETY: +1 retain transferred from `mtld3d_m4_new_render_pso`.
++            return Ok(unsafe {
++                Retained::from_raw(pso.cast::<ProtocolObject<dyn MTLRenderPipelineState>>())
++            }
++            .expect("non-null MTLRenderPipelineState"));
++        }
++        if !raw_err.is_null() {
++            // SAFETY: drop intermediate error before trying the fallback path.
++            let _ = unsafe { Retained::from_raw(raw_err.cast::<NSError>()) };
++        }
++    }
++    device.newRenderPipelineStateWithDescriptor_error(desc)
++}
++
++/// Create a `MetalFX` 4 spatial scaler (`MTL4FXSpatialScaler`) when Metal 4 is enabled.
++pub fn new_spatial_scaler(
++    device: &ProtocolObject<dyn MTLDevice>,
++    desc: &MTLFXSpatialScalerDescriptor,
++) -> Option<Retained<ProtocolObject<dyn MTLFXSpatialScaler>>> {
++    if is_enabled(device) {
++        // SAFETY: returns +1 retained `MTL4FXSpatialScaler` (which conforms to `MTLFXSpatialScalerBase`).
++        let s = unsafe {
++            mtld3d_m4_new_spatial_scaler(
++                core::ptr::from_ref(device).cast_mut().cast::<c_void>(),
++                core::ptr::from_ref(desc).cast::<c_void>(),
++            )
++        };
++        if !s.is_null() {
++            // SAFETY: +1 retain transferred from `mtld3d_m4_new_spatial_scaler`.
++            return unsafe { Retained::from_raw(s.cast::<ProtocolObject<dyn MTLFXSpatialScaler>>()) };
++        }
++    }
++    // SAFETY: standard Metal 3 MetalFX spatial scaler creation.
++    unsafe { desc.newSpatialScalerWithDevice(device) }
++}
++
++/// Encode a spatial scaler onto either a Metal 4 (`MtlD3DM4CommandBuffer`) or Metal 3 command buffer.
++pub fn encode_spatial_scaler(
++    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
++    scaler: &ProtocolObject<dyn MTLFXSpatialScaler>,
++) {
++    // SAFETY: checks `isKindOfClass:[MtlD3DM4CommandBuffer class]` first; returns false if Metal 3.
++    let handled = unsafe {
++        mtld3d_m4_encode_spatial_scaler(
++            core::ptr::from_ref(cmd_buf).cast::<c_void>(),
++            core::ptr::from_ref(scaler).cast::<c_void>(),
++        )
++    };
++    if !handled {
++        // SAFETY: standard Metal 3 path when `TESSERA_MTLD3D_METAL4=0`.
++        unsafe { scaler.encodeToCommandBuffer(cmd_buf) };
++    }
++}
+diff --git a/unix/unix/src/metal/mtl4_bridge.h b/unix/unix/src/metal/mtl4_bridge.h
+new file mode 100644
+index 0000000..9a5898b
+--- /dev/null
++++ b/unix/unix/src/metal/mtl4_bridge.h
+@@ -0,0 +1,40 @@
++/*
++ * Native Metal 4 backend bridge for mtld3d-unix (Direct3D 9 & Direct3D 8 -> Metal 4).
++ * SPDX-License-Identifier: Zlib
++ *
++ * Wraps macOS 26+/27+ Metal 4 objects (MTL4CommandQueue, MTL4CommandBuffer,
++ * MTL4CommandAllocator, MTL4RenderCommandEncoder, MTL4ComputeCommandEncoder,
++ * MTL4ArgumentTable, MTL4Compiler, MTL4FXSpatialScaler, and per-CB MTLResidencySet)
++ * behind Objective-C proxy objects that respond to the exact selectors objc2-metal
++ * dispatches from mtld3d's Unix runtime.
++ *
++ * Enabled by default on Metal 4 capable Apple Silicon GPUs; set
++ * TESSERA_MTLD3D_METAL4=0 (or MTLD3D_METAL4=0 / -dxm-mtld3d-metal3) to fall back
++ * to Metal 3.
++ */
++#ifndef MTLD3D_MTL4_BRIDGE_H
++#define MTLD3D_MTL4_BRIDGE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++bool mtld3d_m4_enabled(void *device);
++void *mtld3d_m4_new_queue(void *device);
++void *mtld3d_m4_new_library(void *device, void *ns_source, void *compile_options, void **out_error);
++void mtld3d_m4_tag_function(void *fn, void *library, void *ns_name);
++void *mtld3d_m4_new_render_pso(void *device, void *render_pipeline_desc, void **out_error);
++void *mtld3d_m4_new_spatial_scaler(void *device, void *spatial_scaler_desc);
++bool mtld3d_m4_encode_spatial_scaler(void *cmd_buf, void *scaler);
++
++void mtld3d_m4_get_stats(uint64_t *queues, uint64_t *commits, uint64_t *render_passes,
++                         uint64_t *draws, uint64_t *m4_psos);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MTLD3D_MTL4_BRIDGE_H */
+diff --git a/unix/unix/src/metal/mtl4_bridge.m b/unix/unix/src/metal/mtl4_bridge.m
+new file mode 100644
+index 0000000..fd5be80
+--- /dev/null
++++ b/unix/unix/src/metal/mtl4_bridge.m
+@@ -0,0 +1,2438 @@
++/*
++ * Native Metal 4 backend bridge for mtld3d-unix (Direct3D 9 & Direct3D 8 -> Metal 4).
++ * SPDX-License-Identifier: Zlib
++ */
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
++#import <QuartzCore/CAMetalLayer.h>
++#import <QuartzCore/QuartzCore.h>
++#import <objc/runtime.h>
++
++#include <dispatch/dispatch.h>
++#include <os/lock.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "mtl4_bridge.h"
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunguarded-availability-new"
++
++#define MTLD3D_M4_BUMP_SIZE       (4u << 20)
++#define MTLD3D_M4_HAZARD_CAP      4096
++#define MTLD3D_M4_PENDING_CAP     256
++#define MTLD3D_M4_SEEN_CAP        512
++#define MTLD3D_M4_INLINE_PRESENTS 4
++
++static _Atomic uint64_t g_m4_queues;
++static _Atomic uint64_t g_m4_commits;
++static _Atomic uint64_t g_m4_render_passes;
++static _Atomic uint64_t g_m4_draws;
++static _Atomic uint64_t g_m4_psos;
++static int g_m4_log_enabled = -1;
++
++static inline bool mtld3d_m4_log_on(void) {
++    if (__builtin_expect(g_m4_log_enabled < 0, 0)) {
++        const char *e = getenv("TESSERA_MTLD3D_METAL4_LOG");
++        g_m4_log_enabled = (e && e[0] == '1') ? 1 : 0;
++    }
++    return g_m4_log_enabled != 0;
++}
++
++__attribute__((visibility("default")))
++void mtld3d_m4_get_stats(uint64_t *queues, uint64_t *commits, uint64_t *render_passes,
++                         uint64_t *draws, uint64_t *m4_psos) {
++    if (queues)        *queues        = atomic_load_explicit(&g_m4_queues, memory_order_relaxed);
++    if (commits)       *commits       = atomic_load_explicit(&g_m4_commits, memory_order_relaxed);
++    if (render_passes) *render_passes = atomic_load_explicit(&g_m4_render_passes, memory_order_relaxed);
++    if (draws)         *draws         = atomic_load_explicit(&g_m4_draws, memory_order_relaxed);
++    if (m4_psos)       *m4_psos       = atomic_load_explicit(&g_m4_psos, memory_order_relaxed);
++}
++
++bool mtld3d_m4_enabled(void *raw_device) {
++    static int env = -1;
++    if (env < 0) {
++        const char *v1 = getenv("TESSERA_MTLD3D_METAL4");
++        const char *v2 = getenv("MTLD3D_METAL4");
++        const char *v = v1 ? v1 : v2;
++        env = !(v && v[0] == '0');
++    }
++    if (!env || !raw_device)
++        return false;
++    id<MTLDevice> device = (id<MTLDevice>)raw_device;
++    if (@available(macOS 26.0, *)) {
++        return [device supportsFamily:MTLGPUFamilyMetal4];
++    }
++    return false;
++}
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Per-device shared MTL4Compiler                                                                                  */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++@interface MtlD3DM4State : NSObject {
++@public
++    id<MTLDevice> device;
++    id<MTL4Compiler> compiler;
++}
++@end
++
++@implementation MtlD3DM4State
++- (void)dealloc {
++    [compiler release];
++    [device release];
++    [super dealloc];
++}
++@end
++
++static os_unfair_lock g_state_lock = OS_UNFAIR_LOCK_INIT;
++static NSMapTable *g_states;
++
++static MtlD3DM4State *mtld3d_m4_state(id<MTLDevice> device) {
++    os_unfair_lock_lock(&g_state_lock);
++    if (!g_states) {
++        g_states = [[NSMapTable alloc]
++            initWithKeyOptions:NSPointerFunctionsOpaquePersonality | NSPointerFunctionsOpaqueMemory
++                  valueOptions:NSPointerFunctionsStrongMemory
++                      capacity:4];
++    }
++    MtlD3DM4State *s = [g_states objectForKey:(id)device];
++    if (!s) {
++        s = [[MtlD3DM4State alloc] init];
++        s->device = [device retain];
++        MTL4CompilerDescriptor *cd = [[MTL4CompilerDescriptor alloc] init];
++        NSError *err = nil;
++        s->compiler = [device newCompilerWithDescriptor:cd error:&err];
++        [cd release];
++        [g_states setObject:s forKey:(id)device];
++        [s release];
++        s = [g_states objectForKey:(id)device];
++    }
++    [s retain];
++    os_unfair_lock_unlock(&g_state_lock);
++    return [s autorelease];
++}
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Residency & hazard root helpers                                                                                 */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++static inline size_t ptr_hash(const void *p) {
++    uintptr_t x = (uintptr_t)p >> 4;
++    x ^= x >> 16;
++    x *= 0x45d9f3bu;
++    x ^= x >> 16;
++    return (size_t)x;
++}
++
++static const void *tracked_hazard_root(id res) {
++    if (!res || ![res conformsToProtocol:@protocol(MTLResource)])
++        return NULL;
++    id<MTLResource> r = (id<MTLResource>)res;
++    if ([r hazardTrackingMode] == MTLHazardTrackingModeUntracked || [r heap])
++        return NULL;
++    if ([res conformsToProtocol:@protocol(MTLTexture)]) {
++        id<MTLTexture> t = (id<MTLTexture>)res;
++        while ([t parentTexture])
++            t = [t parentTexture];
++        if ([t buffer])
++            return (const void *)[t buffer];
++        return (const void *)t;
++    }
++    return (const void *)res;
++}
++
++static id<MTL4ArgumentTable> make_arg_table(id<MTLDevice> device, NSUInteger buffers, NSUInteger textures) {
++    MTL4ArgumentTableDescriptor *d = [[MTL4ArgumentTableDescriptor alloc] init];
++    d.maxBufferBindCount = buffers;
++    d.maxTextureBindCount = textures;
++    d.maxSamplerStateBindCount = 16;
++    NSError *err = nil;
++    id<MTL4ArgumentTable> t = [device newArgumentTableWithDescriptor:d error:&err];
++    [d release];
++    return t;
++}
++
++static inline uint64_t res_id_to_u64(MTLResourceID rid) {
++    uint64_t u = 0;
++    memcpy(&u, &rid, sizeof(u));
++    return u;
++}
++
++static inline MTLResourceID u64_to_res_id(uint64_t u) {
++    MTLResourceID rid = {0};
++    memcpy(&rid, &u, sizeof(rid));
++    return rid;
++}
++
++static inline uint64_t samp_rid_u64(id<MTLSamplerState> s) {
++    return s ? res_id_to_u64([s gpuResourceID]) : 0;
++}
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Per-CB allocator + argument table + lockless resource metadata & residency slot                                 */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++typedef struct {
++    id key;
++    const void *hazard_root;
++    MTLGPUAddress gpu_addr;
++    NSUInteger buf_len;
++    uint64_t tex_rid;
++    uint8_t is_buffer;
++    uint8_t is_texture;
++    uint8_t has_meta;
++} MtlD3DM4ResEntry;
++
++@interface MtlD3DM4Slot : NSObject {
++@public
++    id<MTL4CommandAllocator> allocator;
++    id<MTLBuffer> bump;
++    uint8_t *bump_ptr;
++    MTLGPUAddress bump_gpu;
++    uint64_t done_value;
++    double last_used_t;
++    NSMutableArray *extra;
++    id<MTL4ArgumentTable> vertex_table;
++    id<MTL4ArgumentTable> fragment_table;
++    id<MTL4ArgumentTable> compute_table;
++    id<MTLResidencySet> cb_residency;
++    MtlD3DM4ResEntry *res_seen;
++    size_t res_seen_cap;
++    size_t res_seen_count;
++    id<MTLAllocation> *res_pending;
++    size_t res_pending_n;
++    size_t res_pending_cap;
++    _Atomic int active_refs;
++    BOOL res_committed_any;
++}
++@end
++
++@implementation MtlD3DM4Slot
++- (void)dealloc {
++    for (size_t i = 0; i < res_pending_n; i++)
++        [res_pending[i] release];
++    free(res_pending);
++    free(res_seen);
++    [cb_residency release];
++    [allocator release];
++    [bump release];
++    [extra release];
++    [vertex_table release];
++    [fragment_table release];
++    [compute_table release];
++    [super dealloc];
++}
++@end
++
++static MtlD3DM4ResEntry *slot_res_find_or_insert(MtlD3DM4Slot *s, id ptr, BOOL *is_new) {
++    if (!ptr) {
++        *is_new = NO;
++        return NULL;
++    }
++    if (__builtin_expect(s->res_seen_count * 2 >= s->res_seen_cap, 0)) {
++        size_t new_cap = s->res_seen_cap ? s->res_seen_cap * 2 : 1024;
++        MtlD3DM4ResEntry *nt = calloc(new_cap, sizeof(*nt));
++        if (!nt) {
++            *is_new = YES;
++            return NULL;
++        }
++        size_t mask = new_cap - 1;
++        for (size_t i = 0; i < s->res_seen_cap; i++) {
++            id k = s->res_seen[i].key;
++            if (!k)
++                continue;
++            size_t idx = ptr_hash((const void *)k) & mask;
++            while (nt[idx].key)
++                idx = (idx + 1) & mask;
++            nt[idx] = s->res_seen[i];
++        }
++        free(s->res_seen);
++        s->res_seen = nt;
++        s->res_seen_cap = new_cap;
++    }
++    size_t mask = s->res_seen_cap - 1;
++    size_t idx = ptr_hash((const void *)ptr) & mask;
++    for (;;) {
++        id k = s->res_seen[idx].key;
++        if (k == ptr) {
++            *is_new = NO;
++            return &s->res_seen[idx];
++        }
++        if (!k) {
++            s->res_seen[idx].key = ptr;
++            s->res_seen_count++;
++            *is_new = YES;
++            return &s->res_seen[idx];
++        }
++        idx = (idx + 1) & mask;
++    }
++}
++
++static inline void slot_res_pending_push(MtlD3DM4Slot *s, id<MTLAllocation> alloc_retained) {
++    if (s->res_pending_n == s->res_pending_cap) {
++        size_t ncap = s->res_pending_cap ? s->res_pending_cap * 2 : 256;
++        id<MTLAllocation> *na = realloc(s->res_pending, ncap * sizeof(*na));
++        if (!na) {
++            [alloc_retained release];
++            return;
++        }
++        s->res_pending = na;
++        s->res_pending_cap = ncap;
++    }
++    s->res_pending[s->res_pending_n++] = alloc_retained;
++}
++
++static void slot_release_residency(MtlD3DM4Slot *s) {
++    for (size_t i = 0; i < s->res_pending_n; i++)
++        [s->res_pending[i] release];
++    s->res_pending_n = 0;
++    if (s->res_committed_any) {
++        [s->cb_residency removeAllAllocations];
++        [s->cb_residency commit];
++        s->res_committed_any = NO;
++    }
++    atomic_store_explicit(&s->active_refs, 0, memory_order_release);
++}
++
++/* Populate metadata + residency root in one pass on first touch of `res` within this CB */
++static MtlD3DM4ResEntry *slot_resolve_res(MtlD3DM4Slot *s, id res) {
++    BOOL is_new = NO;
++    MtlD3DM4ResEntry *e = slot_res_find_or_insert(s, res, &is_new);
++    if (__builtin_expect(!is_new && e && e->has_meta, 1))
++        return e;
++
++    id<MTLAllocation> root = nil;
++    const void *hroot = NULL;
++    uint8_t is_buf = 0, is_tex = 0;
++    MTLGPUAddress gaddr = 0;
++    NSUInteger blen = 0;
++    uint64_t trid = 0;
++
++    if ([res conformsToProtocol:@protocol(MTLBuffer)]) {
++        id<MTLBuffer> b = (id<MTLBuffer>)res;
++        is_buf = 1;
++        gaddr = [b gpuAddress];
++        blen = [b length];
++        id<MTLHeap> h = [b heap];
++        if (h) {
++            root = (id<MTLAllocation>)[h retain];
++        } else {
++            root = (id<MTLAllocation>)[b retain];
++            if ([b hazardTrackingMode] != MTLHazardTrackingModeUntracked)
++                hroot = (const void *)b;
++        }
++    } else if ([res conformsToProtocol:@protocol(MTLTexture)]) {
++        id<MTLTexture> t = (id<MTLTexture>)res;
++        is_tex = 1;
++        trid = res_id_to_u64([t gpuResourceID]);
++        id<MTLHeap> h = [t heap];
++        BOOL tracked = ([t hazardTrackingMode] != MTLHazardTrackingModeUntracked) && !h;
++        id<MTLTexture> p = t;
++        while ([p parentTexture])
++            p = [p parentTexture];
++        id<MTLBuffer> tb = [p buffer];
++        if (h) {
++            root = (id<MTLAllocation>)[h retain];
++        } else if (tb) {
++            id<MTLHeap> bh = [tb heap];
++            root = bh ? (id<MTLAllocation>)[bh retain] : (id<MTLAllocation>)[tb retain];
++            if (tracked)
++                hroot = (const void *)tb;
++        } else {
++            root = (id<MTLAllocation>)[p retain];
++            if (tracked)
++                hroot = (const void *)p;
++        }
++    } else if ([res conformsToProtocol:@protocol(MTLResource)]) {
++        id<MTLResource> r = (id<MTLResource>)res;
++        id<MTLHeap> h = [r heap];
++        root = h ? (id<MTLAllocation>)[h retain] : (id<MTLAllocation>)[res retain];
++        if (!h && [r hazardTrackingMode] != MTLHazardTrackingModeUntracked)
++            hroot = (const void *)res;
++    } else if ([res conformsToProtocol:@protocol(MTLAllocation)]) {
++        root = (id<MTLAllocation>)[res retain];
++    }
++
++    if (e) {
++        e->hazard_root = hroot;
++        e->gpu_addr = gaddr;
++        e->buf_len = blen;
++        e->tex_rid = trid;
++        e->is_buffer = is_buf;
++        e->is_texture = is_tex;
++        e->has_meta = 1;
++    }
++
++    if (root) {
++        if (root != res) {
++            BOOL root_new = NO;
++            slot_res_find_or_insert(s, root, &root_new);
++            if (!root_new) {
++                [root release];
++                root = nil;
++            }
++            /* re-lookup `e` in case inserting `root` rehashed `s->res_seen` */
++            if (e) {
++                BOOL dummy = NO;
++                e = slot_res_find_or_insert(s, res, &dummy);
++            }
++        }
++        if (root)
++            slot_res_pending_push(s, root);
++    }
++    return e;
++}
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Queue & per-resource stage hazard tracker                                                                       */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++struct mtld3d_m4_hazard {
++    const void *key;
++    MTLStages ws, rs;
++    uint64_t gen;
++};
++
++struct mtld3d_m4_track {
++    struct {
++        const void *key;
++        MTLStages ws, rs;
++    } a[MTLD3D_M4_PENDING_CAP];
++    unsigned n;
++    MTLStages ovf_w, ovf_r;
++    struct {
++        MTLStages before, waited;
++    } w[8];
++    unsigned nw;
++    struct {
++        id res;
++        MTLStages before;
++        BOOL write;
++        MTLGPUAddress gpu_addr;
++        NSUInteger buf_len;
++        uint64_t tex_rid;
++        uint8_t is_buffer;
++        uint8_t is_texture;
++    } seen[MTLD3D_M4_SEEN_CAP];
++};
++
++@interface MtlD3DM4Queue : NSObject {
++@public
++    id<MTLDevice> device;
++    id<MTL4CommandQueue> queue;
++    MtlD3DM4State *state;
++    NSString *queue_label;
++    id<MTLSharedEvent> recycle;
++    id<MTLSharedEvent> order;
++    uint64_t order_value;
++    _Atomic uint64_t next_value;
++    _Atomic uint64_t last_signaled;
++    double last_log_t;
++    os_unfair_lock lock;
++    NSMutableArray *pool;
++    os_unfair_lock hazard_lock;
++    _Atomic uint32_t hz_active;
++    struct mtld3d_m4_hazard hz[MTLD3D_M4_HAZARD_CAP];
++    unsigned hz_count;
++    MTLStages ovf_w, ovf_r;
++    uint64_t ovf_gen;
++    _Atomic int inflight;
++    _Atomic int open_cbs;
++}
++- (MtlD3DM4Slot *)acquireSlot;
++- (void)returnSlot:(MtlD3DM4Slot *)slot value:(uint64_t)value;
++- (void)commitPending:(struct mtld3d_m4_track *)t;
++- (void)clearHazards;
++@end
++
++static struct mtld3d_m4_hazard *hz_find(MtlD3DM4Queue *q, const void *key, BOOL insert) {
++    unsigned i = (unsigned)(((uintptr_t)key >> 4) * 2654435761u) & (MTLD3D_M4_HAZARD_CAP - 1);
++    for (unsigned n = 0; n < MTLD3D_M4_HAZARD_CAP; n++, i = (i + 1) & (MTLD3D_M4_HAZARD_CAP - 1)) {
++        if (q->hz[i].key == key)
++            return &q->hz[i];
++        if (!q->hz[i].key) {
++            if (!insert)
++                return NULL;
++            q->hz[i].key = key;
++            q->hz_count++;
++            return &q->hz[i];
++        }
++    }
++    return NULL;
++}
++
++static void mtld3d_m4_log_stats(const char *phase) {
++    if (mtld3d_m4_log_on()) {
++        fprintf(stderr,
++                "[mtld3d-metal4] %s stats: queues=%llu commits=%llu render_passes=%llu draws=%llu m4_psos=%llu\n",
++                phase,
++                (unsigned long long)atomic_load_explicit(&g_m4_queues, memory_order_relaxed),
++                (unsigned long long)atomic_load_explicit(&g_m4_commits, memory_order_relaxed),
++                (unsigned long long)atomic_load_explicit(&g_m4_render_passes, memory_order_relaxed),
++                (unsigned long long)atomic_load_explicit(&g_m4_draws, memory_order_relaxed),
++                (unsigned long long)atomic_load_explicit(&g_m4_psos, memory_order_relaxed));
++        fflush(stderr);
++    }
++}
++
++__attribute__((destructor))
++static void mtld3d_m4_exit_log(void) {
++    mtld3d_m4_log_stats("exit");
++}
++
++@implementation MtlD3DM4Queue
++- (void)dealloc {
++    mtld3d_m4_log_stats("queue-destroy");
++    [pool release];
++    [recycle release];
++    [order release];
++    [queue_label release];
++    [queue release];
++    [state release];
++    [device release];
++    [super dealloc];
++}
++
++- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
++    if (aProtocol == @protocol(MTLCommandQueue))
++        return YES;
++    return [super conformsToProtocol:aProtocol];
++}
++
++- (id<MTLDevice>)device {
++    return device;
++}
++
++- (NSString *)label {
++    return queue_label;
++}
++
++- (void)setLabel:(NSString *)label {
++    NSString *tag = label ? [NSString stringWithFormat:@"%@-metal4", label] : @"mtld3d-metal4";
++    [queue_label release];
++    queue_label = [tag copy];
++}
++
++static inline MTLStages queue_hazard_stages(MtlD3DM4Queue *q, const void *key, BOOL write) {
++    if (__builtin_expect(atomic_load_explicit(&q->hz_active, memory_order_acquire) == 0, 0))
++        return 0;
++    uint64_t sig = atomic_load_explicit(&q->last_signaled, memory_order_relaxed);
++    os_unfair_lock_lock(&q->hazard_lock);
++    if ((q->ovf_w | q->ovf_r) && sig >= q->ovf_gen)
++        q->ovf_w = q->ovf_r = 0;
++    MTLStages s = q->ovf_w | (write ? q->ovf_r : 0);
++    struct mtld3d_m4_hazard *h = q->hz_count ? hz_find(q, key, NO) : NULL;
++    if (h && h->gen > sig)
++        s |= h->ws | (write ? h->rs : 0);
++    os_unfair_lock_unlock(&q->hazard_lock);
++    return s;
++}
++
++- (void)commitPending:(struct mtld3d_m4_track *)t {
++    uint64_t sig = recycle.signaledValue;
++    atomic_store_explicit(&last_signaled, sig, memory_order_relaxed);
++    uint64_t gen = atomic_load_explicit(&next_value, memory_order_relaxed) +
++                   (uint64_t)atomic_load_explicit(&open_cbs, memory_order_relaxed);
++    if (gen == 0)
++        gen = 1;
++    os_unfair_lock_lock(&hazard_lock);
++    if ((ovf_w | ovf_r) && sig >= ovf_gen)
++        ovf_w = ovf_r = 0;
++    if (t->ovf_w | t->ovf_r) {
++        ovf_w |= t->ovf_w;
++        ovf_r |= t->ovf_r;
++        if (gen > ovf_gen)
++            ovf_gen = gen;
++    }
++    for (unsigned i = 0; i < t->n; i++) {
++        struct mtld3d_m4_hazard *h = hz_find(self, t->a[i].key, YES);
++        if (!h) {
++            ovf_w |= t->a[i].ws;
++            ovf_r |= t->a[i].rs;
++            if (gen > ovf_gen)
++                ovf_gen = gen;
++            continue;
++        }
++        if (h->gen <= sig || t->a[i].ws) {
++            h->ws = t->a[i].ws;
++            h->rs = t->a[i].rs;
++        } else {
++            h->rs |= t->a[i].rs;
++        }
++        h->gen = gen;
++    }
++    if (hz_count > MTLD3D_M4_HAZARD_CAP * 3 / 4) {
++        /* First prune entries whose CBs already completed on the GPU (gen <= sig) before ever spilling to ovf */
++        struct mtld3d_m4_hazard *live = malloc(hz_count * sizeof(*live));
++        unsigned nlive = 0;
++        if (live) {
++            for (unsigned i = 0; i < MTLD3D_M4_HAZARD_CAP; i++) {
++                if (hz[i].key && (hz[i].ws | hz[i].rs) && hz[i].gen > sig)
++                    live[nlive++] = hz[i];
++            }
++            memset(hz, 0, sizeof(hz));
++            hz_count = 0;
++            if (nlive <= MTLD3D_M4_HAZARD_CAP * 3 / 4) {
++                for (unsigned i = 0; i < nlive; i++) {
++                    struct mtld3d_m4_hazard *dst = hz_find(self, live[i].key, YES);
++                    if (dst)
++                        *dst = live[i];
++                }
++            } else {
++                for (unsigned i = 0; i < nlive; i++) {
++                    ovf_w |= live[i].ws;
++                    ovf_r |= live[i].rs;
++                    if (live[i].gen > ovf_gen)
++                        ovf_gen = live[i].gen;
++                }
++            }
++            free(live);
++        } else {
++            for (unsigned i = 0; i < MTLD3D_M4_HAZARD_CAP; i++) {
++                if (hz[i].gen > sig) {
++                    ovf_w |= hz[i].ws;
++                    ovf_r |= hz[i].rs;
++                    if (hz[i].gen > ovf_gen)
++                        ovf_gen = hz[i].gen;
++                }
++            }
++            memset(hz, 0, sizeof(hz));
++            hz_count = 0;
++        }
++    }
++    atomic_store_explicit(&hz_active, (hz_count > 0 || (ovf_w | ovf_r) != 0) ? 1u : 0u, memory_order_release);
++    os_unfair_lock_unlock(&hazard_lock);
++}
++
++- (void)clearHazards {
++    os_unfair_lock_lock(&hazard_lock);
++    memset(hz, 0, sizeof(hz));
++    hz_count = 0;
++    ovf_w = ovf_r = 0;
++    ovf_gen = 0;
++    atomic_store_explicit(&hz_active, 0u, memory_order_release);
++    os_unfair_lock_unlock(&hazard_lock);
++}
++
++- (MtlD3DM4Slot *)acquireSlot {
++    MtlD3DM4Slot *slot = nil;
++    os_unfair_lock_lock(&lock);
++    uint64_t signaled = recycle.signaledValue;
++    atomic_store_explicit(&last_signaled, signaled, memory_order_relaxed);
++    for (NSUInteger i = pool.count; i-- > 0;) {
++        MtlD3DM4Slot *s = pool[i];
++        if (s->done_value <= signaled && atomic_load_explicit(&s->active_refs, memory_order_acquire) == 0) {
++            slot = [s retain];
++            [pool removeObjectAtIndex:i];
++            break;
++        }
++    }
++    os_unfair_lock_unlock(&lock);
++    if (slot) {
++        if (slot->allocator.allocatedSize > (16u << 20)) {
++            [slot->allocator release];
++            slot->allocator = [device newCommandAllocator];
++        } else {
++            [slot->allocator reset];
++        }
++        [slot->extra removeAllObjects];
++        if (slot->res_seen_count) {
++            if (slot->res_seen_cap > 8192 && slot->res_seen_count < 1024) {
++                free(slot->res_seen);
++                slot->res_seen_cap = 1024;
++                slot->res_seen = calloc(slot->res_seen_cap, sizeof(MtlD3DM4ResEntry));
++            } else {
++                memset(slot->res_seen, 0, slot->res_seen_cap * sizeof(MtlD3DM4ResEntry));
++            }
++            slot->res_seen_count = 0;
++        }
++        slot->res_pending_n = 0;
++        slot->res_committed_any = NO;
++        atomic_store_explicit(&slot->active_refs, 1, memory_order_relaxed);
++        return [slot autorelease];
++    }
++    slot = [[MtlD3DM4Slot alloc] init];
++    slot->allocator = [device newCommandAllocator];
++    slot->bump = [device newBufferWithLength:MTLD3D_M4_BUMP_SIZE options:MTLResourceStorageModeShared];
++    slot->bump_ptr = [slot->bump contents];
++    slot->bump_gpu = [slot->bump gpuAddress];
++    slot->extra = [[NSMutableArray alloc] init];
++    MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
++    rd.initialCapacity = 256;
++    NSError *err = nil;
++    slot->cb_residency = [device newResidencySetWithDescriptor:rd error:&err];
++    [rd release];
++    slot->res_seen_cap = 1024;
++    slot->res_seen = calloc(slot->res_seen_cap, sizeof(MtlD3DM4ResEntry));
++    slot->res_pending_cap = 256;
++    slot->res_pending = malloc(slot->res_pending_cap * sizeof(id<MTLAllocation>));
++    atomic_store_explicit(&slot->active_refs, 1, memory_order_relaxed);
++    return [slot autorelease];
++}
++
++- (void)returnSlot:(MtlD3DM4Slot *)slot value:(uint64_t)value {
++    const double now = CACurrentMediaTime();
++    slot->done_value = value;
++    slot->last_used_t = now;
++    NSMutableArray *evict = nil;
++    os_unfair_lock_lock(&lock);
++    [pool addObject:slot];
++    if (pool.count > 2) {
++        uint64_t signaled = recycle.signaledValue;
++        NSUInteger keep = 0;
++        for (NSUInteger i = pool.count; i-- > 0;) {
++            MtlD3DM4Slot *s = pool[i];
++            if (s->done_value > signaled || atomic_load_explicit(&s->active_refs, memory_order_acquire) != 0)
++                continue;
++            if (keep < 2 || (now - s->last_used_t) < 10.0) {
++                keep++;
++            } else {
++                if (!evict)
++                    evict = [[NSMutableArray alloc] init];
++                [evict addObject:s];
++                [pool removeObjectAtIndex:i];
++            }
++        }
++    }
++    os_unfair_lock_unlock(&lock);
++    [evict release];
++}
++@end
++
++static MTLStages *track_waited(struct mtld3d_m4_track *t, MTLStages before) {
++    for (unsigned i = 0; i < t->nw; i++)
++        if (t->w[i].before == before)
++            return &t->w[i].waited;
++    if (t->nw == 8)
++        return &t->w[7].waited;
++    t->w[t->nw].before = before;
++    t->w[t->nw].waited = 0;
++    return &t->w[t->nw++].waited;
++}
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Command Buffer                                                                                                  */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++struct mtld3d_present_op {
++    id<MTLDrawable> drawable;
++    double after;
++    bool has_after;
++};
++
++@interface MtlD3DM4CommandBuffer : NSObject {
++@public
++    MtlD3DM4Queue *queue;
++    MtlD3DM4Slot *slot;
++    id<MTL4CommandBuffer> cb;
++    NSString *cb_label;
++    MTLCommandBufferErrorOption err_opts;
++    BOOL retained_refs;
++    size_t bump_offset;
++    BOOL had_segment;
++    BOOL idle_checked;
++    BOOL segment_has_work;
++    BOOL committed;
++    BOOL open;
++    BOOL slot_released;
++    struct mtld3d_present_op presents_inline[MTLD3D_M4_INLINE_PRESENTS];
++    struct mtld3d_present_op *presents_buf;
++    size_t presents_n, presents_cap;
++    NSMutableArray *completed_handlers;
++    NSMutableArray *scheduled_handlers;
++    dispatch_group_t group;
++    os_unfair_lock lock;
++    MTLCommandBufferStatus cb_status;
++    double gpu_start;
++    double gpu_end;
++    NSError *cb_error;
++    int outstanding;
++}
++- (instancetype)initWithQueue:(MtlD3DM4Queue *)q
++                 errorOptions:(MTLCommandBufferErrorOption)opts
++           retainedReferences:(BOOL)retRefs;
++- (void)beginSegment;
++- (void)closeSegment:(BOOL)final;
++- (void)prepareEncoder;
++- (MTLGPUAddress)bumpAllocate:(const void *)bytes length:(size_t)length;
++@end
++
++static inline void present_op_push(MtlD3DM4CommandBuffer *c, id<MTLDrawable> drawable, double after, bool has_after) {
++    if (__builtin_expect(c->presents_n == c->presents_cap, 0)) {
++        size_t ncap = c->presents_cap * 2;
++        struct mtld3d_present_op *nb = malloc(ncap * sizeof(*nb));
++        if (!nb)
++            return;
++        memcpy(nb, c->presents_buf, c->presents_n * sizeof(*nb));
++        if (c->presents_buf != c->presents_inline)
++            free(c->presents_buf);
++        c->presents_buf = nb;
++        c->presents_cap = ncap;
++    }
++    c->presents_buf[c->presents_n].drawable = [drawable retain];
++    c->presents_buf[c->presents_n].after = after;
++    c->presents_buf[c->presents_n].has_after = has_after;
++    c->presents_n++;
++}
++
++static inline void cb_use_res(MtlD3DM4CommandBuffer *cb, id res) {
++    if (!res)
++        return;
++    (void)slot_resolve_res(cb->slot, res);
++}
++
++/* Lockless per-encoder + per-CB combined residency, hazard tracking, and cached GPU metadata */
++static inline void consume_resource_meta(MtlD3DM4CommandBuffer *cb, id<MTL4CommandEncoder> enc,
++                                         struct mtld3d_m4_track *t, id res, MTLStages before, BOOL write,
++                                         MTLGPUAddress *out_addr, NSUInteger *out_len, uint64_t *out_tex_rid) {
++    if (!res) {
++        if (out_addr) *out_addr = 0;
++        if (out_len) *out_len = 0;
++        if (out_tex_rid) *out_tex_rid = 0;
++        return;
++    }
++    unsigned slot_i = (unsigned)(((uintptr_t)res >> 4) ^ ((uintptr_t)res >> 11) ^ before) & (MTLD3D_M4_SEEN_CAP - 1);
++    if (__builtin_expect(t->seen[slot_i].res == res && t->seen[slot_i].before == before && t->seen[slot_i].write >= write, 1)) {
++        if (out_addr)
++            *out_addr = t->seen[slot_i].is_buffer ? t->seen[slot_i].gpu_addr : [(id<MTLBuffer>)res gpuAddress];
++        if (out_len)
++            *out_len = t->seen[slot_i].is_buffer ? t->seen[slot_i].buf_len : [(id<MTLBuffer>)res length];
++        if (out_tex_rid)
++            *out_tex_rid = t->seen[slot_i].is_texture ? t->seen[slot_i].tex_rid : res_id_to_u64([(id<MTLTexture>)res gpuResourceID]);
++        return;
++    }
++
++    MtlD3DM4ResEntry *e = slot_resolve_res(cb->slot, res);
++    MTLGPUAddress gaddr = 0;
++    NSUInteger blen = 0;
++    uint64_t trid = 0;
++    uint8_t is_buf = 0, is_tex = 0;
++    const void *key = NULL;
++    if (e) {
++        key = e->hazard_root;
++        gaddr = e->gpu_addr;
++        blen = e->buf_len;
++        trid = e->tex_rid;
++        is_buf = e->is_buffer;
++        is_tex = e->is_texture;
++    } else {
++        key = tracked_hazard_root(res);
++        if (out_addr || out_len) {
++            is_buf = 1;
++            gaddr = [(id<MTLBuffer>)res gpuAddress];
++            blen = [(id<MTLBuffer>)res length];
++        } else if (out_tex_rid) {
++            is_tex = 1;
++            trid = res_id_to_u64([(id<MTLTexture>)res gpuResourceID]);
++        }
++    }
++
++    t->seen[slot_i].res = res;
++    t->seen[slot_i].before = before;
++    t->seen[slot_i].write = write;
++    t->seen[slot_i].gpu_addr = gaddr;
++    t->seen[slot_i].buf_len = blen;
++    t->seen[slot_i].tex_rid = trid;
++    t->seen[slot_i].is_buffer = is_buf;
++    t->seen[slot_i].is_texture = is_tex;
++
++    if (out_addr)
++        *out_addr = is_buf ? gaddr : [(id<MTLBuffer>)res gpuAddress];
++    if (out_len)
++        *out_len = is_buf ? blen : [(id<MTLBuffer>)res length];
++    if (out_tex_rid)
++        *out_tex_rid = is_tex ? trid : res_id_to_u64([(id<MTLTexture>)res gpuResourceID]);
++
++    if (!before || !key)
++        return;
++
++    MTLStages *waited = track_waited(t, before);
++    MTLStages need = queue_hazard_stages(cb->queue, key, write) & ~*waited;
++    if (need) {
++        [enc barrierAfterQueueStages:need beforeStages:before visibilityOptions:MTL4VisibilityOptionDevice];
++        *waited |= need;
++    }
++    for (unsigned i = 0; i < t->n; i++) {
++        if (t->a[i].key == key) {
++            if (write)
++                t->a[i].ws |= before;
++            else
++                t->a[i].rs |= before;
++            return;
++        }
++    }
++    if (t->n < MTLD3D_M4_PENDING_CAP) {
++        t->a[t->n].key = key;
++        t->a[t->n].ws = write ? before : 0;
++        t->a[t->n].rs = write ? 0 : before;
++        t->n++;
++    } else {
++        if (write)
++            t->ovf_w |= before;
++        else
++            t->ovf_r |= before;
++    }
++}
++
++/* Forward declarations for encoder creation */
++static id mtld3d_new_render_encoder(MtlD3DM4CommandBuffer *cb, MTLRenderPassDescriptor *desc);
++static id mtld3d_new_compute_encoder(MtlD3DM4CommandBuffer *cb, BOOL serial);
++
++@implementation MtlD3DM4CommandBuffer
++- (instancetype)initWithQueue:(MtlD3DM4Queue *)q
++                 errorOptions:(MTLCommandBufferErrorOption)opts
++           retainedReferences:(BOOL)retRefs {
++    self = [super init];
++    if (self) {
++        queue = [q retain];
++        slot = [[q acquireSlot] retain];
++        cb = [q->device newCommandBuffer];
++        err_opts = opts;
++        retained_refs = retRefs;
++        presents_buf = presents_inline;
++        presents_cap = MTLD3D_M4_INLINE_PRESENTS;
++        presents_n = 0;
++        completed_handlers = nil;
++        scheduled_handlers = nil;
++        group = dispatch_group_create();
++        lock = OS_UNFAIR_LOCK_INIT;
++        cb_status = MTLCommandBufferStatusNotEnqueued;
++        atomic_fetch_add_explicit(&queue->open_cbs, 1, memory_order_relaxed);
++        [self beginSegment];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    if (open)
++        [cb endCommandBuffer];
++    if (!committed) {
++        if (!slot_released) {
++            slot_released = YES;
++            slot_release_residency(slot);
++        }
++        [queue returnSlot:slot value:0];
++        atomic_fetch_sub_explicit(&queue->open_cbs, 1, memory_order_relaxed);
++    }
++    for (size_t i = 0; i < presents_n; i++)
++        [presents_buf[i].drawable release];
++    if (presents_buf != presents_inline)
++        free(presents_buf);
++    [completed_handlers release];
++    [scheduled_handlers release];
++    [cb_label release];
++    [cb_error release];
++    [cb release];
++    [slot release];
++    [queue release];
++    dispatch_release(group);
++    [super dealloc];
++}
++
++- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
++    if (aProtocol == @protocol(MTLCommandBuffer))
++        return YES;
++    return [super conformsToProtocol:aProtocol];
++}
++
++- (id<MTLDevice>)device {
++    return queue->device;
++}
++
++- (id<MTLCommandQueue>)commandQueue {
++    return (id<MTLCommandQueue>)queue;
++}
++
++- (NSString *)label {
++    return cb_label;
++}
++
++- (void)setLabel:(NSString *)label {
++    [cb_label release];
++    cb_label = [label copy];
++    cb.label = cb_label;
++}
++
++- (BOOL)retainedReferences {
++    return retained_refs;
++}
++
++- (MTLCommandBufferErrorOption)errorOptions {
++    return err_opts;
++}
++
++- (id<MTLLogContainer>)logs {
++    return nil;
++}
++
++- (void)enqueue {
++}
++
++- (void)pushDebugGroup:(NSString *)string {
++    if (string)
++        [cb pushDebugGroup:string];
++}
++
++- (void)popDebugGroup {
++    [cb popDebugGroup];
++}
++
++- (void)addCompletedHandler:(MTLCommandBufferHandler)block {
++    if (!block)
++        return;
++    MTLCommandBufferHandler copy = [block copy];
++    os_unfair_lock_lock(&lock);
++    if (!completed_handlers)
++        completed_handlers = [[NSMutableArray alloc] initWithCapacity:2];
++    [completed_handlers addObject:copy];
++    os_unfair_lock_unlock(&lock);
++    [copy release];
++}
++
++- (void)addScheduledHandler:(MTLCommandBufferHandler)block {
++    if (!block)
++        return;
++    MTLCommandBufferHandler copy = [block copy];
++    os_unfair_lock_lock(&lock);
++    if (!scheduled_handlers)
++        scheduled_handlers = [[NSMutableArray alloc] initWithCapacity:2];
++    [scheduled_handlers addObject:copy];
++    os_unfair_lock_unlock(&lock);
++    [copy release];
++}
++
++- (void)presentDrawable:(id<MTLDrawable>)drawable {
++    if (!drawable)
++        return;
++    present_op_push(self, drawable, 0.0, false);
++}
++
++- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
++    if (!drawable)
++        return;
++    present_op_push(self, drawable, duration, true);
++}
++
++- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor {
++    return mtld3d_new_render_encoder(self, renderPassDescriptor);
++}
++
++- (id<MTLBlitCommandEncoder>)blitCommandEncoder {
++    return mtld3d_new_compute_encoder(self, YES);
++}
++
++- (id<MTLComputeCommandEncoder>)computeCommandEncoder {
++    return mtld3d_new_compute_encoder(self, YES);
++}
++
++- (void)beginSegment {
++    [cb beginCommandBufferWithAllocator:slot->allocator];
++    if (cb_label)
++        cb.label = cb_label;
++    open = YES;
++    segment_has_work = NO;
++}
++
++- (MTLGPUAddress)bumpAllocate:(const void *)bytes length:(size_t)length {
++    size_t aligned = (bump_offset + 15) & ~(size_t)15;
++    if (aligned + length <= MTLD3D_M4_BUMP_SIZE) {
++        if (bump_offset == 0)
++            cb_use_res(self, slot->bump);
++        if (bytes && length)
++            memcpy(slot->bump_ptr + aligned, bytes, length);
++        bump_offset = aligned + length;
++        return slot->bump_gpu + aligned;
++    }
++    size_t size = length < MTLD3D_M4_BUMP_SIZE ? MTLD3D_M4_BUMP_SIZE : length;
++    id<MTLBuffer> extra = [queue->device newBufferWithLength:size options:MTLResourceStorageModeShared];
++    if (bytes && length)
++        memcpy([extra contents], bytes, length);
++    [slot->extra addObject:extra];
++    cb_use_res(self, extra);
++    [extra release];
++    return [extra gpuAddress];
++}
++
++- (void)prepareEncoder {
++    if (!open)
++        [self beginSegment];
++    segment_has_work = YES;
++    if (!idle_checked) {
++        idle_checked = YES;
++        atomic_store_explicit(&queue->last_signaled, queue->recycle.signaledValue, memory_order_relaxed);
++        if (!had_segment &&
++            atomic_load_explicit(&queue->inflight, memory_order_relaxed) == 0 &&
++            atomic_load_explicit(&queue->open_cbs, memory_order_relaxed) == 1) {
++            [queue clearHazards];
++        }
++    }
++}
++
++- (void)closeSegment:(BOOL)final {
++    if (!open)
++        return;
++
++    if (slot->res_pending_n > 0) {
++        [slot->cb_residency addAllocations:slot->res_pending count:slot->res_pending_n];
++        [slot->cb_residency commit];
++        for (size_t i = 0; i < slot->res_pending_n; i++)
++            [slot->res_pending[i] release];
++        slot->res_pending_n = 0;
++        slot->res_committed_any = YES;
++    }
++    if (slot->res_committed_any)
++        [cb useResidencySet:slot->cb_residency];
++    [cb endCommandBuffer];
++    open = NO;
++
++    if (final) {
++        for (size_t i = 0; i < presents_n; i++)
++            [queue->queue waitForDrawable:presents_buf[i].drawable];
++    }
++
++    MTL4CommitOptions *opts = [[MTL4CommitOptions alloc] init];
++    dispatch_group_enter(group);
++    os_unfair_lock_lock(&lock);
++    outstanding++;
++    os_unfair_lock_unlock(&lock);
++    atomic_fetch_add_explicit(&queue->inflight, 1, memory_order_relaxed);
++    atomic_fetch_add_explicit(&g_m4_commits, 1, memory_order_relaxed);
++    had_segment = YES;
++
++    MtlD3DM4CommandBuffer *me = [self retain];
++    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
++        atomic_fetch_sub_explicit(&me->queue->inflight, 1, memory_order_relaxed);
++        MtlD3DM4Slot *done_slot = nil;
++        NSArray *handlers = nil;
++        os_unfair_lock_lock(&me->lock);
++        if (fb.error) {
++            [me->cb_error release];
++            me->cb_error = [fb.error retain];
++            me->cb_status = MTLCommandBufferStatusError;
++        } else if (me->cb_status != MTLCommandBufferStatusError) {
++            me->cb_status = MTLCommandBufferStatusCompleted;
++        }
++        if (me->gpu_start == 0 || fb.GPUStartTime < me->gpu_start)
++            me->gpu_start = fb.GPUStartTime;
++        if (fb.GPUEndTime > me->gpu_end)
++            me->gpu_end = fb.GPUEndTime;
++        me->outstanding--;
++        BOOL all_done = (me->committed && me->outstanding == 0);
++        if (all_done && !me->slot_released) {
++            me->slot_released = YES;
++            done_slot = [me->slot retain];
++        }
++        if (all_done && me->completed_handlers && me->completed_handlers.count > 0) {
++            handlers = [me->completed_handlers copy];
++            [me->completed_handlers removeAllObjects];
++        }
++        os_unfair_lock_unlock(&me->lock);
++
++        if (done_slot) {
++            slot_release_residency(done_slot);
++            [done_slot release];
++        }
++        if (handlers) {
++            for (MTLCommandBufferHandler h in handlers) {
++                @autoreleasepool {
++                    h((id<MTLCommandBuffer>)me);
++                }
++            }
++            [handlers release];
++        }
++        dispatch_group_t grp = me->group;
++        dispatch_retain(grp);
++        [me release];
++        dispatch_group_leave(grp);
++        dispatch_release(grp);
++    }];
++
++    id<MTL4CommandBuffer> bufs[1] = {cb};
++    [queue->queue commit:bufs count:1 options:opts];
++    [opts release];
++
++    if (final) {
++        for (size_t i = 0; i < presents_n; i++) {
++            struct mtld3d_present_op op = presents_buf[i];
++            [queue->queue signalDrawable:op.drawable];
++            if (op.has_after)
++                [op.drawable presentAfterMinimumDuration:op.after];
++            else
++                [op.drawable present];
++            [op.drawable release];
++        }
++        presents_n = 0;
++
++        if (__builtin_expect(mtld3d_m4_log_on(), 0)) {
++            double now = CACurrentMediaTime();
++            if (now - queue->last_log_t >= 10.0) {
++                queue->last_log_t = now;
++                mtld3d_m4_log_stats("periodic");
++            }
++        }
++
++        uint64_t value = atomic_fetch_add_explicit(&queue->next_value, 1, memory_order_relaxed) + 1;
++        [queue->queue signalEvent:queue->recycle value:value];
++        [queue returnSlot:slot value:value];
++
++        MtlD3DM4Slot *done_slot = nil;
++        NSArray *sched = nil;
++        NSArray *comp = nil;
++        os_unfair_lock_lock(&lock);
++        committed = YES;
++        atomic_fetch_sub_explicit(&queue->open_cbs, 1, memory_order_relaxed);
++        if (cb_status == MTLCommandBufferStatusNotEnqueued)
++            cb_status = MTLCommandBufferStatusCommitted;
++        if (scheduled_handlers && scheduled_handlers.count > 0) {
++            sched = [scheduled_handlers copy];
++            [scheduled_handlers removeAllObjects];
++        }
++        if (outstanding == 0) {
++            if (!slot_released) {
++                slot_released = YES;
++                done_slot = [slot retain];
++            }
++            if (completed_handlers && completed_handlers.count > 0) {
++                comp = [completed_handlers copy];
++                [completed_handlers removeAllObjects];
++            }
++        }
++        os_unfair_lock_unlock(&lock);
++
++        if (sched) {
++            for (MTLCommandBufferHandler h in sched) {
++                @autoreleasepool {
++                    h((id<MTLCommandBuffer>)self);
++                }
++            }
++            [sched release];
++        }
++        if (done_slot) {
++            slot_release_residency(done_slot);
++            [done_slot release];
++        }
++        if (comp) {
++            for (MTLCommandBufferHandler h in comp) {
++                @autoreleasepool {
++                    h((id<MTLCommandBuffer>)self);
++                }
++            }
++            [comp release];
++        }
++    }
++}
++
++- (void)commit {
++    [self closeSegment:YES];
++}
++
++- (void)waitUntilScheduled {
++}
++
++- (void)waitUntilCompleted {
++    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
++}
++
++- (MTLCommandBufferStatus)status {
++    os_unfair_lock_lock(&lock);
++    MTLCommandBufferStatus s = cb_status;
++    os_unfair_lock_unlock(&lock);
++    return s;
++}
++
++- (NSError *)error {
++    os_unfair_lock_lock(&lock);
++    NSError *e = [cb_error retain];
++    os_unfair_lock_unlock(&lock);
++    return [e autorelease];
++}
++
++- (CFTimeInterval)GPUStartTime {
++    os_unfair_lock_lock(&lock);
++    double t = gpu_start;
++    os_unfair_lock_unlock(&lock);
++    return t;
++}
++
++- (CFTimeInterval)GPUEndTime {
++    os_unfair_lock_lock(&lock);
++    double t = gpu_end;
++    os_unfair_lock_unlock(&lock);
++    return t;
++}
++
++- (CFTimeInterval)kernelStartTime {
++    return [self GPUStartTime];
++}
++
++- (CFTimeInterval)kernelEndTime {
++    return [self GPUEndTime];
++}
++@end
++
++@implementation MtlD3DM4Queue (CommandBufferCreation)
++- (id<MTLCommandBuffer>)commandBuffer {
++    return (id<MTLCommandBuffer>)[[[MtlD3DM4CommandBuffer alloc] initWithQueue:self errorOptions:0 retainedReferences:YES] autorelease];
++}
++
++- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
++    return (id<MTLCommandBuffer>)[[[MtlD3DM4CommandBuffer alloc] initWithQueue:self errorOptions:0 retainedReferences:NO] autorelease];
++}
++
++- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor {
++    MTLCommandBufferErrorOption opts = descriptor ? descriptor.errorOptions : 0;
++    BOOL ret = descriptor ? descriptor.retainedReferences : YES;
++    return (id<MTLCommandBuffer>)[[[MtlD3DM4CommandBuffer alloc] initWithQueue:self errorOptions:opts retainedReferences:ret] autorelease];
++}
++@end
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Render Command Encoder (MTL4RenderCommandEncoder + MTL4ArgumentTable)                                           */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++enum {
++    MTLD3D_ST_CULL    = 1u << 0,
++    MTLD3D_ST_WIND    = 1u << 1,
++    MTLD3D_ST_FILL    = 1u << 2,
++    MTLD3D_ST_CLIP    = 1u << 3,
++    MTLD3D_ST_BIAS    = 1u << 4,
++    MTLD3D_ST_BLEND   = 1u << 5,
++    MTLD3D_ST_STENCIL = 1u << 6,
++    MTLD3D_ST_VIS     = 1u << 7,
++    MTLD3D_ST_VP      = 1u << 8,
++    MTLD3D_ST_SCISSOR = 1u << 9,
++};
++
++@interface MtlD3DM4RenderEncoder : NSObject {
++@public
++    MtlD3DM4CommandBuffer *cb;
++    id<MTL4RenderCommandEncoder> enc;
++    MTLGPUAddress vtx_base[32];
++    MTLGPUAddress frag_base[32];
++    MTLGPUAddress vtx_addr[32];
++    MTLGPUAddress frag_addr[32];
++    uint32_t vtx_valid, frag_valid;
++    uint64_t vtx_tex_id[32];
++    uint64_t frag_tex_id[32];
++    uint32_t vtx_tex_valid, frag_tex_valid;
++    uint64_t vtx_samp_id[16];
++    uint64_t frag_samp_id[16];
++    uint16_t vtx_samp_valid, frag_samp_valid;
++    id samp_cache_key[16];
++    uint64_t samp_cache_val[16];
++    id cur_pso;
++    id cur_dsso;
++    MTLCullMode cur_cull;
++    MTLWinding cur_wind;
++    MTLTriangleFillMode cur_fill;
++    MTLDepthClipMode cur_clip;
++    float cur_bias, cur_slope, cur_clamp;
++    float cur_br, cur_bg, cur_bb, cur_ba;
++    uint32_t cur_stencil_front, cur_stencil_back;
++    MTLVisibilityResultMode cur_vis_mode;
++    NSUInteger cur_vis_offset;
++    MTLViewport cur_vp;
++    MTLScissorRect cur_scissor;
++    uint32_t state_valid;
++    uint32_t local_draws;
++    struct mtld3d_m4_track trk;
++}
++@end
++
++static inline void render_consume(MtlD3DM4RenderEncoder *e, id res, MTLStages before, BOOL write) {
++    consume_resource_meta(e->cb, (id<MTL4CommandEncoder>)e->enc, &e->trk, res, before, write, NULL, NULL, NULL);
++}
++
++static inline uint64_t render_cached_samp_rid(MtlD3DM4RenderEncoder *e, id<MTLSamplerState> s) {
++    if (!s)
++        return 0;
++    unsigned slot_i = (unsigned)(((uintptr_t)s >> 4) ^ ((uintptr_t)s >> 10)) & 15u;
++    if (__builtin_expect(e->samp_cache_key[slot_i] == (id)s, 1))
++        return e->samp_cache_val[slot_i];
++    uint64_t v = res_id_to_u64([s gpuResourceID]);
++    e->samp_cache_key[slot_i] = (id)s;
++    e->samp_cache_val[slot_i] = v;
++    return v;
++}
++
++static inline void render_set_vtx_addr(MtlD3DM4RenderEncoder *e, NSUInteger idx, MTLGPUAddress addr) {
++    uint32_t bit = 1u << idx;
++    if ((e->vtx_valid & bit) && e->vtx_addr[idx] == addr)
++        return;
++    e->vtx_valid |= bit;
++    e->vtx_addr[idx] = addr;
++    [e->cb->slot->vertex_table setAddress:addr atIndex:idx];
++}
++
++static inline void render_set_frag_addr(MtlD3DM4RenderEncoder *e, NSUInteger idx, MTLGPUAddress addr) {
++    uint32_t bit = 1u << idx;
++    if ((e->frag_valid & bit) && e->frag_addr[idx] == addr)
++        return;
++    e->frag_valid |= bit;
++    e->frag_addr[idx] = addr;
++    [e->cb->slot->fragment_table setAddress:addr atIndex:idx];
++}
++
++static inline void render_set_vtx_tex(MtlD3DM4RenderEncoder *e, NSUInteger idx, uint64_t rid) {
++    if (__builtin_expect(idx < 32, 1)) {
++        uint32_t bit = 1u << idx;
++        if ((e->vtx_tex_valid & bit) && e->vtx_tex_id[idx] == rid)
++            return;
++        e->vtx_tex_valid |= bit;
++        e->vtx_tex_id[idx] = rid;
++    }
++    [e->cb->slot->vertex_table setTexture:u64_to_res_id(rid) atIndex:idx];
++}
++
++static inline void render_set_frag_tex(MtlD3DM4RenderEncoder *e, NSUInteger idx, uint64_t rid) {
++    if (__builtin_expect(idx < 32, 1)) {
++        uint32_t bit = 1u << idx;
++        if ((e->frag_tex_valid & bit) && e->frag_tex_id[idx] == rid)
++            return;
++        e->frag_tex_valid |= bit;
++        e->frag_tex_id[idx] = rid;
++    }
++    [e->cb->slot->fragment_table setTexture:u64_to_res_id(rid) atIndex:idx];
++}
++
++static inline void render_set_vtx_samp(MtlD3DM4RenderEncoder *e, NSUInteger idx, uint64_t rid) {
++    if (__builtin_expect(idx < 16, 1)) {
++        uint16_t bit = (uint16_t)(1u << idx);
++        if ((e->vtx_samp_valid & bit) && e->vtx_samp_id[idx] == rid)
++            return;
++        e->vtx_samp_valid |= bit;
++        e->vtx_samp_id[idx] = rid;
++    }
++    [e->cb->slot->vertex_table setSamplerState:u64_to_res_id(rid) atIndex:idx];
++}
++
++static inline void render_set_frag_samp(MtlD3DM4RenderEncoder *e, NSUInteger idx, uint64_t rid) {
++    if (__builtin_expect(idx < 16, 1)) {
++        uint16_t bit = (uint16_t)(1u << idx);
++        if ((e->frag_samp_valid & bit) && e->frag_samp_id[idx] == rid)
++            return;
++        e->frag_samp_valid |= bit;
++        e->frag_samp_id[idx] = rid;
++    }
++    [e->cb->slot->fragment_table setSamplerState:u64_to_res_id(rid) atIndex:idx];
++}
++
++static void render_attachment_consume(MtlD3DM4RenderEncoder *e, id tex, id resolve,
++                                      MTLLoadAction load, MTLStoreAction store) {
++    const MTLStages pass = MTLStageFragment;
++    if (tex) {
++        if (load == MTLLoadActionLoad)
++            render_consume(e, tex, pass, NO);
++        if (store != MTLStoreActionDontCare || load == MTLLoadActionClear)
++            render_consume(e, tex, pass, YES);
++    }
++    if (resolve)
++        render_consume(e, resolve, pass, YES);
++}
++
++static id mtld3d_new_render_encoder(MtlD3DM4CommandBuffer *cb, MTLRenderPassDescriptor *desc) {
++    [cb prepareEncoder];
++    atomic_fetch_add_explicit(&g_m4_render_passes, 1, memory_order_relaxed);
++
++    MTL4RenderPassDescriptor *rpd = [[MTL4RenderPassDescriptor alloc] init];
++    for (NSUInteger i = 0; i < 8; i++) {
++        MTLRenderPassColorAttachmentDescriptor *src = desc.colorAttachments[i];
++        if (!src.texture && !src.resolveTexture && src.loadAction != MTLLoadActionClear)
++            continue;
++        MTLRenderPassColorAttachmentDescriptor *dst = rpd.colorAttachments[i];
++        dst.texture = src.texture;
++        dst.level = src.level;
++        dst.slice = src.slice;
++        dst.depthPlane = src.depthPlane;
++        dst.clearColor = src.clearColor;
++        dst.loadAction = src.loadAction;
++        dst.storeAction = src.storeAction;
++        dst.resolveTexture = src.resolveTexture;
++        dst.resolveLevel = src.resolveLevel;
++        dst.resolveSlice = src.resolveSlice;
++        dst.resolveDepthPlane = src.resolveDepthPlane;
++        cb_use_res(cb, src.texture);
++        cb_use_res(cb, src.resolveTexture);
++    }
++    if (desc.depthAttachment.texture) {
++        MTLRenderPassDepthAttachmentDescriptor *src = desc.depthAttachment;
++        MTLRenderPassDepthAttachmentDescriptor *dst = rpd.depthAttachment;
++        dst.texture = src.texture;
++        dst.level = src.level;
++        dst.slice = src.slice;
++        dst.depthPlane = src.depthPlane;
++        dst.clearDepth = src.clearDepth;
++        dst.loadAction = src.loadAction;
++        dst.storeAction = src.storeAction;
++        dst.resolveTexture = src.resolveTexture;
++        dst.resolveLevel = src.resolveLevel;
++        dst.resolveSlice = src.resolveSlice;
++        dst.resolveDepthPlane = src.resolveDepthPlane;
++        cb_use_res(cb, src.texture);
++        cb_use_res(cb, src.resolveTexture);
++    }
++    if (desc.stencilAttachment.texture) {
++        MTLRenderPassStencilAttachmentDescriptor *src = desc.stencilAttachment;
++        MTLRenderPassStencilAttachmentDescriptor *dst = rpd.stencilAttachment;
++        dst.texture = src.texture;
++        dst.level = src.level;
++        dst.slice = src.slice;
++        dst.depthPlane = src.depthPlane;
++        dst.clearStencil = src.clearStencil;
++        dst.loadAction = src.loadAction;
++        dst.storeAction = src.storeAction;
++        dst.resolveTexture = src.resolveTexture;
++        dst.resolveLevel = src.resolveLevel;
++        dst.resolveSlice = src.resolveSlice;
++        dst.resolveDepthPlane = src.resolveDepthPlane;
++        cb_use_res(cb, src.texture);
++        cb_use_res(cb, src.resolveTexture);
++    }
++    rpd.visibilityResultBuffer = desc.visibilityResultBuffer;
++    rpd.renderTargetArrayLength = desc.renderTargetArrayLength;
++    rpd.renderTargetWidth = desc.renderTargetWidth;
++    rpd.renderTargetHeight = desc.renderTargetHeight;
++    rpd.defaultRasterSampleCount = desc.defaultRasterSampleCount;
++
++    MtlD3DM4RenderEncoder *e = [[MtlD3DM4RenderEncoder alloc] init];
++    e->cb = [cb retain];
++    e->enc = [[cb->cb renderCommandEncoderWithDescriptor:rpd] retain];
++    [rpd release];
++
++    for (NSUInteger i = 0; i < 8; i++) {
++        MTLRenderPassColorAttachmentDescriptor *src = desc.colorAttachments[i];
++        render_attachment_consume(e, src.texture, src.resolveTexture, src.loadAction, src.storeAction);
++    }
++    if (desc.depthAttachment.texture) {
++        MTLRenderPassDepthAttachmentDescriptor *src = desc.depthAttachment;
++        render_attachment_consume(e, src.texture, src.resolveTexture, src.loadAction, src.storeAction);
++    }
++    if (desc.stencilAttachment.texture) {
++        MTLRenderPassStencilAttachmentDescriptor *src = desc.stencilAttachment;
++        render_attachment_consume(e, src.texture, src.resolveTexture, src.loadAction, src.storeAction);
++    }
++    if (desc.visibilityResultBuffer)
++        render_consume(e, desc.visibilityResultBuffer, MTLStageVertex | MTLStageFragment, YES);
++
++    MtlD3DM4Slot *slot = cb->slot;
++    id<MTLDevice> dev = cb->queue->device;
++    if (!slot->vertex_table)
++        slot->vertex_table = make_arg_table(dev, 31, 32);
++    if (!slot->fragment_table)
++        slot->fragment_table = make_arg_table(dev, 31, 32);
++    [e->enc setArgumentTable:slot->vertex_table atStages:MTLRenderStageVertex];
++    [e->enc setArgumentTable:slot->fragment_table atStages:MTLRenderStageFragment];
++
++    return [e autorelease];
++}
++
++@implementation MtlD3DM4RenderEncoder
++- (void)dealloc {
++    [enc release];
++    [cb release];
++    [super dealloc];
++}
++
++- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
++    if (aProtocol == @protocol(MTLRenderCommandEncoder) || aProtocol == @protocol(MTLCommandEncoder))
++        return YES;
++    return [super conformsToProtocol:aProtocol];
++}
++
++- (id<MTLDevice>)device {
++    return cb->queue->device;
++}
++
++- (NSString *)label {
++    return enc.label;
++}
++
++- (void)setLabel:(NSString *)label {
++    enc.label = label;
++}
++
++- (void)pushDebugGroup:(NSString *)string {
++    if (string)
++        [enc pushDebugGroup:string];
++}
++
++- (void)popDebugGroup {
++    [enc popDebugGroup];
++}
++
++- (void)insertDebugSignpost:(NSString *)string {
++    if (string)
++        [enc insertDebugSignpost:string];
++}
++
++- (void)endEncoding {
++    [enc endEncoding];
++    if (local_draws)
++        atomic_fetch_add_explicit(&g_m4_draws, local_draws, memory_order_relaxed);
++    [cb->queue commitPending:&trk];
++}
++
++- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
++    if ((id)pipelineState == cur_pso)
++        return;
++    cur_pso = (id)pipelineState;
++    [enc setRenderPipelineState:pipelineState];
++}
++
++- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState {
++    if ((id)depthStencilState == cur_dsso)
++        return;
++    cur_dsso = (id)depthStencilState;
++    [enc setDepthStencilState:depthStencilState];
++}
++
++- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    MTLGPUAddress gaddr = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, buffer, MTLStageVertex, NO, &gaddr, NULL, NULL);
++    vtx_base[index] = gaddr;
++    render_set_vtx_addr(self, index, gaddr ? gaddr + offset : 0);
++}
++
++- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    render_set_vtx_addr(self, index, vtx_base[index] ? vtx_base[index] + offset : 0);
++}
++
++- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    MTLGPUAddress addr = [cb bumpAllocate:bytes length:length];
++    vtx_base[index] = addr;
++    render_set_vtx_addr(self, index, addr);
++}
++
++- (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    uint64_t rid = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, texture, MTLStageVertex, NO, NULL, NULL, &rid);
++    render_set_vtx_tex(self, index, rid);
++}
++
++- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
++    render_set_vtx_samp(self, index, render_cached_samp_rid(self, sampler));
++}
++
++- (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    MTLGPUAddress gaddr = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, buffer, MTLStageFragment, NO, &gaddr, NULL, NULL);
++    frag_base[index] = gaddr;
++    render_set_frag_addr(self, index, gaddr ? gaddr + offset : 0);
++}
++
++- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    render_set_frag_addr(self, index, frag_base[index] ? frag_base[index] + offset : 0);
++}
++
++- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    MTLGPUAddress addr = [cb bumpAllocate:bytes length:length];
++    frag_base[index] = addr;
++    render_set_frag_addr(self, index, addr);
++}
++
++- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    uint64_t rid = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, texture, MTLStageFragment, NO, NULL, NULL, &rid);
++    render_set_frag_tex(self, index, rid);
++}
++
++- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
++    render_set_frag_samp(self, index, render_cached_samp_rid(self, sampler));
++}
++
++- (void)setViewport:(MTLViewport)viewport {
++    if ((state_valid & MTLD3D_ST_VP) &&
++        memcmp(&cur_vp, &viewport, sizeof(MTLViewport)) == 0)
++        return;
++    state_valid |= MTLD3D_ST_VP;
++    cur_vp = viewport;
++    [enc setViewport:viewport];
++}
++
++- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
++    state_valid &= ~MTLD3D_ST_VP;
++    [enc setViewports:viewports count:count];
++}
++
++- (void)setScissorRect:(MTLScissorRect)rect {
++    if ((state_valid & MTLD3D_ST_SCISSOR) &&
++        cur_scissor.x == rect.x && cur_scissor.y == rect.y &&
++        cur_scissor.width == rect.width && cur_scissor.height == rect.height)
++        return;
++    state_valid |= MTLD3D_ST_SCISSOR;
++    cur_scissor = rect;
++    [enc setScissorRect:rect];
++}
++
++- (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count {
++    state_valid &= ~MTLD3D_ST_SCISSOR;
++    [enc setScissorRects:scissorRects count:count];
++}
++
++- (void)setCullMode:(MTLCullMode)cullMode {
++    if ((state_valid & MTLD3D_ST_CULL) && cur_cull == cullMode)
++        return;
++    state_valid |= MTLD3D_ST_CULL;
++    cur_cull = cullMode;
++    [enc setCullMode:cullMode];
++}
++
++- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding {
++    if ((state_valid & MTLD3D_ST_WIND) && cur_wind == frontFacingWinding)
++        return;
++    state_valid |= MTLD3D_ST_WIND;
++    cur_wind = frontFacingWinding;
++    [enc setFrontFacingWinding:frontFacingWinding];
++}
++
++- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {
++    if ((state_valid & MTLD3D_ST_FILL) && cur_fill == fillMode)
++        return;
++    state_valid |= MTLD3D_ST_FILL;
++    cur_fill = fillMode;
++    [enc setTriangleFillMode:fillMode];
++}
++
++- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp {
++    if ((state_valid & MTLD3D_ST_BIAS) &&
++        cur_bias == depthBias && cur_slope == slopeScale && cur_clamp == clamp)
++        return;
++    state_valid |= MTLD3D_ST_BIAS;
++    cur_bias = depthBias;
++    cur_slope = slopeScale;
++    cur_clamp = clamp;
++    [enc setDepthBias:depthBias slopeScale:slopeScale clamp:clamp];
++}
++
++- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {
++    if ((state_valid & MTLD3D_ST_CLIP) && cur_clip == depthClipMode)
++        return;
++    state_valid |= MTLD3D_ST_CLIP;
++    cur_clip = depthClipMode;
++    [enc setDepthClipMode:depthClipMode];
++}
++
++- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha {
++    if ((state_valid & MTLD3D_ST_BLEND) &&
++        cur_br == red && cur_bg == green && cur_bb == blue && cur_ba == alpha)
++        return;
++    state_valid |= MTLD3D_ST_BLEND;
++    cur_br = red;
++    cur_bg = green;
++    cur_bb = blue;
++    cur_ba = alpha;
++    [enc setBlendColorRed:red green:green blue:blue alpha:alpha];
++}
++
++- (void)setStencilReferenceValue:(uint32_t)referenceValue {
++    if ((state_valid & MTLD3D_ST_STENCIL) &&
++        cur_stencil_front == referenceValue && cur_stencil_back == referenceValue)
++        return;
++    state_valid |= MTLD3D_ST_STENCIL;
++    cur_stencil_front = referenceValue;
++    cur_stencil_back = referenceValue;
++    [enc setStencilReferenceValue:referenceValue];
++}
++
++- (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue
++                   backReferenceValue:(uint32_t)backReferenceValue {
++    if ((state_valid & MTLD3D_ST_STENCIL) &&
++        cur_stencil_front == frontReferenceValue && cur_stencil_back == backReferenceValue)
++        return;
++    state_valid |= MTLD3D_ST_STENCIL;
++    cur_stencil_front = frontReferenceValue;
++    cur_stencil_back = backReferenceValue;
++    [enc setStencilFrontReferenceValue:frontReferenceValue backReferenceValue:backReferenceValue];
++}
++
++- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
++    if ((state_valid & MTLD3D_ST_VIS) && cur_vis_mode == mode && cur_vis_offset == offset)
++        return;
++    state_valid |= MTLD3D_ST_VIS;
++    cur_vis_mode = mode;
++    cur_vis_offset = offset;
++    [enc setVisibilityResultMode:mode offset:offset];
++}
++
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
++           vertexStart:(NSUInteger)vertexStart
++           vertexCount:(NSUInteger)vertexCount {
++    local_draws++;
++    [enc drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount];
++}
++
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
++           vertexStart:(NSUInteger)vertexStart
++           vertexCount:(NSUInteger)vertexCount
++         instanceCount:(NSUInteger)instanceCount {
++    local_draws++;
++    [enc drawPrimitives:primitiveType
++            vertexStart:vertexStart
++            vertexCount:vertexCount
++          instanceCount:instanceCount];
++}
++
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
++           vertexStart:(NSUInteger)vertexStart
++           vertexCount:(NSUInteger)vertexCount
++         instanceCount:(NSUInteger)instanceCount
++          baseInstance:(NSUInteger)baseInstance {
++    local_draws++;
++    [enc drawPrimitives:primitiveType
++            vertexStart:vertexStart
++            vertexCount:vertexCount
++          instanceCount:instanceCount
++           baseInstance:baseInstance];
++}
++
++static inline NSUInteger aligned_ib_len_from_len(NSUInteger total_len, NSUInteger off, MTLIndexType indexType) {
++    if (off >= total_len)
++        return 0;
++    NSUInteger rem = total_len - off;
++    NSUInteger mask = (indexType == MTLIndexTypeUInt32) ? 3u : 1u;
++    return rem & ~mask;
++}
++
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
++                   indexCount:(NSUInteger)indexCount
++                    indexType:(MTLIndexType)indexType
++                  indexBuffer:(id<MTLBuffer>)indexBuffer
++            indexBufferOffset:(NSUInteger)indexBufferOffset {
++    MTLGPUAddress ib_addr = 0;
++    NSUInteger ib_len = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, indexBuffer, MTLStageVertex, NO, &ib_addr, &ib_len, NULL);
++    local_draws++;
++    [enc drawIndexedPrimitives:primitiveType
++                    indexCount:indexCount
++                     indexType:indexType
++                   indexBuffer:ib_addr ? ib_addr + indexBufferOffset : 0
++             indexBufferLength:aligned_ib_len_from_len(ib_len, indexBufferOffset, indexType)];
++}
++
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
++                   indexCount:(NSUInteger)indexCount
++                    indexType:(MTLIndexType)indexType
++                  indexBuffer:(id<MTLBuffer>)indexBuffer
++            indexBufferOffset:(NSUInteger)indexBufferOffset
++                instanceCount:(NSUInteger)instanceCount {
++    MTLGPUAddress ib_addr = 0;
++    NSUInteger ib_len = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, indexBuffer, MTLStageVertex, NO, &ib_addr, &ib_len, NULL);
++    local_draws++;
++    [enc drawIndexedPrimitives:primitiveType
++                    indexCount:indexCount
++                     indexType:indexType
++                   indexBuffer:ib_addr ? ib_addr + indexBufferOffset : 0
++             indexBufferLength:aligned_ib_len_from_len(ib_len, indexBufferOffset, indexType)
++                 instanceCount:instanceCount];
++}
++
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
++                   indexCount:(NSUInteger)indexCount
++                    indexType:(MTLIndexType)indexType
++                  indexBuffer:(id<MTLBuffer>)indexBuffer
++            indexBufferOffset:(NSUInteger)indexBufferOffset
++                instanceCount:(NSUInteger)instanceCount
++                   baseVertex:(NSInteger)baseVertex
++                 baseInstance:(NSUInteger)baseInstance {
++    MTLGPUAddress ib_addr = 0;
++    NSUInteger ib_len = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, indexBuffer, MTLStageVertex, NO, &ib_addr, &ib_len, NULL);
++    local_draws++;
++    [enc drawIndexedPrimitives:primitiveType
++                    indexCount:indexCount
++                     indexType:indexType
++                   indexBuffer:ib_addr ? ib_addr + indexBufferOffset : 0
++             indexBufferLength:aligned_ib_len_from_len(ib_len, indexBufferOffset, indexType)
++                 instanceCount:instanceCount
++                    baseVertex:baseVertex
++                  baseInstance:baseInstance];
++}
++@end
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* Unified Compute & Blit Encoder (MTL4ComputeCommandEncoder)                                                      */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++@interface MtlD3DM4ComputeEncoder : NSObject {
++@public
++    MtlD3DM4CommandBuffer *cb;
++    id<MTL4ComputeCommandEncoder> enc;
++    MTLGPUAddress base[32];
++    MTLGPUAddress comp_addr[32];
++    uint32_t comp_valid;
++    uint64_t comp_tex_id[32];
++    uint32_t comp_tex_valid;
++    uint64_t comp_samp_id[16];
++    uint16_t comp_samp_valid;
++    id cur_pso;
++    BOOL table_bound;
++    BOOL serial;
++    BOOL dispatched;
++    id written[64];
++    unsigned nwritten;
++    id read_res[64];
++    unsigned nread;
++    struct mtld3d_m4_track trk;
++}
++@end
++
++static id mtld3d_new_compute_encoder(MtlD3DM4CommandBuffer *cb, BOOL serial) {
++    [cb prepareEncoder];
++    MtlD3DM4ComputeEncoder *e = [[MtlD3DM4ComputeEncoder alloc] init];
++    e->cb = [cb retain];
++    e->serial = serial;
++    e->enc = [[cb->cb computeCommandEncoder] retain];
++    return [e autorelease];
++}
++
++static inline void compute_consume(MtlD3DM4ComputeEncoder *e, id res, MTLStages before, BOOL write) {
++    consume_resource_meta(e->cb, (id<MTL4CommandEncoder>)e->enc, &e->trk, res, before, write, NULL, NULL, NULL);
++}
++
++static id<MTL4ArgumentTable> ensure_compute_table(MtlD3DM4ComputeEncoder *e) {
++    MtlD3DM4Slot *slot = e->cb->slot;
++    if (!slot->compute_table)
++        slot->compute_table = make_arg_table(e->cb->queue->device, 31, 32);
++    if (!e->table_bound) {
++        [e->enc setArgumentTable:slot->compute_table];
++        e->table_bound = YES;
++    }
++    return slot->compute_table;
++}
++
++static inline void compute_set_addr(MtlD3DM4ComputeEncoder *e, NSUInteger idx, MTLGPUAddress addr) {
++    uint32_t bit = 1u << idx;
++    if ((e->comp_valid & bit) && e->comp_addr[idx] == addr)
++        return;
++    e->comp_valid |= bit;
++    e->comp_addr[idx] = addr;
++    [ensure_compute_table(e) setAddress:addr atIndex:idx];
++}
++
++static inline void compute_set_tex(MtlD3DM4ComputeEncoder *e, NSUInteger idx, uint64_t rid) {
++    if (__builtin_expect(idx < 32, 1)) {
++        uint32_t bit = 1u << idx;
++        if ((e->comp_tex_valid & bit) && e->comp_tex_id[idx] == rid)
++            return;
++        e->comp_tex_valid |= bit;
++        e->comp_tex_id[idx] = rid;
++    }
++    [ensure_compute_table(e) setTexture:u64_to_res_id(rid) atIndex:idx];
++}
++
++static inline void compute_set_samp(MtlD3DM4ComputeEncoder *e, NSUInteger idx, uint64_t rid) {
++    if (__builtin_expect(idx < 16, 1)) {
++        uint16_t bit = (uint16_t)(1u << idx);
++        if ((e->comp_samp_valid & bit) && e->comp_samp_id[idx] == rid)
++            return;
++        e->comp_samp_valid |= bit;
++        e->comp_samp_id[idx] = rid;
++    }
++    [ensure_compute_table(e) setSamplerState:u64_to_res_id(rid) atIndex:idx];
++}
++
++static void blit_hazard(MtlD3DM4ComputeEncoder *e, id src, id dst) {
++    compute_consume(e, src, MTLStageBlit, NO);
++    compute_consume(e, dst, MTLStageBlit, YES);
++    BOOL hazard = NO;
++    for (unsigned i = 0; i < e->nwritten && !hazard; i++)
++        hazard = (src && e->written[i] == src) || (dst && e->written[i] == dst);
++    for (unsigned i = 0; i < e->nread && !hazard; i++)
++        hazard = (dst && e->read_res[i] == dst);
++    if (hazard || e->nwritten == 64 || e->nread == 64) {
++        [e->enc barrierAfterEncoderStages:MTLStageBlit
++                      beforeEncoderStages:MTLStageBlit
++                        visibilityOptions:MTL4VisibilityOptionDevice];
++        e->nwritten = 0;
++        e->nread = 0;
++    }
++    if (dst)
++        e->written[e->nwritten++] = dst;
++    if (src)
++        e->read_res[e->nread++] = src;
++}
++
++@implementation MtlD3DM4ComputeEncoder
++- (void)dealloc {
++    [enc release];
++    [cb release];
++    [super dealloc];
++}
++
++- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
++    if (aProtocol == @protocol(MTLBlitCommandEncoder) ||
++        aProtocol == @protocol(MTLComputeCommandEncoder) ||
++        aProtocol == @protocol(MTLCommandEncoder))
++        return YES;
++    return [super conformsToProtocol:aProtocol];
++}
++
++- (id<MTLDevice>)device {
++    return cb->queue->device;
++}
++
++- (NSString *)label {
++    return enc.label;
++}
++
++- (void)setLabel:(NSString *)label {
++    enc.label = label;
++}
++
++- (void)pushDebugGroup:(NSString *)string {
++    if (string)
++        [enc pushDebugGroup:string];
++}
++
++- (void)popDebugGroup {
++    [enc popDebugGroup];
++}
++
++- (void)insertDebugSignpost:(NSString *)string {
++    if (string)
++        [enc insertDebugSignpost:string];
++}
++
++- (void)endEncoding {
++    [enc endEncoding];
++    [cb->queue commitPending:&trk];
++}
++
++/* --- Compute selectors --- */
++- (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
++    if ((id)state == cur_pso)
++        return;
++    cur_pso = (id)state;
++    [enc setComputePipelineState:state];
++}
++
++- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    MTLGPUAddress gaddr = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, buffer, MTLStageDispatch, YES, &gaddr, NULL, NULL);
++    base[index] = gaddr;
++    compute_set_addr(self, index, gaddr ? gaddr + offset : 0);
++}
++
++- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    compute_set_addr(self, index, base[index] ? base[index] + offset : 0);
++}
++
++- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
++    if (index >= 31)
++        return;
++    MTLGPUAddress addr = [cb bumpAllocate:bytes length:length];
++    base[index] = addr;
++    compute_set_addr(self, index, addr);
++}
++
++- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    uint64_t rid = 0;
++    consume_resource_meta(cb, (id<MTL4CommandEncoder>)enc, &trk, texture, MTLStageDispatch, YES, NULL, NULL, &rid);
++    compute_set_tex(self, index, rid);
++}
++
++- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
++    compute_set_samp(self, index, samp_rid_u64(sampler));
++}
++
++- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
++    if (serial && dispatched) {
++        [enc barrierAfterEncoderStages:MTLStageDispatch
++                   beforeEncoderStages:MTLStageDispatch
++                     visibilityOptions:MTL4VisibilityOptionDevice];
++    }
++    dispatched = YES;
++    [enc dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
++}
++
++- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
++    if (serial && dispatched) {
++        [enc barrierAfterEncoderStages:MTLStageDispatch
++                   beforeEncoderStages:MTLStageDispatch
++                     visibilityOptions:MTL4VisibilityOptionDevice];
++    }
++    dispatched = YES;
++    [enc dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
++}
++
++/* --- Blit selectors --- */
++- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
++          sourceOffset:(NSUInteger)sourceOffset
++              toBuffer:(id<MTLBuffer>)destinationBuffer
++     destinationOffset:(NSUInteger)destinationOffset
++                  size:(NSUInteger)size {
++    blit_hazard(self, sourceBuffer, destinationBuffer);
++    [enc copyFromBuffer:sourceBuffer
++           sourceOffset:sourceOffset
++               toBuffer:destinationBuffer
++      destinationOffset:destinationOffset
++                   size:size];
++}
++
++- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
++          sourceOffset:(NSUInteger)sourceOffset
++     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
++   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
++            sourceSize:(MTLSize)sourceSize
++             toTexture:(id<MTLTexture>)destinationTexture
++      destinationSlice:(NSUInteger)destinationSlice
++      destinationLevel:(NSUInteger)destinationLevel
++     destinationOrigin:(MTLOrigin)destinationOrigin {
++    blit_hazard(self, sourceBuffer, destinationTexture);
++    [enc copyFromBuffer:sourceBuffer
++           sourceOffset:sourceOffset
++      sourceBytesPerRow:sourceBytesPerRow
++    sourceBytesPerImage:sourceBytesPerImage
++             sourceSize:sourceSize
++              toTexture:destinationTexture
++       destinationSlice:destinationSlice
++       destinationLevel:destinationLevel
++      destinationOrigin:destinationOrigin];
++}
++
++- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
++          sourceOffset:(NSUInteger)sourceOffset
++     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
++   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
++            sourceSize:(MTLSize)sourceSize
++             toTexture:(id<MTLTexture>)destinationTexture
++      destinationSlice:(NSUInteger)destinationSlice
++      destinationLevel:(NSUInteger)destinationLevel
++     destinationOrigin:(MTLOrigin)destinationOrigin
++               options:(MTLBlitOption)options {
++    blit_hazard(self, sourceBuffer, destinationTexture);
++    [enc copyFromBuffer:sourceBuffer
++           sourceOffset:sourceOffset
++      sourceBytesPerRow:sourceBytesPerRow
++    sourceBytesPerImage:sourceBytesPerImage
++             sourceSize:sourceSize
++              toTexture:destinationTexture
++       destinationSlice:destinationSlice
++       destinationLevel:destinationLevel
++      destinationOrigin:destinationOrigin
++                options:options];
++}
++
++- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
++            sourceSlice:(NSUInteger)sourceSlice
++            sourceLevel:(NSUInteger)sourceLevel
++           sourceOrigin:(MTLOrigin)sourceOrigin
++             sourceSize:(MTLSize)sourceSize
++               toBuffer:(id<MTLBuffer>)destinationBuffer
++      destinationOffset:(NSUInteger)destinationOffset
++ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
++destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
++    blit_hazard(self, sourceTexture, destinationBuffer);
++    [enc copyFromTexture:sourceTexture
++             sourceSlice:sourceSlice
++             sourceLevel:sourceLevel
++            sourceOrigin:sourceOrigin
++              sourceSize:sourceSize
++                toBuffer:destinationBuffer
++       destinationOffset:destinationOffset
++  destinationBytesPerRow:destinationBytesPerRow
++destinationBytesPerImage:destinationBytesPerImage];
++}
++
++- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
++            sourceSlice:(NSUInteger)sourceSlice
++            sourceLevel:(NSUInteger)sourceLevel
++           sourceOrigin:(MTLOrigin)sourceOrigin
++             sourceSize:(MTLSize)sourceSize
++               toBuffer:(id<MTLBuffer>)destinationBuffer
++      destinationOffset:(NSUInteger)destinationOffset
++ destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
++destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
++                options:(MTLBlitOption)options {
++    blit_hazard(self, sourceTexture, destinationBuffer);
++    [enc copyFromTexture:sourceTexture
++             sourceSlice:sourceSlice
++             sourceLevel:sourceLevel
++            sourceOrigin:sourceOrigin
++              sourceSize:sourceSize
++                toBuffer:destinationBuffer
++       destinationOffset:destinationOffset
++  destinationBytesPerRow:destinationBytesPerRow
++destinationBytesPerImage:destinationBytesPerImage
++                 options:options];
++}
++
++- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
++            sourceSlice:(NSUInteger)sourceSlice
++            sourceLevel:(NSUInteger)sourceLevel
++           sourceOrigin:(MTLOrigin)sourceOrigin
++             sourceSize:(MTLSize)sourceSize
++              toTexture:(id<MTLTexture>)destinationTexture
++       destinationSlice:(NSUInteger)destinationSlice
++       destinationLevel:(NSUInteger)destinationLevel
++      destinationOrigin:(MTLOrigin)destinationOrigin {
++    blit_hazard(self, sourceTexture, destinationTexture);
++    [enc copyFromTexture:sourceTexture
++             sourceSlice:sourceSlice
++             sourceLevel:sourceLevel
++            sourceOrigin:sourceOrigin
++              sourceSize:sourceSize
++               toTexture:destinationTexture
++        destinationSlice:destinationSlice
++        destinationLevel:destinationLevel
++       destinationOrigin:destinationOrigin];
++}
++
++- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture {
++    blit_hazard(self, sourceTexture, destinationTexture);
++    [enc copyFromTexture:sourceTexture toTexture:destinationTexture];
++}
++
++- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
++    blit_hazard(self, nil, buffer);
++    [enc fillBuffer:buffer range:range value:value];
++}
++
++- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
++    blit_hazard(self, texture, texture);
++    [enc generateMipmapsForTexture:texture];
++}
++
++- (void)synchronizeResource:(id<MTLResource>)resource {
++    (void)resource;
++}
++
++- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
++    (void)texture;
++    (void)slice;
++    (void)level;
++}
++
++- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
++    blit_hazard(self, texture, texture);
++    [enc optimizeContentsForGPUAccess:texture];
++}
++
++- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {
++    blit_hazard(self, texture, texture);
++    [enc optimizeContentsForGPUAccess:texture slice:slice level:level];
++}
++@end
++
++/* ------------------------------------------------------------------------------------------------------------- */
++/* C Entry Points for Rust (Queue, MTL4Compiler, MTL4FXSpatialScaler)                                              */
++/* ------------------------------------------------------------------------------------------------------------- */
++
++void *mtld3d_m4_new_queue(void *raw_device) {
++    if (!mtld3d_m4_enabled(raw_device))
++        return NULL;
++    id<MTLDevice> device = (id<MTLDevice>)raw_device;
++    MTL4CommandQueueDescriptor *qd = [[MTL4CommandQueueDescriptor alloc] init];
++    qd.label = @"mtld3d-metal4";
++    NSError *qerr = nil;
++    id<MTL4CommandQueue> q4 = [device newMTL4CommandQueueWithDescriptor:qd error:&qerr];
++    [qd release];
++    if (!q4)
++        q4 = [device newMTL4CommandQueue];
++    if (!q4)
++        return NULL;
++    MtlD3DM4State *st = mtld3d_m4_state(device);
++    MtlD3DM4Queue *q = [[MtlD3DM4Queue alloc] init];
++    q->device = [device retain];
++    q->state = [st retain];
++    q->queue = q4;
++    q->queue_label = [@"mtld3d-metal4" copy];
++    q->recycle = [device newSharedEvent];
++    q->lock = OS_UNFAIR_LOCK_INIT;
++    q->hazard_lock = OS_UNFAIR_LOCK_INIT;
++    q->pool = [[NSMutableArray alloc] init];
++    uint64_t n = atomic_fetch_add_explicit(&g_m4_queues, 1, memory_order_relaxed) + 1;
++    if (n == 1) {
++        const char *log_env = getenv("TESSERA_MTLD3D_METAL4_LOG");
++        if (log_env && log_env[0] == '1') {
++            fprintf(stderr, "[mtld3d-metal4] Native Metal 4 backend active on %s (MTL4CommandQueue + MTL4ArgumentTable + MTL4Compiler)\n",
++                    device.name.UTF8String);
++        }
++    }
++    return (void *)q; /* +1 retained */
++}
++
++@interface MtlD3DM4FunctionMeta : NSObject {
++@public
++    id<MTLLibrary> library;
++    NSString *name;
++}
++@end
++
++@implementation MtlD3DM4FunctionMeta
++- (void)dealloc {
++    [library release];
++    [name release];
++    [super dealloc];
++}
++@end
++
++static char kMtlD3DM4FnKey;
++
++void *mtld3d_m4_new_library(void *raw_device, void *ns_source, void *compile_options, void **out_error) {
++    if (!mtld3d_m4_enabled(raw_device))
++        return NULL;
++    id<MTLDevice> device = (id<MTLDevice>)raw_device;
++    MtlD3DM4State *st = mtld3d_m4_state(device);
++    if (!st || !st->compiler)
++        return NULL;
++    MTL4LibraryDescriptor *ld = [[MTL4LibraryDescriptor alloc] init];
++    ld.source = (NSString *)ns_source;
++    ld.options = (MTLCompileOptions *)compile_options;
++    NSError *err = nil;
++    id<MTLLibrary> lib = [st->compiler newLibraryWithDescriptor:ld error:&err];
++    [ld release];
++    if (!lib && out_error)
++        *out_error = (void *)[err retain];
++    return (void *)lib; /* +1 retained */
++}
++
++void mtld3d_m4_tag_function(void *raw_fn, void *raw_lib, void *ns_name) {
++    if (!raw_fn || !raw_lib || !ns_name)
++        return;
++    id<MTLLibrary> lib = (id<MTLLibrary>)raw_lib;
++    if (!mtld3d_m4_enabled((void *)lib.device))
++        return;
++    MtlD3DM4FunctionMeta *m = [[MtlD3DM4FunctionMeta alloc] init];
++    m->library = [lib retain];
++    m->name = [(NSString *)ns_name copy];
++    objc_setAssociatedObject((id)raw_fn, &kMtlD3DM4FnKey, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    [m release];
++}
++
++static MTL4FunctionDescriptor *func_desc_for(id<MTLFunction> fn) {
++    if (!fn)
++        return nil;
++    MtlD3DM4FunctionMeta *m = objc_getAssociatedObject((id)fn, &kMtlD3DM4FnKey);
++    if (!m)
++        return nil;
++    MTL4LibraryFunctionDescriptor *lf = [[[MTL4LibraryFunctionDescriptor alloc] init] autorelease];
++    lf.library = m->library;
++    lf.name = m->name;
++    return lf;
++}
++
++void *mtld3d_m4_new_render_pso(void *raw_device, void *raw_desc, void **out_error) {
++    if (!mtld3d_m4_enabled(raw_device) || !raw_desc)
++        return NULL;
++    id<MTLDevice> device = (id<MTLDevice>)raw_device;
++    MTLRenderPipelineDescriptor *src = (MTLRenderPipelineDescriptor *)raw_desc;
++    MtlD3DM4State *st = mtld3d_m4_state(device);
++    if (!st || !st->compiler)
++        return NULL;
++
++    MTL4FunctionDescriptor *vf = func_desc_for(src.vertexFunction);
++    MTL4FunctionDescriptor *ff = func_desc_for(src.fragmentFunction);
++    /* D3D9 depth-only passes (SetPixelShader(NULL) with rasterization enabled) lack a fragment
++     * function, whereas MTL4RenderPipelineDescriptor requires rasterizationEnabled=NO when
++     * fragmentFunctionDescriptor is nil; fall back cleanly to Metal 3 PSO creation for those. */
++    if (!vf || (src.fragmentFunction ? !ff : src.isRasterizationEnabled))
++        return NULL;
++
++    MTL4RenderPipelineDescriptor *d = [[MTL4RenderPipelineDescriptor alloc] init];
++    d.label = src.label;
++    d.vertexFunctionDescriptor = vf;
++    d.fragmentFunctionDescriptor = ff;
++    d.vertexDescriptor = src.vertexDescriptor;
++    d.rasterSampleCount = src.rasterSampleCount ? src.rasterSampleCount : 1;
++    d.alphaToCoverageState = src.isAlphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
++    d.alphaToOneState = src.isAlphaToOneEnabled ? MTL4AlphaToOneStateEnabled : MTL4AlphaToOneStateDisabled;
++    d.rasterizationEnabled = src.isRasterizationEnabled;
++    d.inputPrimitiveTopology = src.inputPrimitiveTopology;
++
++    for (NSUInteger i = 0; i < 8; i++) {
++        MTLRenderPipelineColorAttachmentDescriptor *ca = src.colorAttachments[i];
++        if (ca.pixelFormat == MTLPixelFormatInvalid)
++            continue;
++        MTL4RenderPipelineColorAttachmentDescriptor *da = d.colorAttachments[i];
++        da.pixelFormat = ca.pixelFormat;
++        da.writeMask = ca.writeMask;
++        da.blendingState = ca.isBlendingEnabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
++        da.rgbBlendOperation = ca.rgbBlendOperation;
++        da.alphaBlendOperation = ca.alphaBlendOperation;
++        da.sourceRGBBlendFactor = ca.sourceRGBBlendFactor;
++        da.destinationRGBBlendFactor = ca.destinationRGBBlendFactor;
++        da.sourceAlphaBlendFactor = ca.sourceAlphaBlendFactor;
++        da.destinationAlphaBlendFactor = ca.destinationAlphaBlendFactor;
++    }
++
++    NSError *err = nil;
++    id<MTLRenderPipelineState> pso = [st->compiler newRenderPipelineStateWithDescriptor:d
++                                                                    compilerTaskOptions:nil
++                                                                                  error:&err];
++    [d release];
++    if (pso) {
++        atomic_fetch_add_explicit(&g_m4_psos, 1, memory_order_relaxed);
++        return (void *)pso; /* +1 retained */
++    }
++    if (out_error)
++        *out_error = (void *)[err retain];
++    return NULL;
++}
++
++void *mtld3d_m4_new_spatial_scaler(void *raw_device, void *spatial_scaler_desc) {
++    if (!mtld3d_m4_enabled(raw_device) || !spatial_scaler_desc)
++        return NULL;
++    id<MTLDevice> device = (id<MTLDevice>)raw_device;
++    MtlD3DM4State *st = mtld3d_m4_state(device);
++    if (!st || !st->compiler)
++        return NULL;
++    MTLFXSpatialScalerDescriptor *desc = (MTLFXSpatialScalerDescriptor *)spatial_scaler_desc;
++    return (void *)[desc newSpatialScalerWithDevice:device compiler:st->compiler];
++}
++
++bool mtld3d_m4_encode_spatial_scaler(void *raw_cmd_buf, void *raw_scaler) {
++    if (!raw_cmd_buf || !raw_scaler)
++        return false;
++    id obj = (id)raw_cmd_buf;
++    if (![obj isKindOfClass:[MtlD3DM4CommandBuffer class]])
++        return false;
++    MtlD3DM4CommandBuffer *c = (MtlD3DM4CommandBuffer *)obj;
++    MtlD3DM4Queue *q = c->queue;
++    id<MTLFXSpatialScalerBase> base = (id<MTLFXSpatialScalerBase>)raw_scaler;
++
++    if (!q->order)
++        q->order = [q->device newSharedEvent];
++    [c prepareEncoder];
++    [c closeSegment:NO];
++    uint64_t v = ++q->order_value;
++    [q->queue signalEvent:q->order value:v];
++    [q->queue waitForEvent:q->order value:v];
++
++    [c beginSegment];
++    c->segment_has_work = YES;
++    cb_use_res(c, base.colorTexture);
++    cb_use_res(c, base.outputTexture);
++    [(id<MTL4FXSpatialScaler>)raw_scaler encodeToCommandBuffer:c->cb];
++    [c closeSegment:NO];
++
++    v = ++q->order_value;
++    [q->queue signalEvent:q->order value:v];
++    [q->queue waitForEvent:q->order value:v];
++    [c beginSegment];
++    [q clearHazards];
++    return true;
++}
++
++#pragma clang diagnostic pop
+diff --git a/unix/unix/src/metal/null_texture.rs b/unix/unix/src/metal/null_texture.rs
+index 1fe2a9f..9f7b5d0 100644
+--- a/unix/unix/src/metal/null_texture.rs
++++ b/unix/unix/src/metal/null_texture.rs
+@@ -110,6 +110,7 @@ fn create(device: &ProtocolObject<dyn MTLDevice>) -> Option<NullTextures> {
+     let depth_2d = make_zero_depth_texture(device);
+ 
+     let sampler_desc = MTLSamplerDescriptor::new();
++    sampler_desc.setSupportArgumentBuffers(true);
+     let Some(sampler) = device.newSamplerStateWithDescriptor(&sampler_desc) else {
+         mtld3d_shared::log_once_warn!(
+             target: LOG_TARGET,
+@@ -212,7 +213,7 @@ fn make_zero_depth_texture(
+     texture.setLabel(Some(&objc2_foundation::NSString::from_str(
+         "mtld3d-null-depth",
+     )));
+-    let cleared = device.newCommandQueue().and_then(|queue| {
++    let cleared = super::mtl4::new_command_queue(device).and_then(|queue| {
+         queue.setLabel(Some(&objc2_foundation::NSString::from_str(
+             "mtld3d-null-depth-clear",
+         )));
+diff --git a/unix/unix/src/metal/pipeline.rs b/unix/unix/src/metal/pipeline.rs
+index dc717d8..9c583c8 100644
+--- a/unix/unix/src/metal/pipeline.rs
++++ b/unix/unix/src/metal/pipeline.rs
+@@ -179,7 +179,7 @@ pub fn create_render_pipeline(
+ 
+     drop(preparation);
+     let build = mtld3d_shared::perf::NanosSetTimer::start(&raw mut timings.build_ns);
+-    let result = device.newRenderPipelineStateWithDescriptor_error(&desc);
++    let result = super::mtl4::new_render_pipeline(device, &desc);
+     drop(build);
+     let pipeline = match result {
+         Ok(pso) => pso,
+diff --git a/unix/unix/src/metal/sampler.rs b/unix/unix/src/metal/sampler.rs
+index 35f4dc1..a93e2e2 100644
+--- a/unix/unix/src/metal/sampler.rs
++++ b/unix/unix/src/metal/sampler.rs
+@@ -61,6 +61,7 @@ pub fn create_sampler_state(
+     };
+ 
+     let desc = MTLSamplerDescriptor::new();
++    desc.setSupportArgumentBuffers(true);
+     desc.setMinFilter(mtl_min_mag_filter(params.min_filter));
+     desc.setMagFilter(mtl_min_mag_filter(params.mag_filter));
+     desc.setMipFilter(mtl_mip_filter(params.mip_filter));
+diff --git a/unix/unix/src/metal/shader.rs b/unix/unix/src/metal/shader.rs
+index cd4f895..73f8802 100644
+--- a/unix/unix/src/metal/shader.rs
++++ b/unix/unix/src/metal/shader.rs
+@@ -4,7 +4,7 @@ use mtld3d_shared::{
+     mtl_handle::{MTLDeviceKind, MTLFunctionKind, MTLLibraryKind},
+ };
+ use objc2::rc::Retained;
+-use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode};
++use objc2_metal::{MTLCompileOptions, MTLLanguageVersion, MTLLibrary, MTLMathMode};
+ 
+ use crate::{
+     LOG_TARGET,
+@@ -53,7 +53,7 @@ pub fn compile_shader_library(
+     options.setMathMode(MTLMathMode::Fast);
+     drop(preparation);
+     let compile = mtld3d_shared::perf::NanosSetTimer::start(&raw mut timings.library_ns);
+-    let compiled = device.newLibraryWithSource_options_error(&source, Some(&options));
++    let compiled = super::mtl4::new_library_with_source(&device, &source, &options);
+     drop(compile);
+     let library = match compiled {
+         Ok(lib) => lib,
+@@ -74,6 +74,7 @@ pub fn compile_shader_library(
+     let resolved = library.newFunctionWithName(&name);
+     drop(function);
+     let func = resolved?;
++    super::mtl4::tag_function(&func, &library, &name);
+ 
+     // SAFETY: `Retained::into_raw` transfers the canonical retain into the
+     // typed library handle.
+diff --git a/unix/unix/src/metal/upscale.rs b/unix/unix/src/metal/upscale.rs
+index d452988..04519f4 100644
+--- a/unix/unix/src/metal/upscale.rs
++++ b/unix/unix/src/metal/upscale.rs
+@@ -428,7 +428,7 @@ fn encode_with(
+     // SAFETY: prepare created the Private output with the required output usage.
+     unsafe { scaler.setOutputTexture(Some(&output)) };
+     // SAFETY: no encoder is open; both textures match the scaler descriptor.
+-    unsafe { scaler.encodeToCommandBuffer(cmd_buf) };
++    super::mtl4::encode_spatial_scaler(cmd_buf, scaler);
+     // The command buffer retains encoded resources. Clear the scaler's bindings
+     // so an idle cached scaler cannot keep a source texture alive.
+     // SAFETY: nullable property write on the live scaler after encoding.
+@@ -714,7 +714,7 @@ fn build_scaler(device: &ProtocolObject<dyn MTLDevice>, key: &ScalerKey) -> Opti
+ 
+     // SAFETY: objc2 typed binding; the descriptor is fully populated and the
+     // device is live. Documented to return nil rather than throw on failure.
+-    let scaler = unsafe { desc.newSpatialScalerWithDevice(device) };
++    let scaler = super::mtl4::new_spatial_scaler(device, &desc);
+     let Some(scaler) = scaler else {
+         mtld3d_shared::log_once_warn!(
+             target: LOG_TARGET,

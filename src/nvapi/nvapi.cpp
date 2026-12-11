@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "../common/reflex_pacer.hpp"
 
 namespace {
 
@@ -231,6 +232,31 @@ static bool g_low_latency;
 static bool g_low_latency_boost;
 static NvU32 g_min_interval_us;
 static uint64_t g_last_sleep_us;
+static SRWLOCK g_reflex_lock = SRWLOCK_INIT;
+static d3d12mtl::ReflexPacer g_reflex_pacer;
+static uint64_t g_seen_present_seq;
+static uint64_t g_reflex_sleep_calls;
+static thread_local uint64_t tl_present_start_us;
+
+static bool query_d3d12_present_hold_us(uint32_t *out_hold_us, uint64_t *out_seq) {
+  HMODULE mod = GetModuleHandleW(L"d3d12.dll");
+  if (!mod) return false;
+  auto fn = reinterpret_cast<uint32_t(WINAPI *)(uint64_t *)>(
+      reinterpret_cast<void *>(GetProcAddress(mod, "d3d12mtl_get_present_hold_us")));
+  if (!fn) return false;
+  uint64_t seq = 0;
+  const uint32_t hold = fn(&seq);
+  if (seq == 0) return false;
+  if (out_hold_us) *out_hold_us = hold;
+  if (out_seq) *out_seq = seq;
+  return true;
+}
+
+static bool reflex_auto_pace_enabled() {
+  char buf[16] = {};
+  DWORD n = GetEnvironmentVariableA("D3D12MTL_REFLEX_PACE", buf, sizeof(buf));
+  return !(n > 0 && n < sizeof(buf) && buf[0] == '0');
+}
 
 static uint64_t qpc_us() {
   static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
@@ -270,17 +296,36 @@ static void notify_d3d12_reflex_latency(int max_frames) {
   auto fn = reinterpret_cast<void(WINAPI *)(int)>(reinterpret_cast<void *>(GetProcAddress(mod, "d3d12mtl_set_reflex_latency")));
   if (fn) fn(max_frames);
 }
+static void notify_d3d12_reflex_mode(int mode) {
+  HMODULE mod = GetModuleHandleW(L"d3d12.dll");
+  if (!mod) return;
+  auto fn = reinterpret_cast<void(WINAPI *)(int)>(reinterpret_cast<void *>(GetProcAddress(mod, "d3d12mtl_set_reflex_mode")));
+  if (fn) fn(mode);
+}
+static void notify_d3d12_reflex_sleep(uint32_t slept_us) {
+  HMODULE mod = GetModuleHandleW(L"d3d12.dll");
+  if (!mod) return;
+  auto fn = reinterpret_cast<void(WINAPI *)(uint32_t)>(reinterpret_cast<void *>(GetProcAddress(mod, "d3d12mtl_note_reflex_sleep")));
+  if (fn) fn(slept_us);
+}
 NvAPI_Status __cdecl D3D_SetSleepMode(void *dev, SleepModeParams *p) {
   if (!dev || !p) return NVAPI_INVALID_ARGUMENT;
   const bool on = !!p->bLowLatencyMode;
-  if (g_low_latency != on || g_min_interval_us != p->minimumIntervalUs) {
-    log("Reflex low latency %s (boost=%u minIntervalUs=%u)", on ? "on" : "off",
-        (unsigned)p->bLowLatencyBoost, (unsigned)p->minimumIntervalUs);
+  const bool boost = on && !!p->bLowLatencyBoost;
+  const int mode = on ? (boost ? 2 : 1) : 0;
+  if (g_low_latency != on || g_low_latency_boost != boost || g_min_interval_us != p->minimumIntervalUs) {
+    log("Reflex low latency %s (boost=%u minIntervalUs=%u)", on ? (boost ? "on+boost" : "on") : "off",
+        (unsigned)boost, (unsigned)p->minimumIntervalUs);
   }
   g_low_latency = on;
-  g_low_latency_boost = !!p->bLowLatencyBoost;
+  g_low_latency_boost = boost;
   g_min_interval_us = p->minimumIntervalUs;
+  AcquireSRWLockExclusive(&g_reflex_lock);
+  g_reflex_pacer.set_boost(boost);
+  if (!on) g_reflex_pacer.reset(false);
+  ReleaseSRWLockExclusive(&g_reflex_lock);
   // GAP-D-01: cross the PE -> Unix boundary via d3d12.dll export (SetEnvironmentVariableA alone stays in PEB).
+  notify_d3d12_reflex_mode(mode);
   notify_d3d12_reflex_latency(on ? 1 : 0);
   SetEnvironmentVariableA("D3D12MTL_MAX_FRAME_LATENCY", on ? "1" : "0");
   return NVAPI_OK;
@@ -296,23 +341,67 @@ NvAPI_Status __cdecl D3D_GetSleepStatus(void *dev, SleepStatusParams *p) {
 NvAPI_Status __cdecl D3D_Sleep(void *dev) {
   if (!dev) return NVAPI_INVALID_ARGUMENT;
   const uint64_t now = qpc_us();
-  if (g_low_latency && g_min_interval_us > 0 && g_last_sleep_us > 0) {
-    const uint64_t target = g_last_sleep_us + (uint64_t)g_min_interval_us;
-    if (now < target) {
-      const uint64_t rem = target - now;
-      // GAP-D-01: use high-resolution waitable timer instead of busy-spinning SwitchToThread() for 1.5 ms/frame.
-      static thread_local HANDLE tl_timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-      if (tl_timer && rem > 300) {
+  uint64_t sleep_us = 0;
+  uint64_t log_hold = 0, log_next = 0, log_resets = 0, log_backoffs = 0;
+  bool should_log = false;
+
+  if (g_low_latency) {
+    // Pull authoritative pure Metal Present stall time from d3d12.dll even when the game omits PCL markers.
+    uint32_t backend_hold = 0;
+    uint64_t backend_seq = 0;
+    const bool got_backend = query_d3d12_present_hold_us(&backend_hold, &backend_seq);
+
+    uint64_t explicit_rem = 0;
+    if (g_min_interval_us > 0 && g_last_sleep_us > 0) {
+      const uint64_t target = g_last_sleep_us + (uint64_t)g_min_interval_us;
+      if (now < target) explicit_rem = target - now;
+    }
+
+    AcquireSRWLockExclusive(&g_reflex_lock);
+    if (got_backend && backend_seq > g_seen_present_seq) {
+      g_seen_present_seq = backend_seq;
+      g_reflex_pacer.on_present_complete(now, backend_hold);
+    }
+    sleep_us = reflex_auto_pace_enabled() ? g_reflex_pacer.plan_pre_input_sleep_us(explicit_rem) : explicit_rem;
+    ReleaseSRWLockExclusive(&g_reflex_lock);
+
+    uint64_t actual_slept = 0;
+    if (sleep_us > 0) {
+      const uint64_t target = now + sleep_us;
+      // GAP-D-01: high-resolution waitable timer + <=200 us final trim (zero 1.5 ms busy-spin).
+      static thread_local HANDLE tl_timer =
+          CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+      if (tl_timer && sleep_us > 300) {
         LARGE_INTEGER due;
-        due.QuadPart = -((LONGLONG)(rem - 200) * 10LL); // 100 ns units, leave <=200 us final trim
+        due.QuadPart = -((LONGLONG)(sleep_us - 200) * 10LL);
         if (SetWaitableTimer(tl_timer, &due, 0, nullptr, nullptr, FALSE)) {
           WaitForSingleObject(tl_timer, 50);
         }
-      } else if (rem > 1500) {
-        Sleep((DWORD)((rem - 1000) / 1000));
+      } else if (sleep_us > 1500) {
+        Sleep((DWORD)((sleep_us - 1000) / 1000));
       }
       while (qpc_us() < target) YieldProcessor();
+      const uint64_t done = qpc_us();
+      actual_slept = (done > now) ? (done - now) : sleep_us;
     }
+
+    AcquireSRWLockExclusive(&g_reflex_lock);
+    g_reflex_pacer.note_slept_before_input(actual_slept);
+    if (++g_reflex_sleep_calls % 600 == 0 && (actual_slept > 0 || g_reflex_pacer.last_hold_us > 500)) {
+      should_log = true;
+      log_hold = g_reflex_pacer.last_hold_us;
+      log_next = g_reflex_pacer.next_sleep_us;
+      log_resets = g_reflex_pacer.resets;
+      log_backoffs = g_reflex_pacer.backoffs;
+      sleep_us = actual_slept;
+    }
+    ReleaseSRWLockExclusive(&g_reflex_lock);
+    notify_d3d12_reflex_sleep((uint32_t)std::min<uint64_t>(actual_slept, 50000ull));
+  }
+  if (should_log) {
+    log("Reflex latency pacing: %.2f ms slept before input, %.2f ms held in Present, %.2f ms next sleep (%llu resets, %llu backoffs)",
+        sleep_us / 1000.0, log_hold / 1000.0, log_next / 1000.0,
+        (unsigned long long)log_resets, (unsigned long long)log_backoffs);
   }
   g_last_sleep_us = qpc_us();
   return NVAPI_OK;
@@ -337,8 +426,35 @@ NvAPI_Status __cdecl D3D_SetLatencyMarker(void *dev, void *p) {
   case 1: rep->simEndTime = t; break;            // SIMULATION_END
   case 2: rep->renderSubmitStartTime = t; break; // RENDERSUBMIT_START
   case 3: rep->renderSubmitEndTime = t; break;   // RENDERSUBMIT_END
-  case 4: rep->presentStartTime = t; break;      // PRESENT_START
-  case 5: rep->presentEndTime = t; break;        // PRESENT_END
+  case 4: // PRESENT_START
+    rep->presentStartTime = t;
+    tl_present_start_us = t;
+    break;
+  case 5: { // PRESENT_END
+    rep->presentEndTime = t;
+    uint32_t backend_hold = 0;
+    uint64_t backend_seq = 0;
+    const bool got_backend = query_d3d12_present_hold_us(&backend_hold, &backend_seq);
+    if (got_backend) {
+      rep->gpuRenderEndTime = t;
+      rep->gpuActiveRenderTimeUs = backend_hold;
+    }
+    if (rep->simStartTime > 0 && t >= rep->simStartTime) {
+      rep->gpuFrameTimeUs = (uint32_t)std::min<uint64_t>(t - rep->simStartTime, 1000000ull);
+    }
+    AcquireSRWLockExclusive(&g_reflex_lock);
+    if (got_backend && backend_seq > g_seen_present_seq) {
+      g_seen_present_seq = backend_seq;
+      g_reflex_pacer.on_present_complete(t, backend_hold);
+    } else if (!got_backend && tl_present_start_us > 0 && t >= tl_present_start_us) {
+      const uint64_t raw = t - tl_present_start_us;
+      const uint64_t hold = (raw > 200) ? (raw - 200) : 0;
+      g_reflex_pacer.on_present_complete(t, hold);
+    }
+    ReleaseSRWLockExclusive(&g_reflex_lock);
+    tl_present_start_us = 0;
+    break;
+  }
   case 6: rep->inputSampleTime = t; break;       // INPUT_SAMPLE
   default: break;
   }

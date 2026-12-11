@@ -16,9 +16,10 @@
 #define D3DMTL_METALFX_PROBE_OK ((long)0x00000042)
 
 #define D3DMTL_METALFX_VERSION 1
+#define D3DMTL_METALFX_VERSION_2 2
 struct ID3D12Resource;
 struct d3dmtl_metalfx_params {
-  uint32_t version;              /* D3DMTL_METALFX_VERSION */
+  uint32_t version;              /* D3DMTL_METALFX_VERSION (1) or D3DMTL_METALFX_VERSION_2 (2, with subrect offsets) */
   uint32_t flags;                /* D3DMTL_MFX_* (d3d12mtl_abi.h): reset, reversed depth, auto exposure */
   struct ID3D12Resource *color, *depth, *motion, *exposure, *reactive, *output; /* exposure/reactive optional */
   uint32_t render_w, render_h;   /* input content size (may be below the color texture size) */
@@ -26,7 +27,14 @@ struct d3dmtl_metalfx_params {
   float jitter_x, jitter_y;      /* pixels, as FSR takes them */
   float mv_scale_x, mv_scale_y;  /* motion vectors -> pixels */
   float pre_exposure;
+  /* Added in D3DMTL_METALFX_VERSION_2 (macOS 27.0+ MetalFX zero-copy subrect offsets). */
+  uint32_t color_off_x, color_off_y;
+  uint32_t depth_off_x, depth_off_y;
+  uint32_t mv_off_x, mv_off_y;
+  uint32_t reactive_off_x, reactive_off_y;
+  uint32_t out_off_x, out_off_y;
 };
+#define D3DMTL_METALFX_PARAMS_V1_SIZE __builtin_offsetof(struct d3dmtl_metalfx_params, color_off_x)
 
 /* Frame generation: list->SetPrivateData(D3DMTL_METALFX_FG_GUID, sizeof(struct d3dmtl_metalfx_fg_params), &params)
  * once per frame (the DLSS-G prepare dispatch). */

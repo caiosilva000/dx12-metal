@@ -1,0 +1,483 @@
+From: Tessera Contributors <tessera@localhost>
+Subject: [PATCH] winemac.drv, ntdll: Game-thread event/clip fast paths, AutoFill/Retina/display fixes, OpenGL 3.2+ Core Profile, and ARM64 fault guard.
+Origin: https://github.com/jdrly/gw2-on-mac (#7, #62), https://github.com/athei/wine (5466044, aff368e, db6c3d1), WineHQ (ede017e2b24, dedead43f26)
+License: LGPL-2.1-or-later
+
+1. event.c: Replace zero-timeout poll() (~8.0 us) on the event pipe with
+   ioctl(FIONREAD) (~0.21 us) at the end of macdrv_ProcessEvents.
+2. cocoa_event.{h,m}: Wake synchronous OnMainThread() callers via kqueue
+   EVFILT_USER instead of writing a dummy byte to the event pipe, eliminating
+   spurious QS_DRIVER wakes and extra set_queue_mask server round-trips.
+3. cocoa_app.m, mouse.c, cocoa_window.m, window.c:
+   - Deduplicate unchanged ClipCursor rectangles on the game thread (invalidated
+     on unclip, app deactivation, and display parameter changes).
+   - Register NSEnableTextInputContextBasedAutoFill = NO to prevent AppKit from
+     spawning com.apple.SafariPlatformSupport.Helper for game windows.
+   - Change display modes without forcing CGCaptureAllDisplays() lockouts and
+     restore user modes cleanly on applicationDidResignActive:.
+   - Preserve odd-pixel cursor positions after warps in Retina 2x mode.
+   - Skip redundant view setHidden:/updateForGLSubviews work and set foreground
+     window before activation on unminimize.
+4. opengl.c: Accept OpenGL 3.2-4.1 Core Profile contexts in
+   wglCreateContextAttribsARB even when WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB
+   is omitted (fixing SDL3 and modern OpenGL games natively on ARM64).
+5. ntdll/unix/virtual.c: Restrict the Rosetta read-as-write fault workaround to
+   x86_64 builds so ARM64EC/FEX read faults are reported accurately.
+
+Co-authored-by: Jan Drly <jd@jandrly.cz>
+Co-authored-by: Alexander Theissen <alex@theissen.io>
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index c134b7f..f8246da 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5468,7 +5468,7 @@ NTSTATUS virtual_handle_fault( EXCEPTION_RECORD *rec, void *stack )
+     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+     vprot = get_host_page_vprot( page );
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && defined(__x86_64__)
+     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
+     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
+     {
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 9c30e36..8461d29 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -297,7 +297,11 @@ + (void) initialize
+             @{
+                 @"NSQuotedKeystrokeBinding" : @"",
+                     @"NSRepeatCountBinding" : @"",
+-                @"ApplePressAndHoldEnabled" : @NO
++                @"ApplePressAndHoldEnabled" : @NO,
++                /* AppKit sets up AutoFill for the content view's input context,
++                   spawning com.apple.SafariPlatformSupport.Helper for every
++                   game window process unless disabled here. */
++                @"NSEnableTextInputContextBasedAutoFill" : @NO
+             };
+ 
+             [[NSUserDefaults standardUserDefaults] registerDefaults:defaults];
+@@ -893,12 +897,14 @@ - (void) updateFullscreenWindows
+ 
+             if (anyFullscreen)
+             {
+-                if ([self areDisplaysCaptured] || CGCaptureAllDisplays() == CGDisplayNoErr)
++                if (displaysCapturedForFullscreen || CGCaptureAllDisplays() == CGDisplayNoErr)
+                     displaysCapturedForFullscreen = TRUE;
+             }
+-            else if (displaysCapturedForFullscreen)
++            /* Releasing the displays also restores the user's modes, so while
++               a mode is changed the capture stays until the mode is restored. */
++            else if (displaysCapturedForFullscreen && ![originalDisplayModes count])
+             {
+-                if ([originalDisplayModes count] || CGReleaseAllDisplays() == CGDisplayNoErr)
++                if (CGReleaseAllDisplays() == CGDisplayNoErr)
+                     displaysCapturedForFullscreen = FALSE;
+             }
+         }
+@@ -997,9 +1003,8 @@ - (BOOL) setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID
+             if ([originalDisplayModes count] == 1) // If this is the last changed display, do a blanket reset
+             {
+                 CGRestorePermanentDisplayConfiguration();
+-                if (!displaysCapturedForFullscreen)
+-                    CGReleaseAllDisplays();
+                 [originalDisplayModes removeAllObjects];
++                [self updateFullscreenWindows];
+                 ret = TRUE;
+             }
+             else // ... otherwise, try to restore just the one display
+@@ -1042,50 +1047,36 @@ - (BOOL) setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID
+ 
+             [self transformProcessToForeground:YES];
+ 
+-            BOOL active = [NSApp isActive];
+-
+-            if ([originalDisplayModes count] || displaysCapturedForFullscreen ||
+-                !active || CGCaptureAllDisplays() == CGDisplayNoErr)
++            /* Change the display mode without forcing CGCaptureAllDisplays() so
++               Command-Tab still switches applications when display capture is off;
++               modes are restored on deactivation (applicationDidResignActive:). */
++            if ([NSApp isActive])
+             {
+-                if (active)
++                if (!originalMode)
++                    originalMode = currentMode = CGDisplayCopyDisplayMode(displayID);
++
++                if (originalMode)
+                 {
+-                    // If we get here, we have the displays captured.  If we don't
+-                    // know the original mode of the display, the current mode must
+-                    // be the original.  We should re-query the current mode since
+-                    // another process could have changed it between when we last
+-                    // checked and when we captured the displays.
+-                    if (!originalMode)
+-                        originalMode = currentMode = CGDisplayCopyDisplayMode(displayID);
+-
+-                    if (originalMode)
++                    for (id modeObject in modes)
+                     {
+-                        for (id modeObject in modes)
++                        mode = (CGDisplayModeRef)modeObject;
++                        if (CGDisplaySetDisplayMode(displayID, mode, NULL) == CGDisplayNoErr)
+                         {
+-                            mode = (CGDisplayModeRef)modeObject;
+-                            if (CGDisplaySetDisplayMode(displayID, mode, NULL) == CGDisplayNoErr)
+-                            {
+-                                ret = TRUE;
+-                                break;
+-                            }
++                            ret = TRUE;
++                            break;
+                         }
+                     }
+-                    if (ret && !(currentMode && [self mode:mode matchesMode:currentMode]))
+-                        [originalDisplayModes setObject:(id)originalMode forKey:displayIDKey];
+-                    else if (![originalDisplayModes count])
+-                    {
+-                        CGRestorePermanentDisplayConfiguration();
+-                        if (!displaysCapturedForFullscreen)
+-                            CGReleaseAllDisplays();
+-                    }
+-
+-                    if (currentMode)
+-                        CGDisplayModeRelease(currentMode);
+-                }
+-                else
+-                {
+-                    [latentDisplayModes setObject:(id)mode forKey:displayIDKey];
+-                    ret = TRUE;
+                 }
++                if (ret && !(currentMode && [self mode:mode matchesMode:currentMode]))
++                    [originalDisplayModes setObject:(id)originalMode forKey:displayIDKey];
++
++                if (currentMode)
++                    CGDisplayModeRelease(currentMode);
++            }
++            else
++            {
++                [latentDisplayModes setObject:(id)mode forKey:displayIDKey];
++                ret = TRUE;
+             }
+         }
+ 
+@@ -1097,7 +1088,7 @@ - (BOOL) setMode:(CGDisplayModeRef)mode forDisplay:(CGDirectDisplayID)displayID
+ 
+     - (BOOL) areDisplaysCaptured
+     {
+-        return ([originalDisplayModes count] > 0 || displaysCapturedForFullscreen);
++        return displaysCapturedForFullscreen;
+     }
+ 
+     - (void) updateCursor:(BOOL)force
+@@ -1287,6 +1278,30 @@ - (void) setApplicationIconFromCGImageArray:(NSArray*)images
+         self.applicationIcon = nsimage;
+     }
+ 
++    - (BOOL) releaseCapturedDisplays
++    {
++        if (![originalDisplayModes count] && !displaysCapturedForFullscreen)
++            return FALSE;
++
++        NSNumber* displayID;
++        for (displayID in originalDisplayModes)
++        {
++            CGDisplayModeRef mode = CGDisplayCopyDisplayMode([displayID unsignedIntValue]);
++            if (mode)
++            {
++                [latentDisplayModes setObject:(id)mode forKey:displayID];
++                CGDisplayModeRelease(mode);
++            }
++        }
++
++        CGRestorePermanentDisplayConfiguration();
++        if (displaysCapturedForFullscreen)
++            CGReleaseAllDisplays();
++        [originalDisplayModes removeAllObjects];
++        displaysCapturedForFullscreen = FALSE;
++        return TRUE;
++    }
++
+     - (void) handleCommandTab
+     {
+         if ([NSApp isActive])
+@@ -1295,21 +1310,7 @@ - (void) handleCommandTab
+             NSRunningApplication* app;
+             NSRunningApplication* otherValidApp = nil;
+ 
+-            if ([originalDisplayModes count] || displaysCapturedForFullscreen)
+-            {
+-                NSNumber* displayID;
+-                for (displayID in originalDisplayModes)
+-                {
+-                    CGDisplayModeRef mode = CGDisplayCopyDisplayMode([displayID unsignedIntValue]);
+-                    [latentDisplayModes setObject:(id)mode forKey:displayID];
+-                    CGDisplayModeRelease(mode);
+-                }
+-
+-                CGRestorePermanentDisplayConfiguration();
+-                CGReleaseAllDisplays();
+-                [originalDisplayModes removeAllObjects];
+-                displaysCapturedForFullscreen = FALSE;
+-            }
++            [self releaseCapturedDisplays];
+ 
+             for (app in [[NSWorkspace sharedWorkspace] runningApplications])
+             {
+@@ -1531,6 +1532,17 @@ - (void) updateWindowsForCursorClipping
+         }
+     }
+ 
++static os_unfair_lock clip_cache_lock = OS_UNFAIR_LOCK_INIT;
++static BOOL clip_cache_valid = FALSE;
++static CGRect clip_cache_win_rect;
++
++static void invalidate_clip_cache(void)
++{
++    os_unfair_lock_lock(&clip_cache_lock);
++    clip_cache_valid = FALSE;
++    os_unfair_lock_unlock(&clip_cache_lock);
++}
++
+ #if defined(__APPLE__) && defined(__aarch64__)
+     /* macOS merges the mouse's movements that wait in an application's queue into one event;
+      * while a program holds the pointer they are taken one by one. WINE_MOUSE_COALESCE=1 leaves
+@@ -1574,6 +1586,7 @@ - (BOOL) startClippingCursor:(CGRect)rect
+ 
+     - (BOOL) stopClippingCursor
+     {
++        invalidate_clip_cache();
+         if (!self.clippingCursor)
+             return TRUE;
+ 
+@@ -3176,6 +3189,7 @@ - (void)applicationDidBecomeActive:(NSNotification *)notification
+ 
+     - (void)applicationDidChangeScreenParameters:(NSNotification *)notification
+     {
++        invalidate_clip_cache();
+         primaryScreenHeightValid = FALSE;
+         [self sendDisplaysChanged:FALSE];
+         [self adjustWindowLevels];
+@@ -3191,6 +3205,8 @@ - (void)applicationDidResignActive:(NSNotification *)notification
+         macdrv_event* event;
+         WineEventQueue* queue;
+ 
++        invalidate_clip_cache();
++        [self releaseCapturedDisplays];
+         [self updateMouselook];
+         [self invalidateGotFocusEvents];
+ 
+@@ -3580,6 +3596,16 @@ int macdrv_clip_cursor(CGRect r)
+ {
+     __block int ret;
+ 
++    os_unfair_lock_lock(&clip_cache_lock);
++    if (clip_cache_valid &&
++        ((CGRectIsInfinite(r) && CGRectIsInfinite(clip_cache_win_rect)) ||
++         CGRectEqualToRect(r, clip_cache_win_rect)))
++    {
++        os_unfair_lock_unlock(&clip_cache_lock);
++        return TRUE;
++    }
++    os_unfair_lock_unlock(&clip_cache_lock);
++
+     OnMainThread(^{
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         BOOL clipping = FALSE;
+@@ -3612,6 +3638,16 @@ int macdrv_clip_cursor(CGRect r)
+             ret = [controller startClippingCursor:rect];
+         else
+             ret = [controller stopClippingCursor];
++
++        os_unfair_lock_lock(&clip_cache_lock);
++        if (ret)
++        {
++            clip_cache_win_rect = r;
++            clip_cache_valid = TRUE;
++        }
++        else
++            clip_cache_valid = FALSE;
++        os_unfair_lock_unlock(&clip_cache_lock);
+     });
+ 
+     return ret;
+diff --git a/dlls/winemac.drv/cocoa_event.h b/dlls/winemac.drv/cocoa_event.h
+index 7a85db4..8373902 100644
+--- a/dlls/winemac.drv/cocoa_event.h
++++ b/dlls/winemac.drv/cocoa_event.h
+@@ -44,6 +44,7 @@ @interface WineEventQueue : NSObject
+ 
+     int             fds[2]; /* Pipe signaling when there are events queued. */
+     int             kq; /* kqueue for waiting in OnMainThread(). */
++    BOOL            kq_user_wake; /* EVFILT_USER registered on kq for pipe-free OnMainThread wakeups. */
+ 
+     macdrv_event_handler event_handler;
+ 
+diff --git a/dlls/winemac.drv/cocoa_event.m b/dlls/winemac.drv/cocoa_event.m
+index 444d111..c8ceecc 100644
+--- a/dlls/winemac.drv/cocoa_event.m
++++ b/dlls/winemac.drv/cocoa_event.m
+@@ -153,6 +153,17 @@ - (id) initWithEventHandler:(macdrv_event_handler)handler
+                 [self release];
+                 return nil;
+             }
++
++            /* Register a user event on kq so synchronous OnMainThread() calls can
++             * wake the waiting caller directly without writing a dummy byte into
++             * fds[1] (which would falsely trip wineserver's QS_DRIVER poll and
++             * force an extra set_queue_mask server round-trip on the next pump). */
++            EV_SET(&kev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0);
++            do
++            {
++                rc = kevent(kq, &kev, 1, NULL, 0, NULL);
++            } while (rc == -1 && errno == EINTR);
++            kq_user_wake = (rc == 0);
+         }
+         return self;
+     }
+@@ -193,6 +204,24 @@ - (void) signalEventAvailable
+             ERR(@"%@: got error writing to event queue signaling pipe: %s\n", self, strerror(errno));
+     }
+ 
++    - (void) signalMainThreadCallFinished
++    {
++        if (kq_user_wake && kq != -1)
++        {
++            struct kevent kev;
++            int rc;
++
++            EV_SET(&kev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0);
++            do
++            {
++                rc = kevent(kq, &kev, 1, NULL, 0, NULL);
++            } while (rc == -1 && errno == EINTR);
++            if (rc == 0)
++                return;
++        }
++        [self signalEventAvailable];
++    }
++
+     - (void) postEventObject:(MacDrvEvent*)event
+     {
+         NSIndexSet* indexes;
+@@ -510,7 +539,7 @@ void OnMainThread(dispatch_block_t block)
+         block();
+         finished = TRUE;
+         if (queue)
+-            [queue signalEventAvailable];
++            [queue signalMainThreadCallFinished];
+         else
+         {
+             dispatch_semaphore_signal(semaphore);
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 98e1172..2b7e7f5 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3981,8 +3981,11 @@ void macdrv_set_view_hidden(macdrv_view v, bool hidden)
+     WineContentView* view = (WineContentView*)v;
+ 
+     OnMainThreadAsync(^{
+-        [view setHidden:hidden];
+-        [(WineWindow*)view.window updateForGLSubviews];
++        if ([view isHidden] != (BOOL)hidden)
++        {
++            [view setHidden:hidden];
++            [(WineWindow*)view.window updateForGLSubviews];
++        }
+     });
+ }
+ }
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index 2998e2e..4befcb8 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ 
+ #include <poll.h>
++#include <sys/ioctl.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -489,7 +490,16 @@ void macdrv_handle_event(const macdrv_event *event)
+ 
+ static int check_fd_events( int fd, int events )
+ {
+-    struct pollfd pfd = {.fd = fd, .events = events};
++    struct pollfd pfd;
++    int pending = 0;
++
++    /* On macOS, a zero-timeout poll() on an empty event pipe costs ~8 us on the
++     * game thread, whereas ioctl(FIONREAD) costs ~0.21 us (~38x faster). */
++    if (events == POLLIN && !ioctl( fd, FIONREAD, &pending ))
++        return pending > 0 ? POLLIN : 0;
++
++    pfd.fd = fd;
++    pfd.events = events;
+     if (poll( &pfd, 1, 0 ) <= 0) return 0;
+     return pfd.revents;
+ }
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index 73f73fa..10b6bb1 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -708,7 +708,7 @@ BOOL macdrv_ClipCursor(const RECT *clip, BOOL reset)
+  */
+ BOOL macdrv_GetCursorPos(LPPOINT pos)
+ {
+-    CGPoint pt;
++    CGPoint pt, warped;
+     BOOL ret;
+     unsigned long long start;
+ 
+@@ -723,8 +723,15 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
+     if (ret)
+     {
+         TRACE("pointer at (%g,%g) server pos %d,%d\n", pt.x, pt.y, pos->x, pos->y);
+-        pos->x = floor(pt.x);
+-        pos->y = floor(pt.y);
++        /* A warp places the cursor on a whole Mac point, so in Retina 2x mode
++           SetCursorPos(99, 99) lands at pixel 98. While the pointer remains on
++           the point a warp to the server's position lands on, preserve the
++           server's exact pixel coordinates. */
++        warped = cgpoint_mac_from_win(CGPointMake(pos->x, pos->y));
++        warped = cgpoint_win_from_mac(CGPointMake(floor(warped.x), floor(warped.y)));
++        if (pt.x != warped.x) pos->x = floor(pt.x);
++        if (pt.y != warped.y) pos->y = floor(pt.y);
++        TRACE("returning %d,%d\n", pos->x, pos->y);
+     }
+     return ret;
+ }
+diff --git a/dlls/winemac.drv/opengl.c b/dlls/winemac.drv/opengl.c
+index cd2c23d..e171767 100644
+--- a/dlls/winemac.drv/opengl.c
++++ b/dlls/winemac.drv/opengl.c
+@@ -2160,12 +2160,12 @@ static BOOL macdrv_context_create(int format, void *shared, const int *attrib_li
+     if ((major == 3 && (minor == 2 || minor == 3)) ||
+         (major == 4 && (minor == 0 || minor == 1)))
+     {
++        /* SDL3 and many Windows OpenGL 3.2+ titles request a Core Profile
++           context without setting WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB.
++           macOS CGL 3.2/4.1 Core contexts already enforce forward-compatible
++           core semantics, so accept them instead of failing context creation. */
+         if (!(flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB))
+-        {
+-            WARN("OS X only supports forward-compatible 3.2+ contexts\n");
+-            RtlSetLastWin32Error(ERROR_INVALID_VERSION_ARB);
+-            return FALSE;
+-        }
++            TRACE("creating macOS Core Profile %u.%u context without explicit forward-compatible bit\n", major, minor);
+         if (profile != WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
+         {
+             WARN("Compatibility profiles for GL version >= 3.2 not supported\n");
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index dc86830..cbfc2c2 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2024,6 +2024,7 @@ void macdrv_window_did_unminimize(HWND hwnd)
+     {
+         TRACE("restoring win %p/%p\n", hwnd, data->cocoa_window);
+         release_win_data(data);
++        NtUserSetForegroundWindow(hwnd);
+         NtUserSetActiveWindow(hwnd);
+         send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+         return;

@@ -1,6 +1,6 @@
-# d3d11-d3d10: Direct3D 11 / 10 -> Metal 4 unix library (derived from 3Shain/dxmt, LGPL-2.1+).
+# d3d11-d3d10: Direct3D 11 / 10 -> Metal 4 unix library (LGPL-2.1+).
 #   make -f d3d11.mk          native libd3d11_m4.dylib + tests/m4_d3d11.c
-#   make -f d3d11.mk test     run tests with Metal 4 (DXMT_METAL4=1) and Metal 3 (DXMT_METAL4=0)
+#   make -f d3d11.mk test     run tests with Metal 4 (TESSERA_D3D11_METAL4=1) and Metal 3 (TESSERA_D3D11_METAL4=0)
 #   make -f d3d11.mk wine     drop-in winemetal.so for Protium's runtime (forwards SM50* to winemetal.so.protium)
 S := src/d3d11-d3d10
 B := build/d3d11-d3d10
@@ -34,19 +34,19 @@ $(B)/post/anr_runtime.o: src/backend/anr_runtime.mm src/backend/anr_runtime.hpp
 
 $(B)/libd3d11_m4.dylib: $(NATIVE_SRC) $(POST_OBJS) $(HDRS)
 	@mkdir -p $(B)
-	clang -std=gnu17 $(CFLAGS) -I$(S)/native -I$(S) -I$(S)/unix -DDXMT_NATIVE=1 -dynamiclib \
+	clang -std=gnu17 $(CFLAGS) -I$(S)/native -I$(S) -I$(S)/unix -DD3D11_M4_NATIVE=1 -dynamiclib \
 	  -install_name @rpath/libd3d11_m4.dylib $(NATIVE_SRC) $(POST_OBJS) $(FW) -lc++ -o $@
 
 $(B)/m4_d3d11: tests/m4_d3d11.c $(B)/libd3d11_m4.dylib $(HDRS)
 	@mkdir -p $(B)
-	clang -std=gnu17 $(CFLAGS) -I$(S)/native -I$(S) -I$(S)/unix -DDXMT_NATIVE=1 tests/m4_d3d11.c \
+	clang -std=gnu17 $(CFLAGS) -I$(S)/native -I$(S) -I$(S)/unix -DD3D11_M4_NATIVE=1 tests/m4_d3d11.c \
 	  -L$(B) -ld3d11_m4 -Wl,-rpath,@executable_path $(FW) -o $@
 
 test: $(B)/m4_d3d11
-	@echo "=== d3d11-d3d10 Metal 4 (DXMT_METAL4=1) ==="; MTL_DEBUG_LAYER=1 DXMT_METAL4=1 $(B)/m4_d3d11
-	@echo "=== d3d11-d3d10 Metal 3 (DXMT_METAL4=0) ==="; MTL_DEBUG_LAYER=1 DXMT_METAL4=0 $(B)/m4_d3d11
+	@echo "=== d3d11-d3d10 Metal 4 (TESSERA_D3D11_METAL4=1) ==="; MTL_DEBUG_LAYER=1 TESSERA_D3D11_METAL4=1 $(B)/m4_d3d11
+	@echo "=== d3d11-d3d10 Metal 3 (TESSERA_D3D11_METAL4=0) ==="; MTL_DEBUG_LAYER=1 TESSERA_D3D11_METAL4=0 $(B)/m4_d3d11
 	@echo "=== d3d11-d3d10 Metal 4 + Shared Post-Chain (TESSERA_D3D11_POST=1) ==="
-	MTL_DEBUG_LAYER=1 DXMT_METAL4=1 TESSERA_D3D11_POST=1 TESSERA_POST_UPSCALE=1 TESSERA_POST_PROBE=1 $(B)/m4_d3d11
+	MTL_DEBUG_LAYER=1 TESSERA_D3D11_METAL4=1 TESSERA_D3D11_POST=1 TESSERA_POST_UPSCALE=1 TESSERA_POST_PROBE=1 $(B)/m4_d3d11
 
 # Wine's own ntdll/winemac symbols are resolved at load time by Wine's loader.
 $(B)/winemetal.so: $(WINE_SRC) $(POST_OBJS) $(HDRS)

@@ -1,0 +1,21 @@
+[package]
+name = "dxil-patch-ffi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Unified C-ABI static library wrapping dxil-patch-rs and dxil-ir-passes for dx12-metal"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+dxil-patch-rs = { path = "../dxil-patch-rs" }
+dxil-ir-passes = { path = "../dxil-ir-passes" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

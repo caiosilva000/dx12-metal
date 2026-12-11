@@ -19,6 +19,10 @@ typedef id<MTLBuffer> buffer_t;
 #undef IR_PRIVATE_IMPLEMENTATION
 
 #include <dlfcn.h>
+#include <libkern/OSByteOrder.h>
+#include <mach-o/dyld.h>
+#include <mach-o/fat.h>
+#include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -635,18 +639,19 @@ static bool is_serializer_db_error(NSError *err) {
 }
 
 // Compile a Metal 4 PSO through the bounded archive_compiler while under max_psos, with instant
-// fallback to the plain (serializer-free) d->compiler if the cap is reached or Apple's gpuarchiver
-// LMDB hits MDB_MAP_FULL/MDB_BAD_TXN. Never calls flush_pso_archive() while holding shared_lock.
-template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
-  auto st = d ? d->pso_archive_state : nullptr;
+// fallback to the plain (serializer-free) compiler if the cap is reached or Apple's gpuarchiver
+// LMDB hits MDB_MAP_FULL/MDB_BAD_TXN. Never calls flush_pso_archive_state() while holding shared_lock.
+template <class F>
+auto compile_pso_with_state(id<MTL4Compiler> plain_compiler, const std::shared_ptr<PsoArchiveState> &st,
+                            NSError **out_err, F fn) {
   if (st && st->capture_enabled.load(std::memory_order_acquire)) {
     if (st->captured.load(std::memory_order_relaxed) >= st->max_psos) {
       if (st->capture_enabled.exchange(false, std::memory_order_acq_rel))
         BLOG("MTL4Archive capture cap reached (%llu PSOs); switching remaining pipelines to plain MTL4Compiler",
              (unsigned long long)st->max_psos);
-      d->flush_pso_archive(false);
+      flush_pso_archive_state(st, false);
     } else {
-      decltype(fn(d->compiler, out_err)) r = nil;
+      decltype(fn(plain_compiler, out_err)) r = nil;
       NSError *local_err = nil;
       bool tried_archive = false;
       {
@@ -667,7 +672,7 @@ template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
           if (n >= st->max_psos && st->capture_enabled.exchange(false, std::memory_order_acq_rel))
             BLOG("MTL4Archive capture cap reached (%llu PSOs); switching remaining pipelines to plain MTL4Compiler",
                  (unsigned long long)st->max_psos);
-          d->flush_pso_archive(false);
+          flush_pso_archive_state(st, false);
           if (out_err) *out_err = nil;
           return r;
         }
@@ -676,8 +681,8 @@ template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
           if (st->capture_enabled.exchange(false, std::memory_order_acq_rel))
             BERR("MTL4Archive serializer hit LMDB/archiver limit (%s); disabling serializer capture and retrying on plain MTL4Compiler",
                  local_err && local_err.localizedDescription ? local_err.localizedDescription.UTF8String : "unknown");
-          d->flush_pso_archive(false);
-          // Fall through immediately to plain d->compiler below.
+          flush_pso_archive_state(st, false);
+          // Fall through immediately to plain compiler below.
         } else {
           if (out_err) *out_err = local_err;
           return r;
@@ -687,11 +692,15 @@ template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
   }
   NSError *plain_err = nil;
   double t0 = CACurrentMediaTime();
-  auto r = fn(d->compiler, &plain_err);
+  auto r = fn(plain_compiler, &plain_err);
   g_pso_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
   g_pso_n++;
   if (out_err) *out_err = r ? nil : plain_err;
   return r;
+}
+
+template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
+  return compile_pso_with_state(d->compiler, d ? d->pso_archive_state : nullptr, out_err, std::move(fn));
 }
 // Shader cache counters (cumulative): served from the on-disk cache, converted by MSC, MSC time.
 void pso_stats(uint64_t *n, uint64_t *us) {
@@ -733,14 +742,99 @@ const std::string &cache_dir() {
   return dir;
 }
 
-// Identifies the converter build: path, size and modification time of the loaded dylib.
+static std::string format_uuid16(const uint8_t u[16]) {
+  char hex[33];
+  for (int i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", u[i]);
+  return std::string(hex, 32);
+}
+
+static std::string macho_uuid_from_header(const struct mach_header_64 *mh, size_t max_bytes = 0) {
+  if (!mh || mh->magic != MH_MAGIC_64) return {};
+  const size_t lim = max_bytes ? max_bytes : (sizeof(*mh) + (size_t)mh->sizeofcmds);
+  if (sizeof(*mh) > lim) return {};
+  const uint8_t *base = reinterpret_cast<const uint8_t *>(mh);
+  size_t off = sizeof(*mh);
+  for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= lim; i++) {
+    const auto *lc = reinterpret_cast<const struct load_command *>(base + off);
+    if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > lim) break;
+    if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(struct uuid_command)) {
+      const auto *uc = reinterpret_cast<const struct uuid_command *>(base + off);
+      return format_uuid16(uc->uuid);
+    }
+    off += lc->cmdsize;
+  }
+  return {};
+}
+
+static std::string macho_uuid_from_file(const char *path) {
+  if (!path || !*path) return {};
+  FILE *f = fopen(path, "rb");
+  if (!f) return {};
+  uint32_t magic = 0;
+  if (fread(&magic, 4, 1, f) != 1) { fclose(f); return {}; }
+  uint64_t slice_off = 0;
+  if (magic == FAT_MAGIC || magic == FAT_CIGAM) {
+    const bool swap = (magic == FAT_CIGAM);
+    uint32_t nfat = 0;
+    if (fread(&nfat, 4, 1, f) != 1) { fclose(f); return {}; }
+    if (swap) nfat = OSSwapInt32(nfat);
+    bool found = false;
+    for (uint32_t i = 0; i < nfat && i < 16; i++) {
+      struct fat_arch fa = {};
+      if (fread(&fa, sizeof(fa), 1, f) != 1) break;
+      cpu_type_t ct = swap ? (cpu_type_t)OSSwapInt32((uint32_t)fa.cputype) : fa.cputype;
+      uint32_t off = swap ? OSSwapInt32(fa.offset) : fa.offset;
+      if (!found) { slice_off = off; found = true; }
+      if (ct == CPU_TYPE_ARM64) { slice_off = off; break; }
+    }
+    if (!found) { fclose(f); return {}; }
+  } else if (magic != MH_MAGIC_64) {
+    fclose(f);
+    return {};
+  }
+  if (fseeko(f, (off_t)slice_off, SEEK_SET) != 0) { fclose(f); return {}; }
+  struct mach_header_64 mh = {};
+  if (fread(&mh, sizeof(mh), 1, f) != 1 || mh.magic != MH_MAGIC_64 || mh.sizeofcmds > (4u << 20)) {
+    fclose(f);
+    return {};
+  }
+  std::vector<uint8_t> buf(sizeof(mh) + mh.sizeofcmds);
+  memcpy(buf.data(), &mh, sizeof(mh));
+  if (fread(buf.data() + sizeof(mh), 1, mh.sizeofcmds, f) != mh.sizeofcmds) {
+    fclose(f);
+    return {};
+  }
+  fclose(f);
+  return macho_uuid_from_header(reinterpret_cast<const struct mach_header_64 *>(buf.data()), buf.size());
+}
+
+// Identifies the converter build via immutable Mach-O LC_UUID (codesign/cp/mtime invariant),
+// falling back to path:size:mtime only if LC_UUID cannot be read.
 const std::string &msc_identity() {
   static const std::string id = [] {
     const char *path = getenv("D3D12MTL_MSC_PATH");
     if (!path) path = "/usr/local/lib/libmetalirconverter.dylib";
-    struct stat st = {};
-    stat(path, &st);
-    return std::string(path) + ":" + std::to_string((long long)st.st_size) + ":" + std::to_string((long long)st.st_mtime);
+    std::string uuid;
+    const uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n && uuid.empty(); i++) {
+      const char *name = _dyld_get_image_name(i);
+      if (!name) continue;
+      if (!strcmp(name, path) || strstr(name, "/libmetalirconverter.dylib") != nullptr) {
+        const auto *mh = reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i));
+        uuid = macho_uuid_from_header(mh);
+      }
+    }
+    if (uuid.empty()) uuid = macho_uuid_from_file(path);
+    std::string out;
+    if (!uuid.empty()) {
+      out = "uuid:" + uuid;
+    } else {
+      struct stat st = {};
+      stat(path, &st);
+      out = std::string(path) + ":" + std::to_string((long long)st.st_size) + ":" + std::to_string((long long)st.st_mtime);
+    }
+    BLOG("MSC cache identity: %s", out.c_str());
+    return out;
   }();
   return id;
 }
@@ -830,6 +924,7 @@ bool is_dxbc_sm5(const void *code, size_t size) {
 struct DxbcConv {
   struct GUIDx { uint32_t a; uint16_t b, c; uint8_t d[8]; };
   typedef int32_t (*CreateFn)(const GUIDx &, const GUIDx &, void **);
+  typedef uint32_t (*ReleaseFn)(void *);
   typedef int32_t (*ConvertFn)(void *, const void *, uint32_t, const wchar_t *, void **, uint32_t *, wchar_t **);
   CreateFn create = nullptr;
   std::atomic<uint64_t> converted{0}, us{0};
@@ -853,7 +948,7 @@ DxbcConv &dxbc_conv() {
       auto create = (DxbcConv::CreateFn)dlsym(lib, "DxcCreateInstance");
       if (create) {
         c.create = create;
-        BLOG("DXBC converter loaded from %s (per-thread parallel pool)", p.c_str());
+        BLOG("DXBC converter loaded from %s (per-shader parallel)", p.c_str());
         return;
       }
     }
@@ -862,33 +957,27 @@ DxbcConv &dxbc_conv() {
   return c;
 }
 
-// Per-thread DXBC converter instance (eliminates global mutex bottleneck for SM 5.x / UE4 games, GAP-D-07).
-void *dxbc_thread_conv() {
-  thread_local void *tl_conv = nullptr;
-  thread_local bool tl_tried = false;
-  if (!tl_tried) {
-    tl_tried = true;
-    DxbcConv &c = dxbc_conv();
-    if (c.create) {
-      static const DxbcConv::GUIDx clsid = {0x4900391e, 0xb752, 0x4edd, {0xa8, 0x85, 0x6f, 0xb7, 0x6e, 0x25, 0xad, 0xdb}};
-      static const DxbcConv::GUIDx iid = {0x5f956ed5, 0x78d1, 0x4b15, {0x82, 0x47, 0xf7, 0x18, 0x76, 0x14, 0xa0, 0x41}};
-      if (c.create(clsid, iid, &tl_conv) < 0) tl_conv = nullptr;
-    }
-  }
-  return tl_conv;
-}
-
-// Returns the DXIL container for SM 5.x bytecode in *out, or false.
+// DxbcConverter is single-use (no Reset(); member maps like m_HandleMap / m_IndexableRegs /
+// m_pIcbGV retain LLVM Value* pointers from prior modules). Create and release one instance per
+// conversion so worker threads run in parallel with a clean LLVMContext and zero stale state.
 bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std::string &error) {
   DxbcConv &c = dxbc_conv();
-  void *conv = dxbc_thread_conv();
-  if (!conv) { error = "Unsupported DXBC (shader model 5) bytecode: no converter"; return false; }
+  if (!c.create) { error = "Unsupported DXBC (shader model 5) bytecode: no converter"; return false; }
+  static const DxbcConv::GUIDx clsid = {0x4900391e, 0xb752, 0x4edd, {0xa8, 0x85, 0x6f, 0xb7, 0x6e, 0x25, 0xad, 0xdb}};
+  static const DxbcConv::GUIDx iid = {0x5f956ed5, 0x78d1, 0x4b15, {0x82, 0x47, 0xf7, 0x18, 0x76, 0x14, 0xa0, 0x41}};
+  void *conv = nullptr;
+  if (c.create(clsid, iid, &conv) < 0 || !conv) {
+    error = "Unsupported DXBC (shader model 5) bytecode: no converter";
+    return false;
+  }
   double t0 = CACurrentMediaTime();
   void *dxil = nullptr;
   uint32_t n = 0;
   wchar_t *diag = nullptr;
   void **vt = *(void ***)conv;
   int32_t hr = ((DxbcConv::ConvertFn)vt[3])(conv, code, (uint32_t)size, nullptr, &dxil, &n, &diag);
+  ((DxbcConv::ReleaseFn)vt[2])(conv);
+  if (diag) free(diag);
   c.us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
   if (hr < 0 || !dxil) {
     error = "Unsupported DXBC (shader model 5) bytecode: conversion failed (hr " + std::to_string(hr) + ")";
@@ -1005,6 +1094,16 @@ static bool is_integer_mtl_format(uint32_t f) {
   }
 }
 
+// D3D12 silently ignores BlendEnable on integer and non-blendable RTV formats (e.g. RE Engine
+// PSOs with RGBA8_UINT + BlendEnable=TRUE, or IndependentBlendEnable=FALSE broadcasting RT0);
+// Metal aborts during pipeline validation if blendingState is enabled on a non-blendable format.
+static bool is_blendable_mtl_format(uint32_t f) {
+  if (!f) return false;
+  if (is_integer_mtl_format(f)) return false;
+  if ((MTLPixelFormat)f == MTLPixelFormatRGB9E5Float) return false;
+  return true;
+}
+
 static uint8_t compute_int_rt_mask(const d3dmtl_graphics_pso_create *a) {
   uint8_t mask = 0;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
@@ -1099,11 +1198,12 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
              bool dual_source = false, bool *out_a64_hsr = nullptr,
              bool allow_a64_fbf = false, bool *out_a64_fbf = nullptr,
              uint32_t *out_a64_fbf_space = nullptr, uint32_t *out_a64_fbf_reg = nullptr,
-             uint8_t int_rt_mask = 0) {
+             uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr) {
   if (out_a64_hsr) *out_a64_hsr = false;
   if (out_a64_fbf) *out_a64_fbf = false;
   if (out_a64_fbf_space) *out_a64_fbf_space = 0;
   if (out_a64_fbf_reg) *out_a64_fbf_reg = 0;
+  if (out_cache_key) out_cache_key->clear();
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool no_bounds_env = getenv("D3D12MTL_NO_BOUNDS_CHECK") != nullptr;
@@ -1123,7 +1223,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
   // SM 5.x: what dxilconv makes of it (GAP-D-07: include D3D12MTL_DXBC_MINPREC in cache key).
-  if (is_dxbc_sm5(dxil, size)) head += dxbc_minprec ? "dxbc 2 minprec|" : "dxbc 2|";
+  if (is_dxbc_sm5(dxil, size)) head += dxbc_minprec ? "dxbc 3 minprec|" : "dxbc 3|";
   if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) {
     const bool is_ps = want == IRShaderStageFragment;
     const bool use_fbf = is_ps && allow_a64_fbf && rs != nullptr && a64_fbf();
@@ -1171,6 +1271,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       if (out_a64_fbf) *out_a64_fbf = it->second.a64_fbf;
       if (out_a64_fbf_space) *out_a64_fbf_space = it->second.a64_fbf_space;
       if (out_a64_fbf_reg) *out_a64_fbf_reg = it->second.a64_fbf_reg;
+      if (out_cache_key && !cache_dir().empty()) *out_cache_key = key;
       g_msc_hits++;
       return true;
     }
@@ -1202,6 +1303,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
                     cached_hsr, cached_fbf, cached_fbf_space, cached_fbf_reg};
           mem_lib_put(mem_key, std::move(ml), e.lib.size());
         }
+        if (out_cache_key && !cache_dir().empty()) *out_cache_key = key;
         g_msc_hits++;
         return true;
       }
@@ -1482,7 +1584,115 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     if (vertex_inputs) ml.vin = *vertex_inputs;
     mem_lib_put(mem_key, std::move(ml), dispatch_data_get_size(data));
   }
+  if (out_cache_key && !cpath.empty()) *out_cache_key = key;
   return true;
+}
+
+// ---- Metal 4.1 Compute Scheduling Hints (macOS 27.0+) ----
+static void apply_compute_hints(MTL4ComputePipelineDescriptor *cpd) {
+  if (@available(macOS 27.0, *)) {
+    static const int cr = [] {
+      const char *e = getenv("D3D12MTL_CMP_CONTENTION_RELIEF");
+      if (!e || !*e) return 0;
+      if (!strcmp(e, "none") || !strcmp(e, "0")) return 1;
+      return 0;
+    }();
+    static const int fp = [] {
+      const char *e = getenv("D3D12MTL_CMP_FORWARD_PROGRESS");
+      if (!e || !*e) return 0;
+      if (!strcmp(e, "weak")) return 1;
+      if (!strcmp(e, "simd")) return 2;
+      return 0;
+    }();
+    static const bool persistent = [] {
+      const char *e = getenv("D3D12MTL_CMP_PERSISTENT");
+      return e && e[0] == '1';
+    }();
+    if (cr == 1) cpd.contentionRelief = MTLContentionReliefNone;
+    if (fp == 1) cpd.forwardProgressUsage = MTLForwardProgressUsageWeak;
+    else if (fp == 2) cpd.forwardProgressUsage = MTLForwardProgressUsageSIMDGroupParallel;
+    if (persistent) cpd.optimizeForPersistentKernel = YES;
+  }
+}
+
+// ---- Portable OS/GPU-independent PsoManifest (.p2m) + Cold-Device Parallel Prewarm ----
+constexpr uint32_t kPsoManifestMagic = 0x4d503344u; // "D3PM"
+constexpr uint32_t kPsoManifestVer = 1u;
+constexpr uint8_t kManifestKindCompute = 1u;
+constexpr uint8_t kManifestKindGraphics = 2u;
+
+struct ManifestVAttr {
+  uint8_t attr = 0, buf = 0, step_fn = 0, pad = 0;
+  uint32_t format = 0, offset = 0, step_rate = 0;
+};
+
+struct ManifestGfxDesc {
+  uint8_t num_rts = 0, alpha_to_coverage = 0, sample_count = 1, topology_class = 0;
+  uint8_t rasterization_enabled = 1, rt_remap_inherited = 0, dual_source_fallback = 0, num_attrs = 0;
+  uint32_t rt_formats[D3DMTL_MAX_RTS] = {};
+  uint8_t rt_write_mask[D3DMTL_MAX_RTS] = {};
+  d3dmtl_blend_rt blend[D3DMTL_MAX_RTS] = {};
+};
+
+static uint64_t manifest_fnv64(const void *data, size_t n) {
+  const uint8_t *p = static_cast<const uint8_t *>(data);
+  uint64_t h = 14695981039346656037ull;
+  for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+  return h;
+}
+
+static void manifest_enqueue(const std::shared_ptr<PsoArchiveState> &st, uint8_t kind, const std::vector<uint8_t> &payload) {
+  if (!st || st->manifest_path.empty() || !st->max_manifest || payload.empty()) return;
+  uint64_t h = manifest_fnv64(payload.data(), payload.size()) ^ ((uint64_t)kind << 56);
+  bool should_flush = false;
+  {
+    std::lock_guard<std::mutex> g(st->manifest_lock);
+    if (st->manifest_hashes.size() >= st->max_manifest) return;
+    if (!st->manifest_hashes.insert(h).second) return;
+    std::vector<uint8_t> rec;
+    uint32_t len = (uint32_t)(8 + 1 + payload.size());
+    rec.reserve(4 + len);
+    auto put = [&](const void *p, size_t n) {
+      const uint8_t *b = static_cast<const uint8_t *>(p);
+      rec.insert(rec.end(), b, b + n);
+    };
+    put(&len, 4);
+    put(&h, 8);
+    put(&kind, 1);
+    put(payload.data(), payload.size());
+    st->manifest_pending.push_back(std::move(rec));
+    should_flush = st->manifest_pending.size() >= 64;
+  }
+  if (should_flush) flush_pso_archive_state(st, false);
+}
+
+static void manifest_record_compute(Device *d, const std::string &cs_key, const uint32_t threads[3]) {
+  if (!d || !d->pso_archive_state || cs_key.empty() || cs_key.size() > 128) return;
+  std::vector<uint8_t> p;
+  p.push_back((uint8_t)cs_key.size());
+  p.insert(p.end(), cs_key.begin(), cs_key.end());
+  const uint8_t *tp = reinterpret_cast<const uint8_t *>(threads);
+  p.insert(p.end(), tp, tp + 12);
+  manifest_enqueue(d->pso_archive_state, kManifestKindCompute, p);
+}
+
+static void manifest_record_graphics(Device *d, const std::string &vs_key, const std::string &ps_key,
+                                     const ManifestGfxDesc &desc, const std::vector<ManifestVAttr> &attrs) {
+  if (!d || !d->pso_archive_state || vs_key.empty() || vs_key.size() > 128 || ps_key.size() > 128) return;
+  ManifestGfxDesc dm = desc;
+  dm.num_attrs = (uint8_t)std::min<size_t>(attrs.size(), 64);
+  std::vector<uint8_t> p;
+  p.push_back((uint8_t)vs_key.size());
+  p.insert(p.end(), vs_key.begin(), vs_key.end());
+  p.push_back((uint8_t)ps_key.size());
+  p.insert(p.end(), ps_key.begin(), ps_key.end());
+  const uint8_t *dp = reinterpret_cast<const uint8_t *>(&dm);
+  p.insert(p.end(), dp, dp + sizeof(dm));
+  if (dm.num_attrs) {
+    const uint8_t *ap = reinterpret_cast<const uint8_t *>(attrs.data());
+    p.insert(p.end(), ap, ap + dm.num_attrs * sizeof(ManifestVAttr));
+  }
+  manifest_enqueue(d->pso_archive_state, kManifestKindGraphics, p);
 }
 
 constexpr NSUInteger kVertexBufferBindPoint = 6;   // metal_irconverter_runtime.h
@@ -1600,6 +1810,10 @@ bool dxil_declares_resource(const void *ptr, uint64_t size);
 
 // Depth/stencil state, id, name, log and dumps of a new graphics pipeline.
 void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSString *vsName, NSString *psName) {
+  uint8_t rtm = 0;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
+    if (a->rt_format[i]) rtm |= (uint8_t)(1u << i);
+  P->rt_mask = rtm;
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
   if (ds.depth_enable || ds.stencil_enable) {
     MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
@@ -1920,7 +2134,7 @@ static bool uses_single_target_dual_source(const d3dmtl_graphics_pso_create *a) 
   auto is_src1 = [](uint32_t f) { return f >= 16 && f <= 19; };
   int targets = 0;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) targets += a->rt_format[i] != 0;
-  if (targets != 1 || a->num_rts == 0 || !a->rt_format[0] || !a->blend[0].enable) return false;
+  if (targets != 1 || a->num_rts == 0 || !is_blendable_mtl_format(a->rt_format[0]) || !a->blend[0].enable) return false;
   const d3dmtl_blend_rt &b = a->blend[0];
   return is_src1(b.src) || is_src1(b.dst) || is_src1(b.src_alpha) || is_src1(b.dst_alpha);
 }
@@ -2028,7 +2242,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
     ca.writeMask = write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (b.enable && a->rt_format[i]) {
+    if (b.enable && is_blendable_mtl_format(a->rt_format[i])) {
       ca.blendingState = MTL4BlendStateEnabled;
       ca.sourceRGBBlendFactor = blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -2041,9 +2255,12 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   if (mesh_a64_fbf) {
     mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint;
     mpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    mpd.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
   }
   if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
   mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
+  const bool remap_inh = rt_remap_pso_on();
+  if (remap_inh) mpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
   dual_source_single_target(mpd);
   NSError *nserr = nil;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
@@ -2053,6 +2270,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   if (!pso) return placeholder_pso(&a->pso, std::string("mesh pipeline: ") + (nserr ? nserr.localizedDescription.UTF8String : "unknown error"), "graphics (mesh)");
   auto *P = new GraphicsPipeline;
   P->pso = pso;
+  P->rt_remap_inherited = remap_inh;
   P->mesh = true;
   P->mesh_threads = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
   if (asLib) P->object_threads = MTLSizeMake(as_threads[0], as_threads[1], as_threads[2]);
@@ -2062,6 +2280,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   P->samples = mpd.rasterSampleCount;
   finish_graphics(d, a, P, asLib ? [NSString stringWithFormat:@"%@+%@", asName, msName] : msName, psName);
   if (mesh_a64_fbf) {
+    P->rt_mask |= 1u;
     P->a64_fbf = true;
     P->a64_fbf_top = mesh_fbf_top;
     P->a64_fbf_index = mesh_fbf_idx;
@@ -2311,8 +2530,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       BERR("stream output VS rewrite failed: %s", so_err.c_str());
     }
   }
+  std::string vs_cache_key, ps_cache_key;
   if (collapsed_gs) {
-    if (!convert(d, vs_rs, use_vs, use_vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr, &inputs)) {
+    if (!convert(d, vs_rs, use_vs, use_vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr, &inputs,
+                 nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0, &vs_cache_key)) {
       BERR("collapsed GS vertex shader convert failed (%s); falling back to GS emulation", error.c_str());
       collapsed_gs = false;
       vs_rs = rs;
@@ -2322,6 +2543,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       use_vs_size = a->vs_size;
       error.clear();
       inputs.clear();
+      vs_cache_key.clear();
       vsLib = nil;
       vsName = nil;
     }
@@ -2331,7 +2553,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       return placeholder_pso(&a->pso, error, a->hs ? "graphics (tessellation)" : "graphics (geometry shader)");
     vsName = gsc.vs_fn;
   } else if (!collapsed_gs && !convert(d, vs_rs, use_vs, use_vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
-                                       &inputs)) {
+                                       &inputs, nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0,
+                                       &vs_cache_key)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -2353,7 +2576,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   const uint8_t ps_int_rt = compute_int_rt_mask(a);
   if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
                         nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr,
-                        ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt)) {
+                        ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt, &ps_cache_key)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -2438,7 +2661,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
       ca.writeMask = write_mask(a->rt_write_mask[i]);
       const d3dmtl_blend_rt &b = a->blend[i];
-      if (b.enable && a->rt_format[i]) {
+      if (b.enable && is_blendable_mtl_format(a->rt_format[i])) {
         ca.blendingState = MTL4BlendStateEnabled;
         ca.sourceRGBBlendFactor = blend_factor(b.src);
         ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -2451,9 +2674,12 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     if (ps_a64_fbf) {
       mpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint;
       mpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+      mpd.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
     }
     if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
     mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
+    const bool remap_inh = rt_remap_pso_on();
+    if (remap_inh) mpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
     dual_source_single_target(mpd);
     MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
     pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
@@ -2507,8 +2733,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
            P->so_top_size, P->so_cb_offset);
     }
     P->samples = mpd.rasterSampleCount;
+    P->rt_remap_inherited = remap_inh;
     finish_graphics(d, a, P, vsName, psName);
     if (ps_a64_fbf) {
+      P->rt_mask |= 1u;
       P->a64_fbf = true;
       P->a64_fbf_top = ps_fbf_top;
       P->a64_fbf_index = ps_fbf_idx;
@@ -2539,7 +2767,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
     ca.writeMask = write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (b.enable && a->rt_format[i]) {
+    if (b.enable && is_blendable_mtl_format(a->rt_format[i])) {
       ca.blendingState = MTL4BlendStateEnabled;
       ca.sourceRGBBlendFactor = blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -2552,9 +2780,11 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   if (ps_a64_fbf) {
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRG32Uint;
     rpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+    rpd.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
   }
   if (a->alpha_to_coverage) rpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
 
+  std::vector<ManifestVAttr> manifest_attrs;
   // Vertex input: MSC's "Metal vertex fetch". Shader input i (reflection) is Metal attribute
   // 11 + i (kIRStageInAttributeStartIndex); D3D12 input slot s is buffer 6 + s
   // (kIRVertexBufferBindPoint), with dynamic strides set per draw from IASetVertexBuffers.
@@ -2576,6 +2806,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         vd.layouts[buf].stride = MTLBufferLayoutStrideDynamic;
         vd.layouts[buf].stepFunction = MTLVertexStepFunctionConstant;
         vd.layouts[buf].stepRate = 0;
+        manifest_attrs.push_back({(uint8_t)attr, (uint8_t)buf, (uint8_t)MTLVertexStepFunctionConstant, 0,
+                                  (uint32_t)vd.attributes[attr].format, 0, 0});
         static std::atomic<int> logged{0};
         if (logged++ < 20) BLOG("vertex shader input %s is not in the input layout: reads 0 (type %d)", in.first.c_str(), ct);
         continue;
@@ -2592,14 +2824,20 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         vd.layouts[buf].stepFunction = e->per_instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
         vd.layouts[buf].stepRate = e->per_instance ? std::max<uint32_t>(1, e->step_rate) * collapsed_inst_mult : 1;
       }
+      manifest_attrs.push_back({(uint8_t)attr, (uint8_t)buf, (uint8_t)vd.layouts[buf].stepFunction, 0,
+                                (uint32_t)vd.attributes[attr].format, (uint32_t)e->offset,
+                                (uint32_t)vd.layouts[buf].stepRate});
     }
     rpd.vertexDescriptor = vd;
   }
   rpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
+  const bool remap_inh = rt_remap_pso_on();
+  if (remap_inh) rpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
   dual_source_single_target(rpd);
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
   if (use_stream_out && so_no_raster) rpd.rasterizationEnabled = NO;
 
+  bool used_dsb_fallback = false;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
   pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
     return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
@@ -2617,6 +2855,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   // the pipeline (UE with virtual shadow maps off, Cyberpunk's mirror glass), Metal refuses it.
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "required for blending")) {
     fallback_source1_all(rpd, 0);
+    used_dsb_fallback = true;
     nserr = nil;
     pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
       return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
@@ -2630,12 +2869,35 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     set_error(a->error, sizeof(a->error), std::string("render pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
   }
+  if (!vs_cache_key.empty() && (!a->ps || !ps_cache_key.empty())) {
+    ManifestGfxDesc md = {};
+    md.num_rts = (uint8_t)std::min<uint32_t>(a->num_rts, D3DMTL_MAX_RTS);
+    md.alpha_to_coverage = a->alpha_to_coverage ? 1u : 0u;
+    md.sample_count = (uint8_t)std::min<NSUInteger>(rpd.rasterSampleCount, 255);
+    md.topology_class = (uint8_t)a->topology_class;
+    md.rasterization_enabled = rpd.rasterizationEnabled ? 1u : 0u;
+    md.rt_remap_inherited = remap_inh ? 1u : 0u;
+    md.dual_source_fallback = used_dsb_fallback ? 1u : 0u;
+    for (uint32_t i = 0; i < md.num_rts; i++) {
+      md.rt_formats[i] = a->rt_format[i];
+      md.rt_write_mask[i] = a->rt_write_mask[i];
+      md.blend[i] = a->blend[i];
+    }
+    if (ps_a64_fbf) {
+      if (md.num_rts == 0) md.num_rts = 1;
+      md.rt_formats[0] = (uint32_t)MTLPixelFormatRG32Uint;
+      md.rt_write_mask[0] = 0xFu;
+      md.blend[0].enable = 0;
+    }
+    manifest_record_graphics(d, vs_cache_key, ps_cache_key, md, manifest_attrs);
+  }
   auto *P = new GraphicsPipeline;
   P->pso = pso;
   P->writes_uav = use_stream_out || dxil_declares_uav(use_vs, use_vs_size) ||
                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
   P->vs_reads = dxil_declares_resource(use_vs, use_vs_size);
   P->samples = rpd.rasterSampleCount;
+  P->rt_remap_inherited = remap_inh;
   P->gs_inst_mult = collapsed_inst_mult;
   if (use_stream_out && so_rs_info) {
     P->stream_out = true;
@@ -2652,6 +2914,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   finish_graphics(d, a, P, vsName, psName);
   if (ps_a64_fbf) {
+    P->rt_mask |= 1u;
     P->a64_fbf = true;
     P->a64_fbf_top = ps_fbf_top;
     P->a64_fbf_index = ps_fbf_idx;
@@ -2853,7 +3116,9 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   id<MTLLibrary> lib = nil;
   NSString *name = nil;
   uint32_t threads[3] = {1, 1, 1};
-  if (!convert(d, rs, (const void *)(uintptr_t)a->cs, a->cs_size, IRShaderStageCompute, &lib, &name, error, threads)) {
+  std::string cs_cache_key;
+  if (!convert(d, rs, (const void *)(uintptr_t)a->cs, a->cs_size, IRShaderStageCompute, &lib, &name, error, threads,
+               nullptr, nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0, &cs_cache_key)) {
     if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "compute");
     set_error(a->error, sizeof(a->error), "compute shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -2866,6 +3131,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   cpd.requiredThreadsPerThreadgroup = MTLSizeMake(threads[0], threads[1], threads[2]);
   if (((uint64_t)threads[0] * threads[1] * threads[2]) % 32 == 0)
     cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+  apply_compute_hints(cpd);
   NSError *nserr = nil;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
   id<MTLComputePipelineState> pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
@@ -2878,6 +3144,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
     set_error(a->error, sizeof(a->error), std::string("compute pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
   }
+  if (!cs_cache_key.empty()) manifest_record_compute(d, cs_cache_key, threads);
   auto *P = new Pipeline;
   P->compute = pso;
   P->threads = MTLSizeMake(threads[0], threads[1], threads[2]);
@@ -3445,6 +3712,247 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
     memcpy(a->threads, job->args.threads, sizeof(a->threads));
   }
   return D3DMTL_OK;
+}
+
+void pso_manifest_load_existing(const std::shared_ptr<PsoArchiveState> &st) {
+  if (!st || st->manifest_path.empty()) return;
+  FILE *f = fopen(st->manifest_path.c_str(), "rb");
+  if (!f) return;
+  uint32_t hdr[2] = {};
+  if (fread(hdr, 4, 2, f) != 2 || hdr[0] != kPsoManifestMagic || hdr[1] != kPsoManifestVer) {
+    fclose(f);
+    return;
+  }
+  std::lock_guard<std::mutex> g(st->manifest_lock);
+  for (;;) {
+    uint32_t len = 0;
+    if (fread(&len, 4, 1, f) != 1 || len < 9 || len > 65536) break;
+    uint64_t h = 0;
+    if (fread(&h, 8, 1, f) != 1) break;
+    if (fseeko(f, (off_t)(len - 8), SEEK_CUR) != 0) break;
+    st->manifest_hashes.insert(h);
+  }
+  fclose(f);
+}
+
+void pso_manifest_flush_locked(const std::shared_ptr<PsoArchiveState> &st) {
+  if (!st || st->manifest_path.empty()) return;
+  std::vector<std::vector<uint8_t>> batch;
+  {
+    std::lock_guard<std::mutex> g(st->manifest_lock);
+    if (st->manifest_pending.empty()) return;
+    batch.swap(st->manifest_pending);
+  }
+  struct stat sb = {};
+  const bool need_hdr = (stat(st->manifest_path.c_str(), &sb) != 0 || sb.st_size < 8);
+  FILE *f = fopen(st->manifest_path.c_str(), need_hdr ? "wb" : "ab");
+  if (!f) return;
+  if (need_hdr) {
+    uint32_t hdr[2] = {kPsoManifestMagic, kPsoManifestVer};
+    fwrite(hdr, 4, 2, f);
+  }
+  for (const auto &rec : batch) fwrite(rec.data(), 1, rec.size(), f);
+  fclose(f);
+}
+
+static bool prewarm_load_lib(id<MTLDevice> mtl, const std::string &dir, const std::string &key,
+                             uint32_t want_stage, id<MTLLibrary> *out_lib, NSString **out_fn) {
+  if (dir.empty() || key.empty()) return false;
+  CacheEntry e;
+  if (!cache_read(dir + "/" + key + ".bin", e) || (e.stage & kCacheStageMask) != want_stage) return false;
+  dispatch_data_t data = dispatch_data_create(e.lib.data(), e.lib.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  NSError *err = nil;
+  id<MTLLibrary> lib = [mtl newLibraryWithData:data error:&err];
+  if (!lib) return false;
+  *out_lib = lib;
+  *out_fn = @(e.fn.c_str());
+  return true;
+}
+
+void pso_manifest_start_prewarm(id<MTLDevice> mtl, id<MTL4Compiler> plain_compiler,
+                                const std::shared_ptr<PsoArchiveState> &st) {
+  if (!mtl || !plain_compiler || !st || st->manifest_path.empty() || !st->capture_enabled.load(std::memory_order_acquire))
+    return;
+  if (const char *e = getenv("D3D12MTL_NO_PSO_PREWARM"); e && e[0] != '0') return;
+  const std::string msc_dir = cache_dir();
+  if (msc_dir.empty()) return;
+
+  FILE *f = fopen(st->manifest_path.c_str(), "rb");
+  if (!f) return;
+  uint32_t hdr[2] = {};
+  if (fread(hdr, 4, 2, f) != 2 || hdr[0] != kPsoManifestMagic || hdr[1] != kPsoManifestVer) {
+    fclose(f);
+    return;
+  }
+  struct RawRec { uint8_t kind; std::vector<uint8_t> payload; };
+  auto records = std::make_shared<std::vector<RawRec>>();
+  const size_t limit = (size_t)std::min<uint64_t>(st->max_psos, st->max_manifest);
+  while (records->size() < limit) {
+    uint32_t len = 0;
+    if (fread(&len, 4, 1, f) != 1 || len < 9 || len > 65536) break;
+    uint64_t h = 0;
+    uint8_t kind = 0;
+    if (fread(&h, 8, 1, f) != 1 || fread(&kind, 1, 1, f) != 1) break;
+    std::vector<uint8_t> p(len - 9);
+    if (!p.empty() && fread(p.data(), 1, p.size(), f) != p.size()) break;
+    records->push_back({kind, std::move(p)});
+  }
+  fclose(f);
+  if (records->empty()) return;
+
+  st->prewarm_total.store(records->size(), std::memory_order_relaxed);
+  const bool sync_mode = getenv("D3D12MTL_PSO_PREWARM_SYNC") && getenv("D3D12MTL_PSO_PREWARM_SYNC")[0] == '1';
+
+  auto run = [mtl, plain_compiler, st, records, msc_dir]() {
+    @autoreleasepool {
+      const double t0 = CACurrentMediaTime();
+      const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+      const unsigned nworkers = (unsigned)std::min<size_t>(records->size(), std::min(4u, std::max(1u, hw / 2u)));
+      std::atomic<size_t> cursor{0};
+      std::atomic<uint64_t> compiled{0};
+      auto worker = [&]() {
+        @autoreleasepool {
+          for (;;) {
+            if (st->prewarm_stop.load(std::memory_order_acquire) ||
+                !st->capture_enabled.load(std::memory_order_acquire))
+              break;
+            const size_t idx = cursor.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= records->size()) break;
+            const auto &rec = (*records)[idx];
+            const uint8_t *p = rec.payload.data();
+            const size_t n = rec.payload.size();
+            size_t o = 0;
+            auto read_str = [&](std::string &s) -> bool {
+              if (o >= n) return false;
+              uint8_t l = p[o++];
+              if (o + l > n) return false;
+              s.assign(reinterpret_cast<const char *>(p + o), l);
+              o += l;
+              return true;
+            };
+            if (rec.kind == kManifestKindCompute) {
+              std::string cs_key;
+              if (!read_str(cs_key) || o + 12 > n) continue;
+              uint32_t th[3];
+              memcpy(th, p + o, 12);
+              id<MTLLibrary> lib = nil;
+              NSString *fn = nil;
+              if (!prewarm_load_lib(mtl, msc_dir, cs_key, (uint32_t)IRShaderStageCompute, &lib, &fn)) continue;
+              MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+              fd.library = lib;
+              fd.name = fn;
+              MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+              cpd.computeFunctionDescriptor = fd;
+              cpd.requiredThreadsPerThreadgroup = MTLSizeMake(th[0], th[1], th[2]);
+              if (((uint64_t)th[0] * th[1] * th[2]) % 32 == 0)
+                cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+              apply_compute_hints(cpd);
+              NSError *err = nil;
+              id<MTLComputePipelineState> pso = compile_pso_with_state(plain_compiler, st, &err,
+                  [&](id<MTL4Compiler> c, NSError **e) {
+                    return [c newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:e];
+                  });
+              if (pso) compiled.fetch_add(1, std::memory_order_relaxed);
+            } else if (rec.kind == kManifestKindGraphics) {
+              std::string vs_key, ps_key;
+              if (!read_str(vs_key) || !read_str(ps_key) || o + sizeof(ManifestGfxDesc) > n) continue;
+              ManifestGfxDesc dm;
+              memcpy(&dm, p + o, sizeof(dm));
+              o += sizeof(dm);
+              if (o + dm.num_attrs * sizeof(ManifestVAttr) > n) continue;
+              id<MTLLibrary> vsLib = nil, psLib = nil;
+              NSString *vsName = nil, *psName = nil;
+              if (!prewarm_load_lib(mtl, msc_dir, vs_key, (uint32_t)IRShaderStageVertex, &vsLib, &vsName)) continue;
+              if (!ps_key.empty() &&
+                  !prewarm_load_lib(mtl, msc_dir, ps_key, (uint32_t)IRShaderStageFragment, &psLib, &psName))
+                continue;
+              MTL4RenderPipelineDescriptor *rpd = [MTL4RenderPipelineDescriptor new];
+              MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new];
+              vf.library = vsLib;
+              vf.name = vsName;
+              rpd.vertexFunctionDescriptor = vf;
+              if (psLib) {
+                MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
+                ff.library = psLib;
+                ff.name = psName;
+                rpd.fragmentFunctionDescriptor = ff;
+              }
+              for (uint32_t i = 0; i < dm.num_rts && i < D3DMTL_MAX_RTS; i++) {
+                auto *ca = rpd.colorAttachments[i];
+                ca.pixelFormat = (MTLPixelFormat)dm.rt_formats[i];
+                ca.writeMask = write_mask(dm.rt_write_mask[i]);
+                const d3dmtl_blend_rt &b = dm.blend[i];
+                if (b.enable && is_blendable_mtl_format(dm.rt_formats[i])) {
+                  ca.blendingState = MTL4BlendStateEnabled;
+                  ca.sourceRGBBlendFactor = blend_factor(b.src);
+                  ca.destinationRGBBlendFactor = blend_factor(b.dst);
+                  ca.rgbBlendOperation = blend_op(b.op);
+                  ca.sourceAlphaBlendFactor = blend_factor(b.src_alpha);
+                  ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
+                  ca.alphaBlendOperation = blend_op(b.op_alpha);
+                }
+              }
+              if (dm.alpha_to_coverage) rpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+              if (dm.num_attrs) {
+                MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+                for (uint32_t k = 0; k < dm.num_attrs; k++) {
+                  ManifestVAttr va;
+                  memcpy(&va, p + o + k * sizeof(ManifestVAttr), sizeof(va));
+                  vd.attributes[va.attr].format = (MTLVertexFormat)va.format;
+                  vd.attributes[va.attr].offset = va.offset;
+                  vd.attributes[va.attr].bufferIndex = va.buf;
+                  vd.layouts[va.buf].stride = MTLBufferLayoutStrideDynamic;
+                  vd.layouts[va.buf].stepFunction = (MTLVertexStepFunction)va.step_fn;
+                  vd.layouts[va.buf].stepRate = va.step_rate;
+                }
+                rpd.vertexDescriptor = vd;
+              }
+              rpd.rasterSampleCount = metal_sample_count(mtl, dm.sample_count);
+              if (dm.rt_remap_inherited)
+                rpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+              dual_source_single_target(rpd);
+              if (dm.dual_source_fallback) fallback_source1_all(rpd, 0);
+              rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)dm.topology_class;
+              rpd.rasterizationEnabled = dm.rasterization_enabled != 0;
+              NSError *err = nil;
+              id<MTLRenderPipelineState> pso = compile_pso_with_state(plain_compiler, st, &err,
+                  [&](id<MTL4Compiler> c, NSError **e) {
+                    return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:e];
+                  });
+              if (pso) compiled.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        }
+      };
+      if (nworkers <= 1) {
+        worker();
+      } else {
+        std::vector<std::thread> threads;
+        threads.reserve(nworkers);
+        for (unsigned i = 0; i < nworkers; i++) threads.emplace_back(worker);
+        for (auto &th : threads) th.join();
+      }
+      const uint64_t ok = compiled.load(std::memory_order_relaxed);
+      st->prewarm_compiled.store(ok, std::memory_order_relaxed);
+      if (ok > 0) flush_pso_archive_state(st, true);
+      BLOG("PSO manifest prewarm: compiled %llu/%zu PSOs on %u threads in %.1f ms -> %s",
+           (unsigned long long)ok, records->size(), nworkers, (CACurrentMediaTime() - t0) * 1000.0,
+           st->path.c_str());
+    }
+  };
+
+  if (sync_mode) {
+    run();
+    if (!st->archive && !st->path.empty()) {
+      NSURL *url = [NSURL fileURLWithPath:@(st->path.c_str())];
+      if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+        NSError *ignore = nil;
+        st->archive = [mtl newArchiveWithURL:url error:&ignore];
+      }
+    }
+  } else {
+    std::thread(std::move(run)).detach();
+  }
 }
 
 } // namespace d3d12mtl::backend

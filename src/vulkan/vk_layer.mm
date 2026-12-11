@@ -593,7 +593,9 @@ static VkResult VKAPI_CALL hook_CreateGraphicsPipelines(VkDevice device, VkPipel
   DeviceData *D = find_device(device);
   if (!D || !D->CreateGraphicsPipelines) return VK_ERROR_INITIALIZATION_FAILED;
   VkPipelineCache use_cache = tessera_vk::disk_cache_resolve(D->disk_cache, pipelineCache);
+  tessera_post_shader_task_add(createInfoCount);
   VkResult r = D->CreateGraphicsPipelines(device, use_cache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+  tessera_post_shader_task_sub(createInfoCount);
   if (r == VK_SUCCESS) tessera_vk::disk_cache_note_pipelines(D->disk_cache, pipelineCache, createInfoCount);
   return r;
 }
@@ -606,7 +608,9 @@ static VkResult VKAPI_CALL hook_CreateComputePipelines(VkDevice device, VkPipeli
   DeviceData *D = find_device(device);
   if (!D || !D->CreateComputePipelines) return VK_ERROR_INITIALIZATION_FAILED;
   VkPipelineCache use_cache = tessera_vk::disk_cache_resolve(D->disk_cache, pipelineCache);
+  tessera_post_shader_task_add(createInfoCount);
   VkResult r = D->CreateComputePipelines(device, use_cache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+  tessera_post_shader_task_sub(createInfoCount);
   if (r == VK_SUCCESS) tessera_vk::disk_cache_note_pipelines(D->disk_cache, pipelineCache, createInfoCount);
   return r;
 }

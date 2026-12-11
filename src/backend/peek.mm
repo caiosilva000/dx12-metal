@@ -19,6 +19,7 @@
 namespace d3d12mtl::backend {
 
 std::atomic<bool> peek_active{false};
+std::atomic<bool> nan_scan_active{false};
 
 namespace {
 
@@ -133,6 +134,7 @@ void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt
 
 // Called at every present: finishes a peeked frame, and arms the next one when triggered.
 void peek_present() {
+  nan_scan_present(false);
   const char *dir = peek_dir();
   if (!dir) return;
   // A peeked frame is finished once every pass in it was submitted (a pass recorded for a later submit, e.g. on
@@ -242,6 +244,429 @@ void peek_present() {
     unlink(trig.c_str());
     peek_seq = 0;
     peek_active = true;
+  }
+}
+
+// ---- GPU-side 1-frame NaN / Inf / HDR-spike pass scanner (D3D12MTL_NAN_SCAN / <peek_dir>/nan_trigger) ----
+namespace {
+
+constexpr uint32_t kNanMaxSlots = 4096;
+
+struct NanSlot {
+  uint32_t nan_cnt;
+  uint32_t inf_cnt;
+  uint32_t spike_cnt;
+  uint32_t max_bits;
+  uint32_t first_xy; // (y << 16) | x, 0xffffffff = none
+  uint32_t pad[3];
+};
+static_assert(sizeof(NanSlot) == 32);
+
+struct NanParams {
+  uint32_t width;
+  uint32_t height;
+  uint32_t level;
+  uint32_t channels;
+  float spike_thresh;
+  uint32_t slot_idx;
+  uint32_t pad[2];
+};
+
+struct NanEntry {
+  id<MTLSharedEvent> timeline = nil;
+  uint64_t done_at = 0;
+  uint32_t seq = 0;
+  uint32_t slot = 0;
+  MTLPixelFormat fmt = MTLPixelFormatInvalid;
+  uint32_t w = 0, h = 0;
+  id<MTLBuffer> buf = nil;
+  std::string names;
+};
+
+struct NanDeviceRes {
+  id<MTLDevice> mtl = nil;
+  id<MTLComputePipelineState> pso = nil;
+  id<MTL4ArgumentTable> args = nil;
+  id<MTLBuffer> buf = nil;
+  bool failed = false;
+};
+
+std::mutex &nan_lock = *new std::mutex;
+std::vector<NanEntry> &nan_entries = *new std::vector<NanEntry>;
+std::unordered_map<const void *, NanDeviceRes> &nan_dev_res = *new std::unordered_map<const void *, NanDeviceRes>;
+uint32_t nan_seq = 0;
+uint32_t nan_slot_cursor = 0;
+uint64_t nan_present_count = 0;
+bool nan_auto_armed = false;
+bool nan_finishing = false;
+int nan_finish_tries = 0;
+int nan_report_frame = 0;
+
+NSString *const kNanScanSource = @
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct NanSlot {\n"
+"  atomic_uint nan_cnt;\n"
+"  atomic_uint inf_cnt;\n"
+"  atomic_uint spike_cnt;\n"
+"  atomic_uint max_bits;\n"
+"  atomic_uint first_xy;\n"
+"  uint pad[3];\n"
+"};\n"
+"struct NanParams {\n"
+"  uint width, height, level, channels;\n"
+"  float spike_thresh;\n"
+"  uint slot_idx, pad0, pad1;\n"
+"};\n"
+"kernel void nan_scan_2d(texture2d<float, access::read> tex [[texture(0)]],\n"
+"                        device NanSlot *slots [[buffer(0)]],\n"
+"                        constant NanParams &p [[buffer(1)]],\n"
+"                        uint2 gid [[thread_position_in_grid]],\n"
+"                        uint tid [[thread_index_in_threadgroup]]) {\n"
+"  threadgroup atomic_uint tg_nan, tg_inf, tg_spike, tg_max, tg_xy;\n"
+"  if (tid == 0) {\n"
+"    atomic_store_explicit(&tg_nan, 0u, memory_order_relaxed);\n"
+"    atomic_store_explicit(&tg_inf, 0u, memory_order_relaxed);\n"
+"    atomic_store_explicit(&tg_spike, 0u, memory_order_relaxed);\n"
+"    atomic_store_explicit(&tg_max, 0u, memory_order_relaxed);\n"
+"    atomic_store_explicit(&tg_xy, 0xffffffffu, memory_order_relaxed);\n"
+"  }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  if (gid.x < p.width && gid.y < p.height) {\n"
+"    float4 c = tex.read(gid, p.level);\n"
+"    uint ln = 0, li = 0, ls = 0;\n"
+"    float lm = 0.0f;\n"
+"    for (uint ch = 0; ch < p.channels; ch++) {\n"
+"      float v = c[ch];\n"
+"      uint bits = as_type<uint>(v);\n"
+"      uint abits = bits & 0x7fffffffu;\n"
+"      if ((abits & 0x7f800000u) == 0x7f800000u) {\n"
+"        if (abits & 0x007fffffu) ln++; else li++;\n"
+"      } else {\n"
+"        float av = as_type<float>(abits);\n"
+"        if (av > lm) lm = av;\n"
+"        if (av > p.spike_thresh) ls++;\n"
+"      }\n"
+"    }\n"
+"    if (ln) atomic_fetch_add_explicit(&tg_nan, ln, memory_order_relaxed);\n"
+"    if (li) atomic_fetch_add_explicit(&tg_inf, li, memory_order_relaxed);\n"
+"    if (ls) atomic_fetch_add_explicit(&tg_spike, ls, memory_order_relaxed);\n"
+"    if (lm > 0.0f) atomic_fetch_max_explicit(&tg_max, as_type<uint>(lm), memory_order_relaxed);\n"
+"    if (ln || li || ls) {\n"
+"      uint xy = ((gid.y & 0xffffu) << 16) | (gid.x & 0xffffu);\n"
+"      atomic_fetch_min_explicit(&tg_xy, xy, memory_order_relaxed);\n"
+"    }\n"
+"  }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  if (tid == 0) {\n"
+"    device NanSlot &dst = slots[p.slot_idx];\n"
+"    uint n = atomic_load_explicit(&tg_nan, memory_order_relaxed);\n"
+"    uint i = atomic_load_explicit(&tg_inf, memory_order_relaxed);\n"
+"    uint s = atomic_load_explicit(&tg_spike, memory_order_relaxed);\n"
+"    uint m = atomic_load_explicit(&tg_max, memory_order_relaxed);\n"
+"    uint xy = atomic_load_explicit(&tg_xy, memory_order_relaxed);\n"
+"    if (n) atomic_fetch_add_explicit(&dst.nan_cnt, n, memory_order_relaxed);\n"
+"    if (i) atomic_fetch_add_explicit(&dst.inf_cnt, i, memory_order_relaxed);\n"
+"    if (s) atomic_fetch_add_explicit(&dst.spike_cnt, s, memory_order_relaxed);\n"
+"    if (m) atomic_fetch_max_explicit(&dst.max_bits, m, memory_order_relaxed);\n"
+"    if (xy != 0xffffffffu) atomic_fetch_min_explicit(&dst.first_xy, xy, memory_order_relaxed);\n"
+"  }\n"
+"}\n";
+
+uint32_t nan_format_channels(MTLPixelFormat f) {
+  switch (f) {
+  case MTLPixelFormatRGBA16Float:
+  case MTLPixelFormatRGBA32Float: return 4;
+  case MTLPixelFormatRG11B10Float: return 3;
+  case MTLPixelFormatRG16Float:
+  case MTLPixelFormatRG32Float: return 2;
+  case MTLPixelFormatR16Float:
+  case MTLPixelFormatR32Float: return 1;
+  default: return 0;
+  }
+}
+
+bool nan_scan_env_on() {
+  const char *e = getenv("D3D12MTL_NAN_SCAN");
+  return e && e[0] != '0';
+}
+
+uint64_t nan_scan_target_frame() {
+  const char *e = getenv("D3D12MTL_NAN_SCAN_FRAME");
+  return (e && *e) ? strtoull(e, nullptr, 10) : 10ull;
+}
+
+float nan_spike_threshold() {
+  const char *e = getenv("D3D12MTL_NAN_SPIKE");
+  return (e && *e) ? std::max(1.0f, (float)atof(e)) : 500.0f;
+}
+
+NanDeviceRes *nan_ensure_device(Device *d) {
+  const void *key = (__bridge const void *)d->mtl;
+  auto &r = nan_dev_res[key];
+  if (r.pso || r.failed) return r.pso ? &r : nullptr;
+  r.mtl = d->mtl;
+  NSError *err = nil;
+  MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+  ld.source = kNanScanSource;
+  ld.name = @"nan_scan_2d";
+  MTLCompileOptions *opts = [MTLCompileOptions new];
+  opts.mathMode = MTLMathModeSafe;
+  ld.options = opts;
+  id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+  if (!lib) {
+    BERR("nan_scan: library compile failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+    r.failed = true;
+    return nullptr;
+  }
+  MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+  fd.library = lib;
+  fd.name = @"nan_scan_2d";
+  MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+  cpd.computeFunctionDescriptor = fd;
+  r.pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+  if (!r.pso) {
+    BERR("nan_scan: pipeline compile failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+    r.failed = true;
+    return nullptr;
+  }
+  MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+  ad.maxBufferBindCount = 2;
+  ad.maxTextureBindCount = 1;
+  r.args = [d->mtl newArgumentTableWithDescriptor:ad error:&err];
+  if (!r.args) {
+    BERR("nan_scan: argument table failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+    r.pso = nil;
+    r.failed = true;
+    return nullptr;
+  }
+  r.buf = [d->mtl newBufferWithLength:(NSUInteger)kNanMaxSlots * sizeof(NanSlot)
+                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+  if (!r.buf) {
+    r.pso = nil;
+    r.args = nil;
+    r.failed = true;
+    return nullptr;
+  }
+  d->add(r.buf);
+  return &r;
+}
+
+void nan_report_entries(std::vector<NanEntry> list, const char *dir, int frame) {
+  @autoreleasepool {
+    std::string logpath;
+    FILE *log = nullptr;
+    if (dir && *dir) {
+      logpath = std::string(dir) + "/nan_scan" + std::to_string(frame) + ".txt";
+      log = fopen(logpath.c_str(), "w");
+    }
+    bool found_first = false;
+    uint32_t bad_passes = 0;
+    for (NanEntry &e : list) {
+      if (!e.timeline || ![e.timeline waitUntilSignaledValue:e.done_at timeoutMS:2000])
+        continue;
+      const auto *slots = static_cast<const NanSlot *>(e.buf.contents);
+      const NanSlot s = slots[e.slot];
+      float mx = 0.0f;
+      memcpy(&mx, &s.max_bits, 4);
+      const uint32_t fx = s.first_xy & 0xffffu;
+      const uint32_t fy = s.first_xy >> 16;
+      const bool bad = (s.nan_cnt > 0 || s.inf_cnt > 0 || s.spike_cnt > 0);
+      if (bad) {
+        bad_passes++;
+        if (!found_first) {
+          found_first = true;
+          BERR("nan_scan FIRST anomaly pass #%u fmt %lu %ux%u: nan=%u inf=%u spike=%u max=%.4g first=(%u,%u) | %s",
+               e.seq, (unsigned long)e.fmt, e.w, e.h, s.nan_cnt, s.inf_cnt, s.spike_cnt, mx,
+               s.first_xy == 0xffffffffu ? 0u : fx, s.first_xy == 0xffffffffu ? 0u : fy, e.names.c_str());
+        }
+      }
+      if (log) {
+        fprintf(log, "%4u fmt %3lu %ux%u: nan %u inf %u spike %u max %.4g first (%d,%d) | %s\n",
+                e.seq, (unsigned long)e.fmt, e.w, e.h, s.nan_cnt, s.inf_cnt, s.spike_cnt, mx,
+                s.first_xy == 0xffffffffu ? -1 : (int)fx, s.first_xy == 0xffffffffu ? -1 : (int)fy,
+                e.names.c_str());
+      }
+    }
+    if (log) fclose(log);
+    BLOG("nan_scan: frame %d scanned %zu float passes (%u anomalies)%s%s", frame, list.size(), bad_passes,
+         logpath.empty() ? "" : " -> ", logpath.c_str());
+  }
+}
+
+} // namespace
+
+bool nan_scan_is_float_format(MTLPixelFormat fmt) {
+  return nan_format_channels(fmt) != 0;
+}
+
+void nan_scan_init_device(Device *d) {
+  if (!d) return;
+  if (nan_scan_env_on() && nan_scan_target_frame() == 0) {
+    std::lock_guard<std::mutex> g(nan_lock);
+    if (!nan_auto_armed) {
+      nan_auto_armed = true;
+      nan_seq = 0;
+      nan_slot_cursor = 0;
+      nan_scan_active.store(true, std::memory_order_release);
+    }
+  }
+}
+
+bool nan_scan_encode(Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
+                     uint32_t level, uint32_t slice, const std::string &names, uint64_t done_at) {
+  if (!q || !cb || !tex || slice != 0) return false;
+  if (tex.textureType != MTLTextureType2D || tex.sampleCount > 1) return false;
+  if ((tex.usage & MTLTextureUsageShaderRead) == 0) return false;
+  const uint32_t ch = nan_format_channels(tex.pixelFormat);
+  if (!ch) return false;
+  const uint32_t w = std::max<uint32_t>(1, (uint32_t)(tex.width >> level));
+  const uint32_t h = std::max<uint32_t>(1, (uint32_t)(tex.height >> level));
+  if (!peek_wanted(names, w)) return false;
+
+  std::lock_guard<std::mutex> g(nan_lock);
+  if (nan_slot_cursor >= kNanMaxSlots) return false;
+  NanDeviceRes *dr = nan_ensure_device(q->device);
+  if (!dr) return false;
+  q->device->commit_residency();
+
+  const uint32_t slot = nan_slot_cursor++;
+  auto *slots = static_cast<NanSlot *>(dr->buf.contents);
+  slots[slot] = {0, 0, 0, 0, 0xffffffffu, {0, 0, 0}};
+
+  NanParams p = {w, h, level, ch, nan_spike_threshold(), slot, {0, 0}};
+  id<MTLBuffer> pbuf = [q->device->mtl newBufferWithBytes:&p length:sizeof(p)
+                                                  options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+  q->device->add(pbuf);
+  q->device->commit_residency();
+  device_bury(q->device, pbuf);
+
+  id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  [enc barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+  [enc setComputePipelineState:dr->pso];
+  [dr->args setTexture:tex.gpuResourceID atIndex:0];
+  [dr->args setAddress:dr->buf.gpuAddress atIndex:0];
+  [dr->args setAddress:pbuf.gpuAddress atIndex:1];
+  [enc setArgumentTable:dr->args];
+  [enc dispatchThreadgroups:MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1)
+      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+  [enc endEncoding];
+
+  nan_entries.push_back({q->timeline, done_at, nan_seq++, slot, tex.pixelFormat, w, h, dr->buf, names});
+  return true;
+}
+
+void nan_scan_present(bool sync_flush) {
+  const char *dir = peek_dir();
+  std::vector<NanEntry> list;
+  int frame = 0;
+  {
+    std::lock_guard<std::mutex> g(nan_lock);
+    if (sync_flush) {
+      if (nan_entries.empty()) return;
+      nan_scan_active.store(false, std::memory_order_release);
+      nan_finishing = false;
+      list.swap(nan_entries);
+      nan_slot_cursor = 0;
+      frame = ++nan_report_frame;
+    } else {
+      if (nan_scan_active.exchange(false, std::memory_order_acq_rel)) {
+        nan_finishing = true;
+        nan_finish_tries = 0;
+      }
+      if (nan_finishing) {
+        bool ready = true;
+        for (const NanEntry &e : nan_entries)
+          if (e.timeline && e.timeline.signaledValue < e.done_at) { ready = false; break; }
+        if (ready || ++nan_finish_tries >= 120) {
+          nan_finishing = false;
+          list.swap(nan_entries);
+          nan_slot_cursor = 0;
+          frame = ++nan_report_frame;
+        }
+      }
+      // Arm next frame if triggered via D3D12MTL_NAN_SCAN=1 (target frame) or <peek_dir>/nan_trigger.
+      const uint64_t pf = ++nan_present_count;
+      if (!nan_finishing && !nan_scan_active.load(std::memory_order_relaxed)) {
+        if (nan_scan_env_on() && !nan_auto_armed && pf >= nan_scan_target_frame()) {
+          nan_auto_armed = true;
+          nan_seq = 0;
+          nan_slot_cursor = 0;
+          nan_scan_active.store(true, std::memory_order_release);
+        } else if (dir && *dir) {
+          std::string trig = std::string(dir) + "/nan_trigger";
+          if (access(trig.c_str(), F_OK) == 0) {
+            unlink(trig.c_str());
+            nan_seq = 0;
+            nan_slot_cursor = 0;
+            nan_scan_active.store(true, std::memory_order_release);
+          }
+        }
+      }
+    }
+  }
+  if (!list.empty()) {
+    if (sync_flush) {
+      nan_report_entries(std::move(list), dir, frame);
+    } else {
+      std::thread([list = std::move(list), dir, frame]() mutable {
+        nan_report_entries(std::move(list), dir, frame);
+      }).detach();
+    }
+  }
+}
+
+// Optional startup narrow-float overflow probe (D3D12MTL_DIAG_PROBE=1):
+// Tests whether GPU stores of 100000.0f into RGBA16Float / RG11B10Float saturate or overflow to +Inf.
+void probe_f16_overflow_once(Device *d) {
+  if (!d || !d->mtl) return;
+  const char *e = getenv("D3D12MTL_DIAG_PROBE");
+  if (!e || e[0] == '0') return;
+  @autoreleasepool {
+    NSString *src = @
+      "#include <metal_stdlib>\n"
+      "using namespace metal;\n"
+      "kernel void probe_fp16(texture2d<float, access::write> t16 [[texture(0)]],\n"
+      "                       texture2d<float, access::write> t11 [[texture(1)]],\n"
+      "                       uint2 gid [[thread_position_in_grid]]) {\n"
+      "  if (gid.x == 0 && gid.y == 0) {\n"
+      "    t16.write(float4(100000.0f, 100000.0f, 100000.0f, 1.0f), uint2(0, 0));\n"
+      "    t11.write(float4(100000.0f, 100000.0f, 100000.0f, 1.0f), uint2(0, 0));\n"
+      "  }\n"
+      "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [d->mtl newLibraryWithSource:src options:nil error:&err];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"probe_fp16"] : nil;
+    id<MTLComputePipelineState> pso = fn ? [d->mtl newComputePipelineStateWithFunction:fn error:&err] : nil;
+    if (!pso) return;
+    auto make_tex = [&](MTLPixelFormat fmt) {
+      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:1 height:1 mipmapped:NO];
+      td.usage = MTLTextureUsageShaderWrite;
+      td.storageMode = MTLStorageModeShared;
+      return [d->mtl newTextureWithDescriptor:td];
+    };
+    id<MTLTexture> t16 = make_tex(MTLPixelFormatRGBA16Float);
+    id<MTLTexture> t11 = make_tex(MTLPixelFormatRG11B10Float);
+    id<MTLCommandQueue> cq = [d->mtl newCommandQueue];
+    id<MTLCommandBuffer> cb = [cq commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:pso];
+    [ce setTexture:t16 atIndex:0];
+    [ce setTexture:t11 atIndex:1];
+    [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [ce endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    uint16_t px16[4] = {};
+    uint32_t px11 = 0;
+    [t16 getBytes:px16 bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    [t11 getBytes:&px11 bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0];
+    float v16 = h2f(px16[0]);
+    float v11 = f11(px11 & 0x7ffu, 6);
+    uint32_t mask = (std::isinf(v16) ? 1u : 0u) | (std::isinf(v11) ? 2u : 0u);
+    d->f16_overflow_mask = mask;
+    BLOG("diag probe: narrow-float overflow mask=%#x (RGBA16F=%.1f [%s], RG11B10F=%.1f [%s])",
+         mask, v16, (mask & 1u) ? "+Inf" : "sat", v11, (mask & 2u) ? "+Inf" : "sat");
   }
 }
 

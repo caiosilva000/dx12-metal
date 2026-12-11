@@ -108,6 +108,35 @@ int main() {
           lr.reports[63].frameID == 42 && lr.reports[63].simStart > 0 && lr.reports[63].simEnd >= lr.reports[63].simStart,
           "Reflex latency markers recorded & returned (frameID=%llu simStart=%llu)",
           lr.reports[63].frameID, lr.reports[63].simStart);
+
+    // 2a-bis. Reflex 32-frame sliding-minimum Present-hold -> pre-input Sleep test (minimumIntervalUs = 0, as DLSS-G sets):
+    SleepMode sm_auto = {};
+    sm_auto.version = sizeof(sm_auto) | (1 << 16);
+    sm_auto.bLowLatencyMode = 1;
+    sm_auto.bUseMarkersToOptimize = 1;
+    sm_auto.minimumIntervalUs = 0;
+    auto fn_set_sleep = (PFN_SetSleep)qi(0xac1ca9e0);
+    auto fn_sleep = (PFN_Sleep)qi(0x852cd1d2);
+    CHECK(fn_set_sleep(dev, &sm_auto) == 0, "Reflex auto low-latency mode (minIntervalUs=0)");
+    LARGE_INTEGER qf, qt0, qt1;
+    QueryPerformanceFrequency(&qf);
+    double last_slept_ms = 0.0;
+    for (unsigned fid = 100; fid < 108; ++fid) {
+      QueryPerformanceCounter(&qt0);
+      fn_sleep(dev);
+      QueryPerformanceCounter(&qt1);
+      last_slept_ms = (double)(qt1.QuadPart - qt0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+      // Simulate a display-synced frame whose remaining Present hold shrinks as pre-input sleep absorbs the 3.0 ms excess slack.
+      LatencyMarker mp0 = {sizeof(mp0) | (1 << 16), fid, 4 /* PRESENT_START */, {}};
+      LatencyMarker mp1 = {sizeof(mp1) | (1 << 16), fid, 5 /* PRESENT_END */, {}};
+      set_marker(dev, &mp0);
+      const double rem_hold_ms = (3.2 > last_slept_ms) ? (3.2 - last_slept_ms) : 0.2;
+      if (rem_hold_ms >= 1.0) Sleep((DWORD)rem_hold_ms);
+      set_marker(dev, &mp1);
+    }
+    CHECK(last_slept_ms >= 0.8 && last_slept_ms <= 4.5,
+          "Reflex 32-min Present-hold pacer shifted stall before input (slept %.2f ms with minIntervalUs=0)",
+          last_slept_ms);
   }
   bool sup = true;
   CHECK(((PFN_ExtnOp)qi(0x3dfacec8))(dev, 20, &sup) == 0 && !sup, "NVIDIA shader extension opcodes: not supported");

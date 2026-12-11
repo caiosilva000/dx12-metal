@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// Native Metal 4 unit test for built-in DXM-FG Next v3.2 (src/backend/dxm_fg_next.mm).
+// Native Metal 4 unit test for built-in DXM-FG Next v5.3 (src/backend/dxm_fg_next.mm).
 // Verifies all 11 compute kernels under MTL_DEBUG_LAYER=1 across BGRA8Unorm (2x & 3x),
-// RGB10A2Unorm (2x, odd dimensions), RGBA16Float (3x), 4-slot pipelining, reset_history,
-// moving multi-depth parallax accuracy (PSNR > 30 dB), and static HUD preservation.
+// RGB10A2Unorm (2x, odd dimensions), RGBA16Float (3x), UE5 fast 220px reversed-Z pan,
+// DRS render-res direct motion sampling (mvW/mvH), and GPU scene-cut / camera-teleport guard.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "dxm_fg_next.hpp"
+#include "../common/reflex_pacer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -377,6 +378,293 @@ static bool run_suite(id<MTLDevice> dev, id<MTL4Compiler> compiler, id<MTL4Comma
   return passed;
 }
 
+static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compiler, id<MTL4CommandQueue> queue,
+                                       id<MTLResidencySet> res, id<MTLSharedEvent> ev, uint64_t &evVal) {
+  const uint32_t W = 256, H = 160, MVW = 160, MVH = 100;
+  int addCount = 0, removeCount = 0;
+  DxmFgRuntime rt;
+  std::string err;
+  if (!rt.initialize(dev, compiler, W, H, MTLPixelFormatBGRA8Unorm,
+                     [&](id<MTLAllocation> a) { [res addAllocation:a]; addCount++; },
+                     [&](id<MTLAllocation> a) { [res removeAllocation:a]; removeCount++; }, err)) {
+    fprintf(stderr, "FAIL [DRS_SceneCut]: initialize failed: %s\n", err.c_str());
+    return false;
+  }
+
+  auto mkTex = [&](MTLPixelFormat pf, uint32_t tw, uint32_t th, MTLStorageMode sm, MTLTextureUsage u) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:tw height:th mipmapped:NO];
+    td.storageMode = sm;
+    td.usage = u;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+    [res addAllocation:t];
+    return t;
+  };
+  id<MTLTexture> inColor = mkTex(MTLPixelFormatBGRA8Unorm, W, H, MTLStorageModeShared, MTLTextureUsageShaderRead);
+  id<MTLTexture> inDepth = mkTex(MTLPixelFormatR32Float, W, H, MTLStorageModeShared, MTLTextureUsageShaderRead);
+  id<MTLTexture> inMotionDrs = mkTex(MTLPixelFormatRG16Float, MVW, MVH, MTLStorageModeShared, MTLTextureUsageShaderRead);
+  id<MTLTexture> privOut = mkTex(MTLPixelFormatBGRA8Unorm, W, H, MTLStorageModePrivate, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+  id<MTLTexture> readOut = mkTex(MTLPixelFormatBGRA8Unorm, W, H, MTLStorageModeShared, MTLTextureUsageShaderRead);
+  [res commit];
+
+  id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
+  auto submit = [&](id<MTL4CommandBuffer> cb) {
+    [cb endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[1] = {cb};
+    [queue commit:cbs count:1];
+    const uint64_t sig = ++evVal;
+    [queue signalEvent:ev value:sig];
+    bool ok = [ev waitUntilSignaledValue:sig timeoutMS:5000];
+    [alloc reset];
+    return ok;
+  };
+
+  auto uploadDrs = [&](float t) {
+    std::vector<uint8_t> cbuf((size_t)W * H * 4);
+    std::vector<float> dbuf((size_t)W * H);
+    for (uint32_t y = 0; y < H; ++y) {
+      for (uint32_t x = 0; x < W; ++x) {
+        SceneSample s = eval_scene((float)x, (float)y, t, false, W, H, false);
+        size_t i = (size_t)y * W + x;
+        cbuf[i * 4 + 0] = (uint8_t)std::lround(std::clamp(s.b, 0.0f, 1.0f) * 255.0f);
+        cbuf[i * 4 + 1] = (uint8_t)std::lround(std::clamp(s.g, 0.0f, 1.0f) * 255.0f);
+        cbuf[i * 4 + 2] = (uint8_t)std::lround(std::clamp(s.r, 0.0f, 1.0f) * 255.0f);
+        cbuf[i * 4 + 3] = 255;
+        dbuf[i] = s.depth;
+      }
+    }
+    std::vector<uint16_t> mvbuf((size_t)MVW * MVH * 2);
+    for (uint32_t y = 0; y < MVH; ++y) {
+      for (uint32_t x = 0; x < MVW; ++x) {
+        float fx = ((float)x + 0.5f) * (float)W / (float)MVW - 0.5f;
+        float fy = ((float)y + 0.5f) * (float)H / (float)MVH - 0.5f;
+        SceneSample s = eval_scene(fx, fy, t, false, W, H, false);
+        size_t i = (size_t)y * MVW + x;
+        mvbuf[i * 2 + 0] = f32_to_f16(s.mvx);
+        mvbuf[i * 2 + 1] = f32_to_f16(s.mvy);
+      }
+    }
+    [inColor replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:cbuf.data() bytesPerRow:W * 4];
+    [inDepth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:dbuf.data() bytesPerRow:W * 4];
+    [inMotionDrs replaceRegion:MTLRegionMake2D(0, 0, MVW, MVH) mipmapLevel:0 withBytes:mvbuf.data() bytesPerRow:MVW * 4];
+  };
+
+  bool okAll = true;
+  DxmFgRuntime *rtPtr = &rt;
+  const double ph[1] = {0.5};
+  id<MTLTexture> outs[1] = {privOut};
+
+  // Test A: DRS direct render-res motion (160x100 -> 256x160)
+  for (int step = 0; step < 2; ++step) {
+    uploadDrs((float)step);
+    if (step == 0) rt.reset_history();
+    else rt.swap_history();
+    rt.set_frame_slot((unsigned)step);
+    anr::FrameExtras ex;
+    ex.import = ^(id encoder) {
+      auto ce = (id<MTL4ComputeCommandEncoder>)encoder;
+      [ce copyFromTexture:inColor toTexture:rtPtr->current_color()];
+      [ce copyFromTexture:inDepth toTexture:rtPtr->current_depth()];
+    };
+    if (step == 1) {
+      ex.retire = ^(id encoder) {
+        [(id<MTL4ComputeCommandEncoder>)encoder copyFromTexture:privOut toTexture:readOut];
+      };
+    }
+    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    bool ok = rt.encode_frame(cb, inMotionDrs, 1.0f, 1.0f, true, false, 0.004f,
+                              step == 0 ? nullptr : ph, step == 0 ? nullptr : outs, step == 0 ? 0u : 1u,
+                              err, ex, MVW, MVH, true);
+    if (!ok || !submit(cb)) { fprintf(stderr, "FAIL [DRS_DirectMotion]: step %d failed: %s\n", step, err.c_str()); okAll = false; }
+  }
+  Metrics mDrs = read_and_eval(readOut, MTLPixelFormatBGRA8Unorm, W, H, 0.5f, false, false);
+  if (mDrs.nonfinite || mDrs.psnr < 30.0) {
+    fprintf(stderr, "FAIL [DRS_DirectMotion]: PSNR=%.2f nonfinite=%u\n", mDrs.psnr, mDrs.nonfinite);
+    okAll = false;
+  } else {
+    printf("PASS [DRS_DirectMotion_HalfMV] %ux%u (mv %ux%u) 2x: PSNR=%.2f dB\n", W, H, MVW, MVH, mDrs.psnr);
+  }
+
+  // Test B: GPU scene-cut / camera-teleport guard (abrupt solid dark -> bright cut snaps cleanly to c1 at alpha=0.5)
+  std::vector<uint8_t> dark((size_t)W * H * 4, 0), bright((size_t)W * H * 4, 240);
+  for (size_t i = 0; i < (size_t)W * H; ++i) { dark[i * 4 + 3] = 255; bright[i * 4 + 3] = 255; }
+  std::vector<float> flatD((size_t)W * H, 0.5f);
+  std::vector<uint16_t> zeroMv((size_t)MVW * MVH * 2, 0);
+  [inDepth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:flatD.data() bytesPerRow:W * 4];
+  [inMotionDrs replaceRegion:MTLRegionMake2D(0, 0, MVW, MVH) mipmapLevel:0 withBytes:zeroMv.data() bytesPerRow:MVW * 4];
+  for (int step = 0; step < 2; ++step) {
+    [inColor replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0
+                 withBytes:(step == 0 ? dark.data() : bright.data()) bytesPerRow:W * 4];
+    if (step == 0) rt.reset_history();
+    else rt.swap_history();
+    rt.set_frame_slot((unsigned)(step + 2));
+    anr::FrameExtras ex;
+    ex.import = ^(id encoder) {
+      auto ce = (id<MTL4ComputeCommandEncoder>)encoder;
+      [ce copyFromTexture:inColor toTexture:rtPtr->current_color()];
+      [ce copyFromTexture:inDepth toTexture:rtPtr->current_depth()];
+    };
+    if (step == 1) {
+      ex.retire = ^(id encoder) {
+        [(id<MTL4ComputeCommandEncoder>)encoder copyFromTexture:privOut toTexture:readOut];
+      };
+    }
+    id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+    [cb beginCommandBufferWithAllocator:alloc];
+    bool ok = rt.encode_frame(cb, inMotionDrs, 1.0f, 1.0f, true, false, 0.004f,
+                              step == 0 ? nullptr : ph, step == 0 ? nullptr : outs, step == 0 ? 0u : 1u,
+                              err, ex, MVW, MVH, true);
+    if (!ok || !submit(cb)) { fprintf(stderr, "FAIL [GPU_SceneCut]: step %d failed: %s\n", step, err.c_str()); okAll = false; }
+  }
+  std::vector<uint8_t> cutOut((size_t)W * H * 4);
+  [readOut getBytes:cutOut.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+  int maxDiff = 0;
+  for (size_t i = 0; i < (size_t)W * H; ++i) {
+    maxDiff = std::max(maxDiff, std::abs((int)cutOut[i * 4 + 0] - 240));
+    maxDiff = std::max(maxDiff, std::abs((int)cutOut[i * 4 + 1] - 240));
+    maxDiff = std::max(maxDiff, std::abs((int)cutOut[i * 4 + 2] - 240));
+  }
+  if (maxDiff > 2) {
+    fprintf(stderr, "FAIL [GPU_SceneCut_Guard]: expected clean snap to 240, maxDiff=%d\n", maxDiff);
+    okAll = false;
+  } else {
+    printf("PASS [GPU_SceneCut_Guard] %ux%u: snapped cleanly (maxDiff=%d LSB)\n", W, H, maxDiff);
+  }
+
+  // Test C: Bidirectional Laplacian Detail Restore + Coherent Real-Frame Blend A/B & GPU 32x32 Menu Detector
+  {
+    // A/B on moving parallax scene: detailRestore=false vs detailRestore=true
+    double psnrBase = 0.0, psnrDetail = 0.0;
+    for (int mode = 0; mode < 2; ++mode) {
+      for (int step = 0; step < 2; ++step) {
+        uploadDrs((float)step);
+        if (step == 0) rt.reset_history();
+        else rt.swap_history();
+        rt.set_frame_slot((unsigned)step);
+        anr::FrameExtras ex;
+        ex.import = ^(id encoder) {
+          auto ce = (id<MTL4ComputeCommandEncoder>)encoder;
+          [ce copyFromTexture:inColor toTexture:rtPtr->current_color()];
+          [ce copyFromTexture:inDepth toTexture:rtPtr->current_depth()];
+        };
+        if (step == 1) {
+          ex.retire = ^(id encoder) {
+            [(id<MTL4ComputeCommandEncoder>)encoder copyFromTexture:privOut toTexture:readOut];
+          };
+        }
+        id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+        [cb beginCommandBufferWithAllocator:alloc];
+        bool ok = rt.encode_frame(cb, inMotionDrs, 1.0f, 1.0f, true, false, 0.004f,
+                                  step == 0 ? nullptr : ph, step == 0 ? nullptr : outs, step == 0 ? 0u : 1u,
+                                  err, ex, MVW, MVH, true, mode == 1);
+        if (!ok || !submit(cb)) {
+          fprintf(stderr, "FAIL [LaplacianDetailRestore]: mode %d step %d failed: %s\n", mode, step, err.c_str());
+          okAll = false;
+        }
+      }
+      Metrics mm = read_and_eval(readOut, MTLPixelFormatBGRA8Unorm, W, H, 0.5f, false, false);
+      if (mm.nonfinite) okAll = false;
+      if (mode == 0) psnrBase = mm.psnr;
+      else psnrDetail = mm.psnr;
+    }
+    if (psnrDetail + 0.05 < psnrBase) {
+      fprintf(stderr, "FAIL [LaplacianDetailRestore]: PSNR regressed %.2f -> %.2f dB\n", psnrBase, psnrDetail);
+      okAll = false;
+    } else {
+      printf("PASS [LaplacianDetail_RealBlend] %ux%u 2x: PSNR %.2f -> %.2f dB (%+.2f dB)\n",
+             W, H, psnrBase, psnrDetail, psnrDetail - psnrBase);
+    }
+
+    id<MTLTexture> uiBack = mkTex(MTLPixelFormatBGRA8Unorm, W, H, MTLStorageModeShared, MTLTextureUsageShaderRead);
+    id<MTLTexture> hudLess = mkTex(MTLPixelFormatBGRA8Unorm, W, H, MTLStorageModeShared, MTLTextureUsageShaderRead);
+    id<MTLBuffer> menuOut = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    [res addAllocation:menuOut];
+    [res commit];
+
+    auto fillUi = [&](float fracX, float fracY) {
+      std::vector<uint8_t> clean((size_t)W * H * 4, 64);
+      std::vector<uint8_t> back = clean;
+      for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+          size_t i = (size_t)y * W + x;
+          clean[i * 4 + 3] = back[i * 4 + 3] = 255;
+          if ((float)x < (float)W * fracX && (float)y < (float)H * fracY) {
+            back[i * 4 + 0] = 220;
+            back[i * 4 + 1] = 190;
+            back[i * 4 + 2] = 40;
+          }
+        }
+      }
+      [hudLess replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:clean.data() bytesPerRow:W * 4];
+      [uiBack replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:back.data() bytesPerRow:W * 4];
+    };
+
+    auto runMenu = [&](unsigned slot) -> uint32_t {
+      rt.set_frame_slot(slot);
+      id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+      [cb beginCommandBufferWithAllocator:alloc];
+      std::string merr;
+      if (!rt.encode_menu_detect(cb, uiBack, hudLess, 3.0f / 255.0f, menuOut, slot, merr) || !submit(cb)) {
+        fprintf(stderr, "FAIL [GPU_MenuDetect]: %s\n", merr.c_str());
+        okAll = false;
+        return 0;
+      }
+      return ((const uint32_t *)menuOut.contents)[slot];
+    };
+
+    d3d12mtl::FgMenuHysteresis hyst;
+    // 1) Normal gameplay HUD (~16% corner minimap/health) -> stays active
+    fillUi(0.40f, 0.40f);
+    uint32_t tHud = runMenu(0);
+    hyst.update(tHud);
+    if (hyst.paused || tHud > 300u) {
+      fprintf(stderr, "FAIL [GPU_MenuDetect_HUD]: tiles=%u paused=%d\n", tHud, (int)hyst.paused);
+      okAll = false;
+    }
+    // 2) Fullscreen Map / Pause Menu (100% UI) -> pauses FG (> 921/1024)
+    fillUi(1.0f, 1.0f);
+    uint32_t tFull = runMenu(1);
+    hyst.update(tFull);
+    if (!hyst.paused || tFull <= 921u) {
+      fprintf(stderr, "FAIL [GPU_MenuDetect_FullMenu]: tiles=%u paused=%d\n", tFull, (int)hyst.paused);
+      okAll = false;
+    }
+    // 3) Hysteresis band (~85% UI) -> stays paused (no flicker!)
+    fillUi(1.0f, 0.85f);
+    uint32_t tMid = runMenu(2);
+    hyst.update(tMid);
+    if (!hyst.paused || tMid <= 819u) {
+      fprintf(stderr, "FAIL [GPU_MenuDetect_HysteresisHold]: tiles=%u paused=%d\n", tMid, (int)hyst.paused);
+      okAll = false;
+    }
+    // 4) Close Menu back to gameplay HUD (~16%) -> resumes FG (<= 819/1024)
+    fillUi(0.40f, 0.40f);
+    uint32_t tClose = runMenu(3);
+    hyst.update(tClose);
+    if (hyst.paused || tClose > 300u) {
+      fprintf(stderr, "FAIL [GPU_MenuDetect_Resume]: tiles=%u paused=%d\n", tClose, (int)hyst.paused);
+      okAll = false;
+    } else {
+      printf("PASS [GPU_MenuDetect_80_90_Hysteresis] %ux%u: HUD=%u/1024 -> Menu=%u/1024 (PAUSED) -> Hold=%u/1024 -> Close=%u/1024 (RESUMED)\n",
+             W, H, tHud, tFull, tMid, tClose);
+    }
+
+    [res removeAllocation:uiBack];
+    [res removeAllocation:hudLess];
+    [res removeAllocation:menuOut];
+  }
+
+  for (id<MTLAllocation> a : std::vector<id<MTLAllocation>>{inColor, inDepth, inMotionDrs, privOut, readOut})
+    [res removeAllocation:a];
+  rt.release();
+  [res commit];
+  if (addCount <= 0 || addCount != removeCount) {
+    fprintf(stderr, "FAIL [DRS_SceneCut]: residency mismatch add=%d remove=%d\n", addCount, removeCount);
+    okAll = false;
+  }
+  return okAll;
+}
+
 } // namespace
 
 int main() {
@@ -407,6 +695,7 @@ int main() {
     allOk &= run_suite(dev, compiler, queue, res, ev, evVal, "RGB10A2_2x_OddDim",  MTLPixelFormatRGB10A2Unorm, 131, 97, 2, false, 3);
     allOk &= run_suite(dev, compiler, queue, res, ev, evVal, "RGBA16F_3x_PQ",      MTLPixelFormatRGBA16Float, 192, 128, 3, true, 4);
     allOk &= run_suite(dev, compiler, queue, res, ev, evVal, "UE5_RevZ_FastPan220px_Orbit", MTLPixelFormatRGB10A2Unorm, 768, 160, 3, false, 3, true);
+    allOk &= run_drs_and_scenecut_tests(dev, compiler, queue, res, ev, evVal);
 
     if (!allOk) return 1;
     printf("m4_dxm_fg: ALL SUITES PASSED\n");

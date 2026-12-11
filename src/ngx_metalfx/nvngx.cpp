@@ -355,6 +355,7 @@ void populate(Params *p) {
 struct Feature {
   unsigned w = 0, h = 0, out_w = 0, out_h = 0;
   int flags = 0, quality = 0;
+  bool has_quality = false;
   int kind = kFeatureSuperSampling;
   uint64_t evaluations = 0;
 };
@@ -577,14 +578,30 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   }
 
   d3dmtl_metalfx_params m = {};
-  m.version = D3DMTL_METALFX_VERSION;
+  m.version = D3DMTL_METALFX_VERSION_2;
   m.color = static_cast<ID3D12Resource *>(p->p("Color"));
   m.output = static_cast<ID3D12Resource *>(p->p("Output"));
   m.depth = static_cast<ID3D12Resource *>(p->p("Depth"));
   m.motion = static_cast<ID3D12Resource *>(p->p("MotionVectors"));
   m.exposure = static_cast<ID3D12Resource *>(p->p("ExposureTexture"));
   m.reactive = static_cast<ID3D12Resource *>(p->p("DLSS.Input.Bias.Current.Color.Mask"));
+  bool reactive_from_bias = m.reactive != nullptr;
   if (!m.reactive) m.reactive = static_cast<ID3D12Resource *>(p->p("TransparencyMask"));
+  m.color_off_x = p->ui("DLSS.Input.Color.Subrect.Base.X", 0);
+  m.color_off_y = p->ui("DLSS.Input.Color.Subrect.Base.Y", 0);
+  m.depth_off_x = p->ui("DLSS.Input.Depth.Subrect.Base.X", 0);
+  m.depth_off_y = p->ui("DLSS.Input.Depth.Subrect.Base.Y", 0);
+  m.mv_off_x = p->ui("DLSS.Input.MV.Subrect.Base.X", 0);
+  m.mv_off_y = p->ui("DLSS.Input.MV.Subrect.Base.Y", 0);
+  if (reactive_from_bias) {
+    m.reactive_off_x = p->ui("DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+    m.reactive_off_y = p->ui("DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+  } else {
+    m.reactive_off_x = p->ui("DLSS.Input.TransparencyMask.Subrect.Base.X", 0);
+    m.reactive_off_y = p->ui("DLSS.Input.TransparencyMask.Subrect.Base.Y", 0);
+  }
+  m.out_off_x = p->ui("DLSS.Output.Subrect.Base.X", 0);
+  m.out_off_y = p->ui("DLSS.Output.Subrect.Base.Y", 0);
   if (!m.color || !m.output || !m.depth || !m.motion) {
     log("evaluate: missing input (color %p output %p depth %p motion %p)", (void *)m.color, (void *)m.output,
         (void *)m.depth, (void *)m.motion);
@@ -610,13 +627,25 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   m.mv_scale_y *= msign;
   m.pre_exposure = p->f("DLSS.Pre.Exposure", 1.0f);
   if (m.pre_exposure == 0.0f) m.pre_exposure = 1.0f;
+  uint32_t preset_flag = 0;
+  if (f.has_quality) {
+    preset_flag = (f.quality == kPerfMaxPerf || f.quality == kPerfUltraPerformance)
+                      ? D3DMTL_MFX_PRESET_FSR412
+                      : D3DMTL_MFX_PRESET_DLSS4;
+  } else if (m.out_w > 0 && m.render_w > 0) {
+    const float scale = (float)m.render_w / (float)m.out_w;
+    preset_flag = (scale < 0.54f) ? D3DMTL_MFX_PRESET_FSR412 : D3DMTL_MFX_PRESET_DLSS4;
+  }
   m.flags = (p->i("Reset") ? D3DMTL_MFX_RESET : 0) | ((f.flags & kFlagDepthInverted) ? D3DMTL_MFX_DEPTH_REVERSED : 0) |
             ((f.flags & kFlagAutoExposure) || !m.exposure ? D3DMTL_MFX_AUTO_EXPOSURE : 0) |
-            ((f.flags & kFlagMVLowRes) ? 0 : D3DMTL_MFX_DISPLAY_RES_MV) | ((f.flags & kFlagMVJittered) ? D3DMTL_MFX_JITTERED_MV : 0);
+            ((f.flags & kFlagMVLowRes) ? 0 : D3DMTL_MFX_DISPLAY_RES_MV) |
+            ((f.flags & kFlagMVJittered) ? D3DMTL_MFX_JITTERED_MV : 0) | preset_flag;
   if (f.evaluations == 0) {
-    log("evaluate: render %ux%u -> %ux%u, jitter %.3f %.3f, mv scale %.1f %.1f, pre-exposure %.3f, flags %#x, "
+    log("evaluate: render %ux%u -> %ux%u (%s), jitter %.3f %.3f, mv scale %.1f %.1f, pre-exposure %.3f, flags %#x, "
         "color base %u,%u, exposure %p, reset %d",
-        m.render_w, m.render_h, m.out_w, m.out_h, m.jitter_x, m.jitter_y, m.mv_scale_x, m.mv_scale_y, m.pre_exposure,
+        m.render_w, m.render_h, m.out_w, m.out_h,
+        (preset_flag == D3DMTL_MFX_PRESET_FSR412) ? "FSR 4.1.2" : "DLSS 4",
+        m.jitter_x, m.jitter_y, m.mv_scale_x, m.mv_scale_y, m.pre_exposure,
         f.flags, p->ui("DLSS.Input.Color.Subrect.Base.X"), p->ui("DLSS.Input.Color.Subrect.Base.Y"),
         (void *)m.exposure, p->i("Reset"));
   }
@@ -740,7 +769,7 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *list,
   f.out_w = p->ui("OutWidth");
   f.out_h = p->ui("OutHeight");
   f.flags = p->i("DLSS.Feature.Create.Flags");
-  f.quality = p->i("PerfQualityValue");
+  f.has_quality = (p->get_num("PerfQualityValue", &f.quality) == kSuccess);
   if (!f.w || !f.h || !f.out_w || !f.out_h) {
     log("create: bad sizes %ux%u -> %ux%u", f.w, f.h, f.out_w, f.out_h);
     return kInvalidParameter;

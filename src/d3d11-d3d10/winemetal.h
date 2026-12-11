@@ -1212,18 +1212,18 @@ enum WMTRenderCommandType : uint16_t {
   Unused0,
   Unused1,
   Unused2,
-  WMTRenderCommandDXMTGeometryDraw,
-  WMTRenderCommandDXMTGeometryDrawIndexed,
-  WMTRenderCommandDXMTGeometryDrawIndirect,
-  WMTRenderCommandDXMTGeometryDrawIndexedIndirect,
+  WMTRenderCommandEmuGeometryDraw,
+  WMTRenderCommandEmuGeometryDrawIndexed,
+  WMTRenderCommandEmuGeometryDrawIndirect,
+  WMTRenderCommandEmuGeometryDrawIndexedIndirect,
   WMTRenderCommandWaitForFence,
   WMTRenderCommandUpdateFence,
   WMTRenderCommandSetViewport,
   WMTRenderCommandSetScissorRect,
-  WMTRenderCommandDXMTTessellationMeshDraw,
-  WMTRenderCommandDXMTTessellationMeshDrawIndexed,
-  WMTRenderCommandDXMTTessellationMeshDrawIndirect,
-  WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect,
+  WMTRenderCommandEmuTessellationMeshDraw,
+  WMTRenderCommandEmuTessellationMeshDrawIndexed,
+  WMTRenderCommandEmuTessellationMeshDrawIndirect,
+  WMTRenderCommandEmuTessellationMeshDrawIndexedIndirect,
   WMTRenderCommandDispatchThreadsPerTile,
   WMTRenderCommandExecuteCommandsInBuffer,
   WMTRenderCommandSetBlendFactor,
@@ -1504,7 +1504,7 @@ struct wmtcmd_render_setstencilref {
   uint8_t stencil_ref;
 };
 
-struct wmtcmd_render_dxmt_geometry_draw {
+struct wmtcmd_render_emu_geometry_draw {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1514,7 +1514,7 @@ struct wmtcmd_render_dxmt_geometry_draw {
   uint32_t vertex_per_warp;
 };
 
-struct wmtcmd_render_dxmt_geometry_draw_indexed {
+struct wmtcmd_render_emu_geometry_draw_indexed {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1526,7 +1526,7 @@ struct wmtcmd_render_dxmt_geometry_draw_indexed {
   uint32_t vertex_per_warp;
 };
 
-struct wmtcmd_render_dxmt_geometry_draw_indirect {
+struct wmtcmd_render_emu_geometry_draw_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1538,7 +1538,7 @@ struct wmtcmd_render_dxmt_geometry_draw_indirect {
   uint32_t vertex_per_warp;
 };
 
-struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect {
+struct wmtcmd_render_emu_geometry_draw_indexed_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1560,7 +1560,7 @@ struct wmtcmd_render_fence_op {
   enum WMTRenderStages stages;
 };
 
-struct wmtcmd_render_dxmt_tessellation_mesh_draw {
+struct wmtcmd_render_emu_tessellation_mesh_draw {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1571,7 +1571,7 @@ struct wmtcmd_render_dxmt_tessellation_mesh_draw {
   uint32_t patch_per_mesh_instance;
 };
 
-struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed {
+struct wmtcmd_render_emu_tessellation_mesh_draw_indexed {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1584,7 +1584,7 @@ struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed {
   uint32_t patch_per_mesh_instance;
 };
 
-struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect {
+struct wmtcmd_render_emu_tessellation_mesh_draw_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;
@@ -1597,7 +1597,7 @@ struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect {
   uint32_t patch_per_group;
 };
 
-struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect {
+struct wmtcmd_render_emu_tessellation_mesh_draw_indexed_indirect {
   enum WMTRenderCommandType type;
   uint16_t reserved[3];
   struct WMTMemoryPointer next;

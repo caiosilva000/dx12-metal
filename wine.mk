@@ -30,6 +30,8 @@ UNIX_FLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -
 FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
                 src/frontend/descriptors.cpp src/frontend/device_ext.cpp src/frontend/features.cpp src/frontend/indirect.cpp src/frontend/swapchain.cpp src/wine/pe_main.cpp
 BACKEND_SRC := src/backend/backend.mm src/backend/metalfx.mm src/backend/raytracing.mm src/backend/resources.mm src/backend/shader.mm src/backend/present.mm src/backend/framegen.mm src/backend/anr_runtime.mm src/backend/dxm_fg_next.mm src/backend/nanite.mm src/backend/peek.mm src/backend/hud.mm src/backend/pacing.mm src/backend/dxil_patch.cpp src/wine/unixlib.cpp
+DXIL_PATCH_RS_A := rust/dxil-patch-ffi/target/release/libdxil_patch_ffi.a
+DXIL_PATCH_RS_SRC := $(wildcard rust/dxil-patch-rs/Cargo.toml rust/dxil-patch-rs/src/*.rs rust/dxil-ir-passes/Cargo.toml rust/dxil-ir-passes/src/*.rs rust/dxil-patch-ffi/Cargo.toml rust/dxil-patch-ffi/src/*.rs rust/dxil-patch-ffi/include/*.h)
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc src/dxgi/*.hpp)
 
 DLL := $(B)/aarch64-windows/d3d12.dll
@@ -57,9 +59,12 @@ $(DXGI): src/dxgi/dxgi.cpp src/dxgi/dxgi.def $(HEADERS)
 	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/dxgi/dxgi.cpp src/dxgi/dxgi.def
 	$(WINEBUILD) --builtin $@
 
-$(SO): $(BACKEND_SRC) $(HEADERS)
+$(DXIL_PATCH_RS_A): $(DXIL_PATCH_RS_SRC)
+	PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$$HOME/.cargo/bin:$$PATH" MACOSX_DEPLOYMENT_TARGET=27.0 cargo build --release --manifest-path rust/dxil-patch-ffi/Cargo.toml
+
+$(SO): $(BACKEND_SRC) $(HEADERS) $(DXIL_PATCH_RS_A)
 	@mkdir -p $(dir $@)
-	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_SRC) \
+	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_SRC) $(DXIL_PATCH_RS_A) \
 	  -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework CoreGraphics -framework IOKit
 
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \

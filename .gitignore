@@ -1,9 +1,13 @@
 # build output
 /build/
+/rust/**/target/
 # reference checkouts and third-party sources (fetched by tools/fetch_deps.sh)
 /refs/
 /third_party/DirectX-Headers/
 /third_party/dxc-src/
+/third_party/mtld3d/
 # local R&D sandbox (kept locally, not pushed)
 /experiment/
+**/__pycache__/
+*.pyc
 .DS_Store

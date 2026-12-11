@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <tuple>
 #include <mutex>
 #include <shared_mutex>
@@ -56,15 +57,128 @@ struct PsoArchiveState {
   id<MTL4Archive> archive = nil;
   id<MTL4PipelineDataSetSerializer> serializer = nil;
   std::string path;
+  std::string manifest_path;
   std::mutex flush_lock;
+  std::mutex manifest_lock;
+  std::unordered_set<uint64_t> manifest_hashes;
+  std::vector<std::vector<uint8_t>> manifest_pending;
+  uint64_t max_manifest = 8192;
   std::atomic<bool> capture_enabled{false};
   std::atomic<bool> serializer_alive{false};
   std::atomic<bool> serializer_poisoned{false};
+  std::atomic<bool> prewarm_stop{false};
   std::atomic<uint64_t> captured{0};
   std::atomic<uint64_t> dirty{0};
+  std::atomic<uint64_t> prewarm_compiled{0};
+  std::atomic<uint64_t> prewarm_total{0};
   std::atomic<double> last_flush{0.0};
   uint64_t max_psos = 4096;
 };
+struct CounterHeapSlice {
+  id<MTL4CounterHeap> heap = nil;
+  uint32_t heap_idx = 0;
+  uint32_t base = 0;
+  uint32_t count = 0;
+  explicit operator bool() const { return heap != nil && count > 0; }
+};
+
+// Shared MTL4CounterHeap pool guarding Apple AGX's ~31-32 per-process hardware ceiling.
+// Allocates at most kMaxHeaps (8) x 4096-entry timestamp heaps sliced in 512-entry units (64 units max).
+struct CounterHeapPool {
+  static constexpr uint32_t kMaxHeaps = 8;
+  static constexpr uint32_t kHeapCap = 4096;
+  static constexpr uint32_t kSliceUnit = 512;
+  static constexpr uint32_t kUnitsPerHeap = kHeapCap / kSliceUnit; // 8
+
+  std::mutex lock;
+  struct Entry {
+    id<MTL4CounterHeap> heap = nil;
+    uint8_t used_mask = 0; // bit i = unit i in use
+  };
+  Entry heaps[kMaxHeaps];
+  uint32_t allocated = 0;
+
+  CounterHeapSlice acquire(id<MTLDevice> mtl, uint32_t want, NSError **out_err = nil) {
+    if (!mtl) return {};
+    uint32_t units = (want + kSliceUnit - 1) / kSliceUnit;
+    if (units == 0) units = 1;
+    if (units > kUnitsPerHeap) units = kUnitsPerHeap;
+    const uint8_t need_mask = (uint8_t)((1u << units) - 1u);
+    std::lock_guard<std::mutex> g(lock);
+    auto find_run = [&](uint32_t hi) -> int {
+      for (uint32_t u = 0; u + units <= kUnitsPerHeap; u++) {
+        uint8_t m = (uint8_t)(need_mask << u);
+        if ((heaps[hi].used_mask & m) == 0) {
+          heaps[hi].used_mask |= m;
+          return (int)u;
+        }
+      }
+      return -1;
+    };
+    for (uint32_t hi = 0; hi < allocated; hi++) {
+      int u = find_run(hi);
+      if (u >= 0) return {heaps[hi].heap, hi, (uint32_t)u * kSliceUnit, units * kSliceUnit};
+    }
+    if (allocated >= kMaxHeaps) return {};
+    MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
+    hd.type = MTL4CounterHeapTypeTimestamp;
+    hd.count = kHeapCap;
+    id<MTL4CounterHeap> h = [mtl newCounterHeapWithDescriptor:hd error:out_err];
+    if (!h) return {};
+    const uint32_t hi = allocated++;
+    heaps[hi].heap = h;
+    heaps[hi].used_mask = need_mask;
+    return {h, hi, 0, units * kSliceUnit};
+  }
+
+  void release(CounterHeapSlice &s) {
+    if (!s.heap || !s.count) return;
+    std::lock_guard<std::mutex> g(lock);
+    if (s.heap_idx < allocated) {
+      uint32_t u0 = s.base / kSliceUnit;
+      uint32_t units = (s.count + kSliceUnit - 1) / kSliceUnit;
+      if (u0 + units <= kUnitsPerHeap) {
+        uint8_t m = (uint8_t)(((1u << units) - 1u) << u0);
+        heaps[s.heap_idx].used_mask &= (uint8_t)~m;
+      }
+    }
+    s = {};
+  }
+
+  void stats(uint32_t *out_heaps, uint32_t *out_units) {
+    std::lock_guard<std::mutex> g(lock);
+    if (out_heaps) *out_heaps = allocated;
+    if (out_units) {
+      uint32_t u = 0;
+      for (uint32_t i = 0; i < allocated; i++) u += (uint32_t)__builtin_popcount((unsigned)heaps[i].used_mask);
+      *out_units = u;
+    }
+  }
+};
+
+struct ViewPoolManager {
+  static constexpr uint32_t kChunkSlots = 4096;
+  struct Slab {
+    id<MTLTextureViewPool> pool API_AVAILABLE(macos(26.0)) = nil;
+    uint32_t global_id = 0;
+    std::vector<uint32_t> free_slots;
+  };
+  struct ViewGrave {
+    uint32_t slab_idx = 0;
+    uint32_t slot = 0;
+    std::vector<std::pair<Queue *, uint64_t>> wait;
+  };
+  std::mutex lock;
+  std::vector<Slab> slabs;
+  std::deque<ViewGrave> graves;
+};
+
+void view_pool_shutdown(Device *d);
+void view_pool_release(d3dmtl_handle h);
+void view_pool_reap(Device *d);
+void view_pool_stats(uint64_t *pooled, uint64_t *objects);
+void nan_scan_present(bool sync_flush = false);
+
 struct Device {
   id<MTLDevice> mtl;
   id<MTL4Compiler> compiler; // plain MTL4Compiler (no serializer; immune to gpuarchiver LMDB limits)
@@ -91,8 +205,11 @@ struct Device {
   void start_residency_heartbeat();
   void stop_residency_heartbeat();
   ~Device() {
+    nan_scan_present(true);
+    if (pso_archive_state) pso_archive_state->prewarm_stop.store(true, std::memory_order_release);
     flush_pso_archive(true);
     stop_residency_heartbeat();
+    view_pool_shutdown(this);
   }
   // D3D12 committed resources start zeroed; Metal textures start with old memory. Render-target
   // and depth textures are cleared to zero by the next submit on any queue (before its work).
@@ -218,6 +335,13 @@ struct Device {
     *out_off = va - it->first;
     return true;
   }
+  std::mutex mfx_m3_lock;
+  id<MTLCommandQueue> mfx_m3_queue;
+  id<MTLSharedEvent> mfx_m3_event;
+  uint64_t mfx_m3_seq = 0;
+  CounterHeapPool counter_pool;
+  ViewPoolManager view_pool;
+  uint32_t f16_overflow_mask = 0; // bit0=RGBA16F, bit1=RG11B10F overflow to +Inf (D3D12MTL_DIAG_PROBE)
   // MetalFX temporal denoised scaler (DLSS ray reconstruction), per configuration
   std::mutex denoise_lock;
   std::vector<std::pair<std::array<uint64_t, 15>, id<MTL4FXTemporalDenoisedScaler>>> denoisers;
@@ -329,13 +453,13 @@ struct Queue {
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
   std::atomic<bool> waited_since_commit{false};
   std::vector<d3dmtl_write_immediate> wi_carry; // markers of earlier submits not written yet (under lock)
-  // D3D12MTL_PASS_PROFILE (live): GPU timestamps after every encoder, with what the encoder ran.
-  id<MTL4CounterHeap> ts_heap;
+  // D3D12MTL_PASS_PROFILE (live): GPU timestamps after every encoder, backed by Device::counter_pool.
+  CounterHeapSlice ts_slice;
   std::vector<std::string> ts_labels;
   uint32_t ts_next = 0;
   bool ts_failed = false; // a GPU event wait (queue_wait) was queued since the last commit
-  // MUL-12: real D3D12_QUERY_TYPE_TIMESTAMP counter heap (clamped <= 4096 per MUL-04).
-  id<MTL4CounterHeap> query_ts_heap;
+  // MUL-12: real D3D12_QUERY_TYPE_TIMESTAMP slice from Device::counter_pool.
+  CounterHeapSlice query_ts_slice;
   uint32_t query_ts_next = 0;
   bool query_ts_failed = false;
   struct Pooled {
@@ -587,6 +711,11 @@ struct AsyncPso {
   void destroy_async(); // deletes real now if Done, else defers deletion to compiler thread
 };
 Pipeline *resolve_pso(Pipeline *p, bool can_skip);
+inline bool rt_remap_pso_on() {
+  static const bool on = !getenv("D3D12MTL_RT_REMAP") || atoi(getenv("D3D12MTL_RT_REMAP")) != 0;
+  return on;
+}
+
 extern std::atomic<uint64_t> g_async_psos, g_async_late, g_async_waits, g_async_wait_us, g_async_skips; // shader.mm // shader.mm: the real pipeline, or the proxy (a placeholder) to skip
 struct Pipeline {
   id<MTLRenderPipelineState> pso;          // graphics
@@ -597,6 +726,8 @@ struct Pipeline {
   // keeps going, and its draws and dispatches are skipped.
   bool placeholder = false;
   uint32_t samples = 1; // graphics: raster sample count
+  uint8_t rt_mask = 0;  // bit i = 1 if graphics PSO declares colorAttachments[i].pixelFormat != Invalid
+  bool rt_remap_inherited = false; // compiled with MTL4LogicalToPhysicalColorAttachmentMappingStateInherited
   std::string name;  // shader entry points, for GPU error reports
   uint32_t id = 0; // creation order, in the log ("PSO #id")
   bool probe = false; // D3D12MTL_PROBE_PSO=h:<DXIL hash> (debugging)
@@ -724,10 +855,11 @@ struct MetalfxReplayResult {
   uint32_t extra_encoders = 0;
 };
 MetalfxReplayResult metalfx_encode_upscale(
-    Device *d, Queue *q, id<MTL4CommandBuffer> cb, const d3dmtl_cmd_metalfx_upscale *c,
+    Device *d, Queue *q, id<MTL4CommandBuffer> __strong *io_cb, const d3dmtl_cmd_metalfx_upscale *c,
     uint64_t (^alloc_upload)(uint64_t bytes, uint64_t align, void **cpu_out),
     void (^signal_fence)(id<MTLFence> fence),
-    void (^mark_ts)(const char *label));
+    void (^mark_ts)(const char *label),
+    void (^run_m3_bridge)(void (^encode_m3)(id<MTLCommandBuffer>)));
 bool metalfx_encode_denoise(
     Device *d, Queue *q, id<MTL4CommandBuffer> cb, const d3dmtl_cmd_metalfx_denoise *c,
     void (^signal_fence)(id<MTLFence> fence));
@@ -739,19 +871,29 @@ void nanite_note_copy(Queue *q, id<MTLBuffer> dst, uint64_t offset, uint64_t siz
 bool nanite_pending(Queue *q);
 void nanite_scan_done();
 
-// peek.mm (D3D12MTL_PEEK_DIR per-render-pass frame debugging)
+// peek.mm (D3D12MTL_PEEK_DIR per-render-pass frame debugging + GPU 1-frame NaN/Inf/HDR-spike scanner)
 extern std::atomic<bool> peek_active;
+extern std::atomic<bool> nan_scan_active;
 bool peek_wanted(const std::string &names, uint32_t width = 0);
 uint32_t peek_bpp(MTLPixelFormat f);
 bool peek_reserve_bytes(uint64_t bytes);
 void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt,
                uint32_t w, uint32_t h, uint32_t bpr, uint32_t full_w, uint32_t full_h, std::string names);
 void peek_present();
+bool nan_scan_is_float_format(MTLPixelFormat fmt);
+void nan_scan_init_device(Device *d);
+bool nan_scan_encode(Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
+                     uint32_t level, uint32_t slice, const std::string &names, uint64_t done_at);
+void probe_f16_overflow_once(Device *d);
 
 // hud.mm (Metal Performance HUD custom metrics)
 void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_paused,
               uint32_t hdr_mode = 0, float edr_headroom = 1.0f, float hdr_max_cll = 0.0f);
-void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active = true);
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                      bool cnn_active = true, uint32_t tier_id = 0);
+void hud_note_low_latency(int mode, float total_ms, float scanout_ms);
+int pacing_active_low_latency();
+bool pacing_heavy_gpu();
 int fg_effective_mode();
 const char *fg_engine_label();
 
@@ -766,6 +908,11 @@ void msc_stats(uint64_t *cache_hits, uint64_t *converted, uint64_t *convert_us);
 void pso_stats(uint64_t *pipelines, uint64_t *compile_us);
 uint32_t pso_in_flight();
 std::shared_mutex &pso_compiler_rwlock();
+void flush_pso_archive_state(const std::shared_ptr<PsoArchiveState> &st, bool force = false);
+void pso_manifest_load_existing(const std::shared_ptr<PsoArchiveState> &st);
+void pso_manifest_flush_locked(const std::shared_ptr<PsoArchiveState> &st);
+void pso_manifest_start_prewarm(id<MTLDevice> mtl, id<MTL4Compiler> plain_compiler,
+                                const std::shared_ptr<PsoArchiveState> &st);
 // Work since the last call (HUD): draws, dispatches, encoders, GPU busy time of all submits (µs).
 // GPU idle gaps since the last call (µs), the part where the next work was committed late (µs), count.
 uint64_t gpu_chunks(); // early commits of submits being encoded, since the last call

@@ -13,6 +13,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
+#include "tessera_post.h"
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -29,13 +30,14 @@ execute_on_main(dispatch_block_t block) {
 
 static NTSTATUS
 _NSObject_retain(NSObject **obj) {
+  d3d11_m4_on_retain(*obj);
   [*obj retain];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _NSObject_release(NSObject **obj) {
-  dxmt_m4_before_release(*obj);
+  d3d11_m4_before_release(*obj);
   [*obj release];
   return STATUS_SUCCESS;
 }
@@ -94,8 +96,8 @@ _NSString_getCString(void *obj) {
 static NTSTATUS
 _MTLDevice_newCommandQueue(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  if (dxmt_m4_enabled((id<MTLDevice>)params->handle)) {
-    params->ret = (obj_handle_t)dxmt_m4_new_queue((id<MTLDevice>)params->handle);
+  if (d3d11_m4_enabled((id<MTLDevice>)params->handle)) {
+    params->ret = (obj_handle_t)d3d11_m4_new_queue((id<MTLDevice>)params->handle);
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLDevice>)params->handle newCommandQueueWithMaxCommandBufferCount:params->arg];
@@ -112,8 +114,8 @@ _NSAutoreleasePool_alloc_init(void *obj) {
 static NTSTATUS
 _MTLCommandQueue_commandBuffer(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  if (dxmt_m4_is_queue((id)params->handle)) {
-    params->ret = (obj_handle_t)dxmt_m4_queue_command_buffer((id)params->handle);
+  if (d3d11_m4_is_queue((id)params->handle)) {
+    params->ret = (obj_handle_t)d3d11_m4_queue_command_buffer((id)params->handle);
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLCommandQueue>)params->handle commandBuffer];
@@ -123,8 +125,8 @@ _MTLCommandQueue_commandBuffer(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    dxmt_m4_cb_commit((id)params->handle);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    d3d11_m4_cb_commit((id)params->handle);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandBuffer>)params->handle commit];
@@ -134,8 +136,8 @@ _MTLCommandBuffer_commit(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_waitUntilCompleted(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    dxmt_m4_cb_wait_until_completed((id)params->handle);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    d3d11_m4_cb_wait_until_completed((id)params->handle);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandBuffer>)params->handle waitUntilCompleted];
@@ -145,8 +147,8 @@ _MTLCommandBuffer_waitUntilCompleted(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_status(void *obj) {
   struct unixcall_generic_obj_uint64_ret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    params->ret = dxmt_m4_cb_status((id)params->handle);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    params->ret = d3d11_m4_cb_status((id)params->handle);
     return STATUS_SUCCESS;
   }
   params->ret = [(id<MTLCommandBuffer>)params->handle status];
@@ -170,8 +172,8 @@ _MTLSharedEvent_signaledValue(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_encodeSignalEvent(void *obj) {
   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    dxmt_m4_cb_encode_signal((id)params->handle, (id)params->arg0, params->arg1);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    d3d11_m4_cb_encode_signal((id)params->handle, (id)params->arg0, params->arg1);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandBuffer>)params->handle encodeSignalEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
@@ -194,7 +196,7 @@ _MTLDevice_newBuffer(void *obj) {
     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
   }
   params->ret = (obj_handle_t)buffer;
-  dxmt_m4_register(device, buffer);
+  d3d11_m4_register(device, buffer);
   info->gpu_address = [buffer gpuAddress];
   return STATUS_SUCCESS;
 }
@@ -322,7 +324,7 @@ _MTLDevice_newTexture(void *obj) {
   fill_texture_descriptor(desc, info);
 
   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
-  dxmt_m4_register(device, ret);
+  d3d11_m4_register(device, ret);
   params->ret = (obj_handle_t)ret;
   info->gpu_resource_id = [ret gpuResourceID]._impl;
   info->mach_port = 0;
@@ -340,6 +342,7 @@ _MTLBuffer_newTexture(void *obj) {
   fill_texture_descriptor(desc, info);
 
   id<MTLTexture> ret = [buffer newTextureWithDescriptor:desc offset:params->offset bytesPerRow:params->bytes_per_row];
+  d3d11_m4_register_child(buffer, ret);
   params->ret = (obj_handle_t)ret;
   info->gpu_resource_id = [ret gpuResourceID]._impl;
   info->mach_port = 0;
@@ -369,6 +372,7 @@ _MTLTexture_newTextureView(void *obj) {
                              levels:NSMakeRange(params->level_start, params->level_count)
                              slices:NSMakeRange(params->slice_start, params->slice_count)
                             swizzle:to_metal_swizzle(params->swizzle, params->format)];
+  d3d11_m4_register_child(texture, ret);
   params->ret = (obj_handle_t)ret;
   params->gpu_resource_id = [ret gpuResourceID]._impl;
   return STATUS_SUCCESS;
@@ -386,7 +390,9 @@ _MTLDevice_newLibrary(void *obj) {
   struct unixcall_mtldevice_newlibrary *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   NSError *err = NULL;
+  tessera_post_shader_task_add(1);
   params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
+  tessera_post_shader_task_sub(1);
   params->ret_error = (obj_handle_t)[err retain];
   return STATUS_SUCCESS;
 }
@@ -397,7 +403,7 @@ _MTLLibrary_newFunction(void *obj) {
   id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
   NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
   id<MTLFunction> fn = [library newFunctionWithName:name];
-  dxmt_m4_tag_function(fn, library, name, nil);
+  d3d11_m4_tag_function(fn, library, name, nil);
   params->ret = (obj_handle_t)fn;
   [name release];
   return STATUS_SUCCESS;
@@ -422,9 +428,9 @@ _MTLDevice_newComputePipelineState(void *obj) {
   struct unixcall_mtldevice_newcomputepso *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   const struct WMTComputePipelineInfo *info = params->info.ptr;
-  if (dxmt_m4_enabled(device)) {
+  if (d3d11_m4_enabled(device)) {
     NSError *m4err = NULL;
-    id m4pso = dxmt_m4_new_compute_pso(device, info, &m4err);
+    id m4pso = d3d11_m4_new_compute_pso(device, info, &m4err);
     if (m4pso || m4err) {
       params->ret_pso = (obj_handle_t)m4pso;
       params->ret_error = (obj_handle_t)[m4err retain];
@@ -445,8 +451,10 @@ _MTLDevice_newComputePipelineState(void *obj) {
                                                     count:info->num_binary_archives_for_lookup];
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+  tessera_post_shader_task_add(1);
   params->ret_pso =
       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+  tessera_post_shader_task_sub(1);
   params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
@@ -459,8 +467,8 @@ _MTLDevice_newComputePipelineState(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_blitCommandEncoder(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    params->ret = (obj_handle_t)dxmt_m4_cb_compute_encoder((id)params->handle, false);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    params->ret = (obj_handle_t)d3d11_m4_cb_compute_encoder((id)params->handle, false);
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle blitCommandEncoder];
@@ -470,8 +478,8 @@ _MTLCommandBuffer_blitCommandEncoder(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    params->ret = (obj_handle_t)dxmt_m4_cb_compute_encoder((id)params->handle, params->arg != 0);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    params->ret = (obj_handle_t)d3d11_m4_cb_compute_encoder((id)params->handle, params->arg != 0);
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle
@@ -483,8 +491,8 @@ static NTSTATUS
 _MTLCommandBuffer_renderCommandEncoder(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    params->ret = (obj_handle_t)dxmt_m4_cb_render_encoder((id)params->handle, info);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    params->ret = (obj_handle_t)d3d11_m4_cb_render_encoder((id)params->handle, info);
     return STATUS_SUCCESS;
   }
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
@@ -545,15 +553,15 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
 static NTSTATUS
 _MTLCommandEncoder_endEncoding(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  if (dxmt_m4_is_encoder((id)params->handle)) {
-    dxmt_m4_encoder_end((id)params->handle);
+  if (d3d11_m4_is_encoder((id)params->handle)) {
+    d3d11_m4_encoder_end((id)params->handle);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandEncoder>)params->handle endEncoding];
   return STATUS_SUCCESS;
 }
 
-#ifndef DXMT_NO_PRIVATE_API
+#ifndef D3D11_NO_PRIVATE_API
 
 typedef NS_ENUM(NSUInteger, MTLLogicOperation) {
   MTLLogicOperationClear,
@@ -596,10 +604,10 @@ static NTSTATUS
 _MTLDevice_newRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
   const struct WMTRenderPipelineInfo *info = params->info.ptr;
-  if (dxmt_m4_enabled((id<MTLDevice>)params->device)) {
+  if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
     NSError *m4err = NULL;
     bool fallback = false;
-    id m4pso = dxmt_m4_new_render_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
+    id m4pso = d3d11_m4_new_render_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
     if (!fallback) {
       params->ret_pso = (obj_handle_t)m4pso;
       params->ret_error = (obj_handle_t)[m4err retain];
@@ -629,7 +637,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
       descriptor.vertexBuffers[i].mutability = MTLMutabilityImmutable;
   }
 
-#ifndef DXMT_NO_PRIVATE_API
+#ifndef D3D11_NO_PRIVATE_API
   [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
   [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
@@ -654,10 +662,12 @@ _MTLDevice_newRenderPipelineState(void *obj) {
   NSError *err = NULL;
   MTLPipelineOption options =
       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+  tessera_post_shader_task_add(1);
   params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
                                                                                               options:options
                                                                                            reflection:nil
                                                                                                 error:&err];
+  tessera_post_shader_task_sub(1);
   params->ret_error = (obj_handle_t)[err retain];
   if (!err && info->binary_archive_for_serialization) {
     [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
@@ -671,10 +681,10 @@ static NTSTATUS
 _MTLDevice_newMeshRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newmeshrenderpso *params = obj;
   const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
-  if (dxmt_m4_enabled((id<MTLDevice>)params->device)) {
+  if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
     NSError *m4err = NULL;
     bool fallback = false;
-    id m4pso = dxmt_m4_new_mesh_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
+    id m4pso = d3d11_m4_new_mesh_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
     if (!fallback) {
       params->ret_pso = (obj_handle_t)m4pso;
       params->ret_error = (obj_handle_t)[m4err retain];
@@ -706,7 +716,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
       descriptor.objectBuffers[i].mutability = MTLMutabilityImmutable;
   }
 
-#ifndef DXMT_NO_PRIVATE_API
+#ifndef D3D11_NO_PRIVATE_API
   [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
   [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
@@ -757,8 +767,8 @@ static NTSTATUS
 _MTLBlitCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
-  if (dxmt_m4_is_encoder((id)params->encoder)) {
-    dxmt_m4_blit_encode((id)params->encoder, next);
+  if (d3d11_m4_is_encoder((id)params->encoder)) {
+    d3d11_m4_blit_encode((id)params->encoder, next);
     return STATUS_SUCCESS;
   }
   id<MTLBlitCommandEncoder> encoder = (id<MTLBlitCommandEncoder>)params->encoder;
@@ -895,8 +905,8 @@ static NTSTATUS
 _MTLComputeCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
-  if (dxmt_m4_is_encoder((id)params->encoder)) {
-    dxmt_m4_compute_encode((id)params->encoder, next);
+  if (d3d11_m4_is_encoder((id)params->encoder)) {
+    d3d11_m4_compute_encode((id)params->encoder, next);
     return STATUS_SUCCESS;
   }
   id<MTLComputeCommandEncoder> encoder = (id<MTLComputeCommandEncoder>)params->encoder;
@@ -990,8 +1000,8 @@ static NTSTATUS
 _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
-  if (dxmt_m4_is_encoder((id)params->encoder)) {
-    dxmt_m4_render_encode((id)params->encoder, next);
+  if (d3d11_m4_is_encoder((id)params->encoder)) {
+    d3d11_m4_render_encode((id)params->encoder, next);
     return STATUS_SUCCESS;
   }
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
@@ -1193,16 +1203,16 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
                          beforeStages:(MTLRenderStages)body->stages_before];
       break;
     }
-    case WMTRenderCommandDXMTGeometryDraw: {
-      struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
+    case WMTRenderCommandEmuGeometryDraw: {
+      struct wmtcmd_render_emu_geometry_draw *body = (struct wmtcmd_render_emu_geometry_draw *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->vertex_per_warp, 1, 1)
             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
       break;
     }
-    case WMTRenderCommandDXMTGeometryDrawIndexed: {
-      struct wmtcmd_render_dxmt_geometry_draw_indexed *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed *)next;
+    case WMTRenderCommandEmuGeometryDrawIndexed: {
+      struct wmtcmd_render_emu_geometry_draw_indexed *body = (struct wmtcmd_render_emu_geometry_draw_indexed *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
                         offset:body->index_buffer_offset
                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
@@ -1212,8 +1222,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
             threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
       break;
     }
-    case WMTRenderCommandDXMTGeometryDrawIndirect: {
-      struct wmtcmd_render_dxmt_geometry_draw_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indirect *)next;
+    case WMTRenderCommandEmuGeometryDrawIndirect: {
+      struct wmtcmd_render_emu_geometry_draw_indirect *body = (struct wmtcmd_render_emu_geometry_draw_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                         offset:body->indirect_args_offset
                        atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
@@ -1226,9 +1236,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
                        atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       break;
     }
-    case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: {
-      struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *body =
-          (struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *)next;
+    case WMTRenderCommandEmuGeometryDrawIndexedIndirect: {
+      struct wmtcmd_render_emu_geometry_draw_indexed_indirect *body =
+          (struct wmtcmd_render_emu_geometry_draw_indexed_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
                         offset:body->index_buffer_offset
                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
@@ -1244,17 +1254,17 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
                        atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       break;
     }
-    case WMTRenderCommandDXMTTessellationMeshDraw: {
-      struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
+    case WMTRenderCommandEmuTessellationMeshDraw: {
+      struct wmtcmd_render_emu_tessellation_mesh_draw *body = (struct wmtcmd_render_emu_tessellation_mesh_draw *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
           threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
             threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
       break;
     }
-    case WMTRenderCommandDXMTTessellationMeshDrawIndexed: {
-      struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *body =
-          (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *)next;
+    case WMTRenderCommandEmuTessellationMeshDrawIndexed: {
+      struct wmtcmd_render_emu_tessellation_mesh_draw_indexed *body =
+          (struct wmtcmd_render_emu_tessellation_mesh_draw_indexed *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
                         offset:body->index_buffer_offset
                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
@@ -1265,8 +1275,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
 
-    case WMTRenderCommandDXMTTessellationMeshDrawIndirect: {
-      struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *)next;
+    case WMTRenderCommandEmuTessellationMeshDrawIndirect: {
+      struct wmtcmd_render_emu_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_emu_tessellation_mesh_draw_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                         offset:body->indirect_args_offset
                        atIndex:SM50_BINDING_INDEX_INDIRECT_ARGUMENTS];
@@ -1279,9 +1289,9 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
                        atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       break;
     }
-    case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: {
-      struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *body =
-          (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *)next;
+    case WMTRenderCommandEmuTessellationMeshDrawIndexedIndirect: {
+      struct wmtcmd_render_emu_tessellation_mesh_draw_indexed_indirect *body =
+          (struct wmtcmd_render_emu_tessellation_mesh_draw_indexed_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
                         offset:body->index_buffer_offset
                        atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
@@ -1409,8 +1419,8 @@ _MTLBuffer_didModifyRange(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawable(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    dxmt_m4_cb_present((id)params->handle, (id)params->arg, 0, false);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    d3d11_m4_cb_present((id)params->handle, (id)params->arg, 0, false);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
@@ -1420,8 +1430,8 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
   struct unixcall_generic_obj_obj_double_noret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    dxmt_m4_cb_present((id)params->handle, (id)params->arg0, params->arg1, true);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    d3d11_m4_cb_present((id)params->handle, (id)params->arg0, params->arg1, true);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
@@ -1563,8 +1573,8 @@ _MTLDevice_newTemporalScaler(void *obj) {
       sigaction(SIGNALS[i], &new_action, &old_action[i]);
   }
 
-  if (dxmt_m4_enabled((id<MTLDevice>)params->device))
-    params->ret = (obj_handle_t)dxmt_m4_new_temporal_scaler((id<MTLDevice>)params->device, (id)desc);
+  if (d3d11_m4_enabled((id<MTLDevice>)params->device))
+    params->ret = (obj_handle_t)d3d11_m4_new_temporal_scaler((id<MTLDevice>)params->device, (id)desc);
   else
     params->ret = (obj_handle_t)[desc newTemporalScalerWithDevice:(id<MTLDevice>)params->device];
 
@@ -1588,8 +1598,8 @@ _MTLDevice_newSpatialScaler(void *obj) {
   desc.inputHeight = info->input_height;
   desc.outputWidth = info->output_width;
   desc.outputHeight = info->output_height;
-  if (dxmt_m4_enabled((id<MTLDevice>)params->device))
-    params->ret = (obj_handle_t)dxmt_m4_new_spatial_scaler((id<MTLDevice>)params->device, (id)desc);
+  if (d3d11_m4_enabled((id<MTLDevice>)params->device))
+    params->ret = (obj_handle_t)d3d11_m4_new_spatial_scaler((id<MTLDevice>)params->device, (id)desc);
   else
     params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
   [desc release];
@@ -1617,8 +1627,8 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.jitterOffsetX = props->jitter_offset_x;
   scaler.jitterOffsetY = props->jitter_offset_y;
   scaler.preExposure = props->pre_exposure;
-  if (dxmt_m4_is_cmdbuf((id)cmdbuf))
-    dxmt_m4_cb_encode_scaler((id)cmdbuf, (id)scaler);
+  if (d3d11_m4_is_cmdbuf((id)cmdbuf))
+    d3d11_m4_cb_encode_scaler((id)cmdbuf, (id)scaler);
   else
     [scaler encodeToCommandBuffer:cmdbuf];
   return STATUS_SUCCESS;
@@ -1632,8 +1642,8 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
   scaler.colorTexture = (id<MTLTexture>)params->color;
   scaler.outputTexture = (id<MTLTexture>)params->output;
   scaler.fence = (id<MTLFence>)params->fence;
-  if (dxmt_m4_is_cmdbuf((id)cmdbuf))
-    dxmt_m4_cb_encode_scaler((id)cmdbuf, (id)scaler);
+  if (d3d11_m4_is_cmdbuf((id)cmdbuf))
+    d3d11_m4_cb_encode_scaler((id)cmdbuf, (id)scaler);
   else
     [scaler encodeToCommandBuffer:cmdbuf];
   return STATUS_SUCCESS;
@@ -1655,66 +1665,30 @@ _NSString_alloc_init(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static bool
-developer_hud_uses_metric_service(void) {
-  NSOperatingSystemVersion version = [NSProcessInfo processInfo].operatingSystemVersion;
-  return version.majorVersion >= 27;
-}
-
+// Suppress legacy D3D11 built-in Metal HUD lines: Tessera's unified HUD displays D3D11 + shader tasks.
 static NTSTATUS
 _DeveloperHUDProperties_instance(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
-  Class cls = objc_lookUpClass(
-      developer_hud_uses_metric_service()
-          ? "MTLHUDService"
-          : "_CADeveloperHUDProperties"
-  );
-  params->ret =
-      (obj_handle_t)((id(*)(id, SEL))objc_msgSend)((id)cls, @selector(instance));
+  params->ret = 0;
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _DeveloperHUDProperties_addLabel(void *obj) {
   struct unixcall_generic_obj_obj_obj_uint64_ret *params = obj;
-  if (developer_hud_uses_metric_service()) {
-    params->ret =
-        ((bool (*)(id, SEL, id, id, id, id, uint32_t, uint32_t, uint32_t, uint64_t))objc_msgSend)(
-            (id)params->handle,
-            @selector(insertMetric:after:name:unit:nameColor:valueColor:visualType:options:),
-            (id)params->arg0,
-            (id)params->arg1,
-            @"",
-            @"",
-            UINT32_MAX,
-            UINT32_MAX,
-            1u,
-            0u
-        );
-  } else {
-    params->ret =
-        ((bool (*)(id, SEL, id, id))objc_msgSend)(
-            (id)params->handle,
-            @selector(addLabel:after:),
-            (id)params->arg0,
-            (id)params->arg1
-        );
-  }
+  params->ret = 0;
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _DeveloperHUDProperties_updateLabel(void *obj) {
-  struct unixcall_generic_obj_obj_obj_noret *params = obj;
-  ((void (*)(id, SEL, id, id)
-  )objc_msgSend)((id)params->handle, @selector(updateLabel:value:), (id)params->arg0, (id)params->arg1);
+  (void)obj;
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _DeveloperHUDProperties_remove(void *obj) {
-  struct unixcall_generic_obj_obj_noret *params = obj;
-  ((void (*)(id, SEL, id))objc_msgSend)((id)params->handle, @selector(remove:), (id)params->arg);
+  (void)obj;
   return STATUS_SUCCESS;
 }
 
@@ -1754,9 +1728,18 @@ _MetalLayer_setProps(void *obj) {
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
-    layer.framebufferOnly = dxmt_m4_post_wanted() ? NO : props->framebuffer_only;
+    layer.framebufferOnly = (d3d11_m4_post_wanted() || getenv("TESSERA_D3D11_SHOT_DIR")) ? NO : props->framebuffer_only;
     layer.contentsScale = props->contents_scale;
     layer.displaySyncEnabled = props->display_sync_enabled;
+    {
+      static NSUInteger max_drawables = 0;
+      if (max_drawables == 0) {
+        const char *env = getenv("TESSERA_D3D11_DRAWABLES");
+        int v = env ? atoi(env) : 3;
+        max_drawables = (v == 2 || v == 3) ? (NSUInteger)v : 3;
+      }
+      layer.maximumDrawableCount = max_drawables;
+    }
     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
   });
@@ -1886,7 +1869,9 @@ static NTSTATUS
 thunk_SM50Compile(void *args) {
   struct sm50_compile_params *params = args;
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error);
+  tessera_post_shader_task_sub(1);
 
   return STATUS_SUCCESS;
 }
@@ -1931,9 +1916,11 @@ static NTSTATUS
 thunk_SM50CompileTessellationPipelineHull(void *args) {
   struct sm50_compile_tessellation_pipeline_hull_params *params = args;
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileTessellationPipelineHull(
       params->vertex, params->hull, params->hull_args, params->func_name, params->bitcode, params->error
   );
+  tessera_post_shader_task_sub(1);
 
   return STATUS_SUCCESS;
 }
@@ -1942,9 +1929,11 @@ static NTSTATUS
 thunk_SM50CompileTessellationPipelineDomain(void *args) {
   struct sm50_compile_tessellation_pipeline_domain_params *params = args;
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileTessellationPipelineDomain(
       params->hull, params->domain, params->domain_args, params->func_name, params->bitcode, params->error
   );
+  tessera_post_shader_task_sub(1);
 
   return STATUS_SUCCESS;
 }
@@ -1953,9 +1942,11 @@ static NTSTATUS
 thunk_SM50CompileGeometryPipelineVertex(void *args) {
   struct sm50_compile_geometry_pipeline_vertex_params *params = args;
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileGeometryPipelineVertex(
       params->vertex, params->geometry, params->vertex_args, params->func_name, params->bitcode, params->error
   );
+  tessera_post_shader_task_sub(1);
 
   return STATUS_SUCCESS;
 }
@@ -1964,9 +1955,11 @@ static NTSTATUS
 thunk_SM50CompileGeometryPipelineGeometry(void *args) {
   struct sm50_compile_geometry_pipeline_geometry_params *params = args;
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileGeometryPipelineGeometry(
       params->vertex, params->geometry, params->geometry_args, params->func_name, params->bitcode, params->error
   );
+  tessera_post_shader_task_sub(1);
 
   return STATUS_SUCCESS;
 }
@@ -1997,7 +1990,7 @@ UInt32ToPtr(uint32_t v) {
   return (void *)(uint64_t)v;
 }
 
-#ifndef DXMT_NATIVE
+#ifndef D3D11_M4_NATIVE
 
 static NTSTATUS
 thunk32_SM50Initialize(void *args) {
@@ -2215,10 +2208,12 @@ thunk32_SM50Compile(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50Compile(
       params->shader, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
+  tessera_post_shader_task_sub(1);
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2250,10 +2245,12 @@ thunk32_SM50CompileTessellationPipelineHull(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->hull_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileTessellationPipelineHull(
       params->vertex, params->hull, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
+  tessera_post_shader_task_sub(1);
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2267,10 +2264,12 @@ thunk32_SM50CompileTessellationPipelineDomain(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->domain_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileTessellationPipelineDomain(
       params->hull, params->domain, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
+  tessera_post_shader_task_sub(1);
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2284,10 +2283,12 @@ thunk32_SM50CompileGeometryPipelineVertex(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->vertex_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileGeometryPipelineVertex(
       params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
+  tessera_post_shader_task_sub(1);
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2301,10 +2302,12 @@ thunk32_SM50CompileGeometryPipelineGeometry(void *args) {
   struct SM50_SHADER_COMPILATION_ARGUMENT_DATA32 *args32 = UInt32ToPtr(params->geometry_args);
   sm50_compilation_argument32_convert(&first_arg, args32);
 
+  tessera_post_shader_task_add(1);
   params->ret = SM50CompileGeometryPipelineGeometry(
       params->vertex, params->geometry, &first_arg, UInt32ToPtr(params->func_name), UInt32ToPtr(params->bitcode),
       UInt32ToPtr(params->error)
   );
+  tessera_post_shader_task_sub(1);
 
   sm50_compilation_argument32_free(&first_arg);
 
@@ -2319,13 +2322,13 @@ thunk32_SM50GetArgumentsInfo(void *args) {
 
   return STATUS_SUCCESS;
 }
-#endif /* DXMT_NATIVE */
+#endif /* D3D11_M4_NATIVE */
 
 static NTSTATUS
 _MTLCommandBuffer_error(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    params->ret = (obj_handle_t)dxmt_m4_cb_error((id)params->handle);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    params->ret = (obj_handle_t)d3d11_m4_cb_error((id)params->handle);
     return STATUS_SUCCESS;
   }
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle error];
@@ -2335,7 +2338,7 @@ _MTLCommandBuffer_error(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_logs(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
     params->ret = 0;
     return STATUS_SUCCESS;
   }
@@ -2588,7 +2591,7 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
     [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
   id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:&err];
-  dxmt_m4_tag_function(fn, library, name, values);
+  d3d11_m4_tag_function(fn, library, name, values);
   params->ret = (obj_handle_t)fn;
   params->ret_error = (obj_handle_t)[err retain];
   [name release];
@@ -2664,8 +2667,8 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
 static NTSTATUS
 _MTLCommandBuffer_encodeWaitForEvent(void *obj) {
   struct unixcall_generic_obj_obj_uint64_noret *params = obj;
-  if (dxmt_m4_is_cmdbuf((id)params->handle)) {
-    dxmt_m4_cb_encode_wait((id)params->handle, (id)params->arg0, params->arg1);
+  if (d3d11_m4_is_cmdbuf((id)params->handle)) {
+    d3d11_m4_cb_encode_wait((id)params->handle, (id)params->arg0, params->arg1);
     return STATUS_SUCCESS;
   }
   [(id<MTLCommandBuffer>)params->handle encodeWaitForEvent:(id<MTLSharedEvent>)params->arg0 value:params->arg1];
@@ -2679,7 +2682,7 @@ _MTLSharedEvent_signalValue(void *obj) {
   return STATUS_SUCCESS;
 }
 
-#ifndef DXMT_NATIVE
+#ifndef D3D11_M4_NATIVE
 
 typedef struct {
   _Atomic(CFRunLoopRef) runloop_ref;
@@ -2823,8 +2826,8 @@ _MTLDevice_newBinaryArchive(void *obj) {
     desc.url = url;
   }
   NSError *err = NULL;
-  if (dxmt_m4_enabled((id<MTLDevice>)params->device))
-    params->ret_archive = (obj_handle_t)dxmt_m4_new_binary_archive((id<MTLDevice>)params->device, url, &err);
+  if (d3d11_m4_enabled((id<MTLDevice>)params->device))
+    params->ret_archive = (obj_handle_t)d3d11_m4_new_binary_archive((id<MTLDevice>)params->device, url, &err);
   else
     params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
   params->ret_error = (obj_handle_t)[err retain];
@@ -2842,8 +2845,8 @@ _MTLBinaryArchive_serialize(void *obj) {
   NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
   NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
   NSError *err = NULL;
-  if (dxmt_m4_is_archive((id)params->archive))
-    dxmt_m4_archive_serialize((id)params->archive, url, &err);
+  if (d3d11_m4_is_archive((id)params->archive))
+    d3d11_m4_archive_serialize((id)params->archive, url, &err);
   else
     [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
   params->ret_error = (obj_handle_t)[err retain];
@@ -2875,7 +2878,7 @@ _MTLDevice_newSharedTexture(void *obj) {
   if (info->mach_port) {
     MTLSharedTextureHandle *handle = [[MTLSharedTextureHandle alloc] initWithMachPort:info->mach_port];
     id<MTLTexture> ret = [device newSharedTextureWithHandle:handle];
-    dxmt_m4_register(device, ret);
+    d3d11_m4_register(device, ret);
     extract_texture_descriptor(ret, info);
     params->ret = (obj_handle_t)ret;
     info->gpu_resource_id = [ret gpuResourceID]._impl;
@@ -2884,7 +2887,7 @@ _MTLDevice_newSharedTexture(void *obj) {
     MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
     fill_texture_descriptor(desc, info);
     id<MTLTexture> ret = [device newSharedTextureWithDescriptor:desc];
-    dxmt_m4_register(device, ret);
+    d3d11_m4_register(device, ret);
     MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
     params->ret = (obj_handle_t)ret;
     info->gpu_resource_id = [ret gpuResourceID]._impl;
@@ -2983,8 +2986,8 @@ static NTSTATUS
 _MTLCounterSampleBuffer_newTimestampBuffer(void *obj) {
   struct unixcall_mtlcountersamplebuffer_newtimestampbuffer *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
-  if (dxmt_m4_enabled(device)) {
-    params->ret = (obj_handle_t)dxmt_m4_new_timestamp_heap(device, params->sample_count);
+  if (d3d11_m4_enabled(device)) {
+    params->ret = (obj_handle_t)d3d11_m4_new_timestamp_heap(device, params->sample_count);
     return STATUS_SUCCESS;
   }
 
@@ -3025,8 +3028,8 @@ _MTLCommandBuffer_blitCommandEncoderWithSampleBuffers(void *obj) {
   struct unixcall_mtlcommandbuffer_blitcommandencoderwithsamplebuffers *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
   struct WMTSampleBufferAttachmentInfo *attachments = params->attachments.ptr;
-  if (dxmt_m4_is_cmdbuf((id)cmdbuf)) {
-    params->ret = (obj_handle_t)dxmt_m4_cb_blit_encoder_with_samples((id)cmdbuf, attachments, params->num_attachments);
+  if (d3d11_m4_is_cmdbuf((id)cmdbuf)) {
+    params->ret = (obj_handle_t)d3d11_m4_cb_blit_encoder_with_samples((id)cmdbuf, attachments, params->num_attachments);
     return STATUS_SUCCESS;
   }
 
@@ -3048,8 +3051,8 @@ static NTSTATUS
 _MTLCommandBuffer_property(void *obj) {
   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->handle;
-  if (dxmt_m4_is_cmdbuf((id)cmdbuf)) {
-    params->ret = dxmt_m4_cb_property((id)cmdbuf, params->arg);
+  if (d3d11_m4_is_cmdbuf((id)cmdbuf)) {
+    params->ret = d3d11_m4_cb_property((id)cmdbuf, params->arg);
     return STATUS_SUCCESS;
   }
   double ns = 1000000000;
@@ -3077,9 +3080,9 @@ static NTSTATUS
 _MTLDevice_newTileRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
   const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
-  if (dxmt_m4_enabled((id<MTLDevice>)params->device)) {
+  if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
     NSError *m4err = NULL;
-    id m4pso = dxmt_m4_new_tile_pso((id<MTLDevice>)params->device, info, &m4err);
+    id m4pso = d3d11_m4_new_tile_pso((id<MTLDevice>)params->device, info, &m4err);
     if (m4pso || m4err) {
       params->ret_pso = (obj_handle_t)m4pso;
       params->ret_error = (obj_handle_t)[m4err retain];
@@ -3180,8 +3183,8 @@ _MTLCommandQueue_addResidencySet(void *obj) {
   struct unixcall_generic_obj_obj_noret *params = obj;
   id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
-  if (dxmt_m4_is_queue((id)queue)) {
-    dxmt_m4_queue_add_residency_set((id)queue, (id)set);
+  if (d3d11_m4_is_queue((id)queue)) {
+    d3d11_m4_queue_add_residency_set((id)queue, (id)set);
     return STATUS_SUCCESS;
   }
   [queue addResidencySet:set];
@@ -3200,7 +3203,7 @@ _MTLDevice_newHeap(void *obj) {
   desc.size = info->size;
 
   id<MTLHeap> heap = [device newHeapWithDescriptor:desc];
-  dxmt_m4_register(device, heap);
+  d3d11_m4_register(device, heap);
   params->ret = (obj_handle_t)heap;
 
   [desc release];
@@ -3243,6 +3246,7 @@ _MTLHeap_newBuffer(void *obj) {
   else
     buffer =
         [heap newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options offset:params->offset];
+  d3d11_m4_register_child(heap, buffer);
   info->memory.ptr = [heap storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
 
   params->ret = (obj_handle_t)buffer;
@@ -3263,6 +3267,7 @@ _MTLHeap_newTexture(void *obj) {
     ret = [heap newTextureWithDescriptor:desc];
   else
     ret = [heap newTextureWithDescriptor:desc offset:params->offset];
+  d3d11_m4_register_child(heap, ret);
   params->ret = (obj_handle_t)ret;
   info->gpu_resource_id = [ret gpuResourceID]._impl;
   info->mach_port = 0;
@@ -3309,7 +3314,7 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
       [device newIndirectCommandBufferWithDescriptor:desc
                                      maxCommandCount:params->max_count
                                              options:(MTLResourceOptions)params->options];
-  dxmt_m4_register(device, icb);
+  d3d11_m4_register(device, icb);
   params->ret = (obj_handle_t)icb;
   info->gpu_resource_id = [icb gpuResourceID]._impl;
   [desc release];
@@ -3325,8 +3330,8 @@ _MTLDevice_newLibraryWithSource(void *obj) {
   NSError *err = NULL;
   MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
   options.languageVersion = MTLLanguageVersion3_1;
-  if (dxmt_m4_enabled(device))
-    params->ret_library = (obj_handle_t)dxmt_m4_new_library_with_source(device, source, options, &err);
+  if (d3d11_m4_enabled(device))
+    params->ret_library = (obj_handle_t)d3d11_m4_new_library_with_source(device, source, options, &err);
   else
     params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
   params->ret_error = (obj_handle_t)[err retain];
@@ -3509,7 +3514,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLTexture_getBytes,
 };
 
-#ifndef DXMT_NATIVE
+#ifndef D3D11_M4_NATIVE
 const void *__wine_unix_call_wow64_funcs[] = {
     &_NSObject_retain,
     &_NSObject_release,

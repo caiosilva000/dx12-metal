@@ -1430,8 +1430,11 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
   }
   if (guid != kRecord) return ComObject::SetPrivateData(guid, size, data);
   auto *p = static_cast<const d3dmtl_metalfx_params *>(data);
-  if (!p || size < sizeof(*p) || p->version != D3DMTL_METALFX_VERSION || !p->color || !p->depth || !p->motion || !p->output)
+  if (!p || size < D3DMTL_METALFX_PARAMS_V1_SIZE ||
+      (p->version != D3DMTL_METALFX_VERSION && p->version != D3DMTL_METALFX_VERSION_2) ||
+      !p->color || !p->depth || !p->motion || !p->output)
     return E_INVALIDARG;
+  const bool has_v2 = (p->version >= D3DMTL_METALFX_VERSION_2 && size >= sizeof(*p));
   auto h = [](ID3D12Resource *r) { return r ? static_cast<Resource *>(r)->handle() : (d3dmtl_handle)0; };
   auto *c = emit<d3dmtl_cmd_metalfx_upscale>(D3DMTL_CMD_METALFX_UPSCALE);
   c->color = h(p->color);
@@ -1450,6 +1453,16 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
   c->mv_scale_y = p->mv_scale_y;
   c->pre_exposure = p->pre_exposure;
   c->flags = p->flags;
+  c->color_off_x = has_v2 ? p->color_off_x : 0;
+  c->color_off_y = has_v2 ? p->color_off_y : 0;
+  c->depth_off_x = has_v2 ? p->depth_off_x : 0;
+  c->depth_off_y = has_v2 ? p->depth_off_y : 0;
+  c->mv_off_x = has_v2 ? p->mv_off_x : 0;
+  c->mv_off_y = has_v2 ? p->mv_off_y : 0;
+  c->reactive_off_x = has_v2 ? p->reactive_off_x : 0;
+  c->reactive_off_y = has_v2 ? p->reactive_off_y : 0;
+  c->out_off_x = has_v2 ? p->out_off_x : 0;
+  c->out_off_y = has_v2 ? p->out_off_y : 0;
   return S_OK;
 }
 

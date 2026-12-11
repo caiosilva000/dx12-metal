@@ -19,9 +19,11 @@ STUB_IFACES := ID3D12Device10 ID3D12CommandQueue ID3D12CommandAllocator ID3D12Gr
 
 FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxguids.o
 BACKEND  := $(B)/obj/backend.o $(B)/obj/metalfx.o $(B)/obj/raytracing.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/dxm_fg_next.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o
+DXIL_PATCH_RS_A := rust/dxil-patch-ffi/target/release/libdxil_patch_ffi.a
+DXIL_PATCH_RS_SRC := $(wildcard rust/dxil-patch-rs/Cargo.toml rust/dxil-patch-rs/src/*.rs rust/dxil-ir-passes/Cargo.toml rust/dxil-ir-passes/src/*.rs rust/dxil-patch-ffi/Cargo.toml rust/dxil-patch-ffi/src/*.rs rust/dxil-patch-ffi/include/*.h)
 HEADERS  := $(wildcard include/*.h src/common/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred $(B)/m4_constdiv $(B)/m4_p2_checks $(B)/m4_hairworks d3d11
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_nanite_batch $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_rt_remap $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred $(B)/m4_constdiv $(B)/m4_p2_checks $(B)/m4_hairworks $(B)/m4_port_upgrades $(B)/m4_sr_tier d3d11
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -29,8 +31,11 @@ $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 $(B)/obj/dxguids.o: $(DXH)/src/dxguids.cpp | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(B)/obj/dxil_patch.o: src/backend/dxil_patch.cpp | $(B)/obj
+$(B)/obj/dxil_patch.o: src/backend/dxil_patch.cpp rust/dxil-patch-ffi/include/dxil_patch_ffi.h | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(DXIL_PATCH_RS_A): $(DXIL_PATCH_RS_SRC)
+	PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$$HOME/.cargo/bin:$$PATH" MACOSX_DEPLOYMENT_TARGET=27.0 cargo build --release --manifest-path rust/dxil-patch-ffi/Cargo.toml
 
 $(B)/obj/%.o: src/backend/%.mm $(HEADERS) src/backend/backend.hpp | $(B)/obj
 	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
@@ -112,7 +117,7 @@ SHADER_HEADERS := $(B)/shaders/triangle_vs.h $(B)/shaders/triangle_ps.h $(B)/sha
                   $(B)/shaders/missinginput_vs.h $(B)/shaders/missinginput_ps.h $(B)/shaders/culldist_vs.h $(B)/shaders/culldist_ps.h $(B)/shaders/atomic64ps_vs.h $(B)/shaders/atomic64ps_ps66.h $(B)/shaders/atomic64hsr_vs.h $(B)/shaders/atomic64hsr_ps66.h $(B)/shaders/atomic64hsr_cs66.h $(B)/shaders/vsmraster_vs.h $(B)/shaders/vsmraster_ps66.h $(B)/shaders/meshshader_as.h $(B)/shaders/meshshader_ms.h $(B)/shaders/meshshader_ms1.h $(B)/shaders/meshshader_ps.h $(B)/shaders/meshshader_as68.h $(B)/shaders/meshshader_ms68.h $(B)/shaders/meshshader_ms1_68.h $(B)/shaders/meshshader_ps68.h $(B)/shaders/native16_cs16.h \
                   $(B)/shaders/latevertex_cs.h $(B)/shaders/latevertex_vs.h $(B)/shaders/latevertex_ps.h $(B)/shaders/latetex_vs.h $(B)/shaders/latetex_ps.h $(B)/shaders/tilecount_cs.h $(B)/shaders/logicop_vs.h $(B)/shaders/logicop_ps.h $(B)/shaders/dualsrc_vs.h $(B)/shaders/dualsrc_ps.h $(B)/shaders/dualsrc_ps1.h \
                   $(B)/shaders/tess_vs.h $(B)/shaders/tess_hs.h $(B)/shaders/tess_ds.h $(B)/shaders/tess_hs1.h $(B)/shaders/tess_ds1.h $(B)/shaders/tess_ps.h $(B)/shaders/occlusion_vs.h $(B)/shaders/occlusion_ps.h \
-                  $(B)/shaders/fullscreen_vs.h $(B)/shaders/fullscreen_ps.h $(B)/shaders/rayquery_cs65.h $(B)/shaders/constdiv_cs.h \
+                  $(B)/shaders/fullscreen_vs.h $(B)/shaders/fullscreen_ps.h $(B)/shaders/mrt2_vs.h $(B)/shaders/mrt2_ps.h $(B)/shaders/rayquery_cs65.h $(B)/shaders/constdiv_cs.h \
                   $(B)/shaders/hairworks_rgb32_cs.h $(B)/shaders/hairworks_tessgs_vs.h $(B)/shaders/hairworks_tessgs_hs.h $(B)/shaders/hairworks_tessgs_ds.h $(B)/shaders/hairworks_tessgs_gs.h $(B)/shaders/hairworks_tessgs_ps.h $(B)/shaders/hairworks_tessgs0_vs.h $(B)/shaders/hairworks_tessgs0_hs.h $(B)/shaders/hairworks_tessgs0_ds.h $(B)/shaders/hairworks_tessgs0_gs.h $(B)/shaders/hairworks_tessgs0_ps.h $(B)/shaders/hairworks_so_vs.h $(B)/shaders/hairworks_so_gs.h $(B)/shaders/hairworks_so_gs_gs.h
 # Generated headers are intermediate files to make; keep them (tests share them).
 .SECONDARY: $(SHADER_HEADERS)
@@ -125,7 +130,7 @@ $(B)/m1_triangle: tests/m1_triangle.cpp $(B)/shaders/triangle_vs.h $(B)/shaders/
 # The front end marks its exports with default visibility through this list.
 EXPORTS := _D3D12CreateDevice _D3D12GetDebugInterface _D3D12GetInterface _D3D12EnableExperimentalFeatures _D3D12CreateRootSignatureDeserializer _D3D12CreateVersionedRootSignatureDeserializer _D3D12SerializeRootSignature _D3D12SerializeVersionedRootSignature _D3D12SDKVersion _d3d12mtl_debug_backend_calls
 
-$(B)/libd3d12mtl.dylib: $(FRONTEND) $(BACKEND)
+$(B)/libd3d12mtl.dylib: $(FRONTEND) $(BACKEND) $(DXIL_PATCH_RS_A)
 	$(CXX) -dynamiclib -install_name @rpath/libd3d12mtl.dylib $(addprefix -Wl$(comma)-exported_symbol$(comma),$(EXPORTS)) \
 	  $^ $(LDFLAGS) -o $@
 
@@ -136,6 +141,9 @@ $(B)/m1a_clear_readback: tests/m1a_clear_readback.cpp $(B)/libd3d12mtl.dylib $(B
 
 $(B)/m4_dxm_fg: tests/m4_dxm_fg.mm $(B)/obj/dxm_fg_next.o src/backend/dxm_fg_next.hpp
 	$(CXX) $(OBJCXXFLAGS) -Isrc/backend tests/m4_dxm_fg.mm $(B)/obj/dxm_fg_next.o $(LDFLAGS) -o $@
+
+$(B)/m4_fg_pacer: tests/m4_fg_pacer.cpp src/backend/fg_pacer.hpp src/common/reflex_pacer.hpp
+	$(CXX) $(CXXFLAGS) -Isrc/backend -Isrc/common tests/m4_fg_pacer.cpp -o $@
 
 $(B)/obj:
 	mkdir -p $@
@@ -195,19 +203,28 @@ test: all
 	MTL_DEBUG_LAYER=1 $(B)/m4_tess
 	MTL_DEBUG_LAYER=1 D3D12MTL_PASS_BARRIER_KEEP=0 $(B)/m4_passbarrier
 	MTL_DEBUG_LAYER=1 D3D12MTL_PROFILE=1 D3D12MTL_LOG=1 $(B)/m4_passbarrier
+	MTL_DEBUG_LAYER=1 D3D12MTL_RT_REMAP=1 D3D12MTL_TBDR_DONTCARE=1 D3D12MTL_PROFILE=1 D3D12MTL_LOG=1 $(B)/m4_rt_remap
+	MTL_DEBUG_LAYER=1 D3D12MTL_RT_REMAP=0 $(B)/m4_rt_remap
 	MTL_DEBUG_LAYER=1 $(B)/m4_enhanced_barriers
 	MTL_DEBUG_LAYER=1 D3D12MTL_CMP_BARRIER_SCOPE=1 D3D12MTL_STAGE_BARRIERS=1 D3D12MTL_CLEAR_UAV_CS=2 D3D12MTL_FRAG_ONLY_FIX=1 D3D12MTL_FUSE_EI_PREPASS=1 D3D12MTL_TBDR_DONTCARE=1 D3D12MTL_PROFILE=1 D3D12MTL_LOG=1 $(B)/m4_stagebarrier
 	MTL_DEBUG_LAYER=1 D3D12MTL_CMP_BARRIER_SCOPE=1 D3D12MTL_STAGE_BARRIERS=1 D3D12MTL_FRAG_ONLY_FIX=1 D3D12MTL_LATE_VERTEX=1 $(B)/m4_latevertex
 	MTL_DEBUG_LAYER=1 D3D12MTL_CMP_BARRIER_SCOPE=1 D3D12MTL_STAGE_BARRIERS=1 D3D12MTL_FRAG_ONLY_FIX=1 $(B)/m4_latetex
 	MTL_DEBUG_LAYER=1 D3D12MTL_SKIP_MET_WAITS=1 D3D12MTL_CB_BATCH=4 $(B)/m4_queuewait
+	MTL_DEBUG_LAYER=1 D3D12MTL_OPEN_CB_MERGE=1 D3D12MTL_CB_BATCH=16 D3D12MTL_PROFILE=1 D3D12MTL_LOG=1 $(B)/m4_nanite_batch
+	MTL_DEBUG_LAYER=1 D3D12MTL_OPEN_CB_MERGE=0 D3D12MTL_CB_BATCH=4 $(B)/m4_nanite_batch
 	MTL_DEBUG_LAYER=1 $(B)/m4_tiled_resources
 	MTL_DEBUG_LAYER=1 D3D12MTL_RAYTRACING=1 $(B)/m4_raytracing
 	MTL_DEBUG_LAYER=1 $(B)/m4_denoiser
 	MTL_DEBUG_LAYER=1 $(B)/m4_dxm_fg
+	$(B)/m4_fg_pacer
 	MTL_DEBUG_LAYER=1 $(B)/m4_vrs_pred
 	MTL_DEBUG_LAYER=1 D3D12MTL_NO_SHADER_CACHE=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_constdiv
 	MTL_DEBUG_LAYER=1 D3D12MTL_NO_SHADER_CACHE=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_hairworks
 	MTL_DEBUG_LAYER=1 $(B)/m4_p2_checks
+	MTL_DEBUG_LAYER=1 $(B)/m4_port_upgrades
+	MTL_DEBUG_LAYER=1 D3D12MTL_VIEW_POOL=0 $(B)/m4_port_upgrades
+	MTL_DEBUG_LAYER=1 D3D12MTL_MFX_M3_BRIDGE=1 $(B)/m4_port_upgrades
+	MTL_DEBUG_LAYER=1 $(B)/m4_sr_tier
 	$(MAKE) -f d3d11.mk test
 	@if [ -f "$(HOME)/projects/protium-release/runtime-d3d12mtl/lib/external/libvulkan.1.dylib" ]; then $(MAKE) -f vulkan.mk test; fi
 

@@ -1,0 +1,241 @@
+From: Tessera <tessera@local>
+Subject: [PATCH] ntdll: client-side non-realtime priority coalescing on macOS
+
+Moves the existing WINE_THREAD_PRIO_COALESCE_US (2 ms default) non-realtime
+priority cooldown into ntdll's NtSetInformationThread (ThreadPriority and
+ThreadBasePriority) using mach_approximate_time(), avoiding thousands of
+redundant synchronous wineserver set_thread_info RPCs per second when UE5
+worker threads oscillate priority rapidly.
+
+---
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -64,6 +64,7 @@
+ 
+ #ifdef __APPLE__
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
+ #endif
+ #ifdef __FreeBSD__
+ #include <sys/thr.h>
+@@ -103,6 +104,9 @@
+ static __thread WCHAR tls_thread_name[64];
+ static __thread USHORT tls_thread_name_len;
+ static __thread int tls_has_thread_name;
++#ifdef __APPLE__
++static __thread UINT64 tls_last_prio_tick;
++#endif
+ 
+ #define THREAD_HANDLE_CACHE_SIZE 512
+ struct thread_handle_cache_entry
+@@ -118,6 +122,7 @@
+     int has_name;
+     USHORT name_len;
+     UINT64 name_hash;
++    UINT64 last_prio_tick;
+ };
+ static struct thread_handle_cache_entry thcache[THREAD_HANDLE_CACHE_SIZE];
+ static int thcache_lock;
+@@ -168,7 +173,31 @@
+         __atomic_store_n( &thread_info_cache_enabled, v, __ATOMIC_RELAXED );
+     }
+     return v;
++}
++
++#ifdef __APPLE__
++static UINT64 prio_coalesce_ticks_cached;
++static int prio_coalesce_init;
++
++static inline UINT64 thread_prio_coalesce_ticks(void)
++{
++    if (__builtin_expect( !__atomic_load_n( &prio_coalesce_init, __ATOMIC_ACQUIRE ), 0 ))
++    {
++        const char *env = getenv( "WINE_THREAD_PRIO_COALESCE_US" );
++        long us = env ? atol( env ) : 2000;
++        UINT64 ticks = 0;
++        if (us > 0)
++        {
++            mach_timebase_info_data_t tb;
++            if (mach_timebase_info( &tb ) == KERN_SUCCESS && tb.numer)
++                ticks = ((UINT64)us * 1000ULL * tb.denom) / tb.numer;
++        }
++        __atomic_store_n( &prio_coalesce_ticks_cached, ticks, __ATOMIC_RELAXED );
++        __atomic_store_n( &prio_coalesce_init, 1, __ATOMIC_RELEASE );
++    }
++    return __atomic_load_n( &prio_coalesce_ticks_cached, __ATOMIC_RELAXED );
+ }
++#endif
+ 
+ void ntdll_invalidate_thread_info_cache( BOOL prio, BOOL aff )
+ {
+@@ -197,6 +226,7 @@
+             thcache[idx].has_boost = 0;
+             thcache[idx].has_aff = 0;
+             thcache[idx].has_name = 0;
++            thcache[idx].last_prio_tick = 0;
+         }
+         thcache_release();
+     }
+@@ -2701,7 +2731,9 @@
+     case ThreadPriority:
+     {
+         const DWORD *priority = data;
++        int non_rt;
+         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
++        non_rt = ((int)*priority > 0 && (int)*priority < 16);
+         if (use_thread_info_cache())
+         {
+             if (handle == GetCurrentThread())
+@@ -2709,12 +2741,28 @@
+                 LONG gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
+                 if (tls_prio_gen == gen && tls_has_prio && tls_prio == (int)*priority)
+                     return STATUS_SUCCESS;
++#ifdef __APPLE__
++                if (non_rt && tls_prio_gen == gen && tls_last_prio_tick)
++                {
++                    UINT64 win = thread_prio_coalesce_ticks();
++                    if (win && (mach_approximate_time() - tls_last_prio_tick) < win)
++                        return STATUS_SUCCESS;
++                }
++#endif
+             }
+             else if (handle && thcache_acquire())
+             {
+                 struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
+                 LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
+                 int hit = (e->handle == handle && e->prio_gen == hgen && e->has_prio && e->prio == (int)*priority);
++#ifdef __APPLE__
++                if (!hit && non_rt && e->handle == handle && e->prio_gen == hgen && e->last_prio_tick)
++                {
++                    UINT64 win = thread_prio_coalesce_ticks();
++                    if (win && (mach_approximate_time() - e->last_prio_tick) < win)
++                        hit = 1;
++                }
++#endif
+                 thcache_release();
+                 if (hit) return STATUS_SUCCESS;
+             }
+@@ -2736,6 +2784,9 @@
+                 tls_has_prio = 1;
+                 tls_prio = (int)*priority;
+                 tls_has_base_prio = 0;
++#ifdef __APPLE__
++                tls_last_prio_tick = mach_approximate_time();
++#endif
+             }
+             else
+             {
+@@ -2750,11 +2801,15 @@
+                         e->has_boost = 0;
+                         e->has_aff = 0;
+                         e->has_name = 0;
++                        e->last_prio_tick = 0;
+                     }
+                     e->prio_gen = hgen;
+                     e->has_prio = 1;
+                     e->prio = (int)*priority;
+                     e->has_base_prio = 0;
++#ifdef __APPLE__
++                    e->last_prio_tick = mach_approximate_time();
++#endif
+                     thcache_release();
+                 }
+             }
+@@ -2765,7 +2820,9 @@
+     case ThreadBasePriority:
+     {
+         const DWORD *base_priority = data;
++        int non_rt;
+         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
++        non_rt = ((int)*base_priority > -15 && (int)*base_priority < 15);
+         if (use_thread_info_cache())
+         {
+             if (handle == GetCurrentThread())
+@@ -2773,12 +2830,28 @@
+                 LONG gen = __atomic_load_n( &thread_prio_gen, __ATOMIC_ACQUIRE );
+                 if (tls_prio_gen == gen && tls_has_base_prio && tls_base_prio == (int)*base_priority)
+                     return STATUS_SUCCESS;
++#ifdef __APPLE__
++                if (non_rt && tls_prio_gen == gen && tls_last_prio_tick)
++                {
++                    UINT64 win = thread_prio_coalesce_ticks();
++                    if (win && (mach_approximate_time() - tls_last_prio_tick) < win)
++                        return STATUS_SUCCESS;
++                }
++#endif
+             }
+             else if (handle && thcache_acquire())
+             {
+                 struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
+                 LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
+                 int hit = (e->handle == handle && e->prio_gen == hgen && e->has_base_prio && e->base_prio == (int)*base_priority);
++#ifdef __APPLE__
++                if (!hit && non_rt && e->handle == handle && e->prio_gen == hgen && e->last_prio_tick)
++                {
++                    UINT64 win = thread_prio_coalesce_ticks();
++                    if (win && (mach_approximate_time() - e->last_prio_tick) < win)
++                        hit = 1;
++                }
++#endif
+                 thcache_release();
+                 if (hit) return STATUS_SUCCESS;
+             }
+@@ -2800,6 +2873,9 @@
+                 tls_has_base_prio = 1;
+                 tls_base_prio = (int)*base_priority;
+                 tls_has_prio = 0;
++#ifdef __APPLE__
++                tls_last_prio_tick = mach_approximate_time();
++#endif
+             }
+             else
+             {
+@@ -2814,11 +2890,15 @@
+                         e->has_boost = 0;
+                         e->has_aff = 0;
+                         e->has_name = 0;
++                        e->last_prio_tick = 0;
+                     }
+                     e->prio_gen = hgen;
+                     e->has_base_prio = 1;
+                     e->base_prio = (int)*base_priority;
+                     e->has_prio = 0;
++#ifdef __APPLE__
++                    e->last_prio_tick = mach_approximate_time();
++#endif
+                     thcache_release();
+                 }
+             }
+@@ -2882,6 +2962,7 @@
+                         e->has_base_prio = 0;
+                         e->has_boost = 0;
+                         e->has_name = 0;
++                        e->last_prio_tick = 0;
+                     }
+                     e->aff_gen = hgen;
+                     e->has_aff = 1;
+@@ -2983,6 +3064,7 @@
+                         e->has_base_prio = 0;
+                         e->has_boost = 0;
+                         e->has_name = 0;
++                        e->last_prio_tick = 0;
+                     }
+                     e->aff_gen = hgen;
+                     e->has_aff = 1;
+@@ -3057,6 +3139,7 @@
+                 e->has_base_prio = 0;
+                 e->has_boost = 0;
+                 e->has_aff = 0;
++                e->last_prio_tick = 0;
+             }
+             e->has_name = 1;
+             e->name_len = info->ThreadName.Length;
+@@ -3156,6 +3239,7 @@
+                         e->has_base_prio = 0;
+                         e->has_aff = 0;
+                         e->has_name = 0;
++                        e->last_prio_tick = 0;
+                     }
+                     e->prio_gen = hgen;
+                     e->has_boost = 1;

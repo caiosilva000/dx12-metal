@@ -1,12 +1,12 @@
 // Metal Performance HUD custom metrics (MTL_HUD_ENABLED=1, Steam tool's -dxm-hud / -dxm-hud-opt).
 // Default minimal layout (-dxm-hud):
-//   1. D3D12 | Metal 4
-//   2. CPU   | <pct>%  <W>
-//   3. GPU   | <pct>%  <W>
+//   1. D3D12     | <N> shader tasks
+//   2. CPU usage | <pct>%  <W>
+//   3. GPU usage | <pct>%  <W>
 //   4. DXM-SR (only when active) | <in_w>x<in_h>
 //   5. DXM-FG (only when active) | 2x / 3x
 //   6. HDR    (only when active) | HDR10 / scRGB
-// Optimization layout (-dxm-hud-opt / D3D12MTL_HUD_DETAIL=1): adds shader tasks, FEX, CPU/GPU MHz,
+// Optimization layout (-dxm-hud-opt / D3D12MTL_HUD_DETAIL=1): adds FEX, CPU/GPU MHz,
 // passes/render/barriers, draws/dispatches, CPU submit time, 1% Low, VRAM/Lib memory, full SR/FG/HDR/Thermal.
 #include "backend.hpp"
 #include "present_internal.hpp"
@@ -23,6 +23,9 @@ namespace {
 std::atomic<uint64_t> g_hud_up{0};       // in_w | in_h << 16 | out_w << 32 | out_h << 48
 std::atomic<uint32_t> g_hud_up_flags{0}; // bit 0: DXM-SR active
 std::atomic<double> g_hud_up_time{0};
+std::atomic<int> g_hud_ll_mode{-1};      // -1: unseen, 0: Off, 1: On, 2: On+Boost
+std::atomic<float> g_hud_ll_total_ms{0.0f};
+std::atomic<float> g_hud_ll_scan_ms{0.0f};
 
 // FEX's live statistics (opt-in FEX_PROFILESTATS=1, shown in optimization HUD mode).
 struct FexStats { uint64_t jit_cycles, sigbus, smc, jit_count; bool has_count; };
@@ -133,45 +136,58 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const uint32_t up_flags = g_hud_up_flags.load(std::memory_order_relaxed);
   const bool upscaling = up && (now - g_hud_up_time.load(std::memory_order_relaxed) < 1.0);
   const bool cnn_on = (up_flags & 1u) != 0;
+  const uint32_t tier_id = (up_flags >> 1) & 3u;
+  const char *tier_label = (tier_id == 1u) ? "DLSS 4"
+                         : (tier_id == 2u) ? "FSR 4.1.2"
+                                           : (cnn_on ? "DXM-SR" : "MetalFX");
   const unsigned in_w = upscaling ? (unsigned)(up & 0xffff) : width;
   const unsigned in_h = upscaling ? (unsigned)((up >> 16) & 0xffff) : height;
   const unsigned out_w = upscaling ? (unsigned)((up >> 32) & 0xffff) : width;
   const unsigned out_h = upscaling ? (unsigned)((up >> 48) & 0xffff) : height;
 
   const int fg_mode = fg_effective_mode() >= 3 ? 3 : 2;
+  const uint32_t compiling = pso_in_flight();
+  char shader_buf[48];
+  snprintf(shader_buf, sizeof(shader_buf), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
   char b[96];
   std::vector<tessera_hud::HudLine> lines;
 
   if (!detail) {
     // Minimal gaming HUD (3-6 lines):
-    // 1. API | Metal 4
-    lines.push_back({"io.github.tessera-macos.api", "D3D12", "Metal 4", UINT32_MAX});
-    // 2. CPU % + W
+    // 1. API | shader tasks
+    lines.push_back({"io.github.tessera-macos.api", "D3D12", shader_buf,
+                     compiling ? tessera_hud::kHudOrange : UINT32_MAX});
+    // 2. CPU usage % + W
     tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, 0.0, cpu_w, false);
-    lines.push_back({"io.github.tessera-macos.cpu", "CPU", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
-    // 3. GPU % + W
+    lines.push_back({"io.github.tessera-macos.cpu", "CPU usage", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+    // 3. GPU usage % + W
     tessera_hud::format_pct_power(b, sizeof(b), gpu_busy_pct, 0.0, gpu_w, false);
-    lines.push_back({"io.github.tessera-macos.gpu", "GPU", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
-    // 4. DXM-SR (only when active, input resolution only)
+    lines.push_back({"io.github.tessera-macos.gpu", "GPU usage", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+    // 4. Neural SR (DLSS 4 / FSR 4.1.2 / DXM-SR, input resolution)
     if (upscaling) {
       snprintf(b, sizeof(b), "%ux%u", in_w, in_h);
-      lines.push_back({"io.github.tessera-macos.sr", cnn_on ? "DXM-SR" : "MetalFX", b, tessera_hud::kHudGreen});
+      lines.push_back({"io.github.tessera-macos.sr", tier_label, b, tessera_hud::kHudGreen});
     }
     // 5. DXM-FG (only when active, 2x or 3x only)
     if (fg_active) {
       snprintf(b, sizeof(b), "%dx", fg_mode);
       lines.push_back({"io.github.tessera-macos.fg", fg_engine_label(), b, tessera_hud::kHudGreen});
     }
-    // 6. HDR (only when active)
+    // 6. Apple Low Latency (DXM-LL, only when active in minimal HUD)
+    const int ll_mode = g_hud_ll_mode.load(std::memory_order_relaxed);
+    const float ll_tot = g_hud_ll_total_ms.load(std::memory_order_relaxed);
+    if (ll_mode >= 1) {
+      if (ll_tot >= 0.5f) snprintf(b, sizeof(b), "%s  %.0f ms", ll_mode >= 2 ? "Boost" : "On", ll_tot);
+      else snprintf(b, sizeof(b), "%s", ll_mode >= 2 ? "Boost" : "On");
+      lines.push_back({"io.github.tessera-macos.ll", "DXM-LL", b, tessera_hud::kHudGreen});
+    }
+    // 7. HDR (only when active)
     if (hdr_mode != 0) {
       lines.push_back({"io.github.tessera-macos.hdr", "HDR", hdr_mode == 2 ? "HDR10" : "scRGB", tessera_hud::kHudGreen});
     }
   } else {
     // Full optimization / profiling HUD (-dxm-hud-opt / D3D12MTL_HUD_DETAIL=1):
-    const uint32_t compiling = pso_in_flight();
-    if (compiling >= 10000) snprintf(b, sizeof(b), "%u tasks", compiling);
-    else snprintf(b, sizeof(b), "%u shader task%s", compiling, compiling == 1 ? "" : "s");
-    lines.push_back({"io.github.tessera-macos.api", "D3D12 -> Metal 4", b,
+    lines.push_back({"io.github.tessera-macos.api", "D3D12", shader_buf,
                      compiling ? tessera_hud::kHudOrange : UINT32_MAX});
 
     FexStats fx;
@@ -190,10 +206,10 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
     }
 
     tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, cpu_mhz, cpu_w, true);
-    lines.push_back({"io.github.tessera-macos.cpu", "CPU", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+    lines.push_back({"io.github.tessera-macos.cpu", "CPU usage", b, cpu_pct > 90.0 ? tessera_hud::kHudOrange : UINT32_MAX});
 
     tessera_hud::format_pct_power(b, sizeof(b), gpu_busy_pct, gpu_mhz, gpu_w, true);
-    lines.push_back({"io.github.tessera-macos.gpu", "GPU", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
+    lines.push_back({"io.github.tessera-macos.gpu", "GPU usage", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
 
     snprintf(b, sizeof(b), "%.0f (%.0f rend)  %.0f bar",
              (double)st.encoders / frames, (double)st.render_encoders / frames, (double)st.barriers / frames);
@@ -219,7 +235,7 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
              (double)st.lib_bytes / (1024.0 * 1024.0));
     lines.push_back({"io.github.tessera-macos.mem", "Memory", b});
 
-    const char *sr_name = (!upscaling || cnn_on) ? "DXM-SR" : "MetalFX";
+    const char *sr_name = upscaling ? tier_label : "DXM-SR";
     if (upscaling) {
       snprintf(b, sizeof(b), "%s  %ux%u -> %ux%u",
                tessera_hud::upscale_preset_name(in_w, out_w), in_w, in_h, out_w, out_h);
@@ -236,6 +252,23 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
     } else {
       lines.push_back({"io.github.tessera-macos.fg", fg_label_buf, fg_paused ? "Paused" : "Inactive",
                        fg_paused ? tessera_hud::kHudOrange : tessera_hud::kHudRed});
+    }
+
+    {
+      const int ll_mode = g_hud_ll_mode.load(std::memory_order_relaxed);
+      const float ll_tot = g_hud_ll_total_ms.load(std::memory_order_relaxed);
+      const float ll_scan = g_hud_ll_scan_ms.load(std::memory_order_relaxed);
+      if (ll_mode >= 0) {
+        const char *ms = ll_mode >= 2 ? "Boost" : (ll_mode == 1 ? "On" : "Off");
+        if (ll_tot >= 0.5f && ll_scan >= 0.5f)
+          snprintf(b, sizeof(b), "%s  %.1f ms (GPU %.1f)", ms, ll_tot, ll_scan);
+        else if (ll_tot >= 0.5f)
+          snprintf(b, sizeof(b), "%s  %.1f ms", ms, ll_tot);
+        else
+          snprintf(b, sizeof(b), "%s", ms);
+        lines.push_back({"io.github.tessera-macos.ll", "DXM-LL", b,
+                         ll_mode >= 1 ? tessera_hud::kHudGreen : UINT32_MAX});
+      }
     }
 
     if (hdr_mode == 2) {
@@ -274,13 +307,20 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   }
 }
 
-void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h, bool cnn_active) {
+void hud_note_upscale(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                      bool cnn_active, uint32_t tier_id) {
   const double now = CACurrentMediaTime();
   g_hud_up.store((uint64_t)(in_w & 0xffff) | (uint64_t)(in_h & 0xffff) << 16 |
                  (uint64_t)(out_w & 0xffff) << 32 | (uint64_t)(out_h & 0xffff) << 48,
                  std::memory_order_relaxed);
-  g_hud_up_flags.store(cnn_active ? 1u : 0u, std::memory_order_relaxed);
+  g_hud_up_flags.store((cnn_active ? 1u : 0u) | ((tier_id & 3u) << 1), std::memory_order_relaxed);
   g_hud_up_time.store(now, std::memory_order_relaxed);
+}
+
+void hud_note_low_latency(int mode, float total_ms, float scanout_ms) {
+  g_hud_ll_mode.store(mode, std::memory_order_relaxed);
+  g_hud_ll_total_ms.store(total_ms, std::memory_order_relaxed);
+  g_hud_ll_scan_ms.store(scanout_ms, std::memory_order_relaxed);
 }
 
 } // namespace d3d12mtl::backend

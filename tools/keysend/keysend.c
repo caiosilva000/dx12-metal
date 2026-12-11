@@ -17,6 +17,9 @@ static WORD vk_of(const char *k) {
   if (!strcmp(k, "left")) return VK_LEFT;
   if (!strcmp(k, "right")) return VK_RIGHT;
   if (!strcmp(k, "tab")) return VK_TAB;
+  if (!strcmp(k, "shift")) return VK_LSHIFT;
+  if (!strcmp(k, "ctrl")) return VK_LCONTROL;
+  if (!strcmp(k, "alt")) return VK_LMENU;
   if ((k[0] == 'f' || k[0] == 'F') && atoi(k + 1) >= 1 && atoi(k + 1) <= 12) return (WORD)(VK_F1 + atoi(k + 1) - 1);
   if (strlen(k) == 1) return (WORD)toupper(k[0]);
   return 0;
@@ -54,6 +57,42 @@ static BOOL CALLBACK find_elden_ring(HWND h, LPARAM lp) {
   return FALSE;
 }
 
+typedef struct {
+  HWND best;
+  long best_area;
+} WinPick;
+
+static BOOL CALLBACK find_named_game(HWND h, LPARAM lp) {
+  if (!IsWindowVisible(h) || !IsWindowEnabled(h)) return TRUE;
+  char title[256] = "";
+  GetWindowTextA(h, title, sizeof(title));
+  if (strstr(title, "Devil May Cry") || strstr(title, "Grim Dawn")) {
+    *(HWND *)lp = h;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static BOOL CALLBACK find_largest_game(HWND h, LPARAM lp) {
+  if (!IsWindowVisible(h) || !IsWindowEnabled(h)) return TRUE;
+  char cls[128] = "", title[256] = "";
+  GetClassNameA(h, cls, sizeof(cls));
+  GetWindowTextA(h, title, sizeof(title));
+  if (!strcmp(cls, "Default IME") || !strcmp(cls, "MSCTFIME UI") || !strcmp(cls, "Progman") ||
+      !strcmp(cls, "Shell_TrayWnd") || !strcmp(title, "Steam") || !strcmp(title, "Wine"))
+    return TRUE;
+  RECT r = {0};
+  GetWindowRect(h, &r);
+  long w = r.right - r.left, hh = r.bottom - r.top;
+  if (w < 600 || hh < 400) return TRUE;
+  WinPick *p = (WinPick *)lp;
+  if (w * hh > p->best_area) {
+    p->best = h;
+    p->best_area = w * hh;
+  }
+  return TRUE;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "list")) { // every top-level window (finds hidden modal dialogs)
     printf("foreground %p\n", (void *)GetForegroundWindow());
@@ -63,7 +102,13 @@ int main(int argc, char **argv) {
   HWND w = FindWindowA("UnrealWindow", NULL);
   if (!w) w = FindWindowA("W2ViewportClass", NULL); // Cyberpunk 2077 (REDengine)
   if (!w) EnumWindows(find_elden_ring, (LPARAM)&w);    // Elden Ring: class "ELDEN RING™"
-  if (!w) { printf("no game window (UnrealWindow / W2ViewportClass / ELDEN RING)\n"); return 1; }
+  if (!w) EnumWindows(find_named_game, (LPARAM)&w);    // Devil May Cry 5, Grim Dawn
+  if (!w) {
+    WinPick p = {NULL, 0};
+    EnumWindows(find_largest_game, (LPARAM)&p);
+    w = p.best;
+  }
+  if (!w) { printf("no game window found\n"); return 1; }
   SetForegroundWindow(w); SetActiveWindow(w); SetFocus(w);
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -114,6 +159,17 @@ int main(int argc, char **argv) {
       if (c) ms = atoi(c + 1);
     } else {
       snprintf(name, sizeof(name), "%s", a);
+    }
+    if (!strcmp(name, "lmb") || !strcmp(name, "rmb")) {
+      INPUT in = {0};
+      in.type = INPUT_MOUSE;
+      DWORD downf = !strcmp(name, "lmb") ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_RIGHTDOWN;
+      DWORD upf = !strcmp(name, "lmb") ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_RIGHTUP;
+      SetForegroundWindow(w);
+      in.mi.dwFlags = downf; SendInput(1, &in, sizeof(in)); Sleep(ms);
+      in.mi.dwFlags = upf; SendInput(1, &in, sizeof(in)); Sleep(150);
+      printf("pressed %s\n", name);
+      continue;
     }
     WORD vk = vk_of(name);
     if (!vk) { printf("unknown key %s\n", name); continue; }

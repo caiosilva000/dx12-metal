@@ -216,9 +216,10 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     }
   }
   type = array_view_type(type);
-  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl)) {
+  const bool need_obj_view = peek_enabled() && getenv_any("D3D12MTL_PEEK_VIEWS") != nullptr;
+  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl, need_obj_view)) {
     write_texture(d, id, min_lod);
-    if (peek_enabled()) dbg_note_srv(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl0, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
+    if (peek_enabled()) dbg_note_srv(id, {need_obj_view ? r->last_view_ : r->handle(), need_obj_view ? 0u : lvl0, need_obj_view ? 0u : sl0});
     if (trace_enabled()) {
       char info[200];
       snprintf(info, sizeof(info), "texture %p h%#llx %llux%ux%u dim %u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u@%u view dim %u type %u slices %u@%u",
@@ -305,7 +306,8 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     }
   }
   type = array_view_type(type);
-  if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl)) {
+  const bool need_obj_uav = peek_enabled() && getenv_any("D3D12MTL_PEEK_VIEWS") != nullptr;
+  if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl, need_obj_uav)) {
     write_texture(d, id, 0);
     // A texture kept in a buffer (64-bit atomic emulation): the descriptor also carries the buffer,
     // which the rewritten shaders reach as a raw buffer through the same binding. The size in the
@@ -321,7 +323,7 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
                (unsigned long long)r->handle(), (unsigned long long)rd.Width, rd.Height, rd.Format, fmt, lvl);
       dbg_note_texture(id, info);
     }
-    if (peek_enabled()) dbg_note_uav(id, {getenv_any("D3D12MTL_PEEK_VIEWS") ? r->last_view_ : r->handle(), getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : lvl, getenv_any("D3D12MTL_PEEK_VIEWS") ? 0u : sl0});
+    if (peek_enabled()) dbg_note_uav(id, {need_obj_uav ? r->last_view_ : r->handle(), need_obj_uav ? 0u : lvl, need_obj_uav ? 0u : sl0});
   }
   UavInfo u;
   u.format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;

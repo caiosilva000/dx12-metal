@@ -1,12 +1,15 @@
-// Frame generation: built-in DXM-FG Next v3.2 (default) and legacy ANR FG-V.B20 neural 2x/3x
-// interpolation, async drawable presenter, and frame pacing.
+// Frame generation: built-in DXM-FG Next v5.3 (default) and legacy ANR FG-V.B20 neural 2x/3x
+// interpolation, async drawable presenter, and closed-loop display-aware frame pacing.
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "present_internal.hpp"
 #include "anr_runtime.hpp"
 #include "dxm_fg_next.hpp"
+#include "fg_pacer.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,22 +30,93 @@ struct AnrConvert {
   float ui_noise_floor;
   uint32_t anr_w, anr_h; // the network's size (D3D12MTL_ANR_SCALE); width/height are the output's
   float sharp;           // export: contrast-adaptive sharpening of the upscaled generated frame
-  uint32_t flags;        // bit 0: D3D12MTL_ANR_DEBUG tracking overlay (export), bit 1: D3D12MTL_ANR_GUARD motion guards (import, default on)
+  uint32_t flags;        // bit 0: ANR_DEBUG, bit 1: ANR_GUARD, bit 2: FG_DETAIL, bit 3: prev_real_ok, bit 4: has_phase_mv
   float mv_px;           // one render pixel in motion-texture units (1 / mv_scale)
   float clean_nits;      // encoding bit 128: the nits of a HUD-less float colour's 1.0 (D3D12MTL_ANR_CLEAN_NITS)
+  float phase;           // interpolation phase t in (0, 1) for scaled Laplacian detail restore & real-frame blend
+  float mv_out_x;        // motion -> full-res output-pixel scale X
+  float mv_out_y;        // motion -> full-res output-pixel scale Y
+  uint32_t menu_slot;    // 0..3 slot in menu_buf for anr_menu_detect
 };
-static_assert(sizeof(AnrConvert) == 60, "AnrConvert ABI");
+static_assert(sizeof(AnrConvert) == 76, "AnrConvert ABI");
+
+struct FgPacerShared {
+  std::mutex lock;
+  FgPacer worker_pacer;
+  std::mutex inflight_mtx;
+  std::condition_variable inflight_cv;
+  int inflight_jobs = 0;
+  double last_t = 0.0;
+  double sum[2] = {}, sum2[2] = {}, mx[2] = {};
+  int n[2] = {};
+  std::vector<double> all_dts;
+};
+
+// Standalone helper outside any C++ [&] lambda so Clang's Objective-C block runtime copy-constructs
+// std::shared_ptr values into the heap block instead of capturing a stack lambda's `this`.
+static void attach_fg_presented_handler(id<CAMetalDrawable> drw, std::shared_ptr<FgPacerShared> ps_keep,
+                                        bool pace_log_keep, bool real_keep,
+                                        double submit_keep, double input_keep,
+                                        std::shared_ptr<std::atomic<float>> scan_keep,
+                                        std::shared_ptr<std::atomic<float>> tot_keep) {
+  if (!drw || !ps_keep) return;
+  [drw addPresentedHandler:^(id<MTLDrawable> presented) {
+    const double t = presented.presentedTime;
+    if (t <= 0.0 || !ps_keep) return;
+    if (real_keep) pacing_note_presented_latency(scan_keep, tot_keep, t, submit_keep, input_keep);
+    std::lock_guard<std::mutex> pg(ps_keep->lock);
+    ps_keep->worker_pacer.note_presented_time(t);
+    if (pace_log_keep) {
+      if (ps_keep->last_t > 0.0) {
+        const double dt = (t - ps_keep->last_t) * 1000.0;
+        if (dt > 0.0 && dt < 500.0) {
+          const int k = real_keep ? 1 : 0;
+          ps_keep->sum[k] += dt;
+          ps_keep->sum2[k] += dt * dt;
+          ps_keep->mx[k] = std::max(ps_keep->mx[k], dt);
+          ps_keep->n[k]++;
+          if (ps_keep->all_dts.size() < 4096) ps_keep->all_dts.push_back(dt);
+          if (ps_keep->n[0] + ps_keep->n[1] >= 120 && ps_keep->n[0] > 0 && ps_keep->n[1] > 0) {
+            const double m0 = ps_keep->sum[0] / ps_keep->n[0];
+            const double m1 = ps_keep->sum[1] / ps_keep->n[1];
+            double p95 = 0.0, p99 = 0.0;
+            if (!ps_keep->all_dts.empty()) {
+              std::sort(ps_keep->all_dts.begin(), ps_keep->all_dts.end());
+              const size_t sz = ps_keep->all_dts.size();
+              p95 = ps_keep->all_dts[std::min(sz - 1, (size_t)(sz * 0.95))];
+              p99 = ps_keep->all_dts[std::min(sz - 1, (size_t)(sz * 0.99))];
+            }
+            BLOG("pacing (%.0f Hz%s, reord=%llu): shown %d | gen mean %.2f sd %.2f max %.2f | real mean %.2f sd %.2f max %.2f | p95 %.2f p99 %.2f ms",
+                 ps_keep->worker_pacer.refresh_hz, ps_keep->worker_pacer.is_vrr ? " VRR" : "",
+                 (unsigned long long)ps_keep->worker_pacer.reordered_presents,
+                 ps_keep->n[0] + ps_keep->n[1],
+                 m0, std::sqrt(std::max(0.0, ps_keep->sum2[0] / ps_keep->n[0] - m0 * m0)), ps_keep->mx[0],
+                 m1, std::sqrt(std::max(0.0, ps_keep->sum2[1] / ps_keep->n[1] - m1 * m1)), ps_keep->mx[1],
+                 p95, p99);
+            ps_keep->sum[0] = ps_keep->sum[1] = ps_keep->sum2[0] = ps_keep->sum2[1] = ps_keep->mx[0] = ps_keep->mx[1] = 0.0;
+            ps_keep->n[0] = ps_keep->n[1] = 0;
+            ps_keep->all_dts.clear();
+          }
+        }
+      }
+      ps_keep->last_t = t;
+    }
+  }];
+}
 
 struct AnrState {
   std::unique_ptr<anr::Runtime> rt;
   std::unique_ptr<DxmFgRuntime> dxm_rt;
   bool use_next = false;
-  id<MTLComputePipelineState> pso_import = nil, pso_import_dm = nil, pso_export = nil;
+  id<MTLComputePipelineState> pso_import = nil, pso_import_dm = nil, pso_import_cd = nil, pso_import_d = nil, pso_export = nil;
+  id<MTLComputePipelineState> pso_menu_detect = nil;
   id<MTLTexture> color = nil, depth = nil, motion = nil, generated = nil;
   id<MTLTexture> out[2][3] = {};
   id<MTLTexture> real_copy[2] = {};
   id<MTLBuffer> constants[4] = {};
-  id<MTL4ArgumentTable> import_args[4] = {}, export_args[4][3] = {};
+  id<MTLBuffer> menu_buf = nil;
+  id<MTLBuffer> present_hdr[2] = {};
+  id<MTL4ArgumentTable> import_args[4] = {}, export_args[4][3] = {}, menu_args[4] = {};
   id<MTL4ArgumentTable> present_args[2][4] = {};
   id<MTL4CommandQueue> pq = nil;
   id<MTLSharedEvent> pq_ev = nil;
@@ -50,10 +124,18 @@ struct AnrState {
   std::atomic<uint64_t> set_free_at[2] = {};
   std::vector<std::pair<id<MTL4CommandAllocator>, uint64_t>> pq_allocs;
   dispatch_queue_t worker = nil;
-  dispatch_semaphore_t sem = nil;
+  std::atomic<int> pending_jobs{0};
+  FgPacer game_pacer;
+  std::shared_ptr<FgPacerShared> pacer_shared = std::make_shared<FgPacerShared>();
   unsigned next_set = 0;
   uint64_t slot_done[4] = {};
   unsigned next_slot = 0;
+  uint64_t menu_done[4] = {};
+  uint64_t menu_seq[4] = {};
+  uint64_t menu_next_seq = 0;
+  uint64_t menu_last_eval_seq = 0;
+  unsigned menu_next_slot = 0;
+  d3d12mtl::FgMenuHysteresis menu_hyst;
   uint32_t w = 0, h = 0;
   uint32_t aw = 0, ah = 0; // the network's size (D3D12MTL_ANR_SCALE)
   int color_enc = -1;
@@ -75,6 +157,7 @@ struct AnrState {
 
   void release_gpu(Device *d) {
     shutting_down.store(true, std::memory_order_release);
+    if (pacer_shared) pacer_shared->inflight_cv.notify_all();
     wait_idle();
     shutting_down.store(false, std::memory_order_release);
     for (id<MTLTexture> __strong *t : {&color, &depth, &motion, &generated,
@@ -83,15 +166,36 @@ struct AnrState {
                                        &real_copy[0], &real_copy[1]}) {
       if (*t) { d->remove(*t); *t = nil; }
     }
+    if (menu_buf) { d->remove(menu_buf); menu_buf = nil; }
     for (int i = 0; i < 4; i++) {
       if (constants[i]) { d->remove(constants[i]); constants[i] = nil; }
       import_args[i] = nil;
+      menu_args[i] = nil;
       export_args[i][0] = export_args[i][1] = export_args[i][2] = nil;
       slot_done[i] = 0;
+      menu_done[i] = 0;
+      menu_seq[i] = 0;
     }
+    menu_next_seq = 0;
+    menu_last_eval_seq = 0;
+    menu_next_slot = 0;
+    menu_hyst.reset();
+    pso_menu_detect = nil;
     for (int s = 0; s < 2; s++) {
       set_free_at[s] = 0;
+      if (present_hdr[s]) { d->remove(present_hdr[s]); present_hdr[s] = nil; }
       for (int k = 0; k < 4; k++) present_args[s][k] = nil;
+    }
+    pending_jobs.store(0, std::memory_order_release);
+    game_pacer.reset();
+    if (pacer_shared) {
+      {
+        std::lock_guard<std::mutex> il(pacer_shared->inflight_mtx);
+        pacer_shared->inflight_jobs = 0;
+      }
+      pacer_shared->inflight_cv.notify_all();
+      std::lock_guard<std::mutex> pg(pacer_shared->lock);
+      pacer_shared->worker_pacer.reset();
     }
     rt.reset();
     dxm_rt.reset();
@@ -107,6 +211,7 @@ void fg_queue_idle(SwapChain *S) {
   const bool was_shutting_down = S->fg_shutting_down.exchange(true, std::memory_order_acq_rel);
   if (S->anr) {
     S->anr->shutting_down.store(true, std::memory_order_release);
+    if (S->anr->pacer_shared) S->anr->pacer_shared->inflight_cv.notify_all();
     S->anr->wait_idle();
     if (!was_shutting_down) S->anr->shutting_down.store(false, std::memory_order_release);
   }
@@ -115,7 +220,14 @@ void fg_queue_idle(SwapChain *S) {
 
 void fg_invalidate_history(SwapChain *S) {
   if (!S) return;
-  if (S->anr) S->anr->have_history.store(false, std::memory_order_release);
+  if (S->anr) {
+    S->anr->have_history.store(false, std::memory_order_release);
+    S->anr->game_pacer.reset();
+    if (S->anr->pacer_shared) {
+      std::lock_guard<std::mutex> pg(S->anr->pacer_shared->lock);
+      S->anr->pacer_shared->worker_pacer.reset();
+    }
+  }
 }
 
 static void flow_destroy(SwapChain *S);
@@ -154,6 +266,10 @@ struct AnrConvert {
   uint flags;
   float mvPx;
   float cleanNits;
+  float phase;
+  float mvOutX;
+  float mvOutY;
+  uint menuSlot;
 };
 inline bool scaled(constant AnrConvert &p) { return p.anrWidth != p.width || p.anrHeight != p.height; }
 inline float3 sanitize_hdr3(float3 c, float cap = 64000.f) {
@@ -280,6 +396,115 @@ kernel void anr_import_dm(texture2d<float, access::read> depth       [[texture(1
   motionCopy.write(float4(mv, 0.f, 0.f), gid);
 }
 
+kernel void anr_import_cd(texture2d<float, access::read> color      [[texture(0)]],
+                          texture2d<float, access::read> depth      [[texture(1)]],
+                          texture2d<float, access::write> pq        [[texture(2)]],
+                          texture2d<float, access::write> depthCopy [[texture(3)]],
+                          constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.anrWidth || gid.y >= p.anrHeight) return;
+  const uint enc = p.encoding & 3u;
+  const bool nativePass = (p.encoding & 8u) != 0u;
+  float3 rgb = scaled(p) ? bilinear(color, (float2(gid) + .5f) * float2(p.width, p.height) / float2(p.anrWidth, p.anrHeight)).rgb
+                         : sanitize_hdr3(color.read(gid).rgb);
+  if ((p.encoding & 16u) != 0u && enc == 1u) rgb = srgb_encode(rgb);
+  if ((p.encoding & 128u) != 0u) rgb = pq_encode(rgb, p.cleanNits);
+  if (!nativePass) {
+    if (enc == 1u) rgb = srgb_decode(rgb);
+    if (enc != 2u) rgb = pq_encode(rgb, p.whiteNits);
+  }
+  rgb = sanitize_hdr3(rgb, (enc == 0u && nativePass) ? 64000.f : 1.f);
+  pq.write(float4(rgb, 1.f), gid);
+  uint2 low = depth_motion_coord(gid, p);
+  float z = depth.read(low).x;
+  if (!isfinite(z)) z = p.depthReversed ? 0.f : 1.f;
+  depthCopy.write(float4(z, 0.f, 0.f, 0.f), gid);
+}
+
+kernel void anr_import_d(texture2d<float, access::read> depth      [[texture(0)]],
+                         texture2d<float, access::write> depthCopy [[texture(1)]],
+                         constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.anrWidth || gid.y >= p.anrHeight) return;
+  uint2 low = depth_motion_coord(gid, p);
+  float z = depth.read(low).x;
+  if (!isfinite(z)) z = p.depthReversed ? 0.f : 1.f;
+  depthCopy.write(float4(z, 0.f, 0.f, 0.f), gid);
+}
+
+inline float3 eval_clean_out(texture2d<float, access::read> tex, float2 pos, constant AnrConvert &p) {
+  const uint enc = p.encoding & 3u;
+  float3 c = bilinear(tex, pos).rgb;
+  if ((p.encoding & 16u) != 0u && enc == 1u) c = srgb_encode(c);
+  if ((p.encoding & 128u) != 0u) c = pq_encode(c, p.cleanNits);
+  return sanitize_hdr3(c, enc == 0u ? 64000.f : 1.f);
+}
+inline float3 eval_prev_out(texture2d<float, access::read> tex, float2 pos, constant AnrConvert &p) {
+  const uint enc = p.encoding & 3u;
+  float3 c = bilinear(tex, pos).rgb;
+  if ((p.encoding & 32u) != 0u && enc == 1u) c = srgb_encode(c);
+  return sanitize_hdr3(c, enc == 0u ? 64000.f : 1.f);
+}
+
+// 32x32 screen-tile UI / Fullscreen Menu detector (10 stratified interior points per tile, encoding-matched).
+kernel void anr_menu_detect(texture2d<float, access::read> uiBack     [[texture(0)]],
+                            texture2d<float, access::read> hudLess    [[texture(1)]],
+                            device atomic_uint            *outTiles   [[buffer(0)]],
+                            constant AnrConvert           &p          [[buffer(1)]],
+                            uint2 gid [[thread_position_in_grid]],
+                            uint  tid [[thread_index_in_threadgroup]]) {
+  threadgroup atomic_uint tgHits;
+  if (tid == 0u) {
+    atomic_store_explicit(&tgHits, 0u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (gid.x < 32u && gid.y < 32u && p.width > 0u && p.height > 0u) {
+    const uint enc = p.encoding & 3u;
+    const float2 fwh = float2(float(p.width), float(p.height));
+    const float2 org = fwh * 0.03f;
+    const float2 tileSz = (fwh * 0.94f) * (1.0f / 32.0f);
+    const float2 tileMin = org + float2(gid) * tileSz;
+    const uint2 hi = uint2(p.width - 1u, p.height - 1u);
+    // Reject post-HUDLess UE5 film grain / 10-bit dithering (~1-5/255): require either a strong UI tap
+    // (> 22/255) or >= 3 of 10 interior taps above 8/255.
+    const float softThr = max(p.uiNoiseFloor * 3.0f, 8.0f / 255.0f);
+    const float hardThr = max(p.uiNoiseFloor * 8.0f, 22.0f / 255.0f);
+
+    bool hit = false;
+    uint softHits = 0u;
+    for (uint sy = 0u; sy < 2u && !hit; ++sy) {
+      const float fy = (float(sy) + 0.5f) * 0.5f;
+      for (uint sx = 0u; sx < 5u; ++sx) {
+        const float fx = (float(sx) + 0.5f) * 0.2f;
+        const uint2 c = min(uint2(max(tileMin + float2(fx, fy) * tileSz, float2(0.0f))), hi);
+        float3 b = uiBack.read(c).rgb;
+        float3 h = hudLess.read(c).rgb;
+        if (!all(isfinite(b)) || !all(isfinite(h))) continue;
+        if ((p.encoding & 32u) != 0u && enc == 1u) b = srgb_encode(b);
+        if ((p.encoding & 16u) != 0u && enc == 1u) h = srgb_encode(h);
+        if ((p.encoding & 128u) != 0u) h = pq_encode(h, p.cleanNits);
+        const float mag = (enc == 0u) ? max(1.0f, max(max(b.x, b.y), max(b.z, max(h.x, max(h.y, h.z))))) : 1.0f;
+        const float3 d = abs(b - h);
+        const float dm = max(d.x, max(d.y, d.z));
+        if (dm > hardThr * mag) {
+          hit = true;
+          break;
+        }
+        if (dm > softThr * mag && ++softHits >= 3u) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit) atomic_fetch_add_explicit(&tgHits, 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    const uint h = atomic_load_explicit(&tgHits, memory_order_relaxed);
+    if (h > 0u) atomic_fetch_add_explicit(&outTiles[p.menuSlot & 3u], h, memory_order_relaxed);
+  }
+}
+
 kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]],
                        texture2d<float, access::write> output     [[texture(1)]],
                        texture2d<float, access::read> cleanColor  [[texture(2)]],
@@ -287,6 +512,7 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
                        texture2d<float, access::read> prevColor   [[texture(4)]],
                        texture2d<float, access::read> trkDepth    [[texture(5)]],
                        texture2d<float, access::read> trkMotion   [[texture(6)]],
+                       texture2d<float, access::read> phaseMotion [[texture(7)]],
                        constant AnrConvert &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.width || gid.y >= p.height) return;
   const uint enc = p.encoding & 3u;
@@ -313,6 +539,76 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
   if (!nativePass && enc != 2u) {
     rgb = pq_decode(rgb, p.whiteNits);
     if (enc == 1u) rgb = srgb_encode(rgb);
+  }
+  // Clean-room Bidirectional Laplacian High-Frequency Detail Restore + Coherent Real-Frame Blend
+  // for reduced-scale FG (D3D12MTL_ANR_SCALE < 1.0, gated by D3D12MTL_FG_DETAIL=1 -> flag bit 2).
+  if (scaled(p) && (p.flags & 4u) != 0u) {
+    const float alpha = clamp(p.phase, 0.0f, 1.0f);
+    float2 mv10 = float2(0.0f);
+    if ((p.flags & 16u) != 0u && phaseMotion.get_width() > 1u && phaseMotion.get_height() > 1u) {
+      const float2 hp = (float2(gid) + 0.5f) * float2(phaseMotion.get_width(), phaseMotion.get_height()) /
+                        float2(p.width, p.height);
+      const float2 mv_net = bilinear(phaseMotion, hp).xy;
+      mv10 = select(mv_net * (float2(p.width, p.height) / float2(max(p.anrWidth, 1u), max(p.anrHeight, 1u))),
+                    float2(0.0f), !isfinite(mv_net));
+    } else if (trkMotion.get_width() > 0u && trkMotion.get_height() > 0u) {
+      const uint2 mc = min(uint2((float2(gid) + 0.5f) * float2(trkMotion.get_width(), trkMotion.get_height()) /
+                                 float2(p.width, p.height)),
+                           uint2(trkMotion.get_width() - 1u, trkMotion.get_height() - 1u));
+      const float2 mv_raw = trkMotion.read(mc).xy;
+      mv10 = select(mv_raw * float2(p.mvOutX, p.mvOutY), float2(0.0f), !isfinite(mv_raw));
+    }
+
+    const float2 fp = float2(gid) + 0.5f;
+    const float2 pos1 = fp - (1.0f - alpha) * mv10;
+    const float2 pos0 = fp + alpha * mv10;
+    const float2 rad = 0.5f * max(float2(p.width, p.height) / float2(max(p.anrWidth, 1u), max(p.anrHeight, 1u)),
+                                  float2(1.0f));
+    const bool in1 = pos1.x >= 0.5f && pos1.x <= float(p.width) - 0.5f &&
+                     pos1.y >= 0.5f && pos1.y <= float(p.height) - 0.5f;
+    const bool in0 = ((p.flags & 8u) != 0u) &&
+                     pos0.x >= 0.5f && pos0.x <= float(p.width) - 0.5f &&
+                     pos0.y >= 0.5f && pos0.y <= float(p.height) - 0.5f;
+    const float norm_mag = (enc == 0u) ? max(1.0f, max(rgb.x, max(rgb.y, rgb.z))) : 1.0f;
+
+    float3 N = rgb, Nr = rgb, hfN = float3(0.0f);
+    float wN = 0.0f;
+    if (in1) {
+      N = eval_clean_out(cleanColor, pos1, p);
+      Nr = 0.25f * (eval_clean_out(cleanColor, pos1 + float2(-rad.x, -rad.y), p) +
+                    eval_clean_out(cleanColor, pos1 + float2( rad.x, -rad.y), p) +
+                    eval_clean_out(cleanColor, pos1 + float2(-rad.x,  rad.y), p) +
+                    eval_clean_out(cleanColor, pos1 + float2( rad.x,  rad.y), p));
+      hfN = N - Nr;
+      const float eN = (abs(Nr.x - rgb.x) + abs(Nr.y - rgb.y) + abs(Nr.z - rgb.z)) / (3.0f * norm_mag);
+      wN = 2.0f * alpha * clamp(1.0f - 7.0f * eN, 0.0f, 1.0f);
+    }
+
+    float3 P = rgb, Pr = rgb, hfP = float3(0.0f);
+    float wP = 0.0f;
+    if (in0) {
+      P = eval_prev_out(prevColor, pos0, p);
+      Pr = 0.25f * (eval_prev_out(prevColor, pos0 + float2(-rad.x, -rad.y), p) +
+                    eval_prev_out(prevColor, pos0 + float2( rad.x, -rad.y), p) +
+                    eval_prev_out(prevColor, pos0 + float2(-rad.x,  rad.y), p) +
+                    eval_prev_out(prevColor, pos0 + float2( rad.x,  rad.y), p));
+      hfP = P - Pr;
+      const float eP = (abs(Pr.x - rgb.x) + abs(Pr.y - rgb.y) + abs(Pr.z - rgb.z)) / (3.0f * norm_mag);
+      wP = 2.0f * (1.0f - alpha) * clamp(1.0f - 7.0f * eP, 0.0f, 1.0f);
+    }
+
+    const float wSum = wN + wP;
+    if (wSum > 1e-4f) {
+      const float wNorm = min(wSum, 1.0f) / wSum;
+      rgb = sanitize_hdr3(rgb + 0.90f * wNorm * (wN * hfN + wP * hfP), enc == 0u ? 64000.f : 1.f);
+    }
+    if (in0 && in1) {
+      const float eNP = (abs(N.x - P.x) + abs(N.y - P.y) + abs(N.z - P.z)) / (3.0f * norm_mag);
+      const float wReal = clamp(1.0f - 10.0f * eNP, 0.0f, 1.0f) * min(clamp(wN, 0.0f, 1.0f), clamp(wP, 0.0f, 1.0f));
+      if (wReal > 1e-3f) {
+        rgb = mix(rgb, mix(P, N, alpha), 0.80f * wReal);
+      }
+    }
   }
   const uint uiMode = p.uiMode & 255u;
   if (uiMode == 2u) {
@@ -615,7 +911,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     if (use_next) {
       int_fmt = color_enc == 0 ? MTLPixelFormatRGBA16Float
               : (color_enc == 2 || out_fmt == MTLPixelFormatRGB10A2Unorm) ? MTLPixelFormatRGB10A2Unorm
-                                                                           : MTLPixelFormatRGBA8Unorm;
+              : (out_fmt == MTLPixelFormatBGRA8Unorm ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm);
       dxm_rt = std::make_unique<DxmFgRuntime>();
       std::string err;
       if (!dxm_rt->initialize(d->mtl, d->compiler, aw, ah, int_fmt,
@@ -660,7 +956,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     };
     A->pso_import = make_pso(@"anr_import");
     A->pso_import_dm = make_pso(@"anr_import_dm");
+    A->pso_import_cd = make_pso(@"anr_import_cd");
+    A->pso_import_d = make_pso(@"anr_import_d");
     A->pso_export = make_pso(@"anr_export");
+    A->pso_menu_detect = make_pso(@"anr_menu_detect");
 
     auto mk_tex = [&](MTLPixelFormat fmt, MTLTextureUsage extra = MTLTextureUsageShaderWrite, bool net = false) -> id<MTLTexture> {
       MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:net ? aw : uw
@@ -674,8 +973,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     if (!use_next) {
       A->color = mk_tex(int_fmt, MTLTextureUsageShaderWrite, true);
       A->depth = mk_tex(MTLPixelFormatR32Float, MTLTextureUsageShaderWrite, true);
+      A->motion = mk_tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderWrite, true);
     }
-    A->motion = mk_tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderWrite, true);
+    // For use_next, A->motion is allocated lazily only when !dxm_direct_mv (saves ~8-16 MB VRAM + full-res copy!).
     // A->generated and A->out[s][1..2] are allocated lazily only when !direct_export or 3x/4x needs them.
     for (int s = 0; s < 2; s++) {
       A->out[s][0] = mk_tex(out_fmt, MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
@@ -688,36 +988,49 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       A->pq_ev = [d->mtl newSharedEvent];
       A->worker = dispatch_queue_create("d3d12mtl.anr_present",
                                         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-      A->sem = dispatch_semaphore_create(1);
     }
 
-    bool ok_slots = (A->pq != nil && A->pq_ev != nil && A->worker != nil && A->sem != nil);
+    bool ok_slots = (A->pq != nil && A->pq_ev != nil && A->worker != nil && A->pacer_shared != nullptr);
+    A->menu_buf = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if (A->menu_buf) {
+      memset(A->menu_buf.contents, 0, 64);
+      d->add(A->menu_buf);
+    } else {
+      ok_slots = false;
+    }
     for (int i = 0; i < 4; i++) {
-      A->constants[i] = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared];
+      // 4 x 128B sub-slices per frame slot: [0] = import/menu, [1..3] = export phases 0..2
+      A->constants[i] = [d->mtl newBufferWithLength:4 * 128 options:MTLResourceStorageModeShared];
       if (A->constants[i]) d->add(A->constants[i]);
       else ok_slots = false;
       MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-      atd.maxBufferBindCount = 1;
+      atd.maxBufferBindCount = 2;
       atd.maxTextureBindCount = 8;
       A->import_args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
+      A->menu_args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
       for (int k = 0; k < 3; k++) {
         A->export_args[i][k] = [d->mtl newArgumentTableWithDescriptor:atd error:&merr];
         if (!A->export_args[i][k]) ok_slots = false;
       }
-      if (!A->import_args[i]) ok_slots = false;
+      if (!A->import_args[i] || !A->menu_args[i]) ok_slots = false;
       A->slot_done[i] = 0;
+      A->menu_done[i] = 0;
+      A->menu_seq[i] = 0;
     }
     MTL4ArgumentTableDescriptor *patd = [MTL4ArgumentTableDescriptor new];
     patd.maxTextureBindCount = 2;
     patd.maxBufferBindCount = 1;
     for (int s = 0; s < 2; s++) {
+      A->present_hdr[s] = [d->mtl newBufferWithLength:64 options:MTLResourceStorageModeShared];
+      if (A->present_hdr[s]) d->add(A->present_hdr[s]);
+      else ok_slots = false;
       for (int k = 0; k < 4; k++) {
         A->present_args[s][k] = [d->mtl newArgumentTableWithDescriptor:patd error:&merr];
         if (!A->present_args[s][k]) ok_slots = false;
       }
     }
-    if (!A->pso_import || !A->pso_import_dm || !A->pso_export ||
-        (!use_next && (!A->color || !A->depth)) || !A->motion ||
+    if (!A->pso_import || !A->pso_import_dm || !A->pso_import_cd || !A->pso_import_d || !A->pso_export || !A->pso_menu_detect ||
+        (!use_next && (!A->color || !A->depth || !A->motion)) ||
         !A->out[0][0] || !A->out[1][0] ||
         !A->real_copy[0] || !A->real_copy[1] || !ok_slots) {
       BERR("%s frame generation: helper pipeline/texture allocation failed; presenting the real frames only",
@@ -745,7 +1058,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     g_osd_mode.store(eff_m, std::memory_order_release);
     g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
     if (use_next) {
-      BERR("DXM-FG Next v3.2 (Metal 4 built-in) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
+      BERR("DXM-FG Next v5.3 (Metal 4 built-in) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
            uw, uh, aw, ah, rw, rh, color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m);
     } else {
       BERR("ANR frame generation: %s (%s) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
@@ -795,11 +1108,14 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool is_v2 = !use_next && A->rt->is_v2();
   const int eff_mult = (!use_next && !is_v2) ? 2 : (mult >= 3 ? 3 : 2);
   const bool clean_srgb = is_srgb_tex_format(clean_src.pixelFormat);
-  const bool ui_srgb = ui_src && is_srgb_tex_format(ui_src.pixelFormat);
+  const bool ui_srgb = is_srgb_tex_format(src.pixelFormat);
   const bool out_linear = is_srgb_tex_format(src.pixelFormat);
   // A float HUD-less colour next to a PQ back buffer (Streamline's, Cyberpunk): linear, brought to PQ codes in the shaders.
   const bool clean_lin = use_hudless && live_value("D3D12MTL_ANR_CLEAN_LIN", 0.0) > 0.0 && color_enc == 2 && (clean_src.pixelFormat == MTLPixelFormatRG11B10Float || clean_src.pixelFormat == MTLPixelFormatRGBA16Float);
   const float clean_nits = (float)live_value("D3D12MTL_ANR_CLEAN_NITS", 203.0);
+  const bool detail_restore = live_value("D3D12MTL_FG_DETAIL", 1.0) > 0.0;
+  const bool menu_detect_on = use_hudless && A->pso_menu_detect && A->menu_buf &&
+                              live_value("D3D12MTL_FG_MENU_DETECT", 1.0) > 0.0;
 
   // DXM-FG Next operates in perceptual [0, 1]: SDR (color_enc==1) and HDR10 PQ (color_enc==2) pass through natively,
   // while linear scRGB HDR (color_enc==0) round-trips through PQ 203-nit encode/decode in anr_import/anr_export.
@@ -817,6 +1133,19 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                              (use_next ? (color_enc != 0)
                                        : (is_v2 ? format_matches_anr_v2_native(out_fmt, A->rt->encoding())
                                                 : (color_enc == 2 && out_fmt == MTLPixelFormatRGB10A2Unorm)));
+  // DXM-FG Next v5.3 zero-copy import fast paths:
+  //   - Direct render-res motion read inside fg_prepare_half (eliminates full-res A->motion copy + VRAM!)
+  //   - Hardware DMA copyFromTexture for hist_color (UNORM format match) & hist_depth (R32Float 1:1)
+  const uint32_t mv_w = std::min<uint32_t>(rw, (uint32_t)motion.width);
+  const uint32_t mv_h = std::min<uint32_t>(rh, (uint32_t)motion.height);
+  const bool dxm_direct_mv = use_next && !anr_scaled && !guards && !tracking &&
+                             (motion.usage & MTLTextureUsageShaderRead) != 0 && mv_w > 0 && mv_h > 0;
+  const bool dxm_blit_c = use_next && !anr_scaled && native_pass && !clean_srgb && !clean_lin &&
+                          clean_src.pixelFormat == A->int_fmt &&
+                          clean_src.width == aw && clean_src.height == ah;
+  const bool dxm_blit_d = use_next && !anr_scaled && depth.pixelFormat == MTLPixelFormatR32Float &&
+                          rw == aw && rh == ah && depth.width == aw && depth.height == ah;
+  const bool dxm_scene_cut = live_value("D3D12MTL_FG_SCENECUT", 1.0) > 0.0;
 
   const float noise_floor = (src.pixelFormat == MTLPixelFormatRGBA16Float) ? 1.e-4f
                           : (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm)
@@ -824,6 +1153,70 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                               : (2.5f / 255.f);
   const uint32_t enc_bits = (uint32_t)color_enc | (native_pass ? 8u : 0u) | (clean_srgb ? 16u : 0u) | (ui_srgb ? 32u : 0u) |
                             (out_linear ? 64u : 0u) | (clean_lin ? 128u : 0u);
+
+  // Zero-wait 32x32-tile UI/Menu auto-pause check (80% / 90% Schmitt-trigger hysteresis).
+  if (menu_detect_on) {
+    const uint64_t done_tl = q->timeline.signaledValue;
+    int best_s = -1;
+    uint64_t best_seq = A->menu_last_eval_seq;
+    for (int s = 0; s < 4; ++s) {
+      if (A->menu_done[s] > 0 && done_tl >= A->menu_done[s] && A->menu_seq[s] > best_seq) {
+        best_seq = A->menu_seq[s];
+        best_s = s;
+      }
+    }
+    if (best_s >= 0) {
+      A->menu_last_eval_seq = best_seq;
+      const uint32_t cov_tiles = ((const uint32_t *)A->menu_buf.contents)[best_s];
+      if (A->menu_hyst.update(cov_tiles)) {
+        BLOG("Frame generation %s (UI covers %u%% of the screen, %u/1024 tiles)",
+             A->menu_hyst.paused ? "paused for fullscreen UI/menu: real frames shown"
+                                 : "resumed after UI/menu closed",
+             A->menu_hyst.coverage_percent(), cov_tiles);
+      }
+    }
+    S->fg_menu_paused = A->menu_hyst.paused;
+    if (A->menu_hyst.paused) {
+      A->wait_idle();
+      A->have_history = false;
+      A->prev_real_ok = false;
+      std::lock_guard<QueueMutex> mg(q->lock);
+      const unsigned mslot = A->menu_next_slot;
+      A->menu_next_slot = (mslot + 1) & 3u;
+      if (A->menu_done[mslot] == 0 || q->timeline.signaledValue >= A->menu_done[mslot]) {
+        AnrConvert mconv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor,
+                            aw, ah, 0.f, 0u, 1.f, clean_nits, 0.5f, 1.f, 1.f, mslot};
+        memcpy(A->constants[mslot].contents, &mconv, sizeof(mconv));
+        ((uint32_t *)A->menu_buf.contents)[mslot] = 0u;
+        id<MTL4CommandAllocator> ma = q->acquire_allocator();
+        id<MTL4CommandBuffer> mcb = [d->mtl newCommandBuffer];
+        [mcb beginCommandBufferWithAllocator:ma];
+        id<MTL4ComputeCommandEncoder> mce = [mcb computeCommandEncoder];
+        [mce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        id<MTL4ArgumentTable> mat = A->menu_args[mslot];
+        [mat setTexture:src.gpuResourceID atIndex:0];
+        [mat setTexture:clean_src.gpuResourceID atIndex:1];
+        [mat setAddress:A->menu_buf.gpuAddress atIndex:0];
+        [mat setAddress:A->constants[mslot].gpuAddress atIndex:1];
+        [mce setComputePipelineState:A->pso_menu_detect];
+        [mce setArgumentTable:mat];
+        [mce dispatchThreadgroups:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [mce endEncoding];
+        [mcb endCommandBuffer];
+        id<MTL4CommandBuffer> mcbs[] = {mcb};
+        [q->mtl commit:mcbs count:1 options:commit_options(q)];
+        q->submits++;
+        [q->mtl signalEvent:q->timeline value:q->submits];
+        q->release_allocator(ma, q->submits);
+        A->menu_done[mslot] = q->submits;
+        A->menu_seq[mslot] = ++A->menu_next_seq;
+      }
+      return false;
+    }
+  } else {
+    A->menu_hyst.reset();
+    S->fg_menu_paused = false;
+  }
 
   const unsigned phase_cnt = (unsigned)(eff_mult - 1);
   // Lazily allocate A->generated (only when anr_export runs) and extra phase outputs (only in 3x/4x).
@@ -837,6 +1230,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       if (t) { d->add(t); need_commit = true; }
       return t;
     };
+    if (!dxm_direct_mv && !A->motion) {
+      A->motion = mk_lazy(MTLPixelFormatRG16Float, aw, ah, MTLTextureUsageShaderWrite);
+      if (!A->motion) return false;
+    }
     if (!direct_export && !A->generated) {
       A->generated = mk_lazy(A->int_fmt, aw, ah, MTLTextureUsageShaderWrite);
       if (!A->generated) return false;
@@ -854,18 +1251,34 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
   const unsigned set_idx = A->next_set;
   const bool async_present = live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0;
+  const int ll_mode = pacing_effective_low_latency(S);
+  // FG 2x/3x needs 3 drawables so nextDrawable never starves mid-cycle.
+  if (S->layer && S->layer.maximumDrawableCount < 3) S->layer.maximumDrawableCount = 3;
+  // Live-switchable FG queue depth: 1 under Apple Low Latency / Reflex On(+Boost) (cuts 1 full real frame = ~20-30 ms),
+  // 2 when Reflex/Low Latency is Off; explicit D3D12MTL_FG_QUEUE_DEPTH overrides.
+  const int env_fg_q = (int)live_value("D3D12MTL_FG_QUEUE_DEPTH", -1.0);
+  const int target_depth = (env_fg_q >= 1) ? std::clamp(env_fg_q, 1, 2) : (ll_mode >= 1 ? 1 : 2);
   double this_backlog = 0.0;
   if (!do_prime && async_present) {
     const double tw0 = CACurrentMediaTime();
     bool acquired = false;
-    for (int attempt = 0; attempt < 6; attempt++) {
-      if (dispatch_semaphore_wait(A->sem, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0) {
-        acquired = true;
-        break;
+    {
+      std::unique_lock<std::mutex> il(A->pacer_shared->inflight_mtx);
+      for (int attempt = 0; attempt < 6; attempt++) {
+        if (A->pacer_shared->inflight_jobs < target_depth) {
+          A->pacer_shared->inflight_jobs++;
+          acquired = true;
+          break;
+        }
+        if (!present_fg_allowed() || A->shutting_down.load(std::memory_order_acquire) ||
+            S->fg_shutting_down.load(std::memory_order_acquire))
+          break;
+        A->pacer_shared->inflight_cv.wait_for(il, std::chrono::milliseconds(100), [&] {
+          return A->pacer_shared->inflight_jobs < target_depth ||
+                 A->shutting_down.load(std::memory_order_acquire) ||
+                 S->fg_shutting_down.load(std::memory_order_acquire);
+        });
       }
-      if (!present_fg_allowed() || A->shutting_down.load(std::memory_order_acquire) ||
-          S->fg_shutting_down.load(std::memory_order_acquire))
-        break;
     }
     if (!acquired) {
       this_backlog = CACurrentMediaTime() - tw0;
@@ -881,6 +1294,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     S->fg_wait_backlog += this_backlog;
   }
   S->fg_prev_backlog = this_backlog;
+  S->present_hold_s += this_backlog;
 
   const double tl0 = CACurrentMediaTime();
   std::unique_lock<QueueMutex> g(q->lock);
@@ -888,7 +1302,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   A->next_slot = (slot + 1) & 3u;
   if (A->slot_done[slot] && q->timeline.signaledValue < A->slot_done[slot])
     [q->timeline waitUntilSignaledValue:A->slot_done[slot] timeoutMS:1000];
-  S->fg_wait_gpu += CACurrentMediaTime() - tl0;
+  const double gpu_slot_wait = CACurrentMediaTime() - tl0;
+  S->fg_wait_gpu += gpu_slot_wait;
+  S->present_hold_s += gpu_slot_wait;
 
   if (A->swap_pending) {
     if (use_next) A->dxm_rt->swap_history();
@@ -900,10 +1316,26 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
   const float eff_mv_sx = p.mv_scale_x * (float)aw / (float)std::max(1u, rw);
   const float eff_mv_sy = p.mv_scale_y * (float)ah / (float)std::max(1u, rh);
+  const float out_mv_sx = p.mv_scale_x * (float)uw / (float)std::max(1u, rw);
+  const float out_mv_sy = p.mv_scale_y * (float)uh / (float)std::max(1u, rh);
   const float anr_sharp = anr_scaled ? (float)std::clamp(live_value("D3D12MTL_ANR_SHARP", 2.0), 0.0, 4.0) : 0.f;
+  const bool can_use_prev_real = A->prev_real_ok && async_present;
+  const uint32_t conv_flags = (tracking ? 1u : 0u) | (guards ? 2u : 0u) | (detail_restore ? 4u : 0u) |
+                              (can_use_prev_real ? 8u : 0u) | (use_next ? 16u : 0u);
+  const double phases[3] = {
+      eff_mult == 4 ? 0.25 : (eff_mult == 3 ? (1.0 / 3.0) : 0.5),
+      eff_mult == 4 ? 0.50 : (2.0 / 3.0),
+      0.75,
+  };
   AnrConvert conv = {uw, uh, rw, rh, enc_bits, depth_rev ? 1u : 0u, 203.f, ui_mode, noise_floor, aw, ah, anr_sharp,
-                    (tracking ? 1u : 0u) | (guards ? 2u : 0u), 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f), clean_nits};
+                     conv_flags, 1.f / std::max(std::fabs(p.mv_scale_x), 1.e-6f), clean_nits,
+                     (float)phases[0], out_mv_sx, out_mv_sy, slot};
   memcpy(A->constants[slot].contents, &conv, sizeof(conv));
+  for (unsigned k = 0; k < 3u; ++k) {
+    AnrConvert pconv = conv;
+    pconv.phase = (float)phases[k];
+    memcpy((uint8_t *)A->constants[slot].contents + (size_t)(k + 1u) * 128u, &pconv, sizeof(pconv));
+  }
   uint8_t hard_frame[204];
   if (!use_next)
     pack_anr_frame_constants(aw, ah, rw, rh, p.mv_scale_x, p.mv_scale_y, jx, jy, near_p, far_p, depth_rev, !do_prime, hard_frame);
@@ -926,19 +1358,72 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const MTLSize h_groups = MTLSizeMake((uw + 15) / 16, (uh + 15) / 16, 1);   // export: output size
   const MTLSize n_groups = MTLSizeMake((aw + 15) / 16, (ah + 15) / 16, 1);   // import: network size
   const MTLSize h_threads = MTLSizeMake(16, 16, 1);
+  const bool record_menu = menu_detect_on && (A->menu_done[slot] == 0 || q->timeline.signaledValue >= A->menu_done[slot]);
+  auto dispatch_menu_in_enc = [&](id<MTL4ComputeCommandEncoder> enc) {
+    if (!record_menu) return;
+    ((uint32_t *)A->menu_buf.contents)[slot] = 0u;
+    id<MTL4ArgumentTable> mat = A->menu_args[slot];
+    [mat setTexture:src.gpuResourceID atIndex:0];
+    [mat setTexture:clean_src.gpuResourceID atIndex:1];
+    [mat setAddress:A->menu_buf.gpuAddress atIndex:0];
+    [mat setAddress:A->constants[slot].gpuAddress atIndex:1];
+    [enc setComputePipelineState:A->pso_menu_detect];
+    [enc setArgumentTable:mat];
+    [enc dispatchThreadgroups:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+  };
+
   anr::FrameExtras extras;
-  if (!direct_import) {
+  if (use_next) {
     extras.import = ^(id encoder) {
       auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
-      id<MTL4ArgumentTable> args = A->import_args[slot];
-      [args setAddress:A->constants[slot].gpuAddress atIndex:0];
-      id<MTLTexture> dst_c = use_next ? A->dxm_rt->current_color() : A->color;
-      id<MTLTexture> dst_d = use_next ? A->dxm_rt->current_depth() : A->depth;
-      id<MTLTexture> texs[6] = {clean_src, depth, motion, dst_c, dst_d, A->motion};
-      for (unsigned i = 0; i < 6; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
-      [enc setComputePipelineState:dm_only_import ? A->pso_import_dm : A->pso_import];
-      [enc setArgumentTable:args];
-      [enc dispatchThreadgroups:n_groups threadsPerThreadgroup:h_threads];
+      id<MTLTexture> dst_c = A->dxm_rt->current_color();
+      id<MTLTexture> dst_d = A->dxm_rt->current_depth();
+      if (dxm_direct_mv && dxm_blit_c && dxm_blit_d) {
+        [enc copyFromTexture:clean_src toTexture:dst_c];
+        [enc copyFromTexture:depth toTexture:dst_d];
+      } else if (dxm_direct_mv && dxm_blit_c) {
+        [enc copyFromTexture:clean_src toTexture:dst_c];
+        id<MTL4ArgumentTable> args = A->import_args[slot];
+        [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+        [args setTexture:depth.gpuResourceID atIndex:0];
+        [args setTexture:dst_d.gpuResourceID atIndex:1];
+        [enc setComputePipelineState:A->pso_import_d];
+        [enc setArgumentTable:args];
+        [enc dispatchThreadgroups:n_groups threadsPerThreadgroup:h_threads];
+      } else if (dxm_direct_mv) {
+        id<MTL4ArgumentTable> args = A->import_args[slot];
+        [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+        [args setTexture:clean_src.gpuResourceID atIndex:0];
+        [args setTexture:depth.gpuResourceID atIndex:1];
+        [args setTexture:dst_c.gpuResourceID atIndex:2];
+        [args setTexture:dst_d.gpuResourceID atIndex:3];
+        [enc setComputePipelineState:A->pso_import_cd];
+        [enc setArgumentTable:args];
+        [enc dispatchThreadgroups:n_groups threadsPerThreadgroup:h_threads];
+      } else {
+        id<MTL4ArgumentTable> args = A->import_args[slot];
+        [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+        id<MTLTexture> texs[6] = {clean_src, depth, motion, dst_c, dst_d, A->motion};
+        for (unsigned i = 0; i < 6; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+        [enc setComputePipelineState:A->pso_import];
+        [enc setArgumentTable:args];
+        [enc dispatchThreadgroups:n_groups threadsPerThreadgroup:h_threads];
+      }
+      dispatch_menu_in_enc(enc);
+    };
+  } else if (!direct_import || record_menu) {
+    extras.import = ^(id encoder) {
+      auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
+      if (!direct_import) {
+        id<MTL4ArgumentTable> args = A->import_args[slot];
+        [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+        id<MTLTexture> texs[6] = {clean_src, depth, motion, A->color, A->depth, A->motion};
+        for (unsigned i = 0; i < 6; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+        [enc setComputePipelineState:dm_only_import ? A->pso_import_dm : A->pso_import];
+        [enc setArgumentTable:args];
+        [enc dispatchThreadgroups:n_groups threadsPerThreadgroup:h_threads];
+      }
+      dispatch_menu_in_enc(enc);
     };
   }
   if (!direct_export) {
@@ -946,12 +1431,14 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       auto enc = (id<MTL4ComputeCommandEncoder>)encoder;
       const unsigned pidx = std::min(phase, 2u);
       id<MTL4ArgumentTable> args = A->export_args[slot][pidx];
-      [args setAddress:A->constants[slot].gpuAddress atIndex:0];
+      [args setAddress:A->constants[slot].gpuAddress + (size_t)(pidx + 1u) * 128u atIndex:0];
       id<MTLTexture> dst = A->out[set_idx][pidx];
       id<MTLTexture> trk_d = use_next ? A->dxm_rt->current_depth() : A->depth;
-      id<MTLTexture> texs[7] = {A->generated, dst, clean_src, ui_src ?: clean_src,
-                                keep_static ? A->real_copy[set_idx ^ 1u] : clean_src, trk_d, A->motion};
-      for (unsigned i = 0; i < 7; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
+      id<MTLTexture> trk_m = A->motion ?: motion;
+      id<MTLTexture> ph_m = (use_next && A->dxm_rt->phase_motion()) ? A->dxm_rt->phase_motion() : trk_m;
+      id<MTLTexture> prev_c = can_use_prev_real ? A->real_copy[set_idx ^ 1u] : clean_src;
+      id<MTLTexture> texs[8] = {A->generated, dst, clean_src, ui_src ?: clean_src, prev_c, trk_d, trk_m, ph_m};
+      for (unsigned i = 0; i < 8; i++) [args setTexture:texs[i].gpuResourceID atIndex:i];
       [enc setComputePipelineState:A->pso_export];
       [enc setArgumentTable:args];
       [enc dispatchThreadgroups:h_groups threadsPerThreadgroup:h_threads];
@@ -961,6 +1448,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   id<MTLTexture> pair_c = (direct_import || dm_only_import) ? clean_src : A->color;
   id<MTLTexture> pair_d = direct_import ? depth : A->depth;
   id<MTLTexture> pair_m = direct_import ? motion : A->motion;
+  id<MTLTexture> dxm_mv = dxm_direct_mv ? motion : A->motion;
+  const uint32_t dxm_mv_w = dxm_direct_mv ? mv_w : 0u;
+  const uint32_t dxm_mv_h = dxm_direct_mv ? mv_h : 0u;
 
   if (do_prime) {
     id<MTL4CommandAllocator> alloc0 = q->acquire_allocator();
@@ -970,14 +1460,19 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     bool ok = false;
     if (use_next) {
       A->dxm_rt->reset_history();
-      ok = A->dxm_rt->encode_frame(cb0, A->motion, eff_mv_sx, eff_mv_sy, depth_rev,
-                                   dxm_hud_lock, 0.004f, nullptr, nullptr, 0, err, extras);
+      ok = A->dxm_rt->encode_frame(cb0, dxm_mv, eff_mv_sx, eff_mv_sy, depth_rev,
+                                   dxm_hud_lock, 0.004f, nullptr, nullptr, 0, err, extras,
+                                   dxm_mv_w, dxm_mv_h, dxm_scene_cut, detail_restore);
     } else {
       ok = A->rt->reset_history(cb0, true, err) &&
            A->rt->encode_frame(cb0, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), nullptr, nullptr, 0, err, extras);
     }
     submit(cb0, alloc0, nil, 0);
     A->slot_done[slot] = q->submits;
+    if (record_menu) {
+      A->menu_done[slot] = q->submits;
+      A->menu_seq[slot] = ++A->menu_next_seq;
+    }
     if (!ok) {
       BERR("%s frame generation: prime failed (%s)", use_next ? "DXM-FG Next" : "ANR", err.c_str());
       A->have_history = false;
@@ -990,11 +1485,6 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     return false;
   }
 
-  const double phases[3] = {
-      eff_mult == 4 ? 0.25 : (eff_mult == 3 ? (1.0 / 3.0) : 0.5),
-      eff_mult == 4 ? 0.50 : (2.0 / 3.0),
-      0.75,
-  };
   id<MTLTexture> targets[3] = {
       direct_export ? A->out[set_idx][0] : A->generated,
       (phase_cnt > 1u) ? (direct_export ? A->out[set_idx][1] : A->generated) : nil,
@@ -1012,20 +1502,29 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     };
     std::string err;
     const bool ok = use_next
-        ? A->dxm_rt->encode_frame(cb1, A->motion, eff_mv_sx, eff_mv_sy, depth_rev,
-                                  dxm_hud_lock, 0.004f, phases, targets, phase_cnt, err, extras)
+        ? A->dxm_rt->encode_frame(cb1, dxm_mv, eff_mv_sx, eff_mv_sy, depth_rev,
+                                  dxm_hud_lock, 0.004f, phases, targets, phase_cnt, err, extras,
+                                  dxm_mv_w, dxm_mv_h, dxm_scene_cut, detail_restore)
         : A->rt->encode_frame(cb1, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), phases, targets, phase_cnt, err, extras);
     if (!ok) {
       BERR("%s frame generation: encode failed (%s); resetting history", use_next ? "DXM-FG Next" : "ANR", err.c_str());
       submit(cb1, alloc1, nil, 0);
       A->slot_done[slot] = q->submits;
       A->have_history = false;
-      dispatch_semaphore_signal(A->sem);
+      {
+        std::lock_guard<std::mutex> il(A->pacer_shared->inflight_mtx);
+        if (A->pacer_shared->inflight_jobs > 0) A->pacer_shared->inflight_jobs--;
+      }
+      A->pacer_shared->inflight_cv.notify_all();
       return false;
     }
     submit(cb1, alloc1, nil, 0);
     const uint64_t ready_val = q->submits;
     A->slot_done[slot] = ready_val;
+    if (record_menu) {
+      A->menu_done[slot] = ready_val;
+      A->menu_seq[slot] = ++A->menu_next_seq;
+    }
     A->prev_real_ok = true;
     A->have_history = true;
     A->swap_pending = true;
@@ -1079,6 +1578,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     }
 
     const double eff_period = S->fg_period > 0 ? S->fg_period : (p.frame_time_ms > 0 ? p.frame_time_ms / 1000.0 : 1.0 / 60.0);
+    const double disp_hz = present_display_refresh_hz(S);
+    const bool pace_log_on = live_value("D3D12MTL_PACE_LOG", 0) > 0;
     id<MTLSharedEvent> game_tl = q->timeline;
     id<MTLRenderPipelineState> rpso = (S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso;
     const bool probing = S->probe != nil;
@@ -1088,8 +1589,14 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                      use_next ? (eff_mult == 4 ? "DXM-FG 4x" : eff_mult == 3 ? "DXM-FG 3x" : "DXM-FG 2x")
                               : (eff_mult == 4 ? "ANR 4x" : eff_mult == 3 ? "ANR 3x" : "ANR 2x"));
 
-    dispatch_semaphore_t sem = A->sem;
+    auto ps_ref = A->pacer_shared;
+    auto ll_scan_ref = S->ll_scanout_ms;
+    auto ll_tot_ref = S->ll_total_ms;
+    const double t_submit = CACurrentMediaTime();
+    const double t_input = (S->last_frame_input_t > 0.0 && S->last_frame_input_t <= t_submit) ? S->last_frame_input_t : t_submit;
+    A->pending_jobs.fetch_add(1, std::memory_order_acq_rel);
     dispatch_async(A->worker, ^{
+      const int rem_pending = std::max(0, A->pending_jobs.fetch_sub(1, std::memory_order_acq_rel) - 1);
       auto pq_alloc = [&]() -> id<MTL4CommandAllocator> {
         const uint64_t done = A->pq_ev.signaledValue;
         for (auto &a : A->pq_allocs)
@@ -1098,7 +1605,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         A->pq_allocs.push_back({a, UINT64_MAX});
         return a;
       };
-      auto pq_blit_present = [&](id<MTLTexture> tex, id<MTL4ArgumentTable> arg_tbl, double after) {
+      auto pq_blit_present = [&](id<MTLTexture> tex, id<MTL4ArgumentTable> arg_tbl, double after, bool is_real) {
         id<CAMetalDrawable> drw = nil;
         if (!A->shutting_down.load(std::memory_order_acquire) &&
             !S->fg_shutting_down.load(std::memory_order_acquire) &&
@@ -1123,9 +1630,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
           [be endEncoding];
         }
         bool need_clear = false;
+        id<MTLBuffer> hdr_buf = A->present_hdr[set_idx] ? A->present_hdr[set_idx] : S->hdr_params;
         MTLViewport vp = present_prepare_pass(S, (uint32_t)tex.width, (uint32_t)tex.height,
                                               (uint32_t)drw.texture.width, (uint32_t)drw.texture.height,
-                                              drw.texture.pixelFormat, &need_clear);
+                                              drw.texture.pixelFormat, &need_clear, hdr_buf);
         MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
         pass.colorAttachments[0].texture = drw.texture;
         pass.colorAttachments[0].loadAction = need_clear ? MTLLoadActionClear : MTLLoadActionDontCare;
@@ -1136,7 +1644,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         [renc setRenderPipelineState:rpso];
         [arg_tbl setTexture:tex.gpuResourceID atIndex:0];
         if (id<MTLTexture> lt = present_lut_texture(S)) [arg_tbl setTexture:lt.gpuResourceID atIndex:1];
-        if (S->hdr_params) [arg_tbl setAddress:S->hdr_params.gpuAddress atIndex:0];
+        if (hdr_buf) [arg_tbl setAddress:hdr_buf.gpuAddress atIndex:0];
         [renc setArgumentTable:arg_tbl atStages:MTLRenderStageFragment];
         [renc setViewport:vp];
         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1147,28 +1655,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcbs[] = {pcb};
         [A->pq commit:pcbs count:1];
         [A->pq signalDrawable:drw];
-        if (live_value("D3D12MTL_PACE_LOG", 0) > 0) { // D3D12MTL_PACE_LOG=1: how evenly the frames reach the screen
-          const bool is_real = tex == A->real_copy[set_idx];
-          [drw addPresentedHandler:^(id<MTLDrawable> d) {
-            static double last; static double sum[2], sum2[2], mx[2]; static int n[2]; static std::mutex m;
-            std::lock_guard<std::mutex> g(m);
-            const double t = d.presentedTime;
-            if (t <= 0) return;
-            if (last > 0) { // [0]: interval ending at a generated frame (real -> generated), [1]: ending at a real frame
-              const double dt = (t - last) * 1000.0;
-              const int k = is_real ? 1 : 0;
-              sum[k] += dt; sum2[k] += dt * dt; mx[k] = std::max(mx[k], dt); n[k]++;
-              if (n[0] + n[1] >= 120 && n[0] > 0 && n[1] > 0) {
-                const double m0 = sum[0] / n[0], m1 = sum[1] / n[1];
-                BLOG("pacing: shown frames %d: before generated mean %.2f ms sd %.2f max %.2f | before real mean %.2f ms sd %.2f max %.2f",
-                     n[0] + n[1], m0, sqrt(std::max(0.0, sum2[0] / n[0] - m0 * m0)), mx[0], m1, sqrt(std::max(0.0, sum2[1] / n[1] - m1 * m1)), mx[1]);
-                sum[0] = sum[1] = sum2[0] = sum2[1] = mx[0] = mx[1] = 0; n[0] = n[1] = 0;
-              }
-            }
-            last = t;
-          }];
-        }
-        if (after > 0 && (present_fg_allowed() || probing)) [drw presentAfterMinimumDuration:after];
+        // Closed-loop hardware presentedTime feedback + real scanout latency telemetry.
+        attach_fg_presented_handler(drw, ps_ref, pace_log_on, is_real, t_submit, t_input, ll_scan_ref, ll_tot_ref);
+        if (after > 0.0005 && (present_fg_allowed() || probing)) [drw presentAfterMinimumDuration:after];
         else [drw present];
         const uint64_t sig = ++A->pq_val;
         [A->pq signalEvent:A->pq_ev value:sig];
@@ -1178,16 +1667,21 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       };
 
       [A->pq waitForEvent:game_tl value:ready_val];
-      const double raw_step = eff_period / (double)eff_mult;
-      // Pace every shown frame (including gen0 after the previous real frame) with a ~2.8 ms vblank margin
-      // (~1/3 of an 8.33 ms 120 Hz refresh) so a 16.67 ms target lands cleanly on VBlank #2 instead of
-      // slipping to VBlank #3 (25.0 ms), and >= 90 fps runs free at every refresh.
-      const double step = raw_step <= (1.0 / 90.0) ? 0.0 : std::clamp(raw_step - 0.0028, 0.0, 0.045);
-      pq_blit_present(A->out[set_idx][0], A->present_args[set_idx][0], step);
+      double steps[4] = {};
+      {
+        std::lock_guard<std::mutex> pg(ps_ref->lock);
+        ps_ref->worker_pacer.set_refresh_hz(disp_hz);
+        ps_ref->worker_pacer.plan_frame_steps(eff_period, eff_mult, this_backlog, rem_pending, steps, ll_mode);
+      }
+      pq_blit_present(A->out[set_idx][0], A->present_args[set_idx][0], steps[0], false);
       for (unsigned k = 1; k < phase_cnt; k++)
-        pq_blit_present(A->out[set_idx][k], A->present_args[set_idx][k], step);
-      A->set_free_at[set_idx] = pq_blit_present(A->real_copy[set_idx], A->present_args[set_idx][3], step);
-      dispatch_semaphore_signal(sem);
+        pq_blit_present(A->out[set_idx][k], A->present_args[set_idx][k], steps[k], false);
+      A->set_free_at[set_idx] = pq_blit_present(A->real_copy[set_idx], A->present_args[set_idx][3], steps[phase_cnt], true);
+      {
+        std::lock_guard<std::mutex> il(ps_ref->inflight_mtx);
+        if (ps_ref->inflight_jobs > 0) ps_ref->inflight_jobs--;
+      }
+      ps_ref->inflight_cv.notify_all();
     });
     return true;
   }
@@ -1195,7 +1689,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   A->prev_real_ok = false; // this path keeps no copy of the real frame
   const double t_gen0 = CACurrentMediaTime();
   id<CAMetalDrawable> gen0 = [S->layer nextDrawable];
-  S->fg_wait_drawable += CACurrentMediaTime() - t_gen0;
+  const double w_gen0 = CACurrentMediaTime() - t_gen0;
+  S->fg_wait_drawable += w_gen0;
+  if (w_gen0 > 0.00015) S->present_hold_s += (w_gen0 - 0.00015);
   if (!gen0) return false;
 
   id<MTL4CommandAllocator> alloc1 = q->acquire_allocator();
@@ -1204,8 +1700,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   if (id<MTLResidencySet> rs = S->layer.residencySet) [cb1 useResidencySet:rs];
   std::string err;
   const bool ok = use_next
-      ? A->dxm_rt->encode_frame(cb1, A->motion, eff_mv_sx, eff_mv_sy, depth_rev,
-                                dxm_hud_lock, 0.004f, phases, targets, phase_cnt, err, extras)
+      ? A->dxm_rt->encode_frame(cb1, dxm_mv, eff_mv_sx, eff_mv_sy, depth_rev,
+                                dxm_hud_lock, 0.004f, phases, targets, phase_cnt, err, extras,
+                                dxm_mv_w, dxm_mv_h, dxm_scene_cut, detail_restore)
       : A->rt->encode_frame(cb1, pair_c, pair_d, pair_m, hard_frame, sizeof(hard_frame), phases, targets, phase_cnt, err, extras);
   if (!ok) {
     BERR("%s frame generation: encode failed (%s); resetting history", use_next ? "DXM-FG Next" : "ANR", err.c_str());
@@ -1217,6 +1714,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   blit_to_drawable(S, cb1, A->out[set_idx][0], gen0);
   submit(cb1, alloc1, gen0, 0);
   A->slot_done[slot] = q->submits;
+  if (record_menu) {
+    A->menu_done[slot] = q->submits;
+    A->menu_seq[slot] = ++A->menu_next_seq;
+  }
   A->have_history = true;
   A->swap_pending = true;
   S->fg_generated++;
@@ -1260,15 +1761,9 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
     return false;
   }
 
+  if (!S->anr) S->anr = new AnrState{};
   const double now_top = CACurrentMediaTime();
-  if (S->fg_last > 0) {
-    // Subtract the presenter wait of the previous frame so presentAfterMinimumDuration never feeds its own
-    // drawable delay back into fg_period (which previously locked 3x at 51.4 fps and 2x at 80.0 fps on 120 Hz).
-    const double raw_dt = now_top - S->fg_last;
-    const double dt = std::clamp(raw_dt - S->fg_prev_backlog, 0.003, 0.12);
-    const double alpha = (S->fg_period > 0 && dt < S->fg_period) ? 0.45 : 0.20;
-    S->fg_period = S->fg_period > 0 ? S->fg_period * (1.0 - alpha) + dt * alpha : dt;
-  }
+  S->fg_period = S->anr->game_pacer.record_real_arrival(now_top, S->fg_prev_backlog, f.p.frame_time_ms);
   S->fg_last = now_top;
 
   static const double min_fps = getenv("D3D12MTL_FG_MIN_FPS") ? atof(getenv("D3D12MTL_FG_MIN_FPS")) : 0;

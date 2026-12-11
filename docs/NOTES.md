@@ -3923,5 +3923,78 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
   - Lowered default `allocator_pool_cap()` (`D3D12MTL_ALLOC_POOL_MB`) to **`128 MB`** on `<= 16 GB` UMA Macs (`256 MB` on `> 16 GB`) and trimmed live queues' idle chunks/allocators (`stale = 2.0 s` under `pressure >= 1`) in `Device::start_residency_heartbeat()`.
 - **Verification:** `MTL_DEBUG_LAYER=1 make test` + `m4_constdiv` + `m4_vk_test` + `m4_asyncpso` **100% PASS (0 failures)**; `make -f x64.mk install` + 4/4 x64 Wine smoke tests (`m1c_window`, `m3_formats`, `m4_nvapi`, `m4_ngx`) **PASS**; `python3 tools/doctor.py` **11/11 OK**. Live Wukong startup burst (`2358720.log`): `PSO burst drained (peak 33117 in-flight; shader intern 41579 hits / 39082 unique)` (`>51.5%` queued bytecode copies eliminated), Main Menu `allocators 14 (131 MB, 9 dropped)`, `process footprint 9058 MB`, `76 fps`, `0` errors (in-game `after_gc_clean` `vmmap` comparison pending unlocked display).
 
+## 2026-12-10: DXM-SR V7.2-Pure (`D3D12MTL_MFX_NEXT=4` Default) — TSR-Conf First + 36×36 RF Neural SharpNet
+
+- **Architecture (`src/backend/metalfx.mm`, `src/backend/metalfx_cnn.inc`, `src/backend/metalfx_v53_weights.inc`):**
+  - Replaces `MTL4FXTemporalScaler` + `V4.1` on non-DLAA upscaling (`D3D12MTL_MFX_NEXT=4`, default; live-toggleable back to `3 = MetalFX + V4.1`, `2 = V4 Exact`, `1 = MS2L-C8`, `0 = legacy v5/v4`). At 1:1 native DLAA (`in == out`), MetalFX Temporal AA remains active.
+  - **2,048 FP16 parameters (`4.00 KB` total)** across 6 Metal 4 compute dispatches in one encoder (zero `MTL4FXTemporalScaler` dispatch):
+    1. `dxm_v5_lr_prepass` (`LR`, `0.091 ms`): 3×3 nearest-depth MV dilation (supports both DRS input-res and Unreal display-res MVs), disocclusion detection via `R32Float` ping-pong depth copy (`curr_depth`), strict 2×2 checkerboard Bayer de-dither, and 5-tap Karis variance bounds.
+    2. `dxm_v5_tsr_splat` (`1× HR`, `0.443 ms`): UE5-TSR-style confidence-tracked sub-pixel splatting storing running sample confidence in `v53_hist[0..1]` (`RGBA16Float`, `.a = conf`), soft-clamped point sample (`±0.16`), reactive bokeh attenuation, and pure Catmull-Rom fallback on frame 0 / disocclusions.
+    3. `dxm_v5_s2_blk1` + `dxm_v5_s2_blk2` + `dxm_v5_s2_blk3` (`1/2×`, `1.041 ms` total): 12→16ch recurrent context trunk with dilated depthwise blocks `d=1`, `d=2`, and `d=4` (`36×36` full-res receptive field, 0-byte TG mem on `blk3`) + scale-conditioned FiLM → `ps_dy`, `ps_ch`, `curr_h`.
+    4. `dxm_v5_fullres` (`1× HR`, `0.856 ms`, single-barrier `6.29 KB` TG mem, `MaxTG=832`, zero tile seams): 4-input `(y_acc, conf, y_diff, dy_ps)` → 8ch dual-scale (`d=1`/`d=2`) residual reconstruction + anti-noise `hp_gain` RCAS on pure `y_acc` + jaggy-only 4-direction AA + depth-edge-aware halo clamp.
+- **M1 Pro Metal 4 GPU Benchmark (`experiment/v5_sr/build/v5_gpu_bench --iters 60`):**
+  - Ultra Performance `3.0×` (`576×372 → 1728×1117`): **`2.489 ms`** vs `MetalFX + V4.1` `2.909 ms` (**`1.17×` faster**).
+  - Performance `2.0×` (`864×559 → 1728×1117`): **`2.738 ms`** vs `MetalFX + V4.1` `3.868 ms` (**`1.41×` faster**).
+- **Held-Out Real-GPU `val_3x` Evaluation (`24` strictly held-out `3.0×` sequences, trained `6,000` steps × `accum 2` on `786` zero-leakage sequences):**
+  - **All 24 clips:** `SSIM 0.8665` (vs Raw MetalFX `0.7566`, Shipped V4.1 `0.7498`), `PSNR 29.02 dB` (`+2.23 dB` vs V4.1), `ROI 24.15 dB` (`+2.17 dB`), `Sharp 0.815`, `Halo 2.13%` (vs V4.1 `4.34%`), `WShim 3.36` (vs `4.21`).
+  - **Realistic motion (`mv95 < 100 px`, 19 clips):** `SSIM 0.8860`, `PSNR 29.33 dB`, `ROI 24.45 dB`, `Sharp 0.861`, `Halo 2.08%`, `WShim 3.04`.
+  - **By category:** `distant` `SSIM 0.8905 / Sharp 0.886`, `native_distant` `SSIM 0.8759 / Sharp 0.922 / Halo 1.62%`, `dither` (Bayer 2×2) `SSIM 0.8822 / PSNR 29.36 dB / Halo 2.52%` (`+0.293 SSIM` and `+7.32 dB` vs V4.1; `seq_00017` CP2077 `SSIM 0.9407`, `0.01%` 1-px spikes), `fast` `SSIM 0.8502 / PSNR 29.37 dB / Halo 1.86%`.
+  - **Artifact & parity verification:** `seq_00004` 2×2 checkerboard delta `0.000136`; MLX↔Metal 4 trained-weights parity `Hybrid=PASS`, `PureNeural=PASS` (`hist_rgb=0.00088`, `rgb_out=0.00115`).
+- **Validation:** `make -j4` (0 warnings in `metalfx.mm`), `MTL_DEBUG_LAYER=1 make test` **100% PASS**, `MTL_DEBUG_LAYER=1` runtime 6-kernel Metal 4 smoke test with `Depth32Float_Stencil8` + `RG11B10Float` + display-res `RG16Float` MVs **100% PASS** (0 validation errors).
+
+## 2026-12-11: Batman: Arkham Knight (208650, D3D11 -> Metal 4) — Idle-System Max + GameWorks Benchmark
+
+- **Test Setup:** Apple M1 Pro (16 GB), macOS 27.3, `d3d11-d3d10` Metal 4 (`TESSERA_D3D11_METAL4=1`, `D3D12METAL_CAPTURE=0`), built-in `BMAK_Benchmark_Start` benchmark at **`1728×1117` Fullscreen**, `V-Sync: Off`, `Max-FPS: 90.0`, **Max Settings** (`Level of Detail: High`, `Shadow Quality: High`, `Texture Resolution: High`, `Texture-Filtering: 16xAnisotropic`, `Anti-Aliasing / Motion-Blur / Chromatic-Aberration / Film-Grain: On`), NVIDIA GameWorks `Interactive Smoke/Fog: Off`, `Interactive Paper Debris: Off`, **`Enhanced Rain: On`**, **`Enhanced Light Shafts: On`**.
+- **Verified Results (`benchmark.log` + `208650.log`):**
+  - **FPS:** **`Min = 35.71`**, **`Avg = 57.11`**, **`Max = 90.43`** (hitting the 90 FPS cap) — **`+32.2%` Avg / `+58.4%` Min** vs earlier busy-system Metal 4 run (`final_m4`: `Avg 43.20 / Min 22.54 / Max 74.75`) and vs Metal 3 (`final_m3`: `Avg 42.59 / Min 18.69 / Max 69.66`).
+  - **Frame Pacing (90 s DXGI window, `5,010` frames):** `median 17.0 ms` (`14.5 ms` first 30 s), `95% 30.0 ms`, `99% 33.5 ms` (down `-45.1%` vs `61.0 ms`), `worst 399.1 ms`, only **`13` frames >50 ms** (down `-84.3%` vs `83`).
+  - **GPU / Shader Cache / Memory:** `0` shaders compiled (`2,353` from warm shader cache, `2,743` pipelines, only `110.2 ms` total pipeline wait), `0.00 ms` GPU waits, `2.03–4.03 ms` CPU encoding/frame, peak GPU `19.40 ms/frame` (`93–95%` GPU busy), peak process memory `7,478 MB` (`2,182 MB` graphics), `thermal = 0`, **`0` GPU errors**.
+  - Original configs (`UseVsync=True` in `BmSystemSettings.ini`, `GFXSettings.BatmanArkhamKnight.xml`, and `"CaptureDisplaysForFullscreen"="y"` in `user.reg`) were restored cleanly after shutdown (`0` lingering processes).
+
+## 2026-12-11: Preset-Routed Clean-Room FP16 `DLSS 4` & `FSR 4.1.2` Tier Super-Resolution (`D3D12MTL_SR_TIER=1`)
+
+- **Routing Policy (`include/d3d12mtl_abi.h`, `src/ngx_metalfx/nvngx.cpp`, `src/backend/metalfx.mm`, `src/backend/dxm_sr_tier.{hpp,mm}`, `src/backend/hud.mm`):**
+  - **`Native / DLAA` (`1.00×`), `Ultra Quality` (`0.77×`), `Quality` (`0.67×`), `Balanced` (`0.58×`)** (`D3DMTL_MFX_PRESET_DLSS4` or `scale >= 0.54`): routed to **`DLSS 4`** (`dxm_tier_dlss4_vit_sram` `8×8` Partitioned-Window Multi-Head Self-Attention ViT on `simdgroup_half8x8` + `dxm_tier_dlss4_lut12_recon` 12-Tap Analytical Elliptical Gaussian `[8][16][16][16][8]` `512 KB` FP16 LUT).
+  - **`Performance` (`0.50×`), `Ultra Performance` (`0.33×`)** (`D3DMTL_MFX_PRESET_FSR412` or `scale < 0.54`): routed to **`FSR 4.1.2`** (`dxm_tier_fsr412_bot_sram` `20 KB` Threadgroup-SRAM-Fused Perceptual Recurrent Hourglass + `dxm_tier_fsr412_lanczos2_recon` Zero-Crossing Clamped Lanczos-2 + `YCoCg` Chroma Lock).
+  - Metal Performance HUD (`hud_note_upscale`) dynamically reports `"DLSS 4"` (`tier_id = 1`) or `"FSR 4.1.2"` (`tier_id = 2`); `D3D12MTL_SR_TIER=0` falls back to legacy MetalFX / `DXM-SR`, and `D3D12MTL_SR_TIER=2` / `=3` forces `DLSS 4` or `FSR 4.1.2` across all presets.
+- **Verification:** `MTL_DEBUG_LAYER=1 ./build/m4_sr_tier` (`Native 67.96 dB`, `Ultra Quality 48.30 dB`, `Quality 46.72 dB`, `Balanced 45.20 dB`, `Performance 44.63 dB`, `Ultra Performance 41.89 dB`, `0` nonfinite), `MTL_DEBUG_LAYER=1 make test` **100% PASS**, and `make -f x64.mk install` + `m4_ngx.exe` **PASS**.
+
+## 2026-12-11 (evening): DXM-SR V4.2 TNR (`D3D12MTL_MFX_NEXT=3` Default) — Pan Anti-Shimmer, Auto Bayer 2×2 De-Dither & Bounded RCAS
+
+- **Default Switch & Routing (`src/backend/metalfx.mm`, `src/backend/metalfx_cnn.inc`):**
+  - Switched default `D3D12MTL_MFX_NEXT` back to **`3`** (`MTL4FXTemporalScaler` + `DXM-SR V4.2 TNR`) for rock-solid temporal stability and zero falling-leaf ghosting in real games (keeping `-dxm-sr-next=4` `V7.2-Pure`, `-dxm-sr-next=5` `V10.4b`, and `D3D12MTL_SR_TIER=1..3` as opt-in paths; HUD label remains `DXM-SR`).
+  - **Every-Frame Context (30 Hz Flicker Fix):** disabled `DeepReuse 1:2` by default so `dxm_sr_v2_context` (`~0.072 ms`) runs every frame, eliminating odd/even context shimmer and frametime sawtooth during camera pans (`D3D12MTL_SR_V2_DR=1` opt-in).
+  - **All-Preset Camera-Pan Anti-Shimmer (`dxm_sr_v2_tnr`):**
+    - Broadened `hi_scale` from `smoothstep(0.42, 0.90)` to `smoothstep(0.10, 0.55)` so motion anti-shimmer covers **Quality, Balanced, Performance, and Ultra Performance** (off on 1:1 Native AA).
+    - Added dynamic pre-exposure compensation (`float hist_exp_ratio = clamp(cur / prev, 0.125, 8.0)` in the `pad0` slot of 48 B `DxmSrV2Params`, tracked via `v2_last_pre_exposure`) + `!isfinite(mv)` guard so UE5 dynamic `PreExposure` pans no longer trigger false `disocc` resets.
+    - Attenuated `dv_raw` / `dv_rcas` sharpening via `pan_damp` during camera pans and on unconverged/newly-revealed pixels (`!in_bounds` or low `w_t`), boosted 4-direction edge-aligned AA (`yt`), and raised `em_lo/em_hi` (`0.68..0.96`) + `spec_protect` (`0.70..0.98`) so sunlit outdoor foliage retains temporal stability.
+  - **Ported `V10` Upgrades into `V4.2`:**
+    - **Decoupled YCoCg Chroma Lock:** boosted chroma history weight (`1.15×` luma `w_t`, clamped `<= 0.88`) to damp dark-area GI chroma noise without softening luma.
+    - **Zero-Bandwidth 5-Tap Bounded RCAS:** reuses `y_tile` already in SRAM (`0` extra texture reads), contrast-attenuated (`1 / (1 + 4 * cross_range)`), automatically gated off during camera pan (`1 - pan_damp`), and hard-clamped to `[mn - e, mx + e]`.
+    - **Render-Res Auto Bayer `2×2` De-Dither Pre-Pass (`dxm_sr_v2_pre_dedither`, `D3D12MTL_SR_DEDITH=1` default, upscale `< 1:1` only):** runs before `MTL4FXTemporalScaler` with dedicated `pre_fences` → `cur_fence` ordering; detects strict 2D `±1` extremum + `±2` periodic Bayer lattice patterns (even when `reactive == 0`, fixing Cyberpunk 2077 mirror beard/hair polka dots) and reconstructs exact alpha-blend energy via a `[1 2 1; 2 4 2; 1 2 1]/16` tent while non-dither pixels take a bit-exact passthrough.
+- **Verification:** `make -j4` (**0 warnings** in `metalfx.mm` / new `metalfx_cnn.inc` code), `MTL_DEBUG_LAYER=1 ./build/m4_sr_tier` (**PASS**, `Native 47.47 dB`, `Ultra Quality 34.92 dB`, `Quality 33.62 dB`, `Balanced 32.77 dB`, `Performance 32.03 dB`, `Ultra Performance 30.23 dB`, `0` nonfinite), `make -f x64.mk install` + `MTL_DEBUG_LAYER=1` `m4_ngx.exe` (**PASS**, `0` failures, `RG11B10Float +Inf` clean).
+
+## 2026-12-11 (night): Apple Low Latency (`DXM-LL`) — Live NVIDIA Reflex (`Off` / `On` / `On + Boost`), FG Queue Depth 1 & Early-Kick OpenBatch
+
+- **PE ↔ Unix Reflex Mode & Sleep Bridge (`include/d3d12mtl_abi.h`, `src/wine/d3d12.def`, `src/frontend/swapchain.cpp`, `src/nvapi/nvapi.cpp`):**
+  - Added `D3DMTL_PRESENT_REFLEX_{SET,ON,BOOST,SLEEP}` flags (free bits 2–5 of `d3dmtl_swapchain_present.flags`) and `d3d12mtl_set_reflex_mode` / `d3d12mtl_note_reflex_sleep` exports so toggling **NVIDIA Reflex (`Off` / `On` / `On + Boost`)** in-game controls `DXM-LL` (`0 / 1 / 2`) live 1:1.
+  - Non-Reflex DX12 games default automatically to `DXM-LL On (1)` (`D3D12MTL_LOW_LATENCY=0|1|2` or `-dxm-low-latency=off|on|boost` overrides live). If a game calls `SetSleepMode(On)` without per-frame `NvAPI_D3D_Sleep`, the Unix backend automatically falls back to `mach_wait_until` pre-input pacing (`!reflex_sleep_active`).
+  - Populated `gpuRenderEndTime`, `gpuActiveRenderTimeUs`, and `gpuFrameTimeUs` in `D3D_SetLatencyMarker(PRESENT_END)` for `NvAPI_D3D_GetLatency`.
+- **16-Frame Outlier-Resistant `ReflexPacer` (`src/common/reflex_pacer.hpp`):**
+  - Shrunk window `32 → 16` frames and replaced absolute minimum with order-statistic rank (`2nd`-smallest in `On`, `3rd`-smallest in `Boost`) so isolated 1-frame Wine/FEX CPU/JIT spikes never collapse pre-input sleep to `0`, while sustained workload growth still triggers immediate `low_hold_backoff`.
+  - Tightened Present cushions to **`600 µs`** (`On`, backoff `< 200 µs`) and **`300 µs`** (`Boost`, backoff `< 100 µs`) with faster 75% upward ramp.
+- **Live-Switchable FG Queue Depth & Boost Real-Frame Release (`src/backend/framegen.mm`, `src/backend/fg_pacer.hpp`):**
+  - Replaced fixed-count `dispatch_semaphore_t` with `inflight_mtx` / `inflight_cv` inside `FgPacerShared` so toggling Reflex live switches FG presenter queue depth **`2 ↔ 1`** seamlessly on the next frame (immediately cutting 1 full real frame = `~20–30 ms` of FG queue lag; `D3D12MTL_FG_QUEUE_DEPTH` overrides).
+  - Updated `FgPacer::plan_frame_steps(..., low_latency_mode)`: tightened wake margin (`0.45 * vblank`) in `On`/`Boost`, increased backlog drain, and trimmed 1 VBlank on the final **real** frame across `24–60+` real FPS in **Boost** (`raw_step <= 2.5 * vblank`, VRR `0.58×`, cutting `~5–8.3 ms` at 120 Hz).
+- **CoreAnimation, Direct Queue & Early-Kick OpenBatch (`src/backend/present.mm`, `src/backend/pacing.mm`, `src/backend/backend.mm`):**
+  - Non-FG under `DXM-LL >= 1`: disables speculative `presentAfterMinimumDuration` holds (retaining explicit `D3D12MTL_FPS_LIMIT`) and dynamically trims `CAMetalLayer.maximumDrawableCount` **`3 → 2`** (auto-expanding back to `3` when FG starts).
+  - **Boost (`ll_mode >= 2`):** honors game VSync OFF (`displaySyncEnabled = NO`, `D3D12MTL_LL_BOOST_NOSYNC=1`), submits non-FG presents directly on `q->mtl` (bypassing the `S->pq` cross-queue `MTLSharedEvent` hop with safe live transition), pins Present thread to `QOS_CLASS_USER_INTERACTIVE`, and activates **Early-Kick OpenBatch** (`D3D12MTL_LL_EARLY_KICK=1`: `1.0 ms` / `4` submits / `20` encoders / `500` draws vs `4.0 ms` / `16` / `64` / `1400`; `0.5 ms` fence-poll flush in `event_value`).
+- **Real Hardware Latency Telemetry & HUD (`src/backend/pacing.mm`, `src/backend/hud.mm`, `tools/steam-tool/run`):**
+  - Attaches `MTLDrawable.presentedTime` handlers on real frames (both non-FG and FG) to compute true Input-to-Scanout and Present-to-Scanout latency EMA (`ll_total_ms`, `ll_scanout_ms`) and display **`DXM-LL: On / Boost XX ms`** on the Metal Performance HUD.
+- **Verification:** `make -j4` (**0 new warnings**), `./build/m4_fg_pacer` (**13/13** pacing suites + `AppleLowLatency_DXM_LL_v2` PASS: `On 5067 µs`, `FEX 1-frame spike 5067 µs`, `Boost 5367 µs`, `FgBoost35 avg_real_step 2.75 ms` vs `On 7.75 ms`), `MTL_DEBUG_LAYER=1 ./build/m4_sr_tier` (**PASS**), and `make -f x64.mk install` + `MTL_DEBUG_LAYER=1` on `m4_nvapi.exe`, `m4_ngx.exe`, and `m1c_window.exe` (both default and `D3D12MTL_LOW_LATENCY=2` Boost + Early-Kick) **100% PASS (0 failures, 0 Metal Validation errors)**.
+
+
+
+
 
 

@@ -161,7 +161,7 @@ HRESULT Resource::init() {
 }
 
 uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, uint32_t level_count, uint32_t slice_start,
-                           uint32_t slice_count) {
+                           uint32_t slice_count, bool need_object) {
   last_view_ = handle_;
   // The whole texture as it is: its own resource ID, no view.
   if (fmt == mtl_format_ && type == texture_type_ && level_start == 0 && level_count == desc_.MipLevels &&
@@ -169,8 +169,12 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
     return resource_id_;
   uint32_t key[6] = {fmt, type, level_start, level_count, slice_start, slice_count};
   std::lock_guard<std::mutex> g(views_lock_);
-  for (auto &v : views_)
-    if (!memcmp(v.key, key, sizeof(key))) { last_view_ = v.handle; return v.id; }
+  for (auto &v : views_) {
+    if (!memcmp(v.key, key, sizeof(key)) && (!need_object || v.is_object)) {
+      last_view_ = v.handle;
+      return v.id;
+    }
+  }
   d3dmtl_texture_view_create a = {};
   a.device = device()->handle();
   a.texture = handle_;
@@ -180,22 +184,24 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   a.level_count = level_count;
   a.slice_start = slice_start;
   a.slice_count = slice_count;
+  a.view = need_object ? D3DMTL_TEX_VIEW_NEED_OBJECT : 0;
   if (backend_call(D3DMTL_CALL_TEXTURE_VIEW_CREATE, &a) != D3DMTL_OK) return 0;
   View v;
   memcpy(v.key, key, sizeof(key));
   v.handle = a.view;
   v.id = a.resource_id;
+  v.is_object = need_object || ((a.view & 1ull) == 0);
   views_.push_back(v);
   last_view_ = v.handle;
   return v.id;
 }
 
 d3dmtl_handle Resource::view_handle(uint32_t fmt, uint32_t type, uint32_t level, uint32_t slice) {
-  if (!view_id(fmt, type, level, 1, slice, 1)) return 0;
+  if (!view_id(fmt, type, level, 1, slice, 1, true)) return 0;
   std::lock_guard<std::mutex> g(views_lock_);
   uint32_t key[6] = {fmt, type, level, 1, slice, 1};
   for (auto &v : views_)
-    if (!memcmp(v.key, key, sizeof(key))) return v.handle;
+    if (!memcmp(v.key, key, sizeof(key)) && v.is_object) return v.handle;
   return 0;
 }
 

@@ -33,6 +33,14 @@ bool hdr_display() {
 std::atomic<int> g_output_color_space{-1};
 // Max frame latency asked for by NVAPI Reflex (d3d12mtl_set_reflex_latency), -1 = none.
 std::atomic<int> g_reflex_latency{-1};
+// Explicit NVAPI Reflex Low-Latency mode (-1 = unset by game, 0 = Off, 1 = On, 2 = On + Boost).
+std::atomic<int> g_reflex_mode{-1};
+// Tracks whether NvAPI_D3D_Sleep actually executed before the current Present (so backend skips double-sleep).
+std::atomic<bool> g_reflex_sleep_seen{false};
+std::atomic<uint32_t> g_reflex_slept_us{0};
+// Pure Metal backend Present stall duration (microseconds) & sequence counter for NVAPI Reflex pre-input sleep.
+std::atomic<uint32_t> g_last_present_hold_us{0};
+std::atomic<uint64_t> g_last_present_hold_seq{0};
 
 static UINT query_monitor_refresh_hz(HWND hwnd) {
   HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
@@ -145,8 +153,21 @@ public:
     if (eff_lat >= 0) {
       pflags |= D3DMTL_PRESENT_LATENCY_SET | (((uint32_t)std::min(eff_lat, 16) & D3DMTL_PRESENT_LATENCY_MASK) << D3DMTL_PRESENT_LATENCY_SHIFT);
     }
+    const int rmode = g_reflex_mode.load(std::memory_order_relaxed);
+    if (rmode >= 0) {
+      pflags |= D3DMTL_PRESENT_REFLEX_SET;
+      if (rmode >= 1) pflags |= D3DMTL_PRESENT_REFLEX_ON;
+      if (rmode >= 2) pflags |= D3DMTL_PRESENT_REFLEX_BOOST;
+    }
+    if (g_reflex_sleep_seen.exchange(false, std::memory_order_acq_rel)) {
+      pflags |= D3DMTL_PRESENT_REFLEX_SLEEP;
+    }
     a.flags = pflags;
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_PRESENT, &a) != D3DMTL_OK) return DXGI_ERROR_DEVICE_REMOVED;
+    if (a.flags & D3DMTL_PRESENT_HOLD_VALID) {
+      g_last_present_hold_us.store(a.flags >> D3DMTL_PRESENT_HOLD_SHIFT, std::memory_order_relaxed);
+      g_last_present_hold_seq.fetch_add(1, std::memory_order_release);
+    }
     index_ = (index_ + 1) % desc_.BufferCount;
     present_count_++;
     if (latency_event_) SetEvent(latency_event_);
@@ -495,6 +516,23 @@ extern "C" void WINAPI d3d12mtl_set_output_color_space(int cs) {
 extern "C" void WINAPI d3d12mtl_set_reflex_latency(int max_frames) {
   D3D12MTL_LOG("Reflex max frame latency -> %d", max_frames);
   g_reflex_latency.store(max_frames, std::memory_order_relaxed);
+}
+
+extern "C" void WINAPI d3d12mtl_set_reflex_mode(int mode) {
+  const int m = std::clamp(mode, 0, 2);
+  D3D12MTL_LOG("Reflex low-latency mode -> %d (%s)", m, m == 2 ? "On+Boost" : m == 1 ? "On" : "Off");
+  g_reflex_mode.store(m, std::memory_order_relaxed);
+}
+
+extern "C" void WINAPI d3d12mtl_note_reflex_sleep(uint32_t slept_us) {
+  g_reflex_slept_us.store(slept_us, std::memory_order_relaxed);
+  g_reflex_sleep_seen.store(true, std::memory_order_release);
+}
+
+extern "C" uint32_t WINAPI d3d12mtl_get_present_hold_us(uint64_t *out_seq) {
+  const uint64_t seq = g_last_present_hold_seq.load(std::memory_order_acquire);
+  if (out_seq) *out_seq = seq;
+  return g_last_present_hold_us.load(std::memory_order_relaxed);
 }
 
 extern "C" HRESULT WINAPI d3d12mtl_adapter_info(d3dmtl_device_create *out) {

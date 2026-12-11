@@ -414,6 +414,75 @@ int main() {
     rr_mv->Release(); rr_out->Release(); rgh->Release(); norm->Release(); spec->Release(); diff->Release();
   }
 
+  // 8. Quality / Balanced / DLAA presets (PerfQualityValue = 2, 1, 5) -> DLSS 4 ViT + 512 KB LUT tier
+  {
+    const int kQuals[3] = {2 /* Quality */, 1 /* Balanced */, 5 /* DLAA */};
+    const UINT kInW[3]  = {85, 74, 128};
+    for (int qi = 0; qi < 3; ++qi) {
+      UINT qw = kInW[qi];
+      void *pq = nullptr;
+      D3D12_AllocateParameters(&pq);
+      Parameter_SetUI(pq, "Width", qw); Parameter_SetUI(pq, "Height", qw);
+      Parameter_SetUI(pq, "OutWidth", OW); Parameter_SetUI(pq, "OutHeight", OH);
+      Parameter_SetI(pq, "PerfQualityValue", kQuals[qi]);
+      Parameter_SetI(pq, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 3) | (1 << 6));
+      ID3D12Resource *qc = tex(qw, qw, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      ID3D12Resource *qd = tex(qw, qw, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+      D3D12_DESCRIPTOR_HEAP_DESC qrh = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+      D3D12_DESCRIPTOR_HEAP_DESC qdh = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+      ID3D12DescriptorHeap *qrheap = nullptr, *qdheap = nullptr;
+      HR(g.dev->CreateDescriptorHeap(&qrh, __uuidof(ID3D12DescriptorHeap), (void **)&qrheap));
+      HR(g.dev->CreateDescriptorHeap(&qdh, __uuidof(ID3D12DescriptorHeap), (void **)&qdheap));
+      g.dev->CreateRenderTargetView(qc, nullptr, cpu_start(qrheap));
+      g.dev->CreateDepthStencilView(qd, nullptr, cpu_start(qdheap));
+
+      NgxHandle *hq = nullptr;
+      g.begin();
+      g.list->ClearRenderTargetView(cpu_start(qrheap), flat, 0, nullptr);
+      g.list->ClearDepthStencilView(cpu_start(qdheap), D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+      CHECK(D3D12_CreateFeature(g.list, 1, pq, &hq) == kNgxOk && hq, "create DLSS 4 preset %d (%ux%u -> %ux%u)", kQuals[qi], qw, qw, OW, OH);
+      if (hq) {
+        Parameter_SetD3d12Resource(pq, "Color", qc);
+        Parameter_SetD3d12Resource(pq, "Depth", qd);
+        Parameter_SetD3d12Resource(pq, "MotionVectors", motion);
+        Parameter_SetD3d12Resource(pq, "Output", output);
+        Parameter_SetF(pq, "Jitter.Offset.X", 0.0f);
+        Parameter_SetF(pq, "Jitter.Offset.Y", 0.0f);
+        Parameter_SetI(pq, "Reset", 1);
+        CHECK(D3D12_EvaluateFeature(g.list, hq, pq, nullptr) == kNgxOk, "evaluate DLSS 4 preset %d", kQuals[qi]);
+        D3D12_RESOURCE_BARRIER ob = transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        g.list->ResourceBarrier(1, &ob);
+        D3D12_TEXTURE_COPY_LOCATION dst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, src = {output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        dst.PlacedFootprint = fp;
+        g.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        D3D12_RESOURCE_BARRIER back = transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.list->ResourceBarrier(1, &back);
+      }
+      g.submit_and_wait();
+      if (hq) {
+        uint8_t *mapped = nullptr;
+        HR(readback->Map(0, nullptr, (void **)&mapped));
+        const uint16_t *px = (const uint16_t *)(mapped + 64 * fp.Footprint.RowPitch) + 64 * 4;
+        auto h2f = [](uint16_t bits) -> float {
+          uint32_t s = (uint32_t)(bits & 0x8000u) << 16;
+          uint32_t e = (bits >> 10) & 0x1Fu;
+          uint32_t m = bits & 0x3FFu;
+          uint32_t v = (e == 0) ? s : (s | ((e + 112u) << 23) | (m << 13));
+          float f = 0.0f;
+          memcpy(&f, &v, 4);
+          return f;
+        };
+        float r = h2f(px[0]), gr = h2f(px[1]), b = h2f(px[2]);
+        readback->Unmap(0, nullptr);
+        CHECK(std::fabs(r - 0.25f) < 0.03f && std::fabs(gr - 0.5f) < 0.03f && std::fabs(b - 0.75f) < 0.03f,
+              "DLSS 4 preset %d center=(%.3f,%.3f,%.3f) ~= (0.25,0.50,0.75)", kQuals[qi], r, gr, b);
+        D3D12_ReleaseFeature(hq);
+      }
+      D3D12_DestroyParameters(pq);
+      qdheap->Release(); qrheap->Release(); qd->Release(); qc->Release();
+    }
+  }
+
   D3D12_DestroyParameters(params);
   D3D12_DestroyParameters(caps);
   readback->Release();

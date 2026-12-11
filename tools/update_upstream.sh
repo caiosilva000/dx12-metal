@@ -4,7 +4,6 @@
 #   protium     Protium release: its Steam Play launcher, vendored in third_party/protium-steamplay
 #   headers     microsoft/DirectX-Headers release (tools/fetch_deps.sh)
 #   dxc         microsoft/DirectXShaderCompiler release (tools/fetch_deps.sh; rebuilt with patches/dxc-dxilconv-macos.patch)
-#   dxmt        reported only: its releases are x86_64 builds, our arm64 runtime gets it from Protium
 # Not automatic: Protium's runtime (our winemac/winebus patches are rebuilt by hand: see CLAUDE.md, make -f x64.mk install).
 # Usage: tools/update_upstream.sh [--check] [--no-push] [source...]   (default: all sources)
 set -euo pipefail
@@ -14,7 +13,7 @@ check=0; push=1; want=()
 for a in "$@"; do
     case $a in --check) check=1 ;; --no-push) push=0 ;; -*) echo "unknown option $a"; exit 2 ;; *) want+=("$a") ;; esac
 done
-[ ${#want[@]} -gt 0 ] || want=(protium headers dxc dxmt)
+[ ${#want[@]} -gt 0 ] || want=(protium headers dxc)
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 latest() { gh api "repos/$1/releases/latest" --jq .tag_name; }
 tag_sha() { gh api "repos/$1/commits/$2" --jq .sha; }
@@ -46,9 +45,6 @@ for s in "${want[@]}"; do
         say "$r: ${cur:0:12} -> $t (${new:0:12})"; [ "$cur" = "$new" ] && continue; [ "$check" = 1 ] && continue
         sed -i '' "s|\(github.com/$r \)[0-9a-f]*|\1$new|" tools/fetch_deps.sh
         changed+=("$r $t"); notes+=("$r $t")
-        ;;
-    dxmt)
-        say "DXMT: latest $(latest 3Shain/dxmt) (x86_64 builds only: comes with Protium's runtime)"
         ;;
     *) echo "unknown source $s"; exit 2 ;;
     esac

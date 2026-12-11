@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // The window's CAMetalLayer comes from Wine's Mac driver. Protium's winemac.drv exports a table
-// `macdrv_functions` with CrossOver's layout for DXMT (dlls/winemac.drv/window.c @ 989127a2):
+// `macdrv_functions` with CrossOver's winemetal layout (dlls/winemac.drv/window.c @ 989127a2):
 // get_win_data(hwnd) returns window data whose 4th pointer field is the window's client view;
 // macdrv_view_create_metal_view(view, device) puts a Metal view in it, and
 // macdrv_view_get_metal_layer(metal_view) returns its CAMetalLayer. Both hop to the main thread
@@ -411,6 +411,7 @@ static void refresh_edr_headroom(SwapChain *S, bool force = false) {
   CAMetalLayer *layer = S->layer;
   auto hr = S->edr_headroom;
   auto bs = S->backing_scale;
+  auto hz = S->refresh_hz;
   auto busy = S->edr_busy;
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
@@ -434,6 +435,9 @@ static void refresh_edr_headroom(SwapChain *S, bool force = false) {
         NSNumber *sf = scr ? [scr valueForKey:@"backingScaleFactor"] : nil;
         if (sf && sf.doubleValue >= 0.5 && sf.doubleValue <= 4.0)
           bs->store((float)sf.doubleValue, std::memory_order_relaxed);
+        NSNumber *mfps = scr ? [scr valueForKey:@"maximumFramesPerSecond"] : nil;
+        if (mfps && mfps.doubleValue >= 24.0 && mfps.doubleValue <= 360.0)
+          hz->store((float)mfps.doubleValue, std::memory_order_relaxed);
       } @catch (id) {}
     }
     busy->store(false, std::memory_order_release);
@@ -580,8 +584,10 @@ static MTLViewport compute_present_viewport(uint32_t src_w, uint32_t src_h, uint
   return vp;
 }
 
-static void write_present_params(SwapChain *S, const MTLViewport &vp, bool scale_nearest, MTLPixelFormat dst_fmt) {
-  if (!S || !S->hdr_params) return;
+static void write_present_params(SwapChain *S, const MTLViewport &vp, bool scale_nearest, MTLPixelFormat dst_fmt,
+                                 id<MTLBuffer> dst_buf = nil) {
+  id<MTLBuffer> target = dst_buf ? dst_buf : (S ? S->hdr_params : nil);
+  if (!S || !target) return;
   if (!S->lut_loaded) {
     S->lut_loaded = true;
     if (const char *lp = getenv("D3D12MTL_LUT")) S->lut_tex = load_cube_lut_3d(S->device, lp);
@@ -615,14 +621,21 @@ static void write_present_params(SwapChain *S, const MTLViewport &vp, bool scale
   p.vp_y = (float)vp.originY;
   p.vp_w = (float)vp.width;
   p.vp_h = (float)vp.height;
-  memcpy(S->hdr_params.contents, &p, sizeof(p));
+  memcpy(target.contents, &p, sizeof(p));
 }
 
 void update_hdr_params(SwapChain *S) {
   if (!S || !S->hdr_params) return;
-  if (S->hdr10_active) refresh_edr_headroom(S);
+  if (S->hdr10_active || (CACurrentMediaTime() - S->edr_poll_t) >= 2.0) refresh_edr_headroom(S);
   MTLViewport vp = {0, 0, (double)std::max(1u, S->width), (double)std::max(1u, S->height), 0, 1};
   write_present_params(S, vp, false, S->layer ? S->layer.pixelFormat : MTLPixelFormatBGRA8Unorm);
+}
+
+double present_display_refresh_hz(SwapChain *S) {
+  if (!S || !S->refresh_hz) return 120.0;
+  const float hz = S->refresh_hz->load(std::memory_order_relaxed);
+  if (hz >= 24.0f && hz <= 360.0f) return (double)hz;
+  return 120.0;
 }
 
 id<MTLTexture> present_lut_texture(SwapChain *S) {
@@ -631,10 +644,10 @@ id<MTLTexture> present_lut_texture(SwapChain *S) {
 }
 
 MTLViewport present_prepare_pass(SwapChain *S, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
-                                 MTLPixelFormat dst_fmt, bool *out_need_clear) {
+                                 MTLPixelFormat dst_fmt, bool *out_need_clear, id<MTLBuffer> dst_params) {
   bool scale_nearest = false, need_clear = false;
   MTLViewport vp = compute_present_viewport(src_w, src_h, dst_w, dst_h, &scale_nearest, &need_clear);
-  write_present_params(S, vp, scale_nearest, dst_fmt);
+  write_present_params(S, vp, scale_nearest, dst_fmt, dst_params);
   if (out_need_clear) *out_need_clear = need_clear;
   return vp;
 }
@@ -1180,6 +1193,17 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     const uint32_t lat = (a->flags >> D3DMTL_PRESENT_LATENCY_SHIFT) & D3DMTL_PRESENT_LATENCY_MASK;
     S->reflex_latency = lat ? (int)lat : -1;
   }
+  if (a->flags & D3DMTL_PRESENT_REFLEX_SET) {
+    const int new_rm = (a->flags & D3DMTL_PRESENT_REFLEX_ON)
+                           ? ((a->flags & D3DMTL_PRESENT_REFLEX_BOOST) ? 2 : 1)
+                           : 0;
+    if (S->reflex_mode != new_rm) {
+      BLOG("Apple Low Latency (DXM-LL): Reflex mode -> %s",
+           new_rm == 2 ? "On + Boost" : new_rm == 1 ? "On" : "Off");
+      S->reflex_mode = new_rm;
+    }
+  }
+  S->reflex_sleep_active = (a->flags & D3DMTL_PRESENT_REFLEX_SLEEP) != 0;
 
   // Cmd+Tab freeze & power guard: while the app is inactive or minimized, never contend on
   // CAMetalLayer drawables or ANR worker semaphores, demote P-core overrides so background
@@ -1204,7 +1228,8 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
 
   sync_swapchain_hdr10_mode(S, src);
   update_hdr_params(S);
-  S->layer.displaySyncEnabled = pacing_display_sync(a->sync_interval);
+  const int ll_mode = pacing_effective_low_latency(S);
+  S->layer.displaySyncEnabled = pacing_display_sync(a->sync_interval, ll_mode);
 
   // Periodically return idle libmalloc magazine pages (PSO job zone + LLVM/MSC/DXC bursts) to macOS
   // off the present thread (0 ms latency impact).
@@ -1222,10 +1247,20 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
   fg_queue_idle(S); // frame generation presents first, in order
+  // Under Apple Low Latency (non-FG path), trim CAMetalLayer swapchain depth 3 -> 2 to save 1 VBlank (~8-16 ms),
+  // except when heavily GPU-bound (<33 FPS) where keeping 3 drawables avoids nextDrawable stalls.
+  const NSUInteger want_drw = (pacing_effective_low_latency(S) >= 1 && !S->probe && !pacing_heavy_gpu()) ? 2u : 3u;
+  if (S->layer.maximumDrawableCount != want_drw) {
+    if (want_drw < S->layer.maximumDrawableCount && S->pq && S->pq_ev && S->pq_ev.signaledValue < S->pq_val)
+      [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:100];
+    S->layer.maximumDrawableCount = want_drw;
+  }
   const bool upscale = upscale_prepare(S, src); // (sets the drawable's size: before nextDrawable)
   const double t_draw = CACurrentMediaTime();
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
-  if (const double waited = CACurrentMediaTime() - t_draw; waited > 0.2)
+  const double waited = CACurrentMediaTime() - t_draw;
+  if (waited > 0.00015) S->present_hold_s += (waited - 0.00015);
+  if (waited > 0.2)
     BLOG("present: nextDrawable took %.0f ms (%s)%s", waited * 1000, pacing_state_text().c_str(), drawable ? "" : ", none");
   if (!drawable) {
     BERR("present: no drawable (window hidden or minimized?)");
@@ -1234,7 +1269,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
 
   std::lock_guard<QueueMutex> g(q->lock);
   q->device->commit_residency();
-  const bool own_pq = live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0;
+  // Under Reflex On + Boost (ll_mode >= 2), present directly on q->mtl to eliminate the cross-queue
+  // MTLSharedEvent hop (~0.5-2 ms), unless D3D12MTL_PRESENT_QUEUE or stall test explicitly overrides.
+  const bool pq_forced_env = (getenv("D3D12MTL_PRESENT_QUEUE") != nullptr) || (getenv("D3D12MTL_TEST_PQ_STALL") != nullptr);
+  const bool own_pq = pq_forced_env ? (live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0)
+                                    : (ll_mode >= 2 ? false : (live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0));
   if (S->pq && S->pq_forced.load()) { // the watchdog released a stuck present queue: start a new one
     std::lock_guard<std::mutex> wg(pq_watch_lock());
     S->pq_graveyard.push_back(S->pq);
@@ -1370,6 +1409,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     S->pq_prev_done = S->pq_val;
   } else {
     flush_queue_waits_now(q);
+    // Safe live transition from own_pq -> direct q->mtl: ensure prior present-queue blit completed.
+    if (S->pq && S->pq_ev && S->pq_prev_done > 0) {
+      [q->mtl waitForEvent:S->pq_ev value:S->pq_prev_done];
+      S->pq_prev_done = 0;
+    }
     [q->mtl waitForDrawable:drawable];
     id<MTL4CommandBuffer> cbs[] = {cb};
     [q->mtl commit:cbs count:1 options:commit_options(q)];
@@ -1600,14 +1644,21 @@ static void sync_app_identity(SwapChain *S) {
 }
 
 uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
+  auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain);
+  if (S) S->present_hold_s = 0.0;
   bool generated = false;
   uint32_t r = swapchain_present_impl(a, &generated);
-  if (auto *S = reinterpret_cast<SwapChain *>((uintptr_t)a->swapchain)) {
+  if (S) {
     stall_note_present(S);
     pacing_after_present(S, que(a->queue));
+    const uint32_t hold16 = std::min<uint32_t>(65535u, S->last_present_hold_us);
+    a->flags = (a->flags & 0x7FFFu) | D3DMTL_PRESENT_HOLD_VALID | (hold16 << D3DMTL_PRESENT_HOLD_SHIFT);
     const uint32_t hdr_mode = S->hdr10_active ? 2u : (S->color_space == 1 ? 1u : 0u);
     const float edr_hr = S->edr_headroom ? S->edr_headroom->load(std::memory_order_relaxed) : 1.0f;
-    hud_tick(S->width, S->height, S->fg_generated, S->fg_paused, hdr_mode, edr_hr, S->hdr_max_cll);
+    hud_note_low_latency(pacing_effective_low_latency(S),
+                         S->ll_total_ms->load(std::memory_order_relaxed),
+                         S->ll_scanout_ms->load(std::memory_order_relaxed));
+    hud_tick(S->width, S->height, S->fg_generated, S->fg_paused || S->fg_menu_paused, hdr_mode, edr_hr, S->hdr_max_cll);
     capture_guard(S);
     sync_app_identity(S);
   }

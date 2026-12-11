@@ -14,8 +14,14 @@ to_os=${TESSERA_TO_OSLIST:-macos}
 install_one() { # <folder> <display name> <mode>
   local dst="$base/$1"
   mkdir -p "$dst"
-  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$src/../cache_gc.py" "$dst/"
+  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$src/pe_probes.py" "$src/../cache_gc.py" "$dst/"
   chmod +x "$dst/run" "$dst/apple_hw.py" "$dst/cache_gc.py"
+  local rs_bin="$src/../../rust/tessera-tools/target/release/tessera-tools"
+  if [ -x "$rs_bin" ]; then
+    cp "$rs_bin" "$dst/tessera-tools"
+    chmod +x "$dst/tessera-tools"
+    codesign -f -s - "$dst/tessera-tools" >/dev/null 2>&1 || true
+  fi
   mkdir -p "$dst/linux-engine" && cp "$src/../linux-engine/run.sh" "$dst/linux-engine/"  # the Linux engine (EAC games)
   chmod +x "$dst/run"
   sed -e "s|\"d3d12-metal\"|\"$1\"|" -e "s|\"display_name\" \".*\"|\"display_name\" \"$2\"|" -e "s|\"to_oslist\" \".*\"|\"to_oslist\" \"$to_os\"|" \

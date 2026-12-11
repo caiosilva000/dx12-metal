@@ -111,7 +111,7 @@ install: $(DLL) $(CORE_DLL) $(DXGI) $(SO) $(D3D11_SO) $(VK_SO) $(AGS_MTL) $(NGX_
 	  unixdir="$$rt/lib/wine/aarch64-unix"; \
 	  if [ -f "$$unixdir/winemetal.so" ]; then \
 	    if [ ! -f "$$unixdir/winemetal.so.protium" ]; then \
-	      if LC_ALL=C grep -q -a -E "d3d11-d3d10:|dxmt-metal4:" "$$unixdir/winemetal.so"; then \
+	      if LC_ALL=C grep -q -a -E "d3d11-d3d10:" "$$unixdir/winemetal.so"; then \
 	        echo "ERROR: $$unixdir/winemetal.so is already a forwarder and winemetal.so.protium is missing!" >&2; exit 1; \
 	      fi; \
 	      cp "$$unixdir/winemetal.so" "$$unixdir/winemetal.so.protium"; \
@@ -152,7 +152,7 @@ $(NGX_MFX): src/ngx_metalfx/nvngx.cpp include/d3d12mtl_metalfx.h include/d3d12mt
 	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<
 	cp $@ $(B)/tests/nvngx.dll   # m4_ngx loads it from its own folder
 
-$(NVAPI): src/nvapi/nvapi.cpp
+$(NVAPI): src/nvapi/nvapi.cpp src/common/reflex_pacer.hpp
 	@mkdir -p $(dir $@) $(B)/tests
 	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<
 	cp $@ $(B)/tests/nvapi64.dll   # m4_nvapi loads it from its own folder

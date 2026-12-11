@@ -1,0 +1,192 @@
+From: Tessera <tessera@local>
+Subject: [PATCH] ntdll: stop global thcache invalidation on per-handle set_thread_info and enlarge cache to 512
+
+Fixes cache thrashing in WINE_THREAD_INFO_CACHE (0020):
+- Enlarges THREAD_HANDLE_CACHE_SIZE from 64 to 512 for 100+ thread UE5 games.
+- Stops bumping thread_hcache_prio_gen / thread_hcache_aff_gen globally on
+  single-handle NtSetInformationThread writes (only updates that handle's slot).
+- Caches ThreadNameInformation for non-current thread handles via 64-bit FNV-1a hash.
+
+---
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -104,7 +104,7 @@
+ static __thread USHORT tls_thread_name_len;
+ static __thread int tls_has_thread_name;
+ 
+-#define THREAD_HANDLE_CACHE_SIZE 64
++#define THREAD_HANDLE_CACHE_SIZE 512
+ struct thread_handle_cache_entry
+ {
+     HANDLE handle;
+@@ -115,6 +115,9 @@
+     int has_boost, disable_boost;
+     int has_aff;
+     ULONG_PTR affinity;
++    int has_name;
++    USHORT name_len;
++    UINT64 name_hash;
+ };
+ static struct thread_handle_cache_entry thcache[THREAD_HANDLE_CACHE_SIZE];
+ static int thcache_lock;
+@@ -122,6 +125,19 @@
+ static inline unsigned int thcache_slot( HANDLE handle )
+ {
+     return (unsigned int)(((uintptr_t)handle >> 2) & (THREAD_HANDLE_CACHE_SIZE - 1));
++}
++
++static inline UINT64 thcache_name_hash( const void *buf, USHORT len )
++{
++    const unsigned char *p = buf;
++    UINT64 h = 14695981039346656037ULL;
++    USHORT i;
++    for (i = 0; i < len; i++)
++    {
++        h ^= p[i];
++        h *= 1099511628211ULL;
++    }
++    return h;
+ }
+ 
+ static inline int thcache_acquire(void)
+@@ -180,6 +196,7 @@
+             thcache[idx].has_base_prio = 0;
+             thcache[idx].has_boost = 0;
+             thcache[idx].has_aff = 0;
++            thcache[idx].has_name = 0;
+         }
+         thcache_release();
+     }
+@@ -2722,7 +2739,7 @@
+             }
+             else
+             {
+-                LONG hgen = __atomic_add_fetch( &thread_hcache_prio_gen, 1, __ATOMIC_ACQ_REL );
++                LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
+                 __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
+                 if (handle && thcache_acquire())
+                 {
+@@ -2732,6 +2749,7 @@
+                         e->handle = handle;
+                         e->has_boost = 0;
+                         e->has_aff = 0;
++                        e->has_name = 0;
+                     }
+                     e->prio_gen = hgen;
+                     e->has_prio = 1;
+@@ -2785,7 +2803,7 @@
+             }
+             else
+             {
+-                LONG hgen = __atomic_add_fetch( &thread_hcache_prio_gen, 1, __ATOMIC_ACQ_REL );
++                LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
+                 __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
+                 if (handle && thcache_acquire())
+                 {
+@@ -2795,6 +2813,7 @@
+                         e->handle = handle;
+                         e->has_boost = 0;
+                         e->has_aff = 0;
++                        e->has_name = 0;
+                     }
+                     e->prio_gen = hgen;
+                     e->has_base_prio = 1;
+@@ -2851,7 +2870,7 @@
+             }
+             else
+             {
+-                LONG hgen = __atomic_add_fetch( &thread_hcache_aff_gen, 1, __ATOMIC_ACQ_REL );
++                LONG hgen = __atomic_load_n( &thread_hcache_aff_gen, __ATOMIC_ACQUIRE );
+                 __atomic_fetch_add( &thread_aff_gen, 1, __ATOMIC_RELEASE );
+                 if (handle && thcache_acquire())
+                 {
+@@ -2862,6 +2881,7 @@
+                         e->has_prio = 0;
+                         e->has_base_prio = 0;
+                         e->has_boost = 0;
++                        e->has_name = 0;
+                     }
+                     e->aff_gen = hgen;
+                     e->has_aff = 1;
+@@ -2951,7 +2971,7 @@
+             }
+             else
+             {
+-                LONG hgen = __atomic_add_fetch( &thread_hcache_aff_gen, 1, __ATOMIC_ACQ_REL );
++                LONG hgen = __atomic_load_n( &thread_hcache_aff_gen, __ATOMIC_ACQUIRE );
+                 __atomic_fetch_add( &thread_aff_gen, 1, __ATOMIC_RELEASE );
+                 if (handle && thcache_acquire())
+                 {
+@@ -2962,6 +2982,7 @@
+                         e->has_prio = 0;
+                         e->has_base_prio = 0;
+                         e->has_boost = 0;
++                        e->has_name = 0;
+                     }
+                     e->aff_gen = hgen;
+                     e->has_aff = 1;
+@@ -2977,6 +2998,7 @@
+     {
+         const THREAD_NAME_INFORMATION *info = data;
+         THREAD_BASIC_INFORMATION tbi;
++        UINT64 nhash;
+ 
+         if (length != sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+         if (!info) return STATUS_ACCESS_VIOLATION;
+@@ -2988,6 +3010,15 @@
+             (!tls_thread_name_len || !memcmp( tls_thread_name, info->ThreadName.Buffer, tls_thread_name_len )))
+             return STATUS_SUCCESS;
+ 
++        nhash = info->ThreadName.Length ? thcache_name_hash( info->ThreadName.Buffer, info->ThreadName.Length ) : 0;
++        if (handle != GetCurrentThread() && handle && use_thread_info_cache() && thcache_acquire())
++        {
++            struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++            int hit = (e->handle == handle && e->has_name && e->name_len == info->ThreadName.Length && e->name_hash == nhash);
++            thcache_release();
++            if (hit) return STATUS_SUCCESS;
++        }
++
+         status = NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL );
+         if (handle == GetCurrentThread() || (!status && (HandleToULong(tbi.ClientId.UniqueThread) == GetCurrentThreadId())))
+             WARN_(threadname)( "Thread renamed to %s\n", debugstr_us(&info->ThreadName) );
+@@ -3015,6 +3046,22 @@
+                 tls_has_thread_name = 1;
+             }
+             else tls_has_thread_name = 0;
++        }
++        else if (!status && handle && thcache_acquire())
++        {
++            struct thread_handle_cache_entry *e = &thcache[thcache_slot( handle )];
++            if (e->handle != handle)
++            {
++                e->handle = handle;
++                e->has_prio = 0;
++                e->has_base_prio = 0;
++                e->has_boost = 0;
++                e->has_aff = 0;
++            }
++            e->has_name = 1;
++            e->name_len = info->ThreadName.Length;
++            e->name_hash = nhash;
++            thcache_release();
+         }
+ 
+         set_native_thread_name( handle, &info->ThreadName );
+@@ -3097,7 +3144,7 @@
+             }
+             else
+             {
+-                LONG hgen = __atomic_add_fetch( &thread_hcache_prio_gen, 1, __ATOMIC_ACQ_REL );
++                LONG hgen = __atomic_load_n( &thread_hcache_prio_gen, __ATOMIC_ACQUIRE );
+                 __atomic_fetch_add( &thread_prio_gen, 1, __ATOMIC_RELEASE );
+                 if (handle && thcache_acquire())
+                 {
+@@ -3108,6 +3155,7 @@
+                         e->has_prio = 0;
+                         e->has_base_prio = 0;
+                         e->has_aff = 0;
++                        e->has_name = 0;
+                     }
+                     e->prio_gen = hgen;
+                     e->has_boost = 1;

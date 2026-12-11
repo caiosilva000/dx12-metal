@@ -16,7 +16,10 @@ configure_dualsense_pad() {
             D3D12METAL_PAD_XINPUT=$(sed -n '2p' "$ds_cache")
         else
             D3D12METAL_PAD_XINPUT=1
-            if "$PY" -I -c '
+            local ds_bin="${TESSERA_TOOLS:-$SCRIPT_DIR/tessera-tools}"
+            if [ -x "$ds_bin" ]; then
+                if "$ds_bin" dualsense-probe "$exe_dir" "${game_exe:-}" 2>>"$R/logs/steam-tool.log"; then D3D12METAL_PAD_XINPUT=0; fi
+            elif "$PY" -I -c '
 import os, sys
 top = sys.argv[1]
 files = [f for f in sys.argv[2:] if f]

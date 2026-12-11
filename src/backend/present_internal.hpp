@@ -5,6 +5,7 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "backend.hpp"
+#include "../common/reflex_pacer.hpp"
 #include <atomic>
 #include <memory>
 #include <utility>
@@ -18,6 +19,12 @@ struct FlowState;
 struct SwapChain {
   std::deque<uint64_t> latency_marks; // D3D12MTL_MAX_FRAME_LATENCY: queue timeline value after each present
   int reflex_latency = -1;            // GAP-D-01: PE-side NVAPI Reflex / SetMaximumFrameLatency override (-1 = unset)
+  int reflex_mode = -1;               // NVAPI Reflex Low-Latency mode (-1 = unset by game, 0 = Off, 1 = On, 2 = On+Boost)
+  bool reflex_sleep_active = false;   // true when NvAPI_D3D_Sleep ran for the current Present frame
+  double last_present_end_t = 0.0;    // wall clock at end of previous Present (for end-to-end latency telemetry)
+  double last_frame_input_t = 0.0;    // estimated input sample timestamp of current frame (prev_end + pre-input sleep)
+  std::shared_ptr<std::atomic<float>> ll_scanout_ms = std::make_shared<std::atomic<float>>(0.0f);
+  std::shared_ptr<std::atomic<float>> ll_total_ms = std::make_shared<std::atomic<float>>(0.0f);
   double pace_last = 0.0;             // adaptive presentAfterMinimumDuration: last present time
   double pace_ema = 0.0;              // asymmetric EMA of frame period (seconds)
   double fps_cap_next_t = 0.0;        // GAP-D-08 / P5: unified high-precision FPS cap deadline (works with tearing & FG)
@@ -40,6 +47,7 @@ struct SwapChain {
   bool lut_loaded = false;
   std::shared_ptr<std::atomic<float>> edr_headroom = std::make_shared<std::atomic<float>>(1.0f);
   std::shared_ptr<std::atomic<float>> backing_scale = std::make_shared<std::atomic<float>>(0.0f);
+  std::shared_ptr<std::atomic<float>> refresh_hz = std::make_shared<std::atomic<float>>(120.0f);
   std::shared_ptr<std::atomic<bool>> edr_busy = std::make_shared<std::atomic<bool>>(false);
   double edr_poll_t = 0.0;
   bool bg_demoted = false;
@@ -52,7 +60,11 @@ struct SwapChain {
   uint64_t fps_n = 0;
   Queue *probe_queue = nullptr;
   // frame generation (framegen.mm, ANR)
-  bool fg_paused = false; // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
+  bool fg_paused = false;      // D3D12MTL_FG_MIN_FPS: the real frame rate is too low for generation
+  bool fg_menu_paused = false; // D3D12MTL_FG_MENU_DETECT: 32x32-tile fullscreen UI/menu auto-pause (80%/90% hysteresis)
+  double present_hold_s = 0.0; // pure stall seconds accumulated inside the current Present (drawable/backlog/cap/fence)
+  uint32_t last_present_hold_us = 0;
+  d3d12mtl::ReflexPacer reflex_pacer;
   double fg_last = 0, fg_period = 0;   // unthrottled real-frame period (smoothed), for pacing shown frames
   double fg_prev_backlog = 0;          // presenter wait of the previous frame, subtracted so pacing never self-locks
   uint64_t fg_generated = 0;
@@ -92,7 +104,8 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
 void update_hdr_params(SwapChain *S);
 id<MTLTexture> present_lut_texture(SwapChain *S);
 MTLViewport present_prepare_pass(SwapChain *S, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
-                                 MTLPixelFormat dst_fmt, bool *out_need_clear);
+                                 MTLPixelFormat dst_fmt, bool *out_need_clear, id<MTLBuffer> dst_params = nil);
+double present_display_refresh_hz(SwapChain *S);
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 bool present_fg_allowed();
 bool present_app_active();
@@ -115,7 +128,11 @@ void ensure_app_lifecycle_observers();
 PowerThermalSnapshot pacing_power_thermal_snapshot();
 float pacing_battery_edr_cap(float raw_headroom);
 std::string pacing_state_text();
-bool pacing_display_sync(uint32_t sync_interval);
+bool pacing_display_sync(uint32_t sync_interval, int ll_mode = 0);
+int pacing_effective_low_latency(const SwapChain *S);
+void pacing_note_presented_latency(const std::shared_ptr<std::atomic<float>> &scan_ms,
+                                   const std::shared_ptr<std::atomic<float>> &tot_ms,
+                                   double presented_t, double submit_t, double input_t);
 void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_t sync_interval);
 void pacing_after_present(SwapChain *S, Queue *q);
 void capture_guard(SwapChain *S);

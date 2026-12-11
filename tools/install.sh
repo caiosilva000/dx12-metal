@@ -5,7 +5,7 @@
 #      and saves already live; a new Mac gets ~/Library/Application Support/Tessera):
 #        runtime-d3d12mtl  Wine + our D3D12/DXGI (from --runtime <dir|tar>, else the existing one, else built
 #                          from Protium 0.7.0's runtime with `make -f x64.mk install`)
-#        runtime-stock     the same Wine with the stock d3d12.dll/dxgi.dll back, for DXMT / Vulkan / wined3d games
+#        runtime-stock     the same Wine with the stock d3d12.dll/dxgi.dll back, for D3D11 / Vulkan / wined3d games
 #        steamplay         Protium's Steam Play launcher (third_party/protium-steamplay, GPL-3)
 #        python            an arm64 Python for the launcher (from the package or Protium.app; else Apple's)
 #   2. installs the Steam compatibility tools (tools/install_steam_tool.sh);
@@ -59,7 +59,7 @@ elif [ ! -x "$R/runtime-d3d12mtl/bin/wine" ]; then
     run make -C "$repo" -f x64.mk install PROTIUM_APP="${P%/Contents}" RUNTIME="$R/runtime-d3d12mtl"
 fi
 [ "$dry" = 1 ] || [ -x "$R/runtime-d3d12mtl/bin/wine" ] || die "no Wine in $R/runtime-d3d12mtl"
-say "stock runtime (DXMT / Vulkan / OpenGL games)"
+say "stock runtime (D3D11 / Vulkan / OpenGL games)"
 run rm -rf "${R:?}/runtime-stock"
 run cp -cR "$R/runtime-d3d12mtl" "$R/runtime-stock"   # APFS clone: no extra disk space
 for f in "$R"/runtime-stock/lib/wine/*/d3d12.dll.protium "$R"/runtime-stock/lib/wine/*/dxgi.dll.protium; do

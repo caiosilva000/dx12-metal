@@ -45,8 +45,12 @@ configure_auto_mods() {
         pe_big=$(find "$exe_dir" -maxdepth 4 -iname "*.exe" -size +1M -print0 2>/dev/null | xargs -0 ls -S 2>/dev/null | head -1)
         [ -n "${pe_big:-}" ] && [ -f "$pe_big" ] && [ "$pe_big" != "$launch_exe" ] && pe_cands+=("$pe_big")
     fi
-    if [ "${#pe_cands[@]}" -gt 0 ] && [ -n "${PY:-}" ]; then
-        mscoree_hit=$("$PY" -I -c '
+    if [ "${#pe_cands[@]}" -gt 0 ]; then
+        local msc_bin="${TESSERA_TOOLS:-$SCRIPT_DIR/tessera-tools}"
+        if [ -x "$msc_bin" ]; then
+            mscoree_hit=$("$msc_bin" mscoree-probe "${pe_cands[@]}" 2>/dev/null || true)
+        elif [ -n "${PY:-}" ]; then
+            mscoree_hit=$("$PY" -I -c '
 import os, struct, sys
 for p in sys.argv[1:]:
     try:
@@ -101,6 +105,7 @@ for p in sys.argv[1:]:
     except Exception:
         pass
 ' "${pe_cands[@]}" 2>/dev/null || true)
+        fi
     fi
     base_wdo="mscoree,mshtml="
     [ -n "$mscoree_hit" ] && base_wdo="mshtml="
@@ -114,13 +119,28 @@ for p in sys.argv[1:]:
 
 configure_apple_hw_env() {
     # Apple Silicon M-series GPU & CPU identity (preserves VendorId for DLSS / AGS hooks).
+    # Cached in $R/logs/.apple_hw_cache (~160 B) so subsequent launches avoid spawning ioreg + sysctl.
     hw_cpu_name=""
     hw_cpu_mhz=""
     hw_cpu_threads=""
     if [ "${D3D12METAL_HW_ID:-1}" = 1 ]; then
+        local hw_bin="${TESSERA_TOOLS:-$SCRIPT_DIR/tessera-tools}"
         local hw_script="$SCRIPT_DIR/apple_hw.py"
-        if [ -f "$hw_script" ]; then
-            eval "$("$PY" -I "$hw_script" 2>/dev/null || true)"
+        local hw_cache="${R:-$HOME/projects/protium-release}/logs/.apple_hw_cache"
+        if [ -s "$hw_cache" ]; then
+            . "$hw_cache" 2>/dev/null || true
+        else
+            local hw_out=""
+            if [ -x "$hw_bin" ]; then
+                hw_out=$("$hw_bin" apple-hw 2>/dev/null || true)
+            elif [ -f "$hw_script" ]; then
+                hw_out=$("$PY" -I "$hw_script" 2>/dev/null || true)
+            fi
+            if [ -n "$hw_out" ]; then
+                eval "$hw_out"
+                mkdir -p "$(dirname "$hw_cache")" 2>/dev/null || true
+                printf '%s\n' "$hw_out" > "$hw_cache" 2>/dev/null || true
+            fi
         fi
         if [ -z "${D3D12MTL_GPU_NAME:-}" ] && [ -n "${APPLE_GPU_NAME:-}" ]; then
             export D3D12MTL_GPU_NAME="$APPLE_GPU_NAME"
@@ -132,9 +152,10 @@ configure_apple_hw_env() {
     fi
 }
 
-apply_apple_cpu_registry() {
-    # Populate Windows Registry + WMI CPU name, clock (~MHz), and thread count (volatile
-    # CentralProcessor keys live inside the running wineserver, kept alive for 15 s until $LAUNCH attaches).
+prepare_apple_cpu_registry() {
+    # Write tessera-cpu.reg (Windows Registry + volatile CentralProcessor keys).
+    # Actual `wine reg import` runs asynchronously once $LAUNCH boots wineserver, avoiding a 5 s blocking cold-boot.
+    cpu_reg_ready=""
     [ "${D3D12METAL_HW_ID:-1}" = 1 ] && [ -n "${hw_cpu_name:-}" ] || return 0
     local cpu_reg="$data/tessera-cpu.reg"
     local cpu_n=${hw_cpu_threads:-8}
@@ -155,9 +176,29 @@ apply_apple_cpu_registry() {
             i=$((i + 1))
         done
     } > "$cpu_reg"
+    cpu_reg_ready="$cpu_reg"
+}
+
+import_apple_cpu_registry_async() {
+    local launch_pid=${1:-}
+    [ -n "${cpu_reg_ready:-}" ] && [ -f "$cpu_reg_ready" ] && [ -d "${compat:-}/pfx" ] || return 0
+    local wine_bin="${WINE_INSTALL:-$STOCK}/bin/wine"
+    [ -x "$wine_bin" ] || return 0
+    (
+        # Let steamplay-run.sh start wineserver with the session's exact fsync/dxmsync env first (~0.5-1.2 s),
+        # then attach to the warm wineserver to populate CentralProcessor keys well before the game exe loads.
+        sleep 1.2
+        [ -n "$launch_pid" ] && ! kill -0 "$launch_pid" 2>/dev/null && exit 0
+        WINEPREFIX="$compat/pfx" WINEDEBUG=-all "$wine_bin" reg import "$cpu_reg_ready" >/dev/null 2>&1 || true
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+apply_apple_cpu_registry() {
+    prepare_apple_cpu_registry
+    [ -n "${cpu_reg_ready:-}" ] || return 0
     [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -p15 2>/dev/null || true
     WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
-        reg import "$cpu_reg" >/dev/null 2>&1 || true
+        reg import "$cpu_reg_ready" >/dev/null 2>&1 || true
 }
 
 apply_vietnamese_fonts() {
@@ -168,7 +209,11 @@ apply_vietnamese_fonts() {
     local marker="$data/.tessera-vi-fonts"
     [ ! -f "$marker" ] || return 0
     local vi_reg="$data/tessera-vi-fonts.reg"
-    "$PY" -c '
+    local vi_bin="${TESSERA_TOOLS:-$SCRIPT_DIR/tessera-tools}"
+    if [ -x "$vi_bin" ]; then
+        "$vi_bin" write-vi-fonts "$vi_reg" 2>/dev/null || return 0
+    else
+        "$PY" -c '
 import sys
 out = ["Windows Registry Editor Version 5.00", ""]
 subs = {
@@ -193,6 +238,7 @@ for fam in ("Segoe UI", "Arial", "Tahoma", "Times New Roman", "Calibri", "Verdan
 out.append("")
 open(sys.argv[1], "wb").write("\r\n".join(out).encode("ascii"))
 ' "$vi_reg" 2>/dev/null || return 0
+    fi
     WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
         reg import "$vi_reg" >/dev/null 2>&1 && printf '1\n' > "$marker" || true
 }

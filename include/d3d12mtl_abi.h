@@ -405,6 +405,7 @@ struct d3dmtl_sampler_create {
   uint64_t resource_id;           /* out: MTLSamplerState.gpuResourceID */
 };
 
+#define D3DMTL_TEX_VIEW_NEED_OBJECT 1ull /* in view: require a real MTLTexture object (e.g. RTV/DSV/peek) */
 struct d3dmtl_texture_view_create {
   d3dmtl_handle device;
   d3dmtl_handle texture;
@@ -412,7 +413,7 @@ struct d3dmtl_texture_view_create {
   uint32_t texture_type;          /* MTLTextureType */
   uint32_t level_start, level_count;
   uint32_t slice_start, slice_count;
-  d3dmtl_handle view;             /* out: release with D3DMTL_CALL_OBJECT_RELEASE */
+  d3dmtl_handle view;             /* in: D3DMTL_TEX_VIEW_NEED_OBJECT or 0; out: release with D3DMTL_CALL_OBJECT_RELEASE */
   uint64_t resource_id;           /* out */
 };
 
@@ -450,7 +451,7 @@ struct d3dmtl_log {
 
 /* ---- swap chains (window output) ----
  * The window's CAMetalLayer comes from Wine's winemac.drv (its exported `macdrv_functions`
- * table, as DXMT uses it). Back buffers are ordinary textures of the device; Present copies one
+ * table, as winemetal uses it). Back buffers are ordinary textures of the device; Present copies one
  * into the layer's next drawable on the presenting queue. */
 struct d3dmtl_swapchain_create {
   d3dmtl_handle device;
@@ -476,8 +477,14 @@ struct d3dmtl_swapchain_resize {
 
 #define D3DMTL_PRESENT_FG_CYCLE 1u
 #define D3DMTL_PRESENT_LATENCY_SET (1u << 1)
+#define D3DMTL_PRESENT_REFLEX_SET (1u << 2)   /* game called NvAPI_D3D_SetSleepMode */
+#define D3DMTL_PRESENT_REFLEX_ON (1u << 3)    /* Reflex Low Latency On */
+#define D3DMTL_PRESENT_REFLEX_BOOST (1u << 4) /* Reflex Low Latency On + Boost */
+#define D3DMTL_PRESENT_REFLEX_SLEEP (1u << 5) /* NvAPI_D3D_Sleep ran before this Present */
 #define D3DMTL_PRESENT_LATENCY_SHIFT 8u
-#define D3DMTL_PRESENT_LATENCY_MASK 0xFFu
+#define D3DMTL_PRESENT_LATENCY_MASK 0x7Fu
+#define D3DMTL_PRESENT_HOLD_VALID (1u << 15) /* out: upper 16 bits of flags carry pure Metal Present hold in us */
+#define D3DMTL_PRESENT_HOLD_SHIFT 16u
 struct d3dmtl_swapchain_present {
   d3dmtl_handle swapchain;
   d3dmtl_handle queue;
@@ -603,6 +610,11 @@ struct d3dmtl_cmd_metalfx_denoise {
 #define D3DMTL_MFX_FG_SKIP_TWO 512u
 /* With a frame generation prepare: the game asks for 3x (DLSS multi-frame); a change of this bit sets ANR's mode (the hotkey can override until it changes). */
 #define D3DMTL_MFX_FG_WANT_3X 1024u
+/* Explicit NGX DLSS quality preset routing for the Metal 4 neural SR backend:
+   - PRESET_DLSS4  : Native/DLAA (1.00), Ultra Quality (0.77), Quality (0.67), Balanced (0.58) -> DLSS 4 ViT + 512KB LUT
+   - PRESET_FSR412 : Performance (0.50), Ultra Performance (0.33) -> FSR 4.1.2 Recurrent + Clamped Lanczos-2 */
+#define D3DMTL_MFX_PRESET_DLSS4  4096u
+#define D3DMTL_MFX_PRESET_FSR412 8192u
 struct d3dmtl_cmd_metalfx_fg_prepare {
   struct d3dmtl_cmd_header h;
   d3dmtl_handle depth, motion, hudless;
@@ -619,6 +631,11 @@ struct d3dmtl_cmd_metalfx_upscale {
   uint32_t render_w, render_h, out_w, out_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y, pre_exposure;
   uint32_t flags;
+  uint32_t color_off_x, color_off_y;
+  uint32_t depth_off_x, depth_off_y;
+  uint32_t mv_off_x, mv_off_y;
+  uint32_t reactive_off_x, reactive_off_y;
+  uint32_t out_off_x, out_off_y;
 };
 
 /* A D3D12 ResourceBarrier batch, reduced to Metal 4 stage masks. */

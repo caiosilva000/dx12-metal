@@ -3,17 +3,17 @@
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 
-@interface CacheReader : NSObject
+@interface TesseraD3D11CacheReader : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (dispatch_data_t)get:(NSData *)key;
 @end
 
-@interface CacheWriter : NSObject
+@interface TesseraD3D11CacheWriter : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (void)set:(NSData *)key value:(dispatch_data_t)value;
 @end
 
-@interface CacheReader () {
+@interface TesseraD3D11CacheReader () {
   sqlite3 *_db;
   sqlite3_stmt *_stmt;
 }
@@ -39,7 +39,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
   return path;
 }
 
-@implementation CacheReader
+@implementation TesseraD3D11CacheReader
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
@@ -91,13 +91,13 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 
 @end
 
-@interface CacheWriter () {
+@interface TesseraD3D11CacheWriter () {
   sqlite3 *_db;
   sqlite3_stmt *_stmt;
 }
 @end
 
-@implementation CacheWriter
+@implementation TesseraD3D11CacheWriter
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
@@ -185,7 +185,7 @@ int
 _CacheReader_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheReader alloc] initWithPath:path version:params->version];
+  params->ret_cache = (obj_handle_t)[[TesseraD3D11CacheReader alloc] initWithPath:path version:params->version];
   [path release];
   return 0;
 }
@@ -195,7 +195,7 @@ _CacheReader_get(void *obj) {
   struct unixcall_cache_get *params = obj;
   NSData *key =
       [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
-  CacheReader *reader = (CacheReader *)params->cache;
+  TesseraD3D11CacheReader *reader = (TesseraD3D11CacheReader *)params->cache;
   params->ret_data = (obj_handle_t)[reader get:key];
   [key release];
   return 0;
@@ -205,7 +205,7 @@ int
 _CacheWriter_alloc_init(void *obj) {
   struct unixcall_cache_alloc_init *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  params->ret_cache = (obj_handle_t)[[CacheWriter alloc] initWithPath:path version:params->version];
+  params->ret_cache = (obj_handle_t)[[TesseraD3D11CacheWriter alloc] initWithPath:path version:params->version];
   [path release];
   return 0;
 }
@@ -215,13 +215,13 @@ _CacheWriter_set(void *obj) {
   struct unixcall_cache_set *params = obj;
   NSData *key =
       [[NSData alloc] initWithBytesNoCopy:(void *)params->key.ptr length:params->key_length freeWhenDone:false];
-  CacheWriter *writer = (CacheWriter *)params->cache;
+  TesseraD3D11CacheWriter *writer = (TesseraD3D11CacheWriter *)params->cache;
   [writer set:key value:(dispatch_data_t)params->value_data];
   [key release];
   return 0;
 }
 
-#ifndef DXMT_NO_PRIVATE_API
+#ifndef D3D11_NO_PRIVATE_API
 
 extern void MTLSetShaderCachePath(NSString* path);
 extern NSString* MTLGetShaderCachePath();

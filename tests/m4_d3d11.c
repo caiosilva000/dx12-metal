@@ -1,6 +1,6 @@
 /*
- * End-to-end checks of winemetal's Metal 4 backend through DXMT's public winemetal API (the same calls DXMT makes
- * through winemetal.dll's unixcalls). Run with DXMT_METAL4=1 for Metal 4 and DXMT_METAL4=0 for the Metal 3 path;
+ * End-to-end checks of winemetal's Metal 4 backend through the public winemetal API (the same calls D3D11 makes
+ * through winemetal.dll's unixcalls). Run with TESSERA_D3D11_METAL4=1 for Metal 4 and TESSERA_D3D11_METAL4=0 for the Metal 3 path;
  * both must pass.
  */
 #define WINEMETAL_API
@@ -554,7 +554,7 @@ test_pso_and_archive(void) {
       CHECK(run_spec(pso) == 42, "specialized kernel computed K + i = 42 for thread 0");
 
     /* record into an archive, write it, open it again */
-    const char *path = "/tmp/dxmt_m4_test_archive.mtlar";
+    const char *path = "/tmp/d3d11_m4_test_archive.mtlar";
     remove(path);
     obj_handle_t err = 0;
     obj_handle_t ar = MTLDevice_newBinaryArchive(dev, NULL, &err);
@@ -616,7 +616,7 @@ new_untracked_buffer(uint64_t length, void **contents) {
   return b;
 }
 
-/* compute -> blit -> compute over untracked buffers, ordered only by MTLFences (what DXMT does): no automatic barrier is needed */
+/* compute -> blit -> compute over untracked buffers, ordered only by MTLFences (as D3D11 does): no automatic barrier is needed */
 static void
 test_untracked_fences(void) {
   @autoreleasepool {
@@ -632,7 +632,7 @@ test_untracked_fences(void) {
     memset(d_p, 0, 4096);
     obj_handle_t f1 = MTLDevice_newFence(dev), f2 = MTLDevice_newFence(dev);
     uint64_t barriers0, all0, psos0;
-    dxmt_m4_get_stats(&barriers0, &all0, &psos0);
+    d3d11_m4_get_stats(&barriers0, &all0, &psos0);
 
     obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
     NSObject_retain(cb);
@@ -675,12 +675,12 @@ test_untracked_fences(void) {
     NSObject_release(cb);
 
     uint64_t barriers1, all1, psos1;
-    dxmt_m4_get_stats(&barriers1, &all1, &psos1);
+    d3d11_m4_get_stats(&barriers1, &all1, &psos1);
     int bad = 0;
     for (int i = 0; i < 256; i++)
       bad += ((uint32_t *)d_p)[i] != (uint32_t)i + 2;
     CHECK(bad == 0, "compute -> blit -> compute ordered by fences only (%d wrong)", bad);
-    if (getenv("DXMT_METAL4") && getenv("DXMT_METAL4")[0] == '0')
+    if (getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0')
       return;
     CHECK(barriers1 == barriers0, "no automatic queue barrier for untracked resources (%llu emitted)", barriers1 - barriers0);
   }
@@ -700,7 +700,7 @@ test_tracked_chain(void) {
     memset(c_p, 0, 4096);
     memset(d_p, 0, 4096);
     uint64_t barriers0, all0, psos0;
-    dxmt_m4_get_stats(&barriers0, &all0, &psos0);
+    d3d11_m4_get_stats(&barriers0, &all0, &psos0);
     obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
     NSObject_retain(cb);
     obj_handle_t e1 = MTLCommandBuffer_computeCommandEncoder(cb, false);
@@ -730,16 +730,205 @@ test_tracked_chain(void) {
     finish(cb);
     NSObject_release(cb);
     uint64_t barriers1, all1, psos1;
-    dxmt_m4_get_stats(&barriers1, &all1, &psos1);
+    d3d11_m4_get_stats(&barriers1, &all1, &psos1);
     int bad = 0;
     for (int i = 0; i < 256; i++)
       bad += ((uint32_t *)d_p)[i] != (uint32_t)i + 2;
     CHECK(bad == 0, "compute -> blit -> compute over tracked buffers, no fences (%d wrong)", bad);
-    if (getenv("DXMT_METAL4") && getenv("DXMT_METAL4")[0] == '0')
+    if (getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0')
       return;
     printf("info : %llu stage-scoped barriers emitted for the tracked chain\n", barriers1 - barriers0);
     CHECK(barriers1 - barriers0 >= 2, "tracked hazards produced barriers (%llu)", barriers1 - barriers0);
   }
+}
+
+/* parent released while view + in-flight CB still use it: view must stay resident, then root evicts cleanly once view dies */
+static void
+test_residency_eviction(void) {
+  int m3 = getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0';
+  @autoreleasepool {
+    uint64_t live0, evict0, pend0, trans0;
+    d3d11_m4_get_residency_stats(&live0, &evict0, &pend0, &trans0);
+
+    obj_handle_t tex = new_texture(32, 32, WMTPixelFormatRGBA8Unorm,
+                                   WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead,
+                                   WMTResourceStorageModePrivate);
+    struct WMTTextureSwizzleChannels sw = {WMTTextureSwizzleRed, WMTTextureSwizzleGreen,
+                                           WMTTextureSwizzleBlue, WMTTextureSwizzleAlpha};
+    uint64_t rid = 0;
+    obj_handle_t view = MTLTexture_newTextureView(tex, WMTPixelFormatRGBA8Unorm, WMTTextureType2D, 0, 1, 0, 1, sw, &rid);
+    void *rb_p = NULL;
+    obj_handle_t rb = new_buffer(32 * 32 * 4, &rb_p);
+    memset(rb_p, 0, 32 * 32 * 4);
+
+    struct WMTRenderPassInfo rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.colors[0].texture = tex;
+    rp.colors[0].load_action = WMTLoadActionClear;
+    rp.colors[0].store_action = WMTStoreActionStore;
+    rp.colors[0].clear_color = (struct WMTClearColor){0.0, 1.0, 0.0, 1.0};
+    rp.default_raster_sample_count = 1;
+    rp.render_target_width = 32;
+    rp.render_target_height = 32;
+    rp.render_target_array_length = 1;
+
+    obj_handle_t cb1 = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb1);
+    obj_handle_t e1 = MTLCommandBuffer_renderCommandEncoder(cb1, &rp);
+    MTLCommandEncoder_endEncoding(e1);
+    MTLCommandBuffer_commit(cb1);
+
+    /* release parent texture while cb1 is in-flight AND child view is still alive */
+    NSObject_release(tex);
+
+    rp.colors[0].texture = view;
+    rp.colors[0].clear_color = (struct WMTClearColor){0.0, 0.0, 1.0, 1.0};
+    obj_handle_t cb2 = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb2);
+    obj_handle_t e2 = MTLCommandBuffer_renderCommandEncoder(cb2, &rp);
+    MTLCommandEncoder_endEncoding(e2);
+    obj_handle_t be = MTLCommandBuffer_blitCommandEncoder(cb2);
+    struct wmtcmd_blit_copy_from_texture_to_buffer cp = {.type = WMTBlitCommandCopyFromTextureToBuffer,
+                                                         .src = view,
+                                                         .size = {32, 32, 1},
+                                                         .dst = rb,
+                                                         .offset = 0,
+                                                         .bytes_per_row = 32 * 4,
+                                                         .bytes_per_image = 32 * 32 * 4};
+    MTLBlitCommandEncoder_encodeCommands(be, (struct wmtcmd_base *)&cp);
+    MTLCommandEncoder_endEncoding(be);
+    finish(cb2);
+    MTLCommandBuffer_waitUntilCompleted(cb1);
+    NSObject_release(cb1);
+    NSObject_release(cb2);
+
+    uint8_t *px = (uint8_t *)rb_p;
+    int px_ok = (px[0] == 0 && px[1] == 0 && px[2] == 255 && px[3] == 255);
+    CHECK(px_ok, "texture view survives parent release while in-flight (pixel=%u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+
+    uint64_t live_mid, evict_mid, pend_mid, trans_mid;
+    d3d11_m4_get_residency_stats(&live_mid, &evict_mid, &pend_mid, &trans_mid);
+
+    NSObject_release(view);
+    NSObject_release(rb);
+
+    /* one follow-up empty CB drains deferred evictions */
+    obj_handle_t cb3 = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb3);
+    finish(cb3);
+    NSObject_release(cb3);
+
+    uint64_t live1, evict1, pend1, trans1;
+    d3d11_m4_get_residency_stats(&live1, &evict1, &pend1, &trans1);
+    if (!m3) {
+      CHECK(trans_mid == trans0, "globally resident render attachments skip transient residency set (%llu created)",
+            trans_mid - trans0);
+      CHECK(live1 == live0 && evict1 >= evict0 + 2 && pend1 == 0,
+            "deferred residency eviction reclaimed parent+buffer (live=%llu->%llu evicted=+%llu pending=%llu)",
+            live0, live1, evict1 - evict0, pend1);
+    }
+  }
+}
+
+/* >512 distinct tracked buffers across overlapping CBs: verifies hazard table compaction without permanent ovf latch */
+static void
+test_hazard_large_working_set(void) {
+  int m3 = getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0';
+  @autoreleasepool {
+    obj_handle_t lib = library_from(kChainSrc);
+    obj_handle_t inc = compute_pso(lib, "inc");
+    uint64_t live0, evict0, pend0, trans0;
+    d3d11_m4_get_residency_stats(&live0, &evict0, &pend0, &trans0);
+
+    enum { NBUF = 520 };
+    obj_handle_t bufs[NBUF];
+    void *ptrs[NBUF];
+    for (int i = 0; i < NBUF; i++) {
+      bufs[i] = new_buffer(256, &ptrs[i]);
+      ((uint32_t *)ptrs[i])[0] = (uint32_t)i;
+    }
+
+    int bad = 0;
+    for (int i = 0; i + 1 < NBUF; i += 2) {
+      obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+      NSObject_retain(cb);
+      obj_handle_t ce = MTLCommandBuffer_computeCommandEncoder(cb, false);
+      struct wmtcmd_compute_setpso sp = {.type = WMTComputeCommandSetPSO, .pso = inc, .threadgroup_size = {64, 1, 1}};
+      struct wmtcmd_compute_setbuffer b0 = {.type = WMTComputeCommandSetBuffer, .buffer = bufs[i], .index = 0};
+      struct wmtcmd_compute_setbuffer b1 = {.type = WMTComputeCommandSetBuffer, .buffer = bufs[i + 1], .index = 1};
+      struct wmtcmd_compute_dispatch d = {.type = WMTComputeCommandDispatch, .size = {1, 1, 1}};
+      LINK(sp, b0);
+      LINK(b0, b1);
+      LINK(b1, d);
+      MTLComputeCommandEncoder_encodeCommands(ce, (struct wmtcmd_base *)&sp);
+      MTLCommandEncoder_endEncoding(ce);
+      obj_handle_t be = MTLCommandBuffer_blitCommandEncoder(cb);
+      struct wmtcmd_blit_copy_from_buffer_to_buffer cp = {.type = WMTBlitCommandCopyFromBufferToBuffer,
+                                                          .src = bufs[i + 1],
+                                                          .dst = bufs[i],
+                                                          .copy_length = 4};
+      MTLBlitCommandEncoder_encodeCommands(be, (struct wmtcmd_base *)&cp);
+      MTLCommandEncoder_endEncoding(be);
+      finish(cb);
+      NSObject_release(cb);
+      if (((uint32_t *)ptrs[i])[0] != (uint32_t)i + 1)
+        bad++;
+    }
+    for (int i = 0; i < NBUF; i++)
+      NSObject_release(bufs[i]);
+    obj_handle_t cb_drain = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb_drain);
+    finish(cb_drain);
+    NSObject_release(cb_drain);
+
+    uint64_t live1, evict1, pend1, trans1;
+    d3d11_m4_get_residency_stats(&live1, &evict1, &pend1, &trans1);
+    CHECK(bad == 0, "520 tracked buffers compute->blit chain exact (%d wrong)", bad);
+    if (!m3)
+      CHECK(live1 == live0 && evict1 >= evict0 + NBUF,
+            "all 520 tracked buffers evicted cleanly (live=%llu->%llu evicted=+%llu)", live0, live1, evict1 - evict0);
+  }
+}
+
+/* encoders follow Metal 3's autoreleased (+0) convention so per-frame pools reclaim encoders and command buffers */
+static void
+test_encoder_and_cb_lifetime(void) {
+  int m3 = getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0';
+  uint64_t cbs0 = 0, encs0 = 0, cbs1 = 0, encs1 = 0;
+  d3d11_m4_get_live_objects(&cbs0, &encs0);
+  @autoreleasepool {
+    obj_handle_t target = new_texture(32, 32, WMTPixelFormatRGBA8Unorm, WMTTextureUsageRenderTarget,
+                                      WMTResourceStorageModePrivate);
+    struct WMTRenderPassInfo rp;
+    memset(&rp, 0, sizeof(rp));
+    rp.colors[0].texture = target;
+    rp.colors[0].load_action = WMTLoadActionClear;
+    rp.colors[0].store_action = WMTStoreActionStore;
+    rp.default_raster_sample_count = 1;
+    rp.render_target_width = 32;
+    rp.render_target_height = 32;
+    rp.render_target_array_length = 1;
+    for (int i = 0; i < 30; i++) {
+      @autoreleasepool {
+        obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+        NSObject_retain(cb);
+        obj_handle_t re = MTLCommandBuffer_renderCommandEncoder(cb, &rp);
+        MTLCommandEncoder_endEncoding(re);
+        obj_handle_t ce = MTLCommandBuffer_computeCommandEncoder(cb, false);
+        MTLCommandEncoder_endEncoding(ce);
+        obj_handle_t be = MTLCommandBuffer_blitCommandEncoder(cb);
+        MTLCommandEncoder_endEncoding(be);
+        finish(cb);
+        NSObject_release(cb);
+      }
+    }
+    NSObject_release(target);
+  }
+  d3d11_m4_get_live_objects(&cbs1, &encs1);
+  if (!m3)
+    CHECK(cbs1 == cbs0 && encs1 == encs0,
+          "autoreleased encoders and command buffers deallocate cleanly (cbs=%llu->%llu encs=%llu->%llu)",
+          cbs0, cbs1, encs0, encs1);
 }
 
 static void
@@ -815,7 +1004,7 @@ test_benchmark(void) {
     }
     int n = FRAMES - 5;
     printf("bench: %d draws/frame, CPU encode+commit %.3f ms, wall %.3f ms per frame (%s)\n", N, cpu_ms / n, wall_ms / n,
-           getenv("DXMT_METAL4") && getenv("DXMT_METAL4")[0] == '0' ? "Metal 3" : "Metal 4");
+           getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0' ? "Metal 3" : "Metal 4");
   }
 }
 
@@ -887,8 +1076,8 @@ main(void) {
     obj_handle_t devices = WMTCopyAllDevices();
     dev = NSArray_object(devices, 0);
     queue = MTLDevice_newCommandQueue(dev, 64);
-    const char *mode = getenv("DXMT_METAL4");
-    printf("device queue created (DXMT_METAL4=%s)\n", mode ? mode : "unset");
+    const char *mode = getenv("TESSERA_D3D11_METAL4");
+    printf("device queue created (TESSERA_D3D11_METAL4=%s)\n", mode ? mode : "unset");
     test_lifecycle();
     test_blit();
     test_compute();
@@ -898,13 +1087,16 @@ main(void) {
     test_pso_and_archive();
     test_untracked_fences();
     test_tracked_chain();
+    test_residency_eviction();
+    test_hazard_large_working_set();
+    test_encoder_and_cb_lifetime();
     if (!(mode && mode[0] == '0') && getenv("TESSERA_D3D11_POST") && atoi(getenv("TESSERA_D3D11_POST")) != 0)
       test_post_present();
     test_benchmark();
   }
   uint64_t barriers, all, psos;
-  dxmt_m4_get_stats(&barriers, &all, &psos);
-  int m3 = getenv("DXMT_METAL4") && getenv("DXMT_METAL4")[0] == '0';
+  d3d11_m4_get_stats(&barriers, &all, &psos);
+  int m3 = getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0';
   printf("stats: %llu stage-scoped barriers (%llu with MTLStageAll), %llu Metal 4 pipelines compiled\n", barriers, all, psos);
   if (!m3) {
     CHECK(all == 0, "no MTLStageAll barrier was ever emitted");

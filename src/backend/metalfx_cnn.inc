@@ -24,10 +24,18 @@ struct DxmSrV2Params {
   uint32_t mv_dim;       // DRS active motion/reactive dims: (mv_w & 0xFFFF) | (mv_h << 16), 0 = full texture
   uint32_t color_enc;    // 0 linear, 1 sRGB, 2 PQ10
   uint32_t flags;        // bit0:Hist, bit1:Motion, bit2:DeepReuse, bit3:SpecGuard, bit4:Reactive, bit5:CtxReused
-  uint32_t pad0;
+  float hist_exp_ratio;  // cur_pre_exposure / prev_pre_exposure clamped [0.125, 8.0]
   uint32_t pad1;
 };
 static_assert(sizeof(DxmSrV2Params) == 48, "DxmSrV2Params ABI");
+
+struct DxmSrV2DedithParams {
+  uint32_t in_w;
+  uint32_t in_h;
+  uint32_t off_x;
+  uint32_t off_y;
+};
+static_assert(sizeof(DxmSrV2DedithParams) == 16, "DxmSrV2DedithParams ABI");
 
 static constexpr uint32_t kDxmSrV2FlagHistoryValid = 1u << 0;
 static constexpr uint32_t kDxmSrV2FlagHasMotion    = 1u << 1;
@@ -559,8 +567,15 @@ struct DxmSrV2Params {
   uint mv_dim;
   uint color_enc;
   uint flags;
-  uint pad0;
+  float hist_exp_ratio;
   uint pad1;
+};
+
+struct DxmSrV2DedithParams {
+  uint in_w;
+  uint in_h;
+  uint off_x;
+  uint off_y;
 };
 
 static inline half3 dxm_sanitize_hdr3_h(half3 c) {
@@ -768,6 +783,92 @@ kernel void dxm_sr_next_ms2l_c8_spatial(texture2d<half, access::sample> src [[te
   dxm_ms2l_c8_body<true>(src, dst, V, P, y_tile, f_lo, f_hi, tid2, gid2, tg2);
 }
 
+// V4.2 Pre-Pass: Render-Res Strict 2x2 Periodic Bayer De-dither (~0.08 ms, bit-exact passthrough on non-dither pixels).
+kernel void dxm_sr_v2_pre_dedither(texture2d<half, access::read>  src [[texture(0)]],
+                                   texture2d<half, access::write> dst [[texture(1)]],
+                                   constant DxmSrV2DedithParams &P    [[buffer(1)]],
+                                   uint2 tid2 [[thread_position_in_threadgroup]],
+                                   uint2 gid2 [[thread_position_in_grid]],
+                                   uint2 tg2  [[threadgroup_position_in_grid]]) {
+  threadgroup half y_tile[22 * 22];
+  threadgroup half d_tile[18 * 18];
+
+  const int iw = int(P.in_w), ih = int(P.in_h);
+  const int base_x = int(tg2.x * 16u) - 3, base_y = int(tg2.y * 16u) - 3;
+  const uint flat = tid2.y * 16u + tid2.x;
+
+  for (uint idx = flat; idx < 484u; idx += 256u) {
+    uint lx = idx % 22u, ly = idx / 22u;
+    uint sx = P.off_x + uint(clamp(base_x + int(lx), 0, max(iw - 1, 0)));
+    uint sy = P.off_y + uint(clamp(base_y + int(ly), 0, max(ih - 1, 0)));
+    y_tile[idx] = dxm_rgb_to_mulaw_h(dxm_sanitize_hdr3_h(src.read(uint2(sx, sy)).rgb));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint idx = flat; idx < 324u; idx += 256u) {
+    uint tx = idx % 18u, ty = idx / 18u;
+    uint c = (ty + 2u) * 22u + (tx + 2u);
+    half yc  = y_tile[c];
+    half yL  = y_tile[c - 1u],  yR  = y_tile[c + 1u];
+    half yU  = y_tile[c - 22u], yD  = y_tile[c + 22u];
+    half yL2 = y_tile[c - 2u],  yR2 = y_tile[c + 2u];
+    half yU2 = y_tile[c - 44u], yD2 = y_tile[c + 44u];
+    half ext_dark   = max(0.0h, min(min(yL - yc, yR - yc), min(yU - yc, yD - yc)));
+    half ext_bright = max(0.0h, min(min(yc - yL, yc - yR), min(yc - yU, yc - yD)));
+    half ext = max(ext_dark, ext_bright);
+    half score = 0.0h;
+    if (ext > 0.020h) {
+      bool is_dark = (ext_dark >= ext_bright);
+      half rep_x = is_dark ? max(max(0.0h, yL - yL2), max(0.0h, yR - yR2))
+                           : max(max(0.0h, yL2 - yL), max(0.0h, yR2 - yR));
+      half rep_y = is_dark ? max(max(0.0h, yU - yU2), max(0.0h, yD - yD2))
+                           : max(max(0.0h, yU2 - yU), max(0.0h, yD2 - yD));
+      half ext_gate = smoothstep(0.025h, 0.080h, ext);
+      half rep_gate = smoothstep(0.30h * ext, 0.65h * ext, min(rep_x, rep_y));
+      half p2_err = max(min(abs(yc - yL2), abs(yc - yR2)),
+                        min(abs(yc - yU2), abs(yc - yD2)));
+      half p2_gate = 1.0h - smoothstep(0.35h * ext, 0.75h * ext, p2_err);
+      score = ext_gate * rep_gate * p2_gate;
+    }
+    d_tile[idx] = score;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (gid2.x >= P.in_w || gid2.y >= P.in_h) return;
+
+  uint dc = (tid2.y + 1u) * 18u + (tid2.x + 1u);
+  half d_c  = d_tile[dc];
+  half d_l  = d_tile[dc - 1u],  d_r  = d_tile[dc + 1u];
+  half d_u  = d_tile[dc - 18u], d_d  = d_tile[dc + 18u];
+  half d_ul = d_tile[dc - 19u], d_ur = d_tile[dc - 17u];
+  half d_dl = d_tile[dc + 17u], d_dr = d_tile[dc + 19u];
+  half bayer_w = max(d_c, max(0.5h * (d_l + d_r), max(0.5h * (d_u + d_d), 0.25h * (d_ul + d_ur + d_dl + d_dr))));
+
+  half4 raw_c = src.read(uint2(P.off_x + gid2.x, P.off_y + gid2.y));
+  if (bayer_w > 0.01h) {
+    uint x0 = P.off_x + uint(max(int(gid2.x) - 1, 0));
+    uint x1 = P.off_x + gid2.x;
+    uint x2 = P.off_x + uint(min(int(gid2.x) + 1, max(iw - 1, 0)));
+    uint y0 = P.off_y + uint(max(int(gid2.y) - 1, 0));
+    uint y1 = P.off_y + gid2.y;
+    uint y2 = P.off_y + uint(min(int(gid2.y) + 1, max(ih - 1, 0)));
+    float3 c_c  = float3(dxm_sanitize_hdr3_h(raw_c.rgb));
+    float3 c_l  = float3(dxm_sanitize_hdr3_h(src.read(uint2(x0, y1)).rgb));
+    float3 c_r  = float3(dxm_sanitize_hdr3_h(src.read(uint2(x2, y1)).rgb));
+    float3 c_u  = float3(dxm_sanitize_hdr3_h(src.read(uint2(x1, y0)).rgb));
+    float3 c_d  = float3(dxm_sanitize_hdr3_h(src.read(uint2(x1, y2)).rgb));
+    float3 c_ul = float3(dxm_sanitize_hdr3_h(src.read(uint2(x0, y0)).rgb));
+    float3 c_ur = float3(dxm_sanitize_hdr3_h(src.read(uint2(x2, y0)).rgb));
+    float3 c_dl = float3(dxm_sanitize_hdr3_h(src.read(uint2(x0, y2)).rgb));
+    float3 c_dr = float3(dxm_sanitize_hdr3_h(src.read(uint2(x2, y2)).rgb));
+    float3 rgb_tent = (4.0f * c_c + 2.0f * (c_l + c_r + c_u + c_d) + (c_ul + c_ur + c_dl + c_dr)) * (1.0f / 16.0f);
+    float3 rgb_out = mix(c_c, rgb_tent, float(bayer_w));
+    dst.write(half4(half(rgb_out.r), half(rgb_out.g), half(rgb_out.b), raw_c.a), gid2);
+  } else {
+    dst.write(raw_c, gid2);
+  }
+}
+
 // V4 Pass 1: Quarter-Res 4-tap 2x2 Box 16-ch Context Mini-UNet + Uniform ScalarFiLM (~0.072 ms, maxTG=1024, 28x28 eff RF).
 kernel void dxm_sr_v2_context(texture2d<half, access::sample> curr    [[texture(0)]],
                               texture2d<half, access::write>  ctx_out [[texture(1)]],
@@ -956,7 +1057,8 @@ kernel void dxm_sr_v2_tnr(texture2d<half, access::sample>  curr     [[texture(0)
     int mh = (P.mv_dim != 0u) ? min(int(P.mv_dim >> 16u), int(motion.get_height())) : int(motion.get_height());
     uint2 mc = uint2(clamp(int(uv.x * float(mw)), 0, max(mw - 1, 0)),
                      clamp(int(uv.y * float(mh)), 0, max(mh - 1, 0)));
-    float2 mv = motion.read(mc).xy;
+    float2 mv_raw = motion.read(mc).xy;
+    float2 mv = (isfinite(mv_raw.x) && isfinite(mv_raw.y)) ? mv_raw : float2(0.0f);
     float2 mv_uv = mv * float2(P.mv_scale_x, P.mv_scale_y);
     uv_prev = uv + mv_uv;
     float mv_px = length(mv_uv * float2(float(w), float(h)));
@@ -967,12 +1069,12 @@ kernel void dxm_sr_v2_tnr(texture2d<half, access::sample>  curr     [[texture(0)
   float2 uv_ctx = ((P.flags & 32u) != 0u && in_bounds) ? uv_prev : uv;
   half4 ctx = ctx_in.sample(lin_smp, uv_ctx, level(0));
 
-  // V4.1 Motion Anti-Shimmer (active only during motion at high upscale ratios >= 2x; 0 on static & Quality/Balanced).
-  half hi_scale = smoothstep(0.42h, 0.90h, half(P.scale_norm));
+  // V4.2 Motion Anti-Shimmer across all upscaled presets (Quality..Ultra Perf; 0 on Native AA).
+  half hi_scale = smoothstep(0.10h, 0.55h, half(P.scale_norm));
   half shimmer_motion = hi_scale * mv_move;
   half thin_hf = smoothstep(0.012h, 0.055h, abs(yc - y_dir));
-  half em_lo = 0.56h + 0.10h * hi_scale;
-  half em_hi = 0.76h + 0.10h * hi_scale;
+  half em_lo = 0.68h + 0.08h * hi_scale;
+  half em_hi = 0.88h + 0.08h * hi_scale;
 
   half reactive_val = 0.0h;
   if ((P.flags & 16u) != 0u) {
@@ -991,42 +1093,59 @@ kernel void dxm_sr_v2_tnr(texture2d<half, access::sample>  curr     [[texture(0)
   half2 cocg_c = dxm_rgb_to_cocg_norm(rgb_curr);
   half y_acc = yc;
   half2 cocg_acc = cocg_c;
+  half w_t_used = 0.0h;
 
   if ((P.flags & 1u) != 0u && P.temporal_weight > 0.0f && reactive_gate > 0.001h && in_bounds) {
-    half3 rgb_prev = dxm_sanitize_hdr3_h(prev_out.sample(lin_smp, uv_prev, level(0)).rgb);
+    float exp_r = (isfinite(P.hist_exp_ratio) && P.hist_exp_ratio > 0.0f)
+                      ? clamp(P.hist_exp_ratio, 0.125f, 8.0f)
+                      : 1.0f;
+    half3 rgb_prev_raw = dxm_sanitize_hdr3_h(prev_out.sample(lin_smp, uv_prev, level(0)).rgb);
+    half3 rgb_prev = dxm_sanitize_hdr3_h(half3(float3(rgb_prev_raw) * exp_r));
     half y_prev = dxm_rgb_to_mulaw_h(rgb_prev);
-    half sig_k = 1.15h + 0.45h * shimmer_motion * thin_hf;
+    half sig_k = 1.20h + 0.55h * shimmer_motion * thin_hf;
     half c_lo = max(mn, mu_h - sig_k * sigma_h);
     half c_hi = min(mx, mu_h + sig_k * sigma_h);
     half y_prev_c = clamp(y_prev, c_lo, c_hi);
     half disocc = abs(y_prev - yc);
     half rng_c = min(rng, 0.16h);
-    half dis_boost = 0.025h * shimmer_motion * thin_hf;
+    half dis_boost = 0.032h * shimmer_motion * thin_hf;
     half disocc_gate = 1.0h - smoothstep(0.025h + 0.18h * rng_c + dis_boost, 0.080h + 0.40h * rng_c + dis_boost, disocc);
     half2 cocg_p = dxm_rgb_to_cocg_norm(rgb_prev);
     half c_diff = abs(cocg_p.x - cocg_c.x) + abs(cocg_p.y - cocg_c.y);
-    half chroma_gate = 1.0h - smoothstep(0.15h, 0.45h, c_diff);
+    half chroma_gate = 1.0h - smoothstep(0.16h + 0.08h * shimmer_motion, 0.48h + 0.14h * shimmer_motion, c_diff);
     half emissive_edge = smoothstep(em_lo, em_hi, max(yc, y_prev)) * smoothstep(0.12h, 0.30h, rng);
     half mv_mod = mix(clamp(1.0h + V.hb.z * mv_mag, 0.25h, 1.25h),
                       clamp(1.0h + 0.35h * V.hb.z * mv_mag, 0.70h, 1.10h), shimmer_motion);
     half w_t = clamp(half(P.temporal_weight) * ctx.z * mv_mod * disocc_gate * chroma_gate * reactive_gate * (1.0h - 0.90h * emissive_edge), 0.0h, 0.85h);
+    w_t_used = w_t;
     y_acc = mix(yc, y_prev_c, w_t);
     if (P.chroma_weight > 0.0f) {
-      half w_c = clamp(w_t * ctx.w * half(P.chroma_weight), 0.0h, 0.85h);
+      half w_c = clamp(w_t * 1.15h * max(ctx.w, 0.75h) * half(P.chroma_weight), 0.0h, 0.88h);
       cocg_acc = mix(cocg_c, cocg_p, w_c);
     }
   }
 
+  half low_conf = in_bounds ? (1.0h - smoothstep(0.15h, 0.50h, w_t_used)) : 1.0h;
+  half pan_damp = clamp(shimmer_motion * (0.45h + 0.55h * max(thin_hf, low_conf)), 0.0h, 0.92h);
   half em_spatial = smoothstep(em_lo, em_hi, mx) * smoothstep(0.12h, 0.30h, rng);
   half spec_protect = ((P.flags & 8u) != 0u)
-                          ? max(smoothstep(0.58h + 0.10h * hi_scale, 0.78h + 0.10h * hi_scale, yt), 0.85h * em_spatial)
+                          ? max(smoothstep(0.70h + 0.08h * hi_scale, 0.90h + 0.08h * hi_scale, yt), 0.85h * em_spatial)
                           : 0.0h;
   half w_den_base = clamp(half(P.denoise_weight) * (0.5h * ctx.y + 0.5h * den_local), 0.0h, 0.85h);
-  half w_den = min(0.92h, w_den_base + 0.45h * shimmer_motion * (0.35h + 0.65h * thin_hf)) * (1.0h - spec_protect) * reactive_gate;
+  half w_den = min(0.92h, w_den_base + 0.48h * shimmer_motion * (0.40h + 0.60h * max(thin_hf, low_conf))) * (1.0h - spec_protect) * reactive_gate;
   half v_clean = mix(y_acc, yt, w_den);
-  half e = dxm_halo_env_h(rng) * (1.0h - 0.70h * max(em_spatial, 1.0h - reactive_gate)) * (1.0h - 0.65h * shimmer_motion * thin_hf);
-  half dv_mv_mod = clamp(1.0h + V.hb.w * mv_mag, 0.50h, 1.50h) * (1.0h - shimmer_motion * (0.35h + 0.50h * thin_hf));
-  half v_new = max(0.0h, clamp(v_clean + dv_raw * ctx.x * dv_mv_mod * half(P.strength), mn - e, mx + e));
+
+  // Zero-bandwidth 5-tap Bounded RCAS from y_tile SRAM (attenuates on high contrast & during camera pan).
+  half y_cross_min = min(yc, min(min(y_l, y_r), min(y_u, y_d)));
+  half y_cross_max = max(yc, max(max(y_l, y_r), max(y_u, y_d)));
+  half y_hp = yc - 0.25h * (y_l + y_r + y_u + y_d);
+  half rcas_lobe = 1.0h / (1.0h + 4.0h * (y_cross_max - y_cross_min));
+  half rcas_gate = (1.0h - pan_damp) * (1.0h - 0.85h * em_spatial) * reactive_gate * (0.35h + 0.65h * hi_scale);
+  half dv_rcas = clamp(y_hp * rcas_lobe * (0.22h * ctx.x) * rcas_gate, -0.06h, 0.06h);
+
+  half e = dxm_halo_env_h(rng) * (1.0h - 0.70h * max(em_spatial, 1.0h - reactive_gate)) * (1.0h - 0.70h * pan_damp);
+  half dv_mv_mod = clamp(1.0h + V.hb.w * mv_mag, 0.50h, 1.50h) * (1.0h - pan_damp);
+  half v_new = max(0.0h, clamp(v_clean + (dv_raw * ctx.x * dv_mv_mod + dv_rcas) * half(P.strength), mn - e, mx + e));
   // Decoupled FP32 HDR outputs: hist_out = pure unsharpened temporally accumulated RGB, dst = final sharpened RGB!
   float yl_hist = (fast::exp2(max(0.0f, float(y_acc)) * kInvLogScale) - 1.0f) * (1.0f / 150.0f);
   float3 rgb_hist = dxm_ycocg_norm_to_rgb(yl_hist, cocg_acc);
@@ -1037,6 +1156,7 @@ kernel void dxm_sr_v2_tnr(texture2d<half, access::sample>  curr     [[texture(0)
   dst.write(half4(half(rgb_out.r), half(rgb_out.g), half(rgb_out.b), raw_c.a), gid2);
 }
 )";
+
 struct DxmCnnState {
   id<MTLComputePipelineState> pso_v4;
   id<MTLComputePipelineState> pso_v5;
@@ -1044,6 +1164,7 @@ struct DxmCnnState {
   id<MTLComputePipelineState> pso_v5_spatial;
   id<MTLComputePipelineState> pso_ms2l;
   id<MTLComputePipelineState> pso_ms2l_spatial;
+  id<MTLComputePipelineState> pso_v2_dedith;
   id<MTLComputePipelineState> pso_v2_ctx;
   id<MTLComputePipelineState> pso_v2_tnr;
   id<MTLComputePipelineState> pso_aa;
@@ -1052,21 +1173,66 @@ struct DxmCnnState {
   id<MTLBuffer> weights_v2_ctx;
   id<MTLBuffer> weights_v2_tnr;
   struct Scratch {
-    MTLPixelFormat fmt;
-    NSUInteger w, h;
-    id<MTLTexture> mfx_out[3];
-    id<MTLTexture> cnn_out;
-    id<MTLTexture> v2_ctx;
-    id<MTLTexture> v2_hist[2];
+    MTLPixelFormat fmt = MTLPixelFormatInvalid;
+    NSUInteger w = 0, h = 0;
+    id<MTLTexture> mfx_out[3] = {};
+    id<MTLTexture> cnn_out = nil;
+    id<MTLTexture> v2_ctx = nil;
+    id<MTLTexture> v2_hist[2] = {};
     uint32_t mfx_slot = 0;
     uint32_t v2_hist_idx = 0;
     uint32_t v2_frame_idx = 0;
     bool v2_has_hist = false;
     bool v2_has_ctx = false;
+    float v2_last_pre_exposure = 1.0f;
+    id<MTLTexture> v2_lr_clean = nil;
+    MTLPixelFormat v2_lr_fmt = MTLPixelFormatInvalid;
+    NSUInteger v2_lr_w = 0, v2_lr_h = 0;
   };
   std::vector<Scratch> scratch;
   std::unordered_map<Queue *, id<MTL4ArgumentTable>> q_args;
 };
+
+static bool dxm_v2_fmt_supports_write(MTLPixelFormat fmt) {
+  switch (fmt) {
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRG11B10Float:
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatRGBA32Float:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[maybe_unused]] static bool dxm_v2_ensure_lr_clean(Device *d, DxmCnnState::Scratch *sc, MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
+  if (!d || !sc || !w || !h || !dxm_v2_fmt_supports_write(fmt)) return false;
+  if (sc->v2_lr_clean && sc->v2_lr_fmt == fmt && sc->v2_lr_w == w && sc->v2_lr_h == h) return true;
+  if (sc->v2_lr_clean) {
+    device_bury(d, sc->v2_lr_clean);
+    sc->v2_lr_clean = nil;
+  }
+  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+  td.storageMode = MTLStorageModePrivate;
+  td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+  td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+  if (!t) {
+    sc->v2_lr_fmt = MTLPixelFormatInvalid;
+    sc->v2_lr_w = 0;
+    sc->v2_lr_h = 0;
+    return false;
+  }
+  d->add(t);
+  d->commit_residency();
+  sc->v2_lr_clean = t;
+  sc->v2_lr_fmt = fmt;
+  sc->v2_lr_w = w;
+  sc->v2_lr_h = h;
+  return true;
+}
 
 DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
                          DxmCnnState::Scratch **scratch_out, id<MTL4ArgumentTable> *args_out) {
@@ -1102,6 +1268,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     st->pso_v5_spatial = make_pso(@"dxm_clean_sr_v5_spatial");
     st->pso_ms2l = make_pso(@"dxm_sr_next_ms2l_c8");
     st->pso_ms2l_spatial = make_pso(@"dxm_sr_next_ms2l_c8_spatial");
+    st->pso_v2_dedith = make_pso(@"dxm_sr_v2_pre_dedither");
     st->pso_v2_ctx = make_pso(@"dxm_sr_v2_context");
     st->pso_v2_tnr = make_pso(@"dxm_sr_v2_tnr");
     st->pso_aa = make_pso(@"dxm_fxaa");
@@ -1122,7 +1289,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     st->weights_v2_ctx = make_wbuf(kDxmSrV2CtxWeightsBits, sizeof(kDxmSrV2CtxWeightsBits));
     st->weights_v2_tnr = make_wbuf(kDxmSrV2TnrWeightsBits, sizeof(kDxmSrV2TnrWeightsBits));
     by_dev[d] = st;
-    BLOG("DXM-SR pipelines ready (v5 %s, MS2L-C8 %s, V4.1-TNR %s)",
+    BLOG("DXM-SR pipelines ready (v5 %s, MS2L-C8 %s, V4.2-TNR %s)",
          st->pso_v5 ? "ok" : "FAILED",
          st->pso_ms2l ? "ok" : "FAILED",
          (st->pso_v2_ctx && st->pso_v2_tnr) ? "ok" : "FAILED");
@@ -1132,7 +1299,7 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   id<MTL4ArgumentTable> qa = st->q_args[q];
   if (!qa) {
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-    atd.maxTextureBindCount = 7;
+    atd.maxTextureBindCount = 12;
     atd.maxBufferBindCount = 2;
     NSError *err = nil;
     qa = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
@@ -1198,9 +1365,21 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
     device_bury(d, old.cnn_out);
     device_bury(d, old.v2_ctx);
     for (int i = 0; i < 2; i++) device_bury(d, old.v2_hist[i]);
+    if (old.v2_lr_clean)   device_bury(d, old.v2_lr_clean);
     st->scratch.erase(st->scratch.begin());
   }
-  st->scratch.push_back({fmt, w, h, {t_mfx0, t_mfx1, t_mfx2}, t_cnn, t_ctx, {t_h0, t_h1}, 0u, 0u, 0u, false, false});
+  DxmCnnState::Scratch ns{};
+  ns.fmt = fmt;
+  ns.w = w;
+  ns.h = h;
+  ns.mfx_out[0] = t_mfx0;
+  ns.mfx_out[1] = t_mfx1;
+  ns.mfx_out[2] = t_mfx2;
+  ns.cnn_out = t_cnn;
+  ns.v2_ctx = t_ctx;
+  ns.v2_hist[0] = t_h0;
+  ns.v2_hist[1] = t_h1;
+  st->scratch.push_back(std::move(ns));
   *scratch_out = &st->scratch.back();
   *args_out = qa;
   return st;

@@ -1,0 +1,14 @@
+[package]
+name = "dxil-ir-passes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Safe zero-regex Rust ports of DXIL LLVM IR passes (VSM early-Z, LogicOp, TypedBuffer)"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
